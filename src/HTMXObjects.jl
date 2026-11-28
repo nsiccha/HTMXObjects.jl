@@ -22181,6 +22181,50 @@ const _PDF_REPORT_LINKS_FILTER = joinpath(dirname(@__DIR__), "assets", "quarto",
 const _PDF_REPORT_BASE_URL_KEY = "htmxobjects-base-url"
 const _PDF_REPORT_READER = "markdown+autolink_bare_uris+tex_math_single_backslash-raw_tex"
 
+# Pandoc's Markdown starts a list, a heading, a block quote or a rule only after a
+# blank line. CommonMark, which the page renders with, also starts one right under
+# a line of text, so `**Liste:**\n- a\n- b` was a list on the page and one paragraph
+# with " - " between the items in the PDF. `pdf_report` reads the Markdown with the
+# page's parser and writes the blank line before each such block. Pandoc's
+# `lists_without_preceding_blankline` is no substitute: it also starts a list at a
+# wrapped `bis\n2038. Danach`, where CommonMark starts one under a line only at 1.
+# A block in a list item is left alone, since Pandoc reads a list there already,
+# and so is a `---` rule, which after a blank line can open a YAML metadata block.
+const _PDF_REPORT_BLOCK_STARTS =
+    Union{CommonMark.List,CommonMark.Heading,CommonMark.BlockQuote,CommonMark.ThematicBreak}
+const _PDF_REPORT_QUOTE_MARKS = r"^[ \t>]*"
+
+function _pdf_report_block_breaks(markdown::AbstractString)
+    lines = split(markdown, '\n')
+    breaks = Dict{Int,String}()
+    for (node, entering) in markdown_parser()(markdown)
+        entering && node.t isa _PDF_REPORT_BLOCK_STARTS || continue
+        # The first block of a block quote starts where its quote does.
+        isdefined(node, :prv) && node.prv !== CommonMark.NULL_NODE || continue
+        quotes, container = 0, node.parent
+        while container.t isa CommonMark.BlockQuote
+            quotes += 1
+            container = container.parent
+        end
+        container.t isa CommonMark.Document || continue
+        line = first(first(node.sourcepos))
+        1 < line <= length(lines) || continue
+        isempty(strip(replace(lines[line-1], _PDF_REPORT_QUOTE_MARKS => ""))) && continue
+        node.t isa CommonMark.ThematicBreak &&
+            rstrip(replace(lines[line], _PDF_REPORT_QUOTE_MARKS => "")) == "---" && continue
+        # The blank line of a block in a block quote carries the quote's marks.
+        marks = match(Regex("^(?:[ ]{0,3}>){$quotes}"), lines[line])
+        isnothing(marks) || (breaks[line] = marks.match)
+    end
+    isempty(breaks) && return String(markdown)
+    out = String[]
+    for (i, text) in enumerate(lines)
+        haskey(breaks, i) && push!(out, breaks[i])
+        push!(out, text)
+    end
+    join(out, '\n')
+end
+
 # A Lua filter cannot call a Julia `url_map`, so `pdf_report` first lists the
 # document's link targets with this Pandoc writer, asks `url_map` about each and
 # writes the answers under `_PDF_REPORT_URL_MAP_KEY` for the links filter.
@@ -22476,7 +22520,7 @@ function _pdf_report_qmd(markdown; title, lang, metadata=(;), base_url=nothing, 
       - $(_yaml_string(_PDF_REPORT_CAPTIONS_FILTER))
     $(has_contents ? "  - " * _yaml_string(_PDF_REPORT_CONTENTS_FILTER) * "\n" : "")---
 
-    """ * markdown
+    """ * _pdf_report_block_breaks(markdown)  # after the YAML check, which reads the Markdown as written
 end
 
 """
@@ -22674,6 +22718,16 @@ Poppler; other readers can still repeat letters.
 
 Math is what [`render_markdown`](@ref) takes for math: `\$…\$`, `\\(…\\)`,
 `\$\$…\$\$`, `\\[…\\]` and a `math` fence. A TeX command outside them stays text.
+A symbol in braces is set as an ordinary symbol, as TeX and the browser set it:
+`\$0{,}61\$` is the decimal comma 0,61 and `\$a{+}b\$` has no space around `+`
+(`,` `;` `:` `+` `-` `=` `<` `>` `*`; braces that are a command's argument, as in
+`\\text{,}`, are left alone).
+
+The Markdown's blocks are the page's: a list, heading, block quote or rule
+written right under a line of text, which CommonMark starts there and Pandoc's
+Markdown only after a blank line, is one in the PDF too, as read by the page's
+parser. A line such as `2038. Danach` under a line of text stays text, as on
+the page.
 
 Check the result with veraPDF on both standards (`verapdf --flavour ua1 report.pdf`
 and `verapdf --flavour 2a report.pdf`, the `archival` level without `a-`) or PAC. The

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.1.209
+
+- `pdf_report` sets a symbol in braces in a formula as an ordinary symbol, as
+  TeX and the browser (KaTeX) do: `$0{,}61$`, the decimal comma, reads 0,61, and
+  `$a{+}b$` has no space around `+` (`,` `;` `:` `+` `-` `=` `<` `>` `*`).
+  Pandoc's Typst writer drops the braces, so the PDF printed `0, 61`. Braces that
+  are a command's argument (`\text{,}`, `\frac{+}{-}`) are left as before.
+- `pdf_report` reads the Markdown's blocks as the page does. A list, heading,
+  block quote or rule written right under a line of text, which CommonMark (the
+  page's parser) starts there and Pandoc's Markdown only after a blank line, was
+  one running paragraph in the PDF (`**Liste:**` / `- a` / `- b` printed
+  `Liste: - a - b`). The report now gets the blank line before each such block,
+  found with the page's parser, so a wrapped `bis` / `2038. Danach` stays text,
+  as on the page.
+
 ## 0.1.208
 
 - A JSON request that sends one value for a keyword or `@param` declared as a

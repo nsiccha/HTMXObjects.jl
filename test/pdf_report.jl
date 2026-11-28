@@ -1469,6 +1469,64 @@ end
     @test HTMXObjects._markdown_literal("(a) [b] 1.") == raw"&#40;a\) &#91;b\] 1\."
 end
 
+@testitem "pdf_report writes the blank line before a block the page starts under a line of text" tags=[:unit] begin
+    using HTMXObjects
+
+    breaks = HTMXObjects._pdf_report_block_breaks
+    # A list right under a line of text is a list on the page (CommonMark) and was one
+    # paragraph in the PDF (Pandoc's Markdown; snag pdf-report-decim-de2938f0).
+    @test breaks("**Liste ohne Leerzeile davor.**\n- erster Punkt\n- zweiter Punkt") ==
+          "**Liste ohne Leerzeile davor.**\n\n- erster Punkt\n- zweiter Punkt"
+    @test breaks("Absatz\n1. erster\n# Titel\n> Zitat\n***") == "Absatz\n\n1. erster\n\n# Titel\n\n> Zitat\n\n***"
+    # In a block quote the blank line carries the quote's marks; after a quote's lazy
+    # line the block is outside it.
+    @test breaks("> Zitat\n> - a\n> > b\n> > - c") == "> Zitat\n>\n> - a\n>\n> > b\n> >\n> > - c"
+    @test breaks("> Zitat\n- a") == "> Zitat\n\n- a"
+    # What the page does not start there stays as written: a list under a line of
+    # text starts only at 1, a setext underline is a heading's, a list item reads its
+    # own list, and code is code. A `---` rule after a blank line could open a YAML block.
+    for md in ("Das Ziel gilt bis\n2038. Danach nicht.", "Titel\n---", "- a\n  Text\n  - b",
+               "```\nText\n- a\n```", "# H\n---", "Text\n\n- a\n- b\n\n# H")
+        @test breaks(md) == md
+    end
+    # The report's Markdown gets them after the YAML check, which reads it as written:
+    # a YAML block is a rule and a heading to CommonMark.
+    @test endswith(HTMXObjects._pdf_report_qmd("A\n- b\n"; title="T", lang="de-DE"), "---\n\nA\n\n- b\n")
+    @test_throws ArgumentError HTMXObjects._pdf_report_qmd("---\nlang: en-US\n---\n\n# R\n"; title="T", lang="de-DE")
+end
+
+@testitem "pdf_report sets a braced decimal comma and a list under a line of text as the page does" tags=[:quarto] begin
+    if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+
+        # The reporter's Markdown (snag pdf-report-decim-de2938f0).
+        source = """
+            Dezimalkomma in einer Formel: \$0{,}61\$ und \$\\mathcal{N}(1{,}5;\\ 1)\$.
+
+            **Liste ohne Leerzeile davor.**
+            - erster Punkt
+            - zweiter Punkt
+            """
+        @test occursin("<ul><li>erster Punkt</li><li>zweiter Punkt</li></ul>",
+                       replace(repr("text/html", render_markdown(source)), r">\s+<" => "><"))
+        mktempdir() do dir
+            out = joinpath(dir, "komma.pdf")
+            @test pdf_report(h.div(SemanticProse(source)), out; title="Komma und Liste", lang="de-DE") == out
+            if isnothing(Sys.which("pdftotext"))
+                @test_skip "pdftotext (poppler-utils) reads the text layer"
+            else
+                pages = read(`pdftotext -enc UTF-8 -layout $out -`, String)
+                @test occursin("0,61", pages) && occursin("1,5;", pages)
+                @test !occursin("0, 61", pages) && !occursin("1, 5", pages)
+                @test !occursin("- erster", pages)
+                @test occursin(r"(?m)^\s*\S\s+erster Punkt\s*$", pages) && occursin(r"(?m)^\s*\S\s+zweiter Punkt\s*$", pages)
+            end
+        end
+    end
+end
+
 @testitem "pdf_report sets math wherever the browser does" tags=[:quarto] begin
     if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
         @test_skip true
@@ -1512,6 +1570,17 @@ end
         # subscript before it, and `\;` to nothing. When this control fails, Pandoc has
         # fixed that and the filter's marks can go.
         @test occursin("#h(-1em)", typst(raw"$a\!b$")) && occursin("#h(0em)", typst(raw"$a\;b$"))
+        # The writer drops the braces of `{,}`, so a decimal comma took a list's spacing
+        # and `0{,}61` printed `0, 61` (snag pdf-report-decim-de2938f0). When this
+        # control fails, Pandoc keeps the braces and the filter's ordinary marks can go.
+        @test occursin(raw"$0\,61$", typst(raw"$0{,}61$"))
+        braced = equations(raw"$0{,}61 + \mathcal{N}(1{,}5;\ 1) + a{+}b + x^{,}$")
+        @test count(raw"class(\"normal\", \,)", braced) == 3 && occursin("class(\"normal\", +)", braced)
+        @test occursin(raw"0{,}61", braced) && !occursin("HTMXOPDF", braced)    # the alt text is the source
+        # A command's argument and an escaped brace keep their meaning; text the writer
+        # cannot hold the mark in is converted without it.
+        @test !occursin("class(", equations(raw"$\text{,} \frac{+}{-} \sqrt[3]{,} \{,\}$"))
+        @test !occursin("HTMXOPDF", equations(raw"$\text{0{,}61}$"))
         spaces = equations(raw"$\mathbb E_q\!\left[x\right]\;y$")
         @test occursin("#h(-1em/6)", spaces) && occursin("thick", spaces) && !occursin("HTMXOPDF", spaces)
         @test occursin(raw"\\!", spaces)    # the alt text keeps the source
