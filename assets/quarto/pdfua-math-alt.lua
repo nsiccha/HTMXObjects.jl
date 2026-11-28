@@ -30,17 +30,57 @@ local function marked_spaces(tex)
   end))
 end
 
+-- TeX sets a symbol in braces as an ordinary symbol, and so does the browser
+-- (KaTeX): `0{,}61` is the decimal comma 0,61, and `a{+}b` has no space around
+-- its `+`. The writer drops the braces, so `0{,}61` printed 0, 61. Such a symbol
+-- reaches the writer as text too, which is replaced by the symbol in Typst's
+-- normal class. A group that is a command's argument (`\text{,}`, `\frac{+}{-}`)
+-- is left alone.
+local ORDINARY = 'HTMXOPDFORD'
+local ORDINARY_NAMES = { [','] = 'COMMA', [';'] = 'SEMI', [':'] = 'COLON', ['+'] = 'PLUS',
+                         ['-'] = 'MINUS', ['='] = 'EQ', ['<'] = 'LT', ['>'] = 'GT', ['*'] = 'AST' }
+local ORDINARY_TYPST = { COMMA = '\\,', SEMI = '\\;', COLON = ':', PLUS = '+', MINUS = '-',
+                         EQ = '=', LT = '<', GT = '>', AST = '*' }
+
+-- Whether the `{` at `at` opens a group of its own: not an escaped brace, and
+-- not the argument of a command or a later argument of one.
+local function own_group(tex, at)
+  local before = tex:sub(1, at - 1)
+  if #before:match('\\*$') % 2 == 1 then return false end
+  before = before:gsub('%s+$', '')
+  if before:match('[%]}]$') then return false end
+  local name = before:match('%a+$')
+  return not (name and #before:sub(1, #before - #name):match('\\*$') % 2 == 1)
+end
+
+local function marked_ordinary(tex)
+  return (tex:gsub('(){([,;:+%-=<>*])}', function(at, symbol)
+    if not own_group(tex, at) then return nil end
+    return '{\\text{' .. ORDINARY .. ORDINARY_NAMES[symbol] .. '}}'
+  end))
+end
+
 local function typst_math(el)
   local function write(tex)
     local doc = pandoc.Pandoc({ pandoc.Plain({ pandoc.Math(el.mathtype, tex) }) })
     return (pandoc.write(doc, 'typst'):gsub('%s+$', ''))
   end
-  local typ = write(marked_spaces(el.text))
-  -- A formula the writer cannot convert comes back as its source: keep that clean.
-  if typ:find(NEG_THIN .. '}', 1, true) or typ:find(THICK .. '}', 1, true) then
-    return write(el.text)
+  -- The Typst of `tex` with its marks replaced, or nothing when a mark is left:
+  -- a formula the writer cannot convert comes back as its source.
+  local function unmarked(tex)
+    local typ = write(tex)
+      :gsub('upright%("' .. NEG_THIN .. '"%)', '#h(-1em/6)')
+      :gsub('upright%("' .. THICK .. '"%)', 'thick')
+      :gsub('upright%("' .. ORDINARY .. '(%u+)"%)', function(name)
+        return 'class("normal", ' .. ORDINARY_TYPST[name] .. ')'
+      end)
+    if not typ:find('HTMXOPDF', 1, true) then return typ end
   end
-  return (typ:gsub('upright%("' .. NEG_THIN .. '"%)', '#h(-1em/6)'):gsub('upright%("' .. THICK .. '"%)', 'thick'))
+  local spaced = marked_spaces(el.text)
+  local ordinary = marked_ordinary(spaced)
+  -- Keep the source clean when the writer cannot convert a formula: first
+  -- without the ordinary marks (which `\text{…}` cannot hold), then unmarked.
+  return (ordinary ~= spaced and unmarked(ordinary)) or unmarked(spaced) or write(el.text)
 end
 
 local function equation_alt(el)
