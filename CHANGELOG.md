@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.1.210
+
+- `IntervalEstimate`, `format_interval` and `interval_cell` read a `NaN` as no
+  value, as they read `missing`, the way a computation that returns numbers
+  only says "none". A `NaN` bound writes the estimate alone:
+  `format_interval(5.0, NaN, NaN; texts = table_texts(:de))` is `5`, where it
+  wrote `5 (NaN–NaN)`, the English word in a German table. A `NaN` estimate
+  writes `–`, and its cell has no sort value and empty ⬇ CSV fields, as a
+  missing value's has. A table of browser outputs and a `labels` column
+  already write `NaN` as no value. An infinite bound is still a bound, an
+  interval open at that end: `120 (80–∞)`. `format_number` and `number_cell`
+  are unchanged.
+
 ## 0.1.209
 
 - `pdf_report` sets a symbol in braces in a formula as an ordinary symbol, as

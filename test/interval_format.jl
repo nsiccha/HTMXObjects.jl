@@ -54,6 +54,29 @@
     @test_throws ArgumentError table_texts(; interval="{estimate} ({low}–{upper})")
 end
 
+@testitem "a NaN in an interval is no value; an infinite bound is one" tags=[:unit] begin
+    using HTMXObjects
+    de = table_texts(:de)
+    f(args...; kw...) = format_interval(args...; kw...)
+    # NaN is how a computation that returns numbers only says "none": written
+    # as missing is, never as the word NaN (snag format-interval-cf73cb77).
+    @test f(5.0, NaN, NaN; texts=de) == f(5.0, missing, missing; texts=de) == "5"
+    @test f(5.0, NaN, NaN) == "5" && f(5.0, 3.0, NaN; texts=de) == "5" && f(5.0, NaN, 9.0; log=true) == "5"
+    @test f(NaN, 13.1, 34.2; texts=de) == f(missing, 13.1, 34.2; texts=de) == "– (13–34)"
+    @test f(NaN, NaN, NaN; texts=de) == "–"
+    # An infinite bound is a bound: an interval open at that end.
+    @test f(120.0, 80.0, Inf; texts=de) == "120 (80–∞)" && f(-1.5, -Inf, 2.0; texts=de) == "−1,5 (−∞ bis 2)"
+    # The value keeps what it was given; its cell writes no NaN sort value or
+    # CSV field, the cell of a missing value.
+    x = IntervalEstimate(5.0, NaN, NaN)
+    @test isnan(x.lower) && isnan(x.upper) && format_interval(x; texts=de) == "5"
+    cell(args...) = repr("text/html", interval_cell(args...; texts=de))
+    @test cell(5.0, NaN, NaN) == cell(5.0, missing, missing) && !occursin("NaN", cell(5.0, NaN, NaN))
+    @test cell(NaN, 3.0, 7.0) == cell(missing, 3.0, 7.0)
+    table(e) = repr("text/html", render_table([(; q="a", e)]; texts=de, id="t"))
+    @test table(IntervalEstimate(5.0, NaN, NaN)) == table(IntervalEstimate(5.0, missing, missing))
+end
+
 @testitem "max_sigdigits caps the precision supported by the interval" tags=[:unit] begin
     using HTMXObjects
     x = IntervalEstimate(1.0, 1.0, 1.0000011; max_sigdigits=4)
@@ -83,7 +106,7 @@ end
     @test f(0, 0, 0) == "0 (0–0)"
     @test f(0.1f0, nothing, nothing; max_sigdigits=15) == "0.1"
     @test f(1.23456, missing, 1e6; digits=5) == "1.235"
-    @test f(1.23456, NaN, Inf) == "1.235 (NaN–∞)"
+    @test f(1.23456, 1.0, Inf) == "1.235 (1–∞)" && f(1.23456, NaN, Inf) == "1.235"
     @test f(missing, 123456, Inf) == "– (123,500–∞)"
     @test f(99995, nothing, nothing) == "100,000"
     @test f(1.23456e-5, nothing, nothing; digits=10) == "0.00001235"

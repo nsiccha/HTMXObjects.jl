@@ -31236,7 +31236,9 @@ band = select(df, :sample, [:q50, :q2_5, :q97_5] => ByRow((m, l, u) -> IntervalE
 Each of `estimate`, `lower` and `upper` is a real number, `missing` or
 `nothing`; the fields keep them as given (`x.estimate`, `x.lower`, `x.upper`),
 beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`).
-`lower > upper` throws.
+`lower > upper` throws. A `NaN` is no value, as `missing` is, wherever the
+value is written (see [`format_interval`](@ref)); `Inf` and `-Inf` are bounds,
+an interval open at that end.
 """
 struct IntervalEstimate
     estimate::Union{Real,Missing,Nothing}
@@ -31275,11 +31277,15 @@ function Base.show(io::IO, x::IntervalEstimate)
 end
 
 # A value of an `IntervalEstimate` as `format_number` takes it: `nothing` for
-# no value, other reals as their float.
+# no value, other reals as their float. `NaN` is no value, as in a table of
+# browser outputs or a `labels` column: a computation that returns numbers
+# only says "none" with it. `±Inf` is a value, an interval open at that end.
 _interval_value(::Union{Nothing,Missing}) = nothing
 _interval_value(x::Bool) = throw(ArgumentError(string(
     "IntervalEstimate: ", x, " is a Bool, not a number")))
-_interval_value(x::Real) = _number_value(x)
+_interval_value(x::Real) = _interval_number(_number_value(x))
+_interval_number(x) = x
+_interval_number(x::AbstractFloat) = isnan(x) ? nothing : x
 _interval_value(x) = throw(ArgumentError(string(
     "IntervalEstimate: expected a real number, missing or nothing; got ", repr(x))))
 _interval_parts(x::IntervalEstimate) = map(_interval_value, (x.estimate, x.lower, x.upper))
@@ -31332,8 +31338,12 @@ log = true); digits = 1)` is `0.5 (0.0–3.1)`. The cap can be changed independe
 A number below 10⁻⁴ or from 10¹⁶ up is written as a power of ten
 (`1.20·10⁻⁵`), as `format_number` writes it. Without both bounds the estimate
 is written alone (`format_number`'s digits, since there is no width); without
-an estimate it is `–`. An interval of width zero, or with an infinite or `NaN`
-bound, sets no digits either. A negative number is written with the `minus` of
+an estimate it is `–`. A `NaN` is no value, as `missing` is, the way a
+computation that returns numbers only says "none":
+`format_interval(5.0, NaN, NaN; texts = table_texts(:de))` is `5`, and a `NaN`
+estimate is `–`. An infinite bound is a value, an interval open at that end:
+`120 (80–∞)`. An interval of width zero, or with an infinite bound, sets no
+digits either. A negative number is written with the `minus` of
 `texts`, as `format_number` writes it: `-0.42` in English, `−0,42` (U+2212)
 in German. A negative bound changes the dash to a word (`-5 (-8 to -2)`,
 German `−5 (−8 bis −2)`): the `interval` and `interval_signed` texts.
@@ -31489,6 +31499,9 @@ upper; …)` and keeps the exact numbers:
 - as `data-sort-value` (the estimate), for a table whose header names no keys;
 - for the ⬇ CSV, which writes the column as three columns: the estimate, the
   lower and the upper bound.
+
+A `NaN` is no value there either, as `missing` is: no sort value and an empty
+CSV field.
 
 The bounds move to the next line together when they fit there. If whole
 ranges make a normal-density Pico table wider than its container, it halves
