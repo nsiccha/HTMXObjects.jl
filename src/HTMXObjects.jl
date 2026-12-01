@@ -40058,6 +40058,15 @@ receives `htmxo-refresh`. This script sends that event:
 A region keeps the current choice when it is still offered, so a value an
 import just made valid appears without a page reload.
 
+A redrawn region keeps the reader's place: the field that had the keyboard
+focus when its region was drawn again (a committed edit: Enter, Tab to the
+next field, an arrow key on a radio pill, a checked `Records` card) takes it
+back, with its caret. htmx returns the focus only to an element with the same
+`id`, and a generated field has none, so the field is found again by its name
+and type (and value, for a radio or checkbox; the checked one when that value
+is no longer offered), a control without a name by its tag and position. A
+focus that htmx returned, or that the reader moved elsewhere meanwhile, stays.
+
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
 generated form) on that default until the reader sets it: no request sends
@@ -40219,6 +40228,70 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // finishes. Both context-control and operation-form refreshes use it.
     window.htmx.trigger(prior.elt,
       prior.elt.getAttribute('hx-trigger') === 'htmxo-refresh' ? 'htmxo-refresh' : 'change');
+  });
+  // A redrawn region keeps the reader's place. htmx returns the focus after a
+  // swap only to an element with the same id, and a generated field has none:
+  // a committed edit (Enter, Tab, an arrow key on a radio pill) that redraws
+  // the controls around the focused field would leave the focus on the page.
+  // The field is found again in the redrawn region by its name and type (and
+  // its value, for a radio or checkbox; the checked one when that value is no
+  // longer offered), a control without a name by its tag and position, and it
+  // takes the focus and its caret back. A focus the reader moved elsewhere
+  // meanwhile, or one htmx returned, stays where it is.
+  var places = new WeakMap();
+  var PLACES = 'input:not([type="hidden"]), select, textarea, button, [tabindex]';
+  function placeIn(root, el) {
+    var all = Array.prototype.filter.call(root.querySelectorAll(PLACES), function(c) {
+      return c.tagName === el.tagName && (c.name || '') === (el.name || '') &&
+        (c.type || '') === (el.type || '');
+    });
+    var place = {tag: el.tagName, name: el.name || '', type: el.type || '',
+                 value: el.value, index: all.indexOf(el)};
+    try {
+      if (typeof el.selectionStart === 'number') {
+        place.start = el.selectionStart; place.end = el.selectionEnd;
+        place.direction = el.selectionDirection;
+      }
+    } catch (_) {}
+    return place;
+  }
+  function found(root, place) {
+    var all = [];
+    if (root.matches && root.matches(PLACES)) all.push(root);
+    Array.prototype.push.apply(all, root.querySelectorAll ? root.querySelectorAll(PLACES) : []);
+    all = all.filter(function(c) {
+      return c.tagName === place.tag && (c.name || '') === place.name && (c.type || '') === place.type &&
+        !c.disabled && c.getClientRects().length > 0;
+    });
+    if (!all.length) return null;
+    if (place.type === 'radio' || place.type === 'checkbox') {
+      var same = all.filter(function(c) { return c.value === place.value; });
+      if (same.length) return same[0];
+      var checked = all.filter(function(c) { return c.checked; });
+      return checked[0] || all[0];
+    }
+    return all[Math.min(Math.max(place.index, 0), all.length - 1)];
+  }
+  document.addEventListener('htmx:beforeSwap', function(e) {
+    var d = e.detail, config = d && d.requestConfig, target = d && d.target;
+    if (!d.shouldSwap || !config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    var active = document.activeElement;
+    if (!active || active === document.body || !target.contains(active)) return;
+    places.set(d.xhr, placeIn(target, active));
+  });
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var d = e.detail, place = d && d.xhr && places.get(d.xhr);
+    if (!place) return;
+    var active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) { places.delete(d.xhr); return; }
+    // An outer swap of several top-level elements reports each; the field is in one.
+    var el = e.target && found(e.target, place);
+    if (!el) return;
+    places.delete(d.xhr);
+    el.focus({preventScroll: true});
+    if (place.start != null && el.setSelectionRange && el.value === place.value) {
+      try { el.setSelectionRange(place.start, place.end, place.direction); } catch (_) {}
+    }
   });
   document.addEventListener('change', function(e) {
     var t = e.target;

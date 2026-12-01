@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.1.213
+
+- A committed edit keeps the keyboard focus where the reader was. When a
+  `semantic_app` form draws its controls again (a choice whose options read
+  another input, a shared sidebar input another control reads, a checked
+  `Records` list after any card edit), the field that had the focus takes it
+  back, with its caret: the edited field after Enter, the next field after
+  Tab, the newly chosen radio pill after an arrow key. Until now the focus
+  fell back to the page, because htmx returns it after a swap only to an
+  element with the same `id` and generated fields have none. The field is
+  found again by its name and type (and value, for a radio or checkbox; the
+  checked one when that value is no longer offered). A focus the reader moved
+  elsewhere meanwhile stays. Automatic, through `semantic_refresh_script`;
+  the generated markup is unchanged.
+
 ## 0.1.212
 
 - A table keeps its search in the page address, as a `tabset` keeps its open
