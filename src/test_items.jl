@@ -568,7 +568,7 @@ function test_list(project; prefix="/tests", notice="")
                 h.span(; class="u-ml-4 u-text-sm u-text-muted")(_test_summary(catalog, latest)),
             ),
             isnothing(tags_node) ? "" : tags_node,
-            h.table(; role="grid")(
+            h.table(
                 h.thead(h.tr(h.th(""), h.th("Test"), h.th("Description"),
                     h.th("Tags"), h.th("Status"), h.th("Action"))),
                 h.tbody(rows...),

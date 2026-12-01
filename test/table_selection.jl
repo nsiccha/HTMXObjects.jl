@@ -260,3 +260,66 @@ end
         end
     end
 end
+
+@testitem "a selectable tree opens and closes its branches with ←/→ browser" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        # g holds l1 and l2 and starts open; c holds m1 and starts closed.
+        nodes = [(; id="g", kids=[(; id="l1", kids=[]), (; id="l2", kids=[])]),
+                 (; id="c", kids=[(; id="m1", kids=[])])]
+        tree = master_detail_table(["Item"], nodes; key=n -> n.id, master=n -> (h.td(n.id),),
+            children=n -> n.kids, detail=n -> isempty(n.kids) ? h.p("detail $(n.id)") : nothing,
+            initially_open=n -> n.id == "g", selectable="items", id="tree")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', function() {
+            const checks = [];
+            const check = (name, ok) => checks.push(name + ':' + Boolean(ok));
+            const row = k => document.getElementById('row-' + k);
+            const key = (el, k, mods = {}) => el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true, ...mods}));
+            const selected = () => htmxoSelectedKeys('#tree').join(',');
+            const open = k => row(k).dataset.htmxoTreeOpen === 'true' && row(k).getAttribute('aria-expanded') === 'true';
+            const closed = k => row(k).dataset.htmxoTreeOpen === 'false' && row(k).getAttribute('aria-expanded') === 'false';
+            check('treegrid', row('g').closest('table').getAttribute('role') === 'treegrid' &&
+                row('l1').getAttribute('aria-level') === '2' && row('l1').dataset.htmxoLevel === '2');
+            row('g').focus();
+            key(row('g'), 'ArrowLeft');
+            check('left-closes', closed('g') && row('l1').hidden && document.activeElement === row('g'));
+            key(row('g'), 'ArrowRight');
+            check('right-opens', open('g') && !row('l1').hidden && document.activeElement === row('g'));
+            key(row('g'), 'ArrowRight');
+            check('right-enters-child', selected() === 'row-l1');
+            check('right-focuses-child', document.activeElement === row('l1'));
+            key(row('l1'), 'ArrowLeft');
+            check('left-goes-to-parent', document.activeElement === row('g') && open('g'));
+            key(row('g'), 'ArrowDown'); key(row('l1'), 'ArrowDown'); key(row('l2'), 'ArrowDown');
+            check('down-reaches-closed-branch', document.activeElement === row('c') && closed('c') && row('m1').hidden);
+            key(row('c'), 'ArrowRight', {shiftKey: true});
+            check('shift-right-ignored', closed('c'));
+            key(row('c'), 'ArrowRight');
+            check('right-opens-closed', open('c') && !row('m1').hidden);
+            const out = document.createElement('pre');
+            out.id = 'checks';
+            out.textContent = checks.join('\n');
+            document.body.appendChild(out);
+        });
+        """))
+        page = repr("text/html", h.html(h.head(sortable_table_js(), sortable_table_styles()), h.body(tree, driver)))
+        mktempdir() do dir
+            file = joinpath(dir, "page.html")
+            write(file, page)
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=5000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$file`)
+            checks = match(r"<pre id=\"checks\">([^<]*)</pre>", dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                lines = split(checks[1], '\n')
+                @test length(lines) == 9
+                for line in lines
+                    @test endswith(line, ":true")
+                end
+            end
+        end
+    end
+end

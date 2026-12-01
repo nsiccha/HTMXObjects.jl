@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.1.214
+
+- A table claims a grid only where its rows have the arrow keys a grid
+  promises. `sortable_table`, `render_table` and `master_detail_table` (flat,
+  tree and grouped) write a plain `<table>`, which a screen reader reads with
+  its own table commands, each cell announced with its column header. Before,
+  every table was `role="grid"`, and tree and grouped tables
+  `role="treegrid"`. A `selectable` table, whose rows move with ↑/↓, stays
+  `role="grid"`, and a selectable tree or grouped table stays
+  `role="treegrid"`. `sortable_table`'s `role` keyword now defaults to
+  `:auto` (that choice); a string writes that role and `nothing` writes none.
+- **Breaking** for a page that reads a tree row's ARIA: outside a treegrid,
+  a tree or grouped table's row states its depth as `data-htmxo-level`, and
+  no longer carries `aria-level` or `aria-expanded`, which ARIA allows on a
+  row only in a treegrid. Its ▸/▾ buttons carry `aria-expanded`, and
+  `data-htmxo-tree-open` / `data-htmxo-detail-open` keep the open state.
+  Read those instead (CSS: `tr[data-htmxo-level="2"]`). Rows of a selectable
+  tree still carry both.
+- In a selectable tree or grouped `master_detail_table`, → opens a closed
+  branch row or moves to its first child row, and ← closes an open one or
+  moves to its parent row, as in an ARIA treegrid.
+
 ## 0.1.213
 
 - A committed edit keeps the keyboard focus where the reader was. When a

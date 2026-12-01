@@ -152,7 +152,7 @@ end
             check('hover-lights-itself', lit('flat') === '=row');
             // k3 sits in the collapsed Bayern group: that row lights up, with a note, and nothing opens.
             check('collapsed-group-noted', lit('grouped') === 'row-grouped--group--Bayern=inside[↳ darin]');
-            check('nothing-opens', row('grouped--group--Bayern').getAttribute('aria-expanded') === 'false');
+            check('nothing-opens', row('grouped--group--Bayern').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-expanded') === 'false' && !row('grouped--group--Bayern').hasAttribute('aria-expanded'));
             check('two-levels-down', lit('nested') === 'row-nested--group--Sued=inside[↳ 2 levels down]');
             check('other-group-untouched', lit('other') === '');
             // Moving to another row hands over without an end in between.
