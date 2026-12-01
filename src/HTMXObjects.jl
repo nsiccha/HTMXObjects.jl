@@ -28234,8 +28234,8 @@ that fits its column drops that scroll box so its header can stay in view
   `role="grid"` on a `selectable` table and none on any other table.
   A grid or treegrid promises arrow-key navigation, and only a selectable
   table's rows move with ↑/↓. A screen reader reads a plain `<table>` with its
-  own table commands, which announce each cell's column header
-  (HTMXObjects ≥ 0.1.213; before, every table was `role="grid"`). Pass a
+  own table commands, which announce each cell's column header (before
+  this default, see `CHANGELOG.md`, every table was `role="grid"`). Pass a
   string to write that role, or `nothing` for none.
 
 Other keyword arguments behave the same as in [`render_table`](@ref).
@@ -28420,8 +28420,8 @@ Shift-click and Shift+↑/↓ (or Shift+J/K) select the shown range from the
 anchor, ↑/↓ or j/k move, Ctrl/Cmd+A selects every shown row, Escape collapses
 to the focused row and Space/Enter toggle it. In a selectable tree or grouped
 [`master_detail_table`](@ref), → opens a closed branch row or moves to its
-first child row, and ← closes an open one or moves to its parent row
-(HTMXObjects ≥ 0.1.213). Shift-click does not select page
+first child row, and ← closes an open one or moves to its parent row.
+Shift-click does not select page
 text. Clicks on a row's own links, buttons, inputs, labels and forms keep their
 behaviour.
 "Shown" means not hidden, e.g. by the search.
@@ -30247,8 +30247,8 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   ≥ 0.1.35). The table is a plain `<table>` unless it is `selectable`:
   then it is `role="grid"`, and a tree or grouped table is
   `role="treegrid"`, whose rows also carry `aria-level` and `aria-expanded`
-  (ARIA allows them on a row only there; HTMXObjects ≥ 0.1.213, before
-  which every table was a grid or treegrid). `role=` overrides it.
+  (ARIA allows them on a row only there; see `CHANGELOG.md` for the release
+  before which every table was a grid or treegrid). `role=` overrides it.
 - `master(item)`: function returning the master row's `<td>` cells
   (vector or tuple of nodes), or one `<tr>` holding them. A bare float among
   them becomes a [`number_cell`](@ref) in the table's language (`texts`), and
