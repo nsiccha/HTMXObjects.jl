@@ -1542,12 +1542,15 @@ end
     route!(Window(); operation_policy = :blocking)
     page = String(HTMXObjects._response_bytes(dispatch(:GET, "/days"; headers = ["HX-Request" => "true"])))
     @test bound_texts(page) == ["3 October 2019", "3. Okt. 2019", "Oct 2019", "–", "–"]
-    @test [m[1] for m in eachmatch(r"<td[^>]*>([^<]*)</td>", page)] ==
+    @test [m[1] for m in eachmatch(r"<t[dh][^>]*>([^<]*)</t[dh]>", page)] ==
           ["1 Oct 2019", "1.5", "2 Oct 2019", "–", "3 Oct 2019", "3.3", "4 Oct 2019", "2.0",
            "1. Oktober 2019", "2. Oktober 2019", "3. Oktober 2019", "4. Oktober 2019"]
     # A day sorts by its number and exports its ISO day; the missing reading is
-    # an empty number cell, no sort value and an empty ⬇ CSV field.
-    @test occursin("<td data-sort-value=\"1.569888e12\" data-htmxo-number=\"2019-10-01\">1 Oct 2019</td>", page)
+    # an empty number cell, no sort value and an empty ⬇ CSV field. The days
+    # name the readings' rows: beside another column they are the rows' headers.
+    @test occursin("<th data-sort-value=\"1.569888e12\" data-htmxo-number=\"2019-10-01\" scope=\"row\">1 Oct 2019</th>", page)
+    # The German table has one column: no other cell for a header to name.
+    @test occursin(r"<tr><td [^>]*>1\. Oktober 2019</td></tr>", page)
     @test occursin("<td data-htmxo-number=\"\">–</td>", page) && !occursin("NaN<", page)
     # The day column is right-aligned like a number column, header included.
     @test occursin(r"<th[^>]*data-htmxo-align=\"right\"[^>]*>(?:(?!</th>).)*Day"s, page)
@@ -1684,7 +1687,7 @@ end
     page = String(HTMXObjects._response_bytes(dispatch(:GET, "/facts"; headers = ["HX-Request" => "true"])))
     @test bound_texts(page) == ["100 mg (level 2)", "50 mg (level 1)", "Dosed"]
     unescaped(x) = replace(x, "&#39;" => "'", "&apos;" => "'", "&quot;" => "\"", "&amp;" => "&")
-    @test [unescaped(m[1]) for m in eachmatch(r"<td[^>]*>([^<]*)</td>", page)] == ["Paper's rule", "100 mg (level 2)", "MTD rule", "50 mg (level 1)"]
+    @test [unescaped(m[1]) for m in eachmatch(r"<t[dh][^>]*>([^<]*)</t[dh]>", page)] == ["Paper's rule", "100 mg (level 2)", "MTD rule", "50 mg (level 1)"]
     spec = JSON.parse(unescaped(match(r"data-htmxo-bound-table=\"([^\"]*)\"", page)[1]))
     @test spec["columns"][1]["labels"]["pairs"] == [[1, "Paper's rule"], [2, "MTD rule"]] && spec["columns"][2]["kind"] == "int"
     @test spec["columns"][2]["labels"]["what"] == "ColumnSpec(\"Dose\"; labels)"

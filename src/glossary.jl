@@ -414,8 +414,10 @@ end
 
 # Elements whose text is never linked: links and controls (a link inside one
 # is invalid or steals its click), code, headings (labels, not prose), the
-# glossary itself, and markup that is not text. Table headers are labels too:
-# a column named after a term is explained through its ⓘ instead.
+# glossary itself, and markup that is not text. Column headers are labels too:
+# a column named after a term is explained through its ⓘ instead. A row's
+# header cell (`<th scope="row">`, `row_header`) is body text, linked like the
+# cells beside it.
 const _TERM_SKIP = Set{Symbol}([:a, :button, :select, :option, :optgroup, :textarea, :input, :label, :summary,
     :code, :pre, :kbd, :samp, :var, :dfn, :abbr, :h1, :h2, :h3, :h4, :h5, :h6,
     :head, :title, :script, :style, :template, :noscript, :svg, :math, :canvas, :iframe, :object,
@@ -450,7 +452,7 @@ as its text alone, leaving the definition and its link to the entry out.
 The answers of a root that declares `__glossary__` are linked this way before
 they are sent, so an app rarely calls it. It walks HTML nodes, the semantic
 containers and [`SemanticProse`](@ref); it leaves alone links, controls, code,
-headings, table headers, the text of an element marked `data-htmxo-no-terms`,
+headings, column headers, the text of an element marked `data-htmxo-no-terms`,
 attribute values (a `title` tooltip), and what is already rendered (`Raw`, an
 [`HTMLSnapshot`](@ref), a plot's own titles).
 """
@@ -477,7 +479,7 @@ function _link_terms(node::Node, w::_TermWalk)
     t = HTMX.tag(node)
     attrs = HTMX.attrs(node)
     t in _TERM_HEADINGS && empty!(w.seen)
-    t === :th && return _explained_th(node, w.glossary)
+    t === :th && string(get(attrs, :scope, "")) != "row" && return _explained_th(node, w.glossary)
     (t in _TERM_SKIP || haskey(attrs, Symbol("data-htmxo-no-terms")) ||
      haskey(attrs, Symbol("data-htmxo-math")) || _is_term_link(attrs)) && return node
     _term_scope(w, t in _TERM_SCOPES) do

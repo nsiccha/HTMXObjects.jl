@@ -101,7 +101,7 @@ end
     # Every row's Party cell, leaves and groups, and the template the browser
     # builds its group rows from when it regroups.
     for m in eachmatch(r"<tr[^>]*id=\"row-[^\"]*\"[^>]*>(.*?)</tr>"s, html)
-        cells = [c.match for c in eachmatch(r"<td[^>]*>", m[1])]
+        cells = [c.match for c in eachmatch(r"<t[dh][^>]*>", m[1])]
         @test cells[2] == "<td data-htmxo-align=\"center\">"
     end
     template = match(r"<template data-htmxo-group-template[^>]*>(.*?)</template>"s, html)[1]
@@ -118,14 +118,14 @@ end
     # Pico aligns `td, th` to the start outside any layer; a rule inside
     # `@layer htmxo` would lose to it.
     unlayered = css[findfirst("INTENTIONALLY UNLAYERED", css).stop:end]
-    for rule in ("td[data-htmxo-number] { text-align: right; }",
+    for rule in (":is(td, th)[data-htmxo-number] { text-align: right; }",
                  ":is(th, td)[data-htmxo-align=\"left\"] { text-align: left; }",
                  ":is(th, td)[data-htmxo-align=\"center\"] { text-align: center; }",
                  ":is(th, td)[data-htmxo-align=\"right\"] { text-align: right; }")
         @test contains(unlayered, rule)
     end
     # A column's own alignment comes after the number rule, so `align = :left` wins.
-    @test findfirst("td[data-htmxo-number]", unlayered).start <
+    @test findfirst(":is(td, th)[data-htmxo-number]", unlayered).start <
           findfirst(":is(th, td)[data-htmxo-align=\"left\"]", unlayered).start
     # Every table page carries it.
     @test contains(repr("text/html", HTMXObjects.pico_page(h.p("x"))), ":is(th, td)[data-htmxo-align=\"right\"]")

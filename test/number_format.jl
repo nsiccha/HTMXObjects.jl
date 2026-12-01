@@ -99,7 +99,7 @@ end
     @test contains(de, ">0,15623</td>") && contains(de, ">3,81·10⁻⁵</td>") && contains(de, "data-sort-value=\"3.81e-5\"")
     @test contains(de, "data-htmxo-number=\"0.15623\"")
     # Integers, Bools and text stay as written: a year is not 2.024.
-    @test contains(de, "<td>2024</td>") && contains(de, "<td>10115</td>") && contains(de, "<td>true</td>") && contains(de, "<td>a</td>")
+    @test contains(de, "<td>2024</td>") && contains(de, "<td>10115</td>") && contains(de, "<td>true</td>") && contains(de, "<th scope=\"row\">a</th>")
     # English keeps its digits; a custom cell renderer still writes the content.
     en = html(render_table((x=[1234.5, 2.0],)))
     @test contains(en, ">1,234.5</td>") && contains(en, ">2</td>") && contains(en, "data-sort-value=\"1234.5\"")
@@ -207,7 +207,7 @@ end
     # default_sort orders the empty rows as the browser does: in a column of
     # one order an empty sort text comes first ascending (as any empty
     # `number_cell` does), in a column of several orders last both ways.
-    order(s) = [m[1] for m in eachmatch(r"<tr><td>(\w)</td>", s)]
+    order(s) = [m[1] for m in eachmatch(r"<tr><th scope=\"row\">(\w)</th>", s)]
     sorted(dir) = html(render_table((n=["a", "b", "c", "d"], x=[2.0, missing, 1.0, nothing]); default_sort=(col="x", dir=dir)))
     @test order(sorted(:asc)) == ["b", "d", "c", "a"] && order(sorted(:desc)) == ["a", "c", "b", "d"]
     iv = (n=["a", "b", "c"], e=[IntervalEstimate(2.0, 1.0, 3.0), missing, IntervalEstimate(1.0, 0.5, 4.0)])
@@ -234,7 +234,7 @@ end
     row = html(master_detail_table(["x", "Name"], items; key=it -> it.id,
         master=it -> h.tr(it.x, h.td(it.name); data_kind="k"), detail=it -> h.p("d"), texts=de))
     @test contains(row, "data-kind=\"k\"") && contains(row, "data-htmxo-number=\"0.15623\"") &&
-        contains(row, "<span data-htmxo-row-label=\"\">0,15623</span>")
+        contains(row, "<span data-htmxo-row-label=\"\" id=\"rowlabel-a\">0,15623</span>")
     pair = html(h.tbody(master_detail_pair("a", Any[h.td("Alpha"), 0.15623], h.p("d"), 2; texts=de)...))
     @test contains(pair, ">0,15623</td>")
     # A bare `missing` is an empty number cell, in either form; a bare

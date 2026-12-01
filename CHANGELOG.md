@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## 0.1.216
+
+- Tables name their rows: the cell that names a row is a row header,
+  `<th scope="row">`, so a screen reader that moves down a column of numbers
+  says the row's label with each value ("Clearance, 3.2"; WCAG 1.3.1).
+  `master_detail_table` marks each master row's first cell (leaf rows, tree
+  branches and group rows), and `render_table` (so `SemanticTable` too) its
+  first column when that holds text, symbols, days or codes whose
+  `ColumnSpec(labels)` name every value; a first column of numbers, Booleans
+  or intervals is data and stays as it was. New keyword `row_header` on
+  `sortable_table`, `render_table` and `master_detail_table`: `true` (the
+  first column), a column's label or 1-based position, or `false` (none).
+  `sortable_table`'s rows are built already, so it marks a column only when
+  `row_header` names it, and keeps a cell written as `h.th(...; scope="row")`.
+  A row of one cell (a table of one column, a heading spanning the table)
+  has no header: there is no other cell for it to name.
+  A row header looks and behaves as the cell it replaces (sort, search, CSV,
+  the *Columns* menu, held widths, selection, hover linking, tree indentation),
+  on a page without Pico too; Markdown and PDF are unchanged.
+- In a `master_detail_table` the header cell also holds the row's controls,
+  so it names its label alone (`aria-labelledby` the label, whose id is
+  `rowlabel-<key>` beside the row's `row-<key>`): a screen reader says
+  "Alpha", not "Details Alpha". The ▸/▾ glyphs the stylesheet draws on a
+  label button are no longer part of that button's accessible name. While a
+  table is grouped by its first column, which folds into the group headings,
+  a leaf's first cell shown is its header instead.
+- **Breaking** for a page whose own CSS or script selects the first cell of a
+  `master_detail_table` row, or of a `render_table` row with a text first
+  column, as `td` (`tr > td:first-child`, `row.querySelector('td')`): that
+  cell is a `th` now. Select it without its tag (`tr > :first-child`,
+  `row.cells[0]`), or pass `row_header=false` to keep every cell a `<td>`.
+
 ## 0.1.215
 
 - A link to a table row or an `#id` followed on a page that is already open

@@ -313,8 +313,9 @@ bound_columns_attrs(b::BoundColumns; dataset::AbstractString="source_0") =
 # writes again after each browser computation, as the `<table>`'s
 # `data-htmxo-bound-table` (the browser runtime's `boundTable`): where it comes from, and
 # for each column its name, what its values are (`kind`), how its numbers are
-# written (`ColumnSpec` digits, sigdigits, percent), its cells' alignment and
-# where an empty cell sits; and the column whose value keys a row's hover link.
+# written (`ColumnSpec` digits, sigdigits, percent), its cells' alignment,
+# where an empty cell sits and whether its cells are the rows' headers
+# (`row_header`); and the column whose value keys a row's hover link.
 # The browser runs no Julia, so the table's functions are refused.
 function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_aligns; cell, search_text, link_key, kwargs)
     refuse(what, instead) = throw(ArgumentError(string("render_table: the table of ", _bound_label(b.path),
@@ -329,6 +330,7 @@ function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_align
         _computed_sort_keys(hdr) && refuse("sort keys computed by functions (column $(repr(_header_label(hdr))))",
             "it sorts by each cell's value")
     end
+    row_header = _row_header_column(get(kwargs, :row_header, nothing), headers, get(kwargs, :header_groups, nothing))
     columns = map(enumerate(cols)) do (j, c)
         values = Tables.getcolumn(b, c)
         known = findfirst(v -> !(v === nothing || v === missing), values)
@@ -349,6 +351,7 @@ function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_align
         align = _header_align(headers[j])
         isnothing(align) || (column["align"] = String(align))
         isnothing(empty_aligns[j]) || (column["empty"] = empty_aligns[j])
+        j == row_header && length(cols) >= 2 && (column["row_header"] = true)
         column
     end
     (; data_htmxo_bound_table=JSON.json(Dict("path" => _bound_wire(b.path), "columns" => columns,
@@ -1186,8 +1189,10 @@ semantic_browser_script() = h.script(Raw(raw"""
   // day, sorted by its number, its ISO day the ⬇ CSV's; in a column of labels
   // (`ColumnSpec(…; labels)`, `_label_cell`) the label, sorted by the value;
   // an empty number cell for no value (NaN too, and no day); else the value's text.
+  // In the table's `row_header` column the cell is the row's header.
   function boundCell(v, c, texts) {
-    var td = document.createElement('td'), integer = c.kind === 'int';
+    var td = document.createElement(c.row_header ? 'th' : 'td'), integer = c.kind === 'int';
+    if (c.row_header) td.setAttribute('scope', 'row');
     var formatted = c.digits !== undefined || c.sigdigits !== undefined || c.percent;
     var label = c.labels && v !== undefined ? labelText(v, c.kind, c.labels) : null;
     if (label !== null && label !== undefined) {

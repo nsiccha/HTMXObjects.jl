@@ -2110,7 +2110,7 @@ end
     @test cell(row(sums, group_row(sums, "Acme")), 0) == "-100.0" && cell(row(sums, group_row(sums, "Prime Video")), 0) == "-50.0"
     @test number(row(sums, group_row(sums, "Acme")), 0) == "-100.0"
     # The other columns stay blank; the first holds the key and count.
-    @test contains(row(sums, group_row(sums, "Acme")), "<small data-htmxo-group-count=\"\">(3)</small></button></span></td><td></td>")
+    @test contains(row(sums, group_row(sums, "Acme")), "<small data-htmxo-group-count=\"\">(3)</small></button></span></th><td></td>")
     each = html(grouped(group_by="party", group_summary=[
         "IBAN" => ColumnSummary(:count),
         "Amount" => ColumnSummary(:mean, t -> t.amount)]))
@@ -2320,9 +2320,11 @@ end
     first_col = html(grouped(group_by="party", group_summary=["Party" => ColumnSummary(:tally, t -> t.iban),
         "IBAN" => ColumnSummary(:count)]))
     acme_row = row(first_col, group_row(first_col, "Acme"))
-    tds = [m.match for m in eachmatch(r"<td[^>]*>.*?</td>"s, acme_row)]
+    tds = [m.match for m in eachmatch(r"<t[dh][^>]*>.*?</t[dh]>"s, acme_row)]
     @test length(tds) == 3 && contains(tds[1], "data-htmxo-group-summary=\"0\"") && contains(tds[1], "aria-label=\"Toggle child rows\"")
     @test !contains(tds[1], "data-htmxo-group-label") && contains(tds[3], "<strong data-htmxo-group-label=\"\">Acme</strong>")
+    # The cell holding the key and count names the row, not the sum before it.
+    @test startswith(tds[1], "<td") && startswith(tds[3], "<th scope=\"row\">")
     @test contains(tds[2], ">3</td>")
     number_first = html(grouped(group_by="party", group_summary=["Party" => ColumnSummary(:count)]))
     @test contains(row(number_first, group_row(number_first, "Acme")), "<span data-htmxo-summary-value=\"\">3</span>")
@@ -3667,7 +3669,7 @@ end
                 const flatExport = csv();
                 check(flatExport.split('\n').length === 4 && flatExport.split('\n')[0].split(',').length === 9, 'flat shape');
                 check(flatExport.includes('Plasma,Peak,5th,8.12345,0.12345,10.23456'), 'exact fields');
-                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] td').colSpan === 2, 'fold and span');
+                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] > :is(td, th)').colSpan === 2, 'fold and span');
                 const total = () => body.querySelector('[data-htmxo-group-summary]');
                 check(visible(total()) && total().textContent.trim() === '3', 'group summary');
                 const toggle = leaf().querySelector('[data-htmxo-detail-toggle]');

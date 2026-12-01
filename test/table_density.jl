@@ -3,8 +3,9 @@ using TestItemRunner
 @testitem "table density and header alignment are independent and preserve cell alignment" tags=[:unit] begin
     using HTMXObjects
     html(x) = repr("text/html", x)
-    heads(x) = [m.match for m in eachmatch(r"<th[ >][^>]*>", html(x))]
-    cells(x) = [m.match for m in eachmatch(r"<td[^>]*>", html(x))]
+    # The column headers, and the body's cells (a row's header cell included).
+    heads(x) = [m.match for m in eachmatch(r"<th[ >][^>]*>", match(r"<thead.*?</thead>"s, html(x)).match)]
+    cells(x) = [m.match for m in eachmatch(r"<t[dh][^>]*>", match(r"<tbody.*</tbody>"s, html(x)).match)]
     data = (name=["A", "B"], value=[2.0, 1.0])
     normal = render_table(data)
     @test html(normal) == html(render_table(data; density=:normal, header_align=nothing))

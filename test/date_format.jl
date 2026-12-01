@@ -98,12 +98,13 @@ end
               at = [Float64(ms(Dates.Date(2015, 10, 1))) + 3_600_000, NaN, 8.64e15 + 1])
     columns = [:day => ColumnSpec("Tag"; date = :long), :at => ColumnSpec("Zeit"; date = :short)]
     t = html(render_table(rows; columns, texts = table_texts(:de)))
-    @test [m[1] for m in eachmatch(r"<td[^>]*>([^<]*)</td>", t)] ==
+    @test [m[1] for m in eachmatch(r"<t[dh][^>]*>([^<]*)</t[dh]>", match(r"<tbody.*</tbody>"s, t).match)] ==
           ["1. Oktober 2015", "1. Okt. 2015", "29. Februar 2016", "–", "–", "–"]
     # Each sorts by its value and exports its ISO day; no day is an empty number cell.
-    @test occursin("<td data-sort-value=\"1443657600000\" data-htmxo-number=\"2015-10-01\">1. Oktober 2015</td>", t)
+    # The first column's days name their rows: its cells are the rows' headers.
+    @test occursin("<th data-sort-value=\"1443657600000\" data-htmxo-number=\"2015-10-01\" scope=\"row\">1. Oktober 2015</th>", t)
     @test occursin("<td data-sort-value=\"1.4436612e12\" data-htmxo-number=\"2015-10-01\">1. Okt. 2015</td>", t)
-    @test count("<td data-htmxo-number=\"\">–</td>", t) == 3
+    @test count("<td data-htmxo-number=\"\">–</td>", t) == 2 && count("<th data-htmxo-number=\"\" scope=\"row\">–</th>", t) == 1
     # Both columns are right-aligned like number columns, and the table carries no month names.
     @test count(r"<th[^>]*data-htmxo-align=\"right\"", t) == 2 && !occursin("Oktober\"", t) && !occursin("months", t)
     @test [m[1] for m in eachmatch(r"<td[^>]*>([^<]*)</td>", html(render_table((; d = [Dates.Date(2015, 10, 1)]))))] == ["2015-10-01"]
