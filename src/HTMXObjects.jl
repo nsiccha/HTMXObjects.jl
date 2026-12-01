@@ -13764,10 +13764,14 @@ opens a row's detail writes that link into the address (see
 [`master_detail_table`](@ref), *Row links*), so the address bar is the row's
 link. A row the address's search hides stays hidden.
 
-It scrolls only after a fresh navigation (a reload or Back keeps the position
-the browser restores, though what holds the target still opens), and only until
-the reader scrolls, clicks or types. A page scrolled before a swap brings the
-element stays where it is.
+It scrolls after a fresh navigation and whenever the `#id` changes on the open
+page, as a fresh navigation would: a link followed on the page (one to the
+address the page already has too), a script setting `location.hash`, an address
+pasted in the same tab. A reload, Back or Forward keeps the position the browser
+restores, though what holds the target still opens (Back and Forward are told
+apart where the browser has the Navigation API). It scrolls only until the
+reader scrolls, clicks or types. A page scrolled before a swap brings the
+element it was opened at stays where it is.
 
 Safe to include more than once. Auto-included by [`htmx`](@ref); include it
 yourself only on pages built without the shell.
@@ -13777,13 +13781,15 @@ url_anchor_script() = h.script(Raw(raw"""
   'use strict';
   if (window.htmxoUrlAnchor) return;
   window.htmxoUrlAnchor = true;
-  var hash = location.hash;
-  if (hash.length < 2) return;
-  var id = hash.slice(1);
-  try { id = decodeURIComponent(id); } catch (e) {}
+  // The address's `#id` the page follows; `pending` while the page should land
+  // on its target, until the reader scrolls, clicks or types or the address
+  // names something else; `reached` once the target was on the page; `first`
+  // while that address is the one the page was opened at.
+  var hash = '', id = '', pending = false, reached = false, queued = false, first = true;
   // The element with that id, else a table row named by its item's key
   // (`#<key>`, `#row-<key>`) in whatever grouping its table shows.
   function find() {
+    if (id === '') return null;
     return document.getElementById(id) ||
       (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
   }
@@ -13793,35 +13799,38 @@ url_anchor_script() = h.script(Raw(raw"""
     if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
-  // A reload or Back restores its own scroll position, which wins over the
-  // `#id` here as it does for an element the page carries; what holds the
-  // target still opens, so the page shows what its address names.
-  var nav = window.performance && performance.getEntriesByType ?
-    performance.getEntriesByType('navigation')[0] : null;
-  if (nav && nav.type !== 'navigate') {
-    document.addEventListener('DOMContentLoaded', function () {
-      var target = find();
-      if (target) open(target);
-    });
-    return;
-  }
-  var pending = true, reached = false, queued = false;
   var stop = function () { pending = false; };
-  // The reader has taken over, or the address names something else now.
+  // The reader has taken over, or (a history entry of its own) the page shows
+  // something else; a new `#id` is followed below.
   ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (type) {
     window.addEventListener(type, stop, { capture: true, passive: true });
   });
-  window.addEventListener('hashchange', stop);
   window.addEventListener('popstate', stop);
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
     var opened = open(target);
-    // The browser already handles a visible anchor parsed with the page; a
-    // row found by its key has no such id.
+    // The browser already scrolls to a visible element of that id; a row
+    // found by its key has no such id.
     if (opened || afterSwap || target.id !== id) target.scrollIntoView();
   }
-  document.addEventListener('DOMContentLoaded', function () {
+  // A page scrolled by any other means before the target of the address it
+  // was opened at arrives stays where it is.
+  function scrolled() { return first && (window.scrollX !== 0 || window.scrollY !== 0); }
+  // Follow the address's `#id`. With `scroll` the page lands on its target
+  // (`reach`) and keeps it there as swaps settle; without (a reload, Back or
+  // Forward, which keep the position the browser restores, as for an element
+  // the page carries) what holds the target only opens, so the page shows
+  // what its address names.
+  function follow(scroll) {
+    hash = location.hash;
+    id = hash.slice(1);
+    try { id = decodeURIComponent(id); } catch (e) {}
+    pending = scroll && id !== '';
+    reached = false;
+  }
+  function reach() {
     var target = find();
+    if (!pending) { if (target) open(target); return; }
     if (target) { reached = true; land(target, false); return; }
     // A leaf of a group whose rows load on demand: open the group's groups
     // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
@@ -13829,16 +13838,21 @@ url_anchor_script() = h.script(Raw(raw"""
     var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
     if (group && typeof htmxoLoadRows === 'function') {
       if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
+      var followed = hash;
       Promise.resolve(htmxoLoadRows(group)).then(function () {
         var target = find();
-        if (!target || reached || !pending) return;
-        // A page scrolled by any other means meanwhile stays where it is.
-        if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+        if (hash !== followed || !target || reached || !pending) return;
+        if (scrolled()) { stop(); return; }
         reached = true;
         land(target, true);
       });
     }
-  });
+  }
+  var nav = window.performance && performance.getEntriesByType ?
+    performance.getEntriesByType('navigation')[0] : null;
+  follow(!nav || nav.type === 'navigate');
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reach);
+  else reach();
   // The table runtime measures its sticky line and header after the page is
   // parsed, so a row lands below them once more when the page has loaded.
   window.addEventListener('load', function () {
@@ -13856,14 +13870,45 @@ url_anchor_script() = h.script(Raw(raw"""
     if (!reached) {
       var target = find();
       if (!target || !e.target.contains(target)) return;
-      // A page scrolled by any other means stays where it is.
-      if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+      if (scrolled()) { stop(); return; }
       reached = true;
     }
     // Every swap may move the element: content loading above it pushes it
     // down, and content loading into or below it lets a page that was too
     // short bring it to the top.
     if (!queued) { queued = true; requestAnimationFrame(afterSwap); }
+  });
+  // A new `#id` on the open page (a link followed on it, a script, an address
+  // pasted in the same tab) lands as a fresh navigation does. Back and Forward
+  // keep the position the browser restores, as a reload does, where the
+  // browser tells them apart (the Navigation API).
+  var traverse = false;
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function (e) {
+      traverse = e.navigationType === 'traverse';
+    });
+  }
+  window.addEventListener('hashchange', function () {
+    first = false;
+    follow(!traverse);
+    traverse = false;
+    reach();
+  });
+  // A link to the address the page already has changes nothing, so the
+  // browser fires no `hashchange`: follow it once the browser has.
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    var a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+    if (!(a instanceof HTMLAnchorElement) || (a.target && a.target !== '_self') ||
+        a.hasAttribute('download')) return;
+    if (a.hash.length < 2 || a.hash !== location.hash || a.origin !== location.origin ||
+        a.pathname !== location.pathname || a.search !== location.search) return;
+    setTimeout(function () {
+      if (location.hash !== a.hash) return;
+      first = false;
+      follow(true);
+      reach();
+    });
   });
 })();
 """))
@@ -30512,10 +30557,11 @@ a [`tabset`](@ref)'s open tab: opening a row's detail writes `#<key>` (the
 item's `key`; `#row-<key>` while another element of the page has the id
 `<key>`), and closing the row the address names removes it, replacing the
 history entry. Opening the page at `#<key>` or `#row-<key>`, a shared link or a
-reload, opens that row in whatever grouping shows (its groups open, a lazy
-group loads its rows) with its detail, and a fresh navigation scrolls the row in
-just below the sticky line and header ([`url_anchor_script`](@ref), carried by
-[`htmx`](@ref) pages). It needs no app id and works in a static export. An
+reload, or following a link to it on the page opens that row in whatever
+grouping shows (its groups open, a lazy group loads its rows) with its detail,
+and a fresh navigation or a followed link scrolls the row in just below the
+sticky line and header ([`url_anchor_script`](@ref), carried by [`htmx`](@ref)
+pages). It needs no app id and works in a static export. An
 element whose own id is the key wins.
 
 For **lazy** detail loading (fetch each row's detail on first expand rather

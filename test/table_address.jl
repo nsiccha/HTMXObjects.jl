@@ -260,6 +260,95 @@ end
     end
 end
 
+# A link followed on a page that is already open changes only the `#`: the
+# page does not load again, so the row it names must be reached on the change
+# (snag `row-links-and-an-605cf05b`).
+@testitem "a link followed on the open page reaches a row as a fresh navigation does browser" setup=[AddressPages, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        # Closed details holding an element with an id of its own.
+        flat = master_detail_table(["Name"], ["f1", "f2"]; key=identity, master=x -> (h.td(x),),
+            detail=x -> h.p("flat " * x; id="memo-" * x), id="flat")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', () => setTimeout(async () => {
+            const checks = [];
+            const check = (name, ok) => checks.push(name + ':' + Boolean(ok));
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const leaf = key => document.querySelector('tr[data-htmxo-leaf="' + key + '"]');
+            const detailOf = row => document.getElementById('detail-' + row.id.slice(4));
+            const open = row => row && !row.hidden && row.getBoundingClientRect().height > 0 && !detailOf(row).hidden;
+            // Just below the table's sticky line and header.
+            const landed = row => {
+                const head = row.closest('table').tHead.getBoundingClientRect();
+                return scrollY > 0 && Math.abs(row.getBoundingClientRect().top - head.bottom) < 3;
+            };
+            const top = el => Math.round(el.getBoundingClientRect().top);
+            try {
+                const entries = history.length;
+                // A link on the page, to a leaf of a closed group.
+                document.getElementById('to-i4').click();
+                await sleep(300);
+                check('link ' + location.hash + ' ' + top(leaf('i4')), open(leaf('i4')) && landed(leaf('i4')));
+                check('new-entry', history.length === entries + 1);
+                // A script that sets the address.
+                location.hash = 'i2';
+                await sleep(300);
+                check('hash ' + top(leaf('i2')), open(leaf('i2')) && landed(leaf('i2')));
+                // A link to the address the page already has fires no hashchange.
+                scrollTo(0, 0);
+                await sleep(100);
+                document.getElementById('to-i2').click();
+                await sleep(300);
+                check('same-address ' + top(leaf('i2')), location.hash === '#i2' && landed(leaf('i2')));
+                // Back keeps the position the browser restores; what holds the
+                // row opens again.
+                document.getElementById(leaf('i2').dataset.htmxoParent).querySelector('[data-htmxo-tree-toggle]').click();
+                check('collapsed', leaf('i2').hidden && location.hash === '#i2');
+                scrollTo(0, 0);
+                await sleep(100);
+                // An element inside a closed detail.
+                location.hash = 'memo-f1';
+                await sleep(300);
+                const memo = document.getElementById('memo-f1'), r = memo.getBoundingClientRect();
+                check('element ' + Math.round(r.top), r.height > 0 && r.top >= 0 && r.bottom <= innerHeight);
+                history.back();
+                for (let n = 0; n < 50 && location.hash !== '#i2'; n++) await sleep(20);
+                await sleep(300);
+                check('back ' + location.hash + ' ' + Math.round(scrollY), location.hash === '#i2' &&
+                    open(leaf('i2')) && !landed(leaf('i2')));
+            } catch (e) { check('threw ' + e, false); }
+            const result = document.createElement('pre'); result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        }, 300));
+        """))
+        page = htmx(h.main(h.p(h.a("Issue 4"; href="#i4", id="to-i4"), " ", h.a("Issue 2"; href="#i2", id="to-i2")),
+            h.div(style="height: 1500px"), issue_table(), h.div(style="height: 1500px"), flat,
+            h.div(style="height: 3000px"), driver); assets="vendor")
+        mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"))
+            write(joinpath(dir, "page.html"), repr("text/html", static_transform(page, StaticExport())))
+            serve_dir(dir) do port
+                dom = mktempdir() do profile
+                    dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=10000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/page.html`)
+                end
+                lines = checks_of(dom)
+                @test !isnothing(lines)
+                if !isnothing(lines)
+                    for line in lines
+                        @test endswith(line, ":true")
+                    end
+                    @test length(lines) == 7
+                end
+            end
+        end
+    end
+end
+
 @testitem "a link to a row of a group that loads its rows on demand loads them and lands browser" setup=[AddressPages, ChromeDump] tags=[:unit, :browser] begin
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h
@@ -277,6 +366,8 @@ end
             const wait = async cond => { for (let n = 0; n < 200 && !cond(); n++) await new Promise(r => setTimeout(r, 20)); return cond(); };
             const leaf = key => document.querySelector('tr[data-htmxo-leaf="' + key + '"]');
             try {
+                // A page opened without the `#` that a script then sets.
+                if (!location.hash) location.hash = 'i3';
                 check('loaded', await wait(() => leaf('i3') && !document.getElementById('detail-' + leaf('i3').id.slice(4)).hidden));
                 await new Promise(r => setTimeout(r, 300));
                 const row = leaf('i3'), head = row.closest('table').tHead.getBoundingClientRect();
@@ -301,18 +392,19 @@ end
             startswith(uri.path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
             HTTP.Response(404)
         end
-        url = "http://127.0.0.1:$port/#i3"
         try
-            dom = mktempdir() do profile
-                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=8000 --dump-dom --user-data-dir=$profile $url`)
-            end
-            lines = checks_of(dom)
-            @test !isnothing(lines)
-            if !isnothing(lines)
-                for line in lines
-                    @test endswith(line, ":true")
+            for url in ["http://127.0.0.1:$port/#i3", "http://127.0.0.1:$port/?later"]
+                dom = mktempdir() do profile
+                    dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=8000 --dump-dom --user-data-dir=$profile $url`)
                 end
-                @test length(lines) == 2
+                lines = checks_of(dom)
+                @test !isnothing(lines)
+                if !isnothing(lines)
+                    for line in lines
+                        @test endswith(line, ":true")
+                    end
+                    @test length(lines) == 2
+                end
             end
         finally
             close(server)
