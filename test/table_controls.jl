@@ -185,7 +185,7 @@ end
         content = h.main(; class="container")(tables("")...,
             flat("flatlong", [leaf("n1", "101"), leaf("n2", long)]),
             tree("treelong", [(; key="b1", label="201", children=[leaf("l1", long)])]),
-            h.style(Raw(".unglued td, .unglued td * { text-wrap-mode: wrap !important; }")),
+            h.style(Raw(".unglued :is(td, th), .unglued :is(td, th) * { text-wrap-mode: wrap !important; }")),
             h.div(; class="unglued")(tables("c-")...), driver)
         dom = mktempdir() do directory
             copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
