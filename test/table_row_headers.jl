@@ -126,6 +126,26 @@ end
     @test contains(js, "document.createElement(c.row_header ? 'th' : 'td')") && contains(js, "td.setAttribute('scope', 'row')")
 end
 
+@testitem "a glossary links the terms in a row's header cell, as in the cells beside it" tags=[:unit] begin
+    using HTMXObjects
+    g = Glossary(["Prior" => "What a model assumes before it sees the data.", "median" => "The middle value."])
+    table = render_table((; quantity=["Prior: individual reports", "Observed median"], value=["13", "9.5"]);
+        columns=[:quantity => "median", :value => "Value"], download=false)
+    html = repr("text/html", link_terms(h.main(table), g))
+    body = match(r"<tbody.*</tbody>"s, html).match
+    # The header cell is body text: its first use of each term links to its
+    # entry, as a `<td>`'s does.
+    @test occursin(r"<th scope=\"row\"><span class=\"htmxo-term\"><a [^>]*>Prior</a>", body)
+    @test count("class=\"htmxo-term\"", body) == 2
+    # A column header named after a term is still a label, explained by its ⓘ.
+    head = match(r"<thead.*?</thead>"s, html).match
+    @test !contains(head, "class=\"htmxo-term\"") && contains(head, "htmxo-column-help")
+    # Without the header the same cells link the same terms.
+    off = repr("text/html", link_terms(h.main(render_table((; quantity=["Prior: individual reports", "Observed median"],
+        value=["13", "9.5"]); columns=[:quantity => "median", :value => "Value"], download=false, row_header=false)), g))
+    @test count("class=\"htmxo-term\"", match(r"<tbody.*</tbody>"s, off).match) == 2
+end
+
 @testitem "a master_detail_table row's first cell is its row header, named by its label" tags=[:unit] begin
     using HTMXObjects
     html(x) = repr("text/html", x)
@@ -215,17 +235,21 @@ end
     leaf(page) = match(r"<tr [^>]*id=\"row-group[^\"]*--a\"[^>]*>.*?</tr>"s, page).match
     # Grouped by the first column, a leaf's first cell is hidden: its label
     # is the group's heading. The first cell shown, which now holds the row's
-    # controls, names the row.
+    # controls, is the row's header in its place. It is a `th` itself: ARIA
+    # allows a `td` in a table no `rowheader` role.
     folded = leaf(call(["Output"]))
     @test contains(folded, "<th scope=\"row\" aria-labelledby=\"rowlabel-group--Cmax--a\" data-htmxo-column-hidden=\"\">")
-    @test contains(folded, "<td role=\"rowheader\" data-htmxo-row-header=\"\"><button ")
+    @test contains(folded, "<th scope=\"row\" data-htmxo-row-header=\"\"><button ")
+    @test !contains(call(["Output"]), "role=\"rowheader\"")
     # Grouped by another column, the first cell shows and is the header.
     kept = leaf(call(["Quantity"]))
-    @test contains(kept, "<th scope=\"row\" aria-labelledby=") && !contains(kept, "role=\"rowheader\"")
-    # The runtime moves the role with each regroup.
+    @test contains(kept, "<th scope=\"row\" aria-labelledby=") && !contains(kept, "data-htmxo-row-header")
+    # The runtime writes the stand-in as each regroup needs it, and leaves a
+    # cell htmx or _hyperscript wired as it is.
     js = repr("text/html", sortable_table_js())
-    @test contains(js, "first.setAttribute('role', 'rowheader'); first.setAttribute('data-htmxo-row-header', '');")
-    @test contains(js, "row.querySelectorAll(':scope > td[data-htmxo-row-header]')")
+    @test contains(js, "function htmxoRetagCell(cell, tag)") && contains(js, "function htmxoRetaggable(cell)")
+    @test contains(js, "header.setAttribute('scope', 'row'); header.setAttribute('data-htmxo-row-header', '');")
+    @test contains(js, "back.removeAttribute('scope'); back.removeAttribute('data-htmxo-row-header');")
 end
 
 @testitem "the table stylesheets and runtime treat a row header as the cell it replaces" tags=[:unit] begin
@@ -255,14 +279,13 @@ end
         @test contains(selectable, rule)
     end
     # No body-cell rule or lookup of the table runtime names `td` alone,
-    # except the detail row's one spanning cell and the cell that takes the
-    # header's role while its column is folded: a new rule that leaves `th`
+    # except the detail row's one spanning cell: a new rule that leaves `th`
     # out would style or find every cell of a row but its header.
     js = repr("text/html", sortable_table_js())
     @test contains(js, "b.querySelector(':scope > :is(td, th) [data-htmxo-tree-toggle]')")
     @test contains(js, "const cell = v.closest('td, th');")
     alone = [m.match for m in eachmatch(r"[^\n]*> td\b[^\n]*", css * js)]
-    @test !isempty(alone) && all(line -> contains(line, "detail") || contains(line, "data-htmxo-row-header"), alone)
+    @test !isempty(alone) && all(line -> contains(line, "detail"), alone)
 end
 
 @testitem "row headers in a real browser: role, name, look and the table's controls" setup=[ChromeDump] tags=[:browser] begin
@@ -345,6 +368,8 @@ end
                 out.byQuantity = header(leafOf('t1'));
                 htmxoRegroup(wrapper, ['Output']); await settle(); await open();
                 out.byOutput = header(leafOf('t1'));
+                out.standins = document.querySelectorAll('#cg th[data-htmxo-row-header]').length;
+                out.roles = document.querySelectorAll('#cg [role="rowheader"]').length;
                 out.groupRow = header(Array.from(document.getElementById('cg').rows).find(r => 'htmxoGroup' in r.dataset));
                 out.labelled = Array.from(document.querySelectorAll('#cg th[aria-labelledby]')).every(c =>
                     c.querySelector(':scope > [data-htmxo-row-label]').id === c.getAttribute('aria-labelledby') &&
@@ -352,6 +377,7 @@ end
                 out.duplicates = ids();
                 htmxoRegroup(wrapper, []); await settle();
                 out.ungrouped = header(leafOf('t1'));
+                out.standinsLeft = document.querySelectorAll('#cg th[data-htmxo-row-header]').length;
                 out.ungroupedLabelled = Array.from(document.querySelectorAll('#cg th[aria-labelledby]')).every(c =>
                     c.getAttribute('aria-labelledby') === 'rowlabel-' + c.parentElement.id.slice(4)) && ids() === 0;
                 } catch (error) { out.error = String(error && error.stack || error); }
@@ -398,7 +424,10 @@ end
             @test out["csv"] == "Parameter,Estimate / V,41.0"
             # Regrouping keeps one header per row: the first cell shown.
             @test out["byQuantity"] == ["TH:Cmax"]
-            @test out["byOutput"] == ["TD:Details mean"]
+            # Grouped by the header's own column, each leaf's first cell shown
+            # is a header cell in its place, and a cell again afterwards.
+            @test out["byOutput"] == ["TH:Details mean"]
+            @test out["standins"] == 3 && out["roles"] == 0 && out["standinsLeft"] == 0
             # A group heading that spans the table names no other cell.
             @test out["groupRow"] == []
             @test out["labelled"] === true && out["duplicates"] == 0

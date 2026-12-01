@@ -522,17 +522,22 @@ function _place_fold_controls!(cells)
         cells[shown] = Node(HTMX.tag(cell), HTMX.attrs(cell), Any[moved..., HTMX.children(cell)..., summaries...])
     end
     # The row's header follows its controls: while the row-header column is
-    # folded into a group heading, the first cell shown names the row's other
-    # shown cells. The mark lets the runtime take the role back when the
-    # column shows again (`htmxoColumnsShow`).
+    # folded into a group heading, the first cell shown is the row's header
+    # in its place, naming the row's other shown cells. ARIA allows a `td` in
+    # a table no `rowheader` role, so the cell itself is written as a `th`.
+    # The mark lets the runtime write it as a `td` again when the column shows
+    # (`htmxoColumnsShow`, which leaves a cell htmx or _hyperscript wired
+    # alone, as this does).
     cell = cells[shown]
     hidden_cell(c) = !isnothing(_node_attr(c, "data-htmxo-column-hidden"))
-    if HTMX.tag(cell) === :td && !haskey(HTMX.attrs(cell), :role) && count(c -> _is_cell(c) && !hidden_cell(c), cells) >= 2 &&
+    wired(c) = any(k -> (n = replace(string(k), '_' => '-'); n == "-" || startswith(n, "hx-") || startswith(n, "data-hx-")),
+        keys(HTMX.attrs(c)))
+    if HTMX.tag(cell) === :td && !wired(cell) && count(c -> _is_cell(c) && !hidden_cell(c), cells) >= 2 &&
             any(c -> _is_cell(c) && HTMX.tag(c) === :th && _node_attr(c, "scope") == "row" && hidden_cell(c), cells)
         attrs = copy(HTMX.attrs(cell))
-        attrs[:role] = "rowheader"
+        attrs[:scope] = "row"
         attrs[Symbol("data-htmxo-row-header")] = ""
-        cells[shown] = Node(:td, attrs, HTMX.children(cell))
+        cells[shown] = Node(:th, attrs, HTMX.children(cell))
     end
     cells
 end

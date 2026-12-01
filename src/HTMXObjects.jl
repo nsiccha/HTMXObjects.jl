@@ -25296,6 +25296,20 @@ function htmxoColumnsCell(cell, col, hidden) {
     else if ('htmxoSpan' in cell.dataset) { delete cell.dataset.htmxoSpan; cell.colSpan = span; }
     return span;
 }
+// A body cell as the other kind of cell (`td`, `th`): a new element with the
+// same attributes and the same child nodes, in its place. A cell that htmx or
+// _hyperscript wired itself (`hx-*`, `_`) is left as it is: its replacement
+// would carry the attributes without their listeners.
+function htmxoRetaggable(cell) {
+    return cell.tagName === 'TD' && !Array.from(cell.attributes).some(a => /^(data-)?hx-|^_$/.test(a.name));
+}
+function htmxoRetagCell(cell, tag) {
+    const next = document.createElement(tag);
+    Array.from(cell.attributes).forEach(a => next.setAttribute(a.name, a.value));
+    while (cell.firstChild) next.appendChild(cell.firstChild);
+    cell.replaceWith(next);
+    return next;
+}
 // Write the table's header and the rows not written yet for the columns it
 // hides; true when those columns changed. Rows that come later are written
 // relative to the reader's reference column too (`htmxoRelativeShow`).
@@ -25333,15 +25347,23 @@ function htmxoColumnsShow(table) {
                 }
             });
             // The row's header follows its controls: while the row-header
-            // column is folded into a group heading, the first cell shown
-            // names the row (`_place_fold_controls!` writes the same).
-            row.querySelectorAll(':scope > td[data-htmxo-row-header]').forEach(cell => {
-                cell.removeAttribute('role'); cell.removeAttribute('data-htmxo-row-header');
+            // column is folded into a group heading, the first cell shown is
+            // the row's header in its place, and a cell again once the
+            // column shows (`_place_fold_controls!` writes the same). ARIA
+            // allows a `td` in a table no `rowheader` role, so the cell
+            // itself is written as a `th` (`htmxoRetagCell`).
+            const declared = row.querySelector(':scope > th[scope="row"]:not([data-htmxo-row-header])');
+            const shown = Array.from(row.cells).filter(c => !c.hasAttribute('data-htmxo-column-hidden'));
+            const standin = declared && declared.hasAttribute('data-htmxo-column-hidden') && shown.length >= 2 &&
+                (shown[0].hasAttribute('data-htmxo-row-header') || htmxoRetaggable(shown[0])) ? shown[0] : null;
+            row.querySelectorAll(':scope > th[data-htmxo-row-header]').forEach(cell => {
+                if (cell === standin) return;
+                const back = htmxoRetagCell(cell, 'td');
+                back.removeAttribute('scope'); back.removeAttribute('data-htmxo-row-header');
             });
-            if (first && first.tagName === 'TD' && !first.hasAttribute('role') &&
-                    Array.from(row.cells).filter(c => !c.hasAttribute('data-htmxo-column-hidden')).length >= 2 &&
-                    row.querySelector(':scope > th[scope="row"][data-htmxo-column-hidden]')) {
-                first.setAttribute('role', 'rowheader'); first.setAttribute('data-htmxo-row-header', '');
+            if (standin && standin.tagName === 'TD') {
+                const header = htmxoRetagCell(standin, 'th');
+                header.setAttribute('scope', 'row'); header.setAttribute('data-htmxo-row-header', '');
             }
         }
         if (stamp) row.dataset.htmxoCols = stamp; else delete row.dataset.htmxoCols;
@@ -30502,8 +30524,8 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   another column (a `group_summary` took the first) is named by that cell,
   and a row of one cell (a table of one column, a group heading spanning the
   table) has no header. While a table is grouped by its first column, which
-  then folds into the group headings, a leaf is named by its first cell
-  shown. `row_header=false`
+  then folds into the group headings, a leaf's first cell shown is its header
+  instead. `row_header=false`
   writes every cell as a `<td>`; a label or 1-based position names another
   column. A page's own CSS or script that selects a master row's first cell
   as `td` (`tr > td:first-child`) must name the cell without its tag

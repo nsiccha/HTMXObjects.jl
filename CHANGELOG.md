@@ -27,7 +27,7 @@
   "Alpha", not "Details Alpha". The ▸/▾ glyphs the stylesheet draws on a
   label button are no longer part of that button's accessible name. While a
   table is grouped by its first column, which folds into the group headings,
-  a leaf is named by its first cell shown (`role="rowheader"`).
+  a leaf's first cell shown is its header instead.
 - **Breaking** for a page whose own CSS or script selects the first cell of a
   `master_detail_table` row, or of a `render_table` row with a text first
   column, as `td` (`tr > td:first-child`, `row.querySelector('td')`): that
