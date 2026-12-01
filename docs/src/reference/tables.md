@@ -40,6 +40,17 @@ they are. `comparable(item, column)` keys which pairs may be divided; other
 pairs read `–` and sort last. `default="Wren"` opens the table relative to
 that column, also in Markdown and PDF.
 
+A table's search and the row a reader opens live in the page address, as a
+tabset's open tab does, so a shared link, a reload or Back shows them again,
+also in a static export. Typing into a searchable table writes its query as
+`?q.<id>=…` (`q` for a table without an `id`); `search_param="name"` renames
+the parameter and `search_param=nothing` leaves the table out. A plain `?q=…`
+fills every table of the page that has no parameter of its own. Opening a
+`master_detail_table` row's detail writes `#<key>`, the item's `key`, and
+closing it removes it. A link to `#<key>` or `#row-<key>` opens that row in
+whatever grouping the table shows, with its groups and its detail, and scrolls
+it in just below the sticky toolbar and header.
+
 Entries show the signature and opening contract. The source link on each entry
 opens the full docstring; the guides contain executed usage examples.
 

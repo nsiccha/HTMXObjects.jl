@@ -13754,9 +13754,20 @@ A link into an eager [`master_detail_table`](@ref) detail opens its containing
 groups and details before scrolling to the element. This also works in a static
 export. The target must be present on the page or arrive in a swap.
 
-It acts only after a fresh navigation (a reload or Back keeps the position the
-browser restores), and only until the reader scrolls, clicks or types. A page
-scrolled before a swap brings the element stays where it is.
+A link to a table row by its item's `key`, `#<key>` or `#row-<key>`, reaches
+the row when no element has that id: in whatever grouping the table shows
+(a grouped leaf's own id carries its group path, which changes when the reader
+regroups or the item moves to another group), with its groups opened (a group
+whose rows load on demand loads them) and its detail opened if it has one, and
+the row scrolls in just below the table's sticky line and header. A reader who
+opens a row's detail writes that link into the address (see
+[`master_detail_table`](@ref), *Row links*), so the address bar is the row's
+link. A row the address's search hides stays hidden.
+
+It scrolls only after a fresh navigation (a reload or Back keeps the position
+the browser restores, though what holds the target still opens), and only until
+the reader scrolls, clicks or types. A page scrolled before a swap brings the
+element stays where it is.
 
 Safe to include more than once. Auto-included by [`htmx`](@ref); include it
 yourself only on pages built without the shell.
@@ -13770,11 +13781,30 @@ url_anchor_script() = h.script(Raw(raw"""
   if (hash.length < 2) return;
   var id = hash.slice(1);
   try { id = decodeURIComponent(id); } catch (e) {}
+  // The element with that id, else a table row named by its item's key
+  // (`#<key>`, `#row-<key>`) in whatever grouping its table shows.
+  function find() {
+    return document.getElementById(id) ||
+      (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
+  }
+  // Open the groups and details holding the target, and a row's own detail.
+  function open(target) {
+    var opened = typeof htmxoMdReveal === 'function' && htmxoMdReveal(target);
+    if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
+    return opened;
+  }
   // A reload or Back restores its own scroll position, which wins over the
-  // `#id` here as it does for an element the page carries.
+  // `#id` here as it does for an element the page carries; what holds the
+  // target still opens, so the page shows what its address names.
   var nav = window.performance && performance.getEntriesByType ?
     performance.getEntriesByType('navigation')[0] : null;
-  if (nav && nav.type !== 'navigate') return;
+  if (nav && nav.type !== 'navigate') {
+    document.addEventListener('DOMContentLoaded', function () {
+      var target = find();
+      if (target) open(target);
+    });
+    return;
+  }
   var pending = true, reached = false, queued = false;
   var stop = function () { pending = false; };
   // The reader has taken over, or the address names something else now.
@@ -13785,25 +13815,46 @@ url_anchor_script() = h.script(Raw(raw"""
   window.addEventListener('popstate', stop);
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
-    var opened = typeof htmxoMdReveal === 'function' && htmxoMdReveal(target);
-    // The browser already handles a visible anchor parsed with the page.
-    if (opened || afterSwap) target.scrollIntoView();
+    var opened = open(target);
+    // The browser already handles a visible anchor parsed with the page; a
+    // row found by its key has no such id.
+    if (opened || afterSwap || target.id !== id) target.scrollIntoView();
   }
   document.addEventListener('DOMContentLoaded', function () {
-    var target = document.getElementById(id);
-    if (target) { reached = true; land(target, false); }
+    var target = find();
+    if (target) { reached = true; land(target, false); return; }
+    // A leaf of a group whose rows load on demand: open the group's groups
+    // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
+    // without an htmx swap), then land on the row as after a swap.
+    var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
+    if (group && typeof htmxoLoadRows === 'function') {
+      if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
+      Promise.resolve(htmxoLoadRows(group)).then(function () {
+        var target = find();
+        if (!target || reached || !pending) return;
+        // A page scrolled by any other means meanwhile stays where it is.
+        if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+        reached = true;
+        land(target, true);
+      });
+    }
+  });
+  // The table runtime measures its sticky line and header after the page is
+  // parsed, so a row lands below them once more when the page has loaded.
+  window.addEventListener('load', function () {
+    if (reached) land(find(), true);
   });
   // Once per frame, however many elements a swap settles: each
   // `scrollIntoView` lays the page out again.
   var afterSwap = function () {
     queued = false;
-    land(document.getElementById(id), true);
+    land(find(), true);
   };
   // htmx announces each element a swap inserts once the swap has settled.
   document.addEventListener('htmx:load', function (e) {
     if (!pending || location.hash !== hash || !(e.target instanceof Node)) return;
     if (!reached) {
-      var target = document.getElementById(id);
+      var target = find();
       if (!target || !e.target.contains(target)) return;
       // A page scrolled by any other means stays where it is.
       if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
@@ -24831,13 +24882,89 @@ function htmxoSearchRestore(elt) {
     if (around) roots.add(around);
     roots.forEach(root => {
         const state = htmxoSearchOf(root);
+        // A table's first load on the page takes the query the address
+        // keeps for it; the user's later typing lives in the state.
+        if (!state.addressRead) {
+            state.addressRead = true;
+            const query = htmxoSearchFromAddress(root);
+            if (query !== null && !state.input) state.input = query;
+        }
         const reopened = htmxoTreeRestore(root, state);
         if (state.input || state.filters.size || reopened) htmxoFilterTable(root);
     });
 }
+
+// --- The search in the page address (`search_param`) ---
+// A table keeps the reader's query in the page address, as a tabset keeps its
+// open tab, so a shared link, a reload or Back shows the same rows: under
+// `q.<id>` for a table with an id (the id that keys its search state), `q`
+// without one, or the name `search_param` gives it
+// (`data-htmxo-search-param`; empty: kept out). A table whose own parameter
+// the address lacks takes a plain `q`, so `?q=...` searches every table of
+// the page. Only a table that shows its field takes part, and none inside a
+// docs embed, whose address belongs to the host page.
+function htmxoSearchParam(root) {
+    const label = root.querySelector(':scope > .htmxo-table-toolbar > label');
+    if (!label || label.hidden || root.closest('.htmxo-embed')) return '';
+    const name = root.getAttribute('data-htmxo-search-param');
+    if (name !== null) return name;
+    const id = root.querySelector('table').tBodies[0].id;
+    return id ? 'q.' + id : 'q';
+}
+// The query the address keeps for a table, or null.
+function htmxoSearchFromAddress(root) {
+    const name = htmxoSearchParam(root);
+    if (!name) return null;
+    const params = new URLSearchParams(location.search);
+    if (params.has(name)) return params.get(name);
+    return name !== 'q' && params.has('q') ? params.get('q') : null;
+}
+// Write the reader's query into the address. The history entry is replaced
+// and keeps its state, and htmx's Back snapshot follows the address, as for
+// a tab click (`tabset_script`). A table cleared under a page-wide `q` keeps
+// an empty value of its own, so it opens empty again.
+function htmxoSearchToAddress(root, raw) {
+    const name = htmxoSearchParam(root);
+    if (!name) return;
+    const url = new URL(location.href);
+    if (raw.trim()) url.searchParams.set(name, raw);
+    else if (name !== 'q' && url.searchParams.has('q')) url.searchParams.set(name, '');
+    else url.searchParams.delete(name);
+    if (url.href === location.href) return;
+    // Safari refuses more than 100 address changes in 30 s (typing is
+    // debounced below); the search itself goes on either way.
+    try { history.replaceState(history.state, '', url); } catch (_) { return; }
+    if (window.htmx) try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
+}
 if (!window.htmxoSearchBound) {
     window.htmxoSearchBound = true;
     document.addEventListener('htmx:load', e => htmxoSearchRestore(e.target));
+    // Only the reader's typing writes the address, not `htmxoTableSearch`:
+    // once the typing pauses, at once when the field commits its value
+    // (`change`: Enter, leaving the field), and before any swap, so a table
+    // the swap renders again reads the query the reader left. A write still
+    // pending when the page has moved to another path is dropped.
+    const field = '.htmxo-searchable-table > .htmxo-table-toolbar > label > input[type="search"]';
+    const pending = window.htmxoSearchAddressPending = new Map();
+    const flush = root => {
+        const p = pending.get(root);
+        if (!p) return;
+        pending.delete(root);
+        clearTimeout(p.timer);
+        if (location.pathname === p.path) htmxoSearchToAddress(root, p.input.value);
+    };
+    const write = (e, delay) => {
+        const input = e.target;
+        if (!(input instanceof Element) || !input.matches(field)) return;
+        const root = input.closest('.htmxo-searchable-table');
+        const p = pending.get(root);
+        if (p) clearTimeout(p.timer);
+        pending.set(root, {input, path: (p || {path: location.pathname}).path,
+            timer: setTimeout(() => flush(root), delay)});
+    };
+    document.addEventListener('input', e => write(e, 300));
+    document.addEventListener('change', e => write(e, 0));
+    document.addEventListener('htmx:beforeSwap', () => Array.from(pending.keys()).forEach(flush));
 }
 // Included inside swapped-in content, this script runs after that content's
 // htmx load event: restore what is already in the document.
@@ -28043,6 +28170,10 @@ that fits its column drops that scroll box so its header can stay in view
 - `searchable`: add a labelled client-side search field above the table
   (default `false`), with a live "N of M rows shown" count as its helper text
   and a "No matching rows" state below. See *Client-side search* below.
+- `search_param`: the page-address parameter that keeps the search, so a
+  link, reload or Back shows the same rows (default `:auto`: `q.<id>`, or `q`
+  for a table without an `id`); `nothing` keeps it out of the address. See
+  *The search in the page address* below.
 - `selectable`: opt in to multi-row selection, naming the hidden inputs the
   selection submits (e.g. `selectable="rows"`). See *Row selection* below.
 - `select_form`: the `id` of the form those inputs submit with; they carry
@@ -28084,6 +28215,21 @@ field, count and empty state are client-side affordances and are left out of
 `?plain`/Markdown. Search needs [`sortable_table_js`](@ref) on the page, which
 the [`htmx`](@ref) shell carries.
 [`master_detail_table`](@ref)`(...; searchable=true)` shares this search.
+
+# The search in the page address
+A reader's query is kept in the page address, as a [`tabset`](@ref) keeps its
+open tab: typing replaces the address's parameter (`history.replaceState`, no
+new history entry), clearing the field removes it, and a page opened with it
+fills the field and filters on first paint. So a shared link, a reload or Back
+shows the same rows, live and in a static export ([`export_site`](@ref)),
+with no app script and no route parameter. The parameter is `q.<id>` for a
+table with an `id` (`?q.issues=segfault`) and `q` for one without;
+`search_param="name"` renames it and `search_param=nothing` keeps the table out
+of the address. A table whose own parameter the address lacks takes a plain
+`q`, so `?q=segfault` searches every table of the page. A value the server
+rendered (`search_query`) wins over the address. `htmxoTableSearch` does not
+write the address; only the reader's typing does. A table inside a docs embed
+(`.htmxo-embed`) leaves the address to the host page.
 
 App filters compose with the phrase search through named row predicates:
 
@@ -28356,7 +28502,7 @@ function sortable_table(headers, rows;
                         download=false, download_filename=nothing,
                         caption=nothing, default_sort=nothing, role="grid",
                         header_groups=nothing,
-                        searchable::Bool=false, search_query::AbstractString="",
+                        searchable::Bool=false, search_query::AbstractString="", search_param=:auto,
                         selectable=nothing, select_form=nothing, link=nothing,
                         sticky::Bool=true, column_menu=nothing, hidden_columns=(),
                         relative_to=nothing,
@@ -28372,6 +28518,7 @@ function sortable_table(headers, rows;
     end
     isnothing(select_form) || !isnothing(selectable) || throw(ArgumentError(
         "sortable_table: select_form requires selectable=<input name>"))
+    _check_search_param("sortable_table", search_param, searchable)
     if !isnothing(selectable)
         rows = Any[_selectable_row(row) for row in rows]
         kwargs = (; aria_multiselectable="true", kwargs...)
@@ -28513,7 +28660,7 @@ function sortable_table(headers, rows;
     bar = isnothing(selectable) || !searchable ? nothing : _selection_bar(rows; texts)
     menu = _columns_placed ? nothing : _table_end_controls(relative, menu_on, texts)
     searched = searchable ? _searchable_table(framed, rows; query=search_query, texts, sticky, selection=bar,
-        columns=menu) : framed
+        columns=menu, search_param) : framed
     selected = !isnothing(selectable) ?
         _selectable_table(searched, rows, selectable; form=select_form, texts, sticky, toolbar=!searchable,
             columns=searchable ? nothing : menu) :
@@ -29109,6 +29256,27 @@ function _table_item_counts(rows, pending)
     count(values(shown)), length(shown)
 end
 
+# The page-address parameter a table's search is kept under (`search_param`),
+# as the search wrapper's `data-htmxo-search-param`: nothing for `:auto`, whose
+# name (`q.<id>`, or `q` without an id) the runtime derives from the table's
+# id as it keys the search state (`htmxoSearchParam`), "" for `nothing` (kept
+# out of the address), else the name.
+_search_param_attrs(search_param) =
+    search_param === :auto ? (;) : (; data_htmxo_search_param=something(search_param, ""))
+
+# Refused: a name that is no parameter, and one given to a table with no
+# search field to keep.
+function _check_search_param(fname, search_param, searchable)
+    search_param === :auto || isnothing(search_param) ||
+        search_param isa AbstractString && !isempty(search_param) || throw(ArgumentError(
+            "$fname: search_param names the page-address parameter that keeps the search " *
+            "(a non-empty string), `nothing` keeps it out of the address and `:auto` " *
+            "(the default) uses `q.<id>`; got $(repr(search_param))"))
+    search_param === :auto || searchable || throw(ArgumentError(
+        "$fname: search_param keeps the search field's query in the page address; give `searchable=true` too"))
+    nothing
+end
+
 # The client-side search shared by `sortable_table` and `master_detail_table`:
 # a toolbar holding a labelled field with its live shown-count, the hierarchy
 # and grouping `controls` and the `selection` bar, then the table and an empty
@@ -29118,7 +29286,7 @@ end
 # `aria-label` keeps the count out of its name.
 function _searchable_table(table, rows; field::Bool=true, controls=nothing, query::AbstractString="",
                            texts::TableTexts=_EN_TABLE_TEXTS, pending=String[],
-                           sticky::Bool=true, selection=nothing, columns=nothing)
+                           sticky::Bool=true, selection=nothing, columns=nothing, search_param=:auto)
     count_text = _table_count_text(texts, _table_item_counts(rows, pending)...)
     # A prefilled query (e.g. carried across a regroup) is applied by the
     # runtime when the table loads; the server's count is the unfiltered one.
@@ -29128,7 +29296,7 @@ function _searchable_table(table, rows; field::Bool=true, controls=nothing, quer
         h.small(count_text; data_htmxo_table_count="", role="status", aria_live="polite");
         hidden=!field)
     extras = filter(!isnothing, Any[controls, selection, columns])
-    h.div(; class="htmxo-searchable-table")(
+    h.div(; class="htmxo-searchable-table", _search_param_attrs(search_param)...)(
         html_only(_table_toolbar((search, extras...); sticky, shown=field || !isempty(extras))),
         table,
         html_only(h.p(texts.empty; hidden=true, data_htmxo_table_empty="")),
@@ -29407,6 +29575,7 @@ function htmxoMdToggle(row, event, key, slot) {
     // only because a search or a closed branch hides it.
     var show = row.dataset.htmxoParent === undefined ? d.hidden : row.dataset.htmxoDetailOpen !== 'true';
     htmxoMdShow(row, d, show);
+    htmxoMdAddress(row, show);
     if (show && slot) {
         var s = document.getElementById(slot === 1 ? 'detail-slot-' + key : slot);
         htmxoLoadSlot(s);
@@ -29459,6 +29628,66 @@ function htmxoMdReveal(target) {
         }
     }
     return changed;
+}
+// The master row a page address names by its item's key (`url_anchor_script`):
+// a grouped leaf's row in whatever grouping the table shows (its first copy,
+// `data-htmxo-leaf`), else the row `row-<key>` of a flat or tree table, the
+// key made safe as `_md_safe_key` makes it. `row-<key>` names it too.
+function htmxoMdRowOf(name) {
+    var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
+    for (var i = 0; i < keys.length; i++) {
+        var leaf = document.querySelector('tr[data-htmxo-leaf="' + CSS.escape(keys[i]) + '"]');
+        if (leaf) return leaf;
+        var row = document.getElementById('row-' + keys[i].replace(/[^A-Za-z0-9_-]/gu, '--'));
+        if (row && row.localName === 'tr') return row;
+    }
+    return null;
+}
+// The group row whose rows have not loaded yet and hold the leaf `name`
+// (`data-htmxo-lazy-leaves`), or null.
+function htmxoMdLazyGroupOf(name) {
+    var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
+    var groups = document.querySelectorAll('tr[data-htmxo-lazy-leaves]');
+    for (var i = 0; i < groups.length; i++) {
+        var leaves = JSON.parse(groups[i].dataset.htmxoLazyLeaves);
+        if (leaves.some(function(l) { return keys.indexOf(String(l[0])) >= 0; })) return groups[i];
+    }
+    return null;
+}
+// Open the detail of the master row `row` an address names; a lazy detail
+// loads. True when it opened. A row a search hides stays hidden.
+function htmxoMdOpenRow(row) {
+    if (!row || row.localName !== 'tr' || row.id.indexOf('row-') !== 0 || row.hidden) return false;
+    var key = row.id.slice(4), d = document.getElementById('detail-' + key);
+    if (!d || d.previousElementSibling !== row) return false;
+    var open = row.dataset.htmxoParent === undefined ? !d.hidden : row.dataset.htmxoDetailOpen === 'true';
+    if (open) return false;
+    htmxoMdShow(row, d, true);
+    var s = document.getElementById('detail-slot-' + key);
+    if (s) htmxoLoadSlot(s);
+    return true;
+}
+// The names a page address gives the master row `row`: its id, its item's key
+// (a grouped leaf's `data-htmxo-leaf`, else the id's) and `row-<key>`.
+function htmxoMdRowNames(row) {
+    var key = row.dataset.htmxoLeaf !== undefined ? row.dataset.htmxoLeaf : row.id.slice(4);
+    return [row.id, key, 'row-' + key];
+}
+// The page address follows the row a reader opens, as it follows the open tab
+// of a tabset: opening a row's detail writes `#<key>` (`#row-<key>` while
+// another element of the page has the id `<key>`), and closing the row the
+// address names removes it. The history entry is replaced and keeps its
+// state. A docs embed leaves the address to the host page.
+function htmxoMdAddress(row, show) {
+    if (!row.id || row.id.indexOf('row-') !== 0 || row.closest('.htmxo-embed')) return;
+    var names = htmxoMdRowNames(row), named = location.hash.slice(1);
+    try { named = decodeURIComponent(named); } catch (e) {}
+    var current = named !== '' && names.indexOf(named) >= 0;
+    if (show === current) return;
+    var other = document.getElementById(names[1]);
+    var url = show ? '#' + encodeURIComponent(other && other !== row ? names[2] : names[1]) :
+        location.pathname + location.search;
+    try { history.replaceState(history.state, '', url); } catch (e) {}
 }
 function htmxoLoadSlot(s) {
     if (s && s.dataset.loaded !== '1' && s.dataset.loading !== '1') htmxoMdFire(s);
@@ -30100,6 +30329,9 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
 - `select_submit(item)`: return `false` to keep a row selectable but leave it
   out of the submitted inputs.
 - `search_query`: pre-fill the search field; the runtime applies it on load.
+- `search_param`: the page-address parameter that keeps the reader's search
+  (default `:auto`: `q.<id>`, or `q` without an `id`; `nothing`: none), as in
+  [`sortable_table`](@ref) (*The search in the page address*).
 - `groupings`: a regroupable table over the same leaf rows (`items`), as a
   vector of column names and/or `name => grouping` pairs. A column name
   groups by the displayed leaf cell: `groupings=["Output", "Quantity", "None" => nothing]`.
@@ -30275,6 +30507,17 @@ keeping each detail directly after its master and preserving loaded DOM.
 All labels remain complete. Branch and detail buttons support native keyboard
 activation; tree levels and expansion state are represented by ARIA attributes.
 
+**Row links.** The page address follows the row a reader opens, as it follows
+a [`tabset`](@ref)'s open tab: opening a row's detail writes `#<key>` (the
+item's `key`; `#row-<key>` while another element of the page has the id
+`<key>`), and closing the row the address names removes it, replacing the
+history entry. Opening the page at `#<key>` or `#row-<key>`, a shared link or a
+reload, opens that row in whatever grouping shows (its groups open, a lazy
+group loads its rows) with its detail, and a fresh navigation scrolls the row in
+just below the sticky line and header ([`url_anchor_script`](@ref), carried by
+[`htmx`](@ref) pages). It needs no app id and works in a static export. An
+element whose own id is the key wins.
+
 For **lazy** detail loading (fetch each row's detail on first expand rather
 than rendering every collapsed detail up front), pass `detail_url` — the
 proven single-flight + click-to-retry slot, no hand-rolled `htmx.ajax` glue
@@ -30314,6 +30557,7 @@ function master_detail_table(headers, items;
                              select_submit=nothing,
                              expand_controls::Bool=false,
                              search_query::AbstractString="",
+                             search_param=:auto,
                              groupings=nothing,
                              group_by=nothing,
                              group_master=nothing,
@@ -30346,7 +30590,7 @@ function master_detail_table(headers, items;
         initially_open_detail=_md_function(initially_open_detail), children=_md_callback(children), branches_collapsible,
         detail_toggle, searchable, search_text=_md_callback(search_text),
         selectable, select_form, select_value=_md_callback(select_value),
-        select_submit=_md_function(select_submit), expand_controls, search_query,
+        select_submit=_md_function(select_submit), expand_controls, search_query, search_param,
         groupings, group_by, group_master=_md_function(group_master),
         group_by_url=_md_function(group_by_url), group_rows_url=_md_function(group_rows_url), group_rows=_md_function(group_rows),
         group_summary, group_order, group_masters,

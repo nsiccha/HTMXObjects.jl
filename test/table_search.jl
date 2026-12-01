@@ -302,14 +302,16 @@ end
             check('swapped-in-clear', input('rules').value === '' && count('rules') === '4 of 4 rows shown');
             await rerender('/rules', '#rules-panel', 'rules');
             check('clear-stored', input('rules').value === '');
-            // A table without an id keeps the state on its wrapper: a swap drops it.
+            // A table without an id keeps no state of its own: what brings its
+            // query back is the page address (`q`), written before the swap.
             const anonInput = () => document.querySelector('#anon-panel input[type="search"]');
             anonInput().value = 'rewe'; anonInput().dispatchEvent(new Event('input', {bubbles: true}));
             const oldAnon = document.querySelector('#anon-panel table');
             htmx.ajax('GET', '/anon', {target: '#anon-panel', swap: 'outerHTML'});
             await wait(() => document.querySelector('#anon-panel table') !== oldAnon);
             await new Promise(r => setTimeout(r, 50));
-            check('no-id-not-kept', anonInput().value === '');
+            check('no-id-kept-by-address', anonInput().value === 'rewe' &&
+                new URLSearchParams(location.search).get('q') === 'rewe');
             // A hierarchy keeps its query and matching path.
             type('tree', 'aldi');
             check('tree-typed', shown('tree') === 'row-g-Groceries,row-g-ALDI');
