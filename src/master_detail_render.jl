@@ -93,6 +93,16 @@ function _master_detail_table(headers, items;
     selecting = !isnothing(selectable)
     selecting || all(isnothing, (select_form, select_value, select_submit)) || throw(ArgumentError(
         "master_detail_table: select_form/select_value/select_submit require selectable=<input name>"))
+    # The table's ARIA role promises its keys. A selectable table's rows move
+    # with ↑/↓ (and a tree's branches open with →/←), so it is a grid, or a
+    # treegrid whose rows state their level and open state in ARIA. Any other
+    # table is a plain <table>, which a screen reader reads with its own table
+    # commands. ARIA allows a row's `aria-level` and `aria-expanded` only in a
+    # treegrid, so elsewhere a tree row's depth is `data-htmxo-level`, and its
+    # native ▸/▾ buttons carry the open state. A caller's `role` wins.
+    role = haskey(kwargs, :role) ? kwargs[:role] :
+        selecting ? (isnothing(children) ? "grid" : "treegrid") : nothing
+    tree_aria = !isnothing(children) && role == "treegrid"
     ncols = length(headers)
     (!isnothing(children) || !isnothing(detail_url) || !isnothing(detail)) || throw(ArgumentError(
         "master_detail_table: supply `detail` (eager body) or `detail_url` (lazy URL)"))
@@ -155,11 +165,12 @@ function _master_detail_table(headers, items;
         end
         if !isnothing(children)
             attrs[:data_htmxo_parent] = parent
-            attrs[:aria_level] = string(level)
+            attrs[:data_htmxo_level] = string(level)
+            tree_aria && (attrs[:aria_level] = string(level))
             ancestors_open || (attrs[:hidden] = true)
             if branch && branches_collapsible
                 attrs[:data_htmxo_tree_open] = string(open)
-                attrs[:aria_expanded] = string(open)
+                tree_aria && (attrs[:aria_expanded] = string(open))
             end
             if !isnothing(lazy_rows)
                 attrs[:data_htmxo_lazy_rows] = lazy_rows.url
@@ -298,7 +309,7 @@ function _master_detail_table(headers, items;
             (m, d) = master_detail_pair(item_key, cells, body, ncols;
                                     master_class, detail_class, master_attrs=attrs,
                                     initially_open=detail_open && ancestors_open, detail_url=url, detail_instance,
-                                    row_toggle=!selecting, texts, _row_expanded=!isnothing(children))
+                                    row_toggle=!selecting, texts, _row_expanded=tree_aria)
             push!(rows, m, d)
         end
         visit_children(descendants, safe, level, ancestors_open && branch_open)
@@ -323,7 +334,7 @@ function _master_detail_table(headers, items;
     isnothing(update) || return _md_row_update(rows, get(kwargs, :id, nothing);
         something(_update_scope, (; ids=["row-" * _md_safe_key(k) for k in update_keys]))...,
         places=placed)
-    table_attrs = isnothing(children) ? (;) : (; data_htmxo_hierarchy="", role="treegrid")
+    table_attrs = (; (isnothing(children) ? (;) : (; data_htmxo_hierarchy=""))..., role)
     selecting && (table_attrs = (; table_attrs..., aria_multiselectable="true"))
     # The expand controls name the body they drive; a body without a caller id
     # gets one from its root keys, which are unique on the page.
@@ -402,7 +413,7 @@ function _master_detail_table(headers, items;
     :is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
     :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
     :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
-    """ * join(("[data-htmxo-hierarchy] > tbody > tr[aria-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
+    """ * join(("[data-htmxo-hierarchy] > tbody > tr[data-htmxo-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
                   for level in 2:max(max_level[], _max_level)), "\n")
     table = h.div(h.style(Raw(rules)), table, (isempty(details) ? () : (_MDDetailsMarkdown(details),))...)
     # A hierarchy always carries the (possibly hidden) search scaffold: its

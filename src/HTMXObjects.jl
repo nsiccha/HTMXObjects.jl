@@ -24379,7 +24379,8 @@ function htmxoFilterTable(target) {
             // reveals the rows that matched.
             const pending = 'htmxoLazyRows' in row.dataset;
             const open = pending ? false : query.length > 0 ? !collapsed || shownParents.has(row.id) : row.dataset.htmxoTreeOpen === 'true';
-            row.setAttribute('aria-expanded', open);
+            // Only a treegrid's row states it (`master_detail_table`'s role).
+            if (row.hasAttribute('aria-expanded')) row.setAttribute('aria-expanded', open);
             branch.setAttribute('aria-expanded', open);
             if (!branch.hasAttribute('data-htmxo-tree-label'))
                 branch.textContent = open ? '▾' : '▸';
@@ -26120,6 +26121,24 @@ function htmxoSelectionKeydown(root, row, e) {
         next.scrollIntoView({block: 'nearest', inline: 'nearest'});
         e.preventDefault();
         return;
+    } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !e.shiftKey && 'htmxoParent' in row.dataset) {
+        // A selectable tree is a treegrid, whose rows open and close with
+        // →/←: → opens a closed branch, else moves to its first shown child
+        // row; ← closes an open branch, else moves to its parent row.
+        e.preventDefault();
+        const toggle = row.querySelector('[data-htmxo-tree-toggle]');
+        const open = row.dataset.htmxoTreeOpen === 'true', right = e.key === 'ArrowRight';
+        if (toggle && !toggle.disabled && open !== right) { htmxoTreeToggle(toggle); return; }
+        const shown = htmxoSelectionShown(root);
+        const next = right ? shown.find(r => r.dataset.htmxoParent === row.id)
+                           : shown.find(r => r.id === row.dataset.htmxoParent);
+        if (!next) return;
+        state.keys = new Set([htmxoSelectionKey(next)]);
+        state.anchor = state.active = htmxoSelectionKey(next);
+        htmxoSelectionUpdate(root);
+        next.focus({preventScroll: true});
+        next.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        return;
     } else if (e.key === 'Escape') {
         state.keys = new Set([key]);
         state.anchor = key;
@@ -26448,7 +26467,7 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
     cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true);
 }
 // The scale :tally bars share: the table sets, for each column and level
-// (`aria-level`), the longest total among its rows, hidden ones included (so
+// (`data-htmxo-level`), the longest total among its rows, hidden ones included (so
 // opening a group or searching never rescales), as the custom property
 // `--htmxo-tally-max-<column>-<level>` each bar names. A cell an app builds
 // (`summary_cell`) gets that name here. Run again whenever rows arrive: a
@@ -26458,7 +26477,7 @@ function htmxoTallyScale(table) {
     table.querySelectorAll(':scope > tbody > tr > :is(td, th) [data-htmxo-tally]').forEach(v => {
         const cell = v.closest('td, th');
         if (cell.closest('table') !== table) return;
-        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.getAttribute('aria-level') || '0');
+        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.dataset.htmxoLevel || '0');
         if (!v.style.getPropertyValue('--htmxo-tally-max')) v.style.setProperty('--htmxo-tally-max', 'var(' + name + ')');
         longest.set(name, Math.max(longest.get(name) || 0, Number(v.dataset.htmxoTally) || 0));
     });
@@ -26518,7 +26537,7 @@ function htmxoTreeBack(body, stash, store) {
         const m = leaves.get(key);
         if (!m) { if ('htmxoTreePlace' in r.dataset) r.remove(); return; }
         htmxoRekeyLeaf(m.row, m.detail, r.id.slice(4));
-        ['data-htmxo-parent', 'aria-level'].forEach(a =>
+        ['data-htmxo-parent', 'data-htmxo-level', 'aria-level'].forEach(a =>
             r.hasAttribute(a) ? m.row.setAttribute(a, r.getAttribute(a)) : m.row.removeAttribute(a));
         if (details.has(r.id)) details.get(r.id).remove();
         r.replaceWith(...(m.detail ? [m.row, m.detail] : [m.row]));
@@ -26539,6 +26558,15 @@ function htmxoTreeBack(body, stash, store) {
 // flat view). Branches the reader opened and the selection, search and sort
 // apply to the new rows as after a re-render, and a group holding a leaf
 // whose detail is open opens.
+// A tree row's depth is `data-htmxo-level`, which the indentation, the tally
+// scales and hover linking read. Only a treegrid's row (a selectable tree,
+// `master_detail_table`) also states it, and its open state, in ARIA, which
+// allows both on a row nowhere else.
+function htmxoTreegrid(table) { return table.getAttribute('role') === 'treegrid'; }
+function htmxoRowLevel(row, level, table) {
+    row.dataset.htmxoLevel = String(level);
+    if (htmxoTreegrid(table)) row.setAttribute('aria-level', String(level));
+}
 function htmxoRegroup(wrapper, levels) {
     const cfg = htmxoRegroupConfig(wrapper);
     const table = wrapper.querySelector('table'), body = table.tBodies[0];
@@ -26627,7 +26655,7 @@ function htmxoRegroup(wrapper, levels) {
         m.placed = true;
         htmxoRekeyLeaf(row, detail, htmxoSafeKey(path.length ? 'group:' + path.join('/') + '/' + m.key : m.key) + place);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         out.push(row);
         if (detail) out.push(detail);
         return row.id;
@@ -26644,12 +26672,12 @@ function htmxoRegroup(wrapper, levels) {
         row.id = id;
         htmxoRowLabelId(row);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         // A table whose branches are not collapsible keeps its groups open,
         // with no toggle (`branches_collapsible=false`).
         if ('htmxoTreeOpen' in row.dataset) {
             row.dataset.htmxoTreeOpen = open;
-            row.setAttribute('aria-expanded', open);
+            if (htmxoTreegrid(table)) row.setAttribute('aria-expanded', open);
             const toggle = row.querySelector('[data-htmxo-tree-toggle]');
             toggle.setAttribute('aria-controls', children.join(' '));
             toggle.setAttribute('aria-expanded', open);
@@ -26914,7 +26942,7 @@ function htmxoLinkMove(to, from) {
 function htmxoLinkLazyDepth(row) {
     const wrapper = row.closest('[data-htmxo-grouped]');
     const levels = wrapper ? JSON.parse(wrapper.dataset.htmxoGrouped).length : 1;
-    return Math.max(1, levels + 1 - Number(row.getAttribute('aria-level') || 1));
+    return Math.max(1, levels + 1 - Number(row.dataset.htmxoLevel || 1));
 }
 // Scroll `row` into view inside the nearest scroll box around it, never the
 // page: a hover on a plot must not move the plot away from the pointer.
@@ -28271,7 +28299,7 @@ end
                    searchable=false, selectable=nothing,
                    select_form=nothing, link=nothing, sticky=true,
                    column_menu=nothing, hidden_columns=(), relative_to=nothing, row_header=nothing,
-                   texts=table_texts(), kwargs...)
+                   texts=table_texts(), role=:auto, kwargs...)
 
 Lower-level table renderer for pre-built rows. Use when cells need rich
 attributes (`data-status`, `hx-*`, `data-sort-value`, …) that
@@ -28375,6 +28403,13 @@ that fits its column drops that scroll box so its header can stay in view
   `texts=table_texts(:de)`. Default English. The browser runtime writes the
   live count and status lines from the same texts; give hand-built
   [`master_detail_pair`](@ref) rows the same `texts`.
+- `role`: the table's ARIA role. The default, `:auto`, writes
+  `role="grid"` on a `selectable` table and none on any other table.
+  A grid or treegrid promises arrow-key navigation, and only a selectable
+  table's rows move with ↑/↓. A screen reader reads a plain `<table>` with its
+  own table commands, which announce each cell's column header (before
+  this default, see `CHANGELOG.md`, every table was `role="grid"`). Pass a
+  string to write that role, or `nothing` for none.
 
 Other keyword arguments behave the same as in [`render_table`](@ref).
 
@@ -28577,11 +28612,14 @@ columns give it. Nothing here reaches Markdown or PDF output.
 # Row selection
 With `selectable=name`, every keyed row (`data-htmxo-select-key`, else its
 `id`; `detail-<key>` companions excluded) becomes a selectable grid row:
-`aria-selected` on rows, `aria-multiselectable` on the table, and one roving
+`role="grid"` and `aria-multiselectable` on the table, `aria-selected` on rows, and one roving
 `tabindex="0"`. A click selects one row, Ctrl/Cmd-click toggles one,
 Shift-click and Shift+↑/↓ (or Shift+J/K) select the shown range from the
 anchor, ↑/↓ or j/k move, Ctrl/Cmd+A selects every shown row, Escape collapses
-to the focused row and Space/Enter toggle it. Shift-click does not select page
+to the focused row and Space/Enter toggle it. In a selectable tree or grouped
+[`master_detail_table`](@ref), → opens a closed branch row or moves to its
+first child row, and ← closes an open one or moves to its parent row.
+Shift-click does not select page
 text. Clicks on a row's own links, buttons, inputs, labels and forms keep their
 behaviour.
 "Shown" means not hidden, e.g. by the search.
@@ -28699,7 +28737,7 @@ Pair with [`sortable_table_js`](@ref) (which ships `htmxoSortState`) and
 function sortable_table(headers, rows;
                         sortable=true, class="striped", density=:normal, header_align=nothing, id=nothing,
                         download=false, download_filename=nothing,
-                        caption=nothing, default_sort=nothing, role="grid",
+                        caption=nothing, default_sort=nothing, role=:auto,
                         header_groups=nothing,
                         searchable::Bool=false, search_query::AbstractString="", search_param=:auto,
                         selectable=nothing, select_form=nothing, link=nothing,
@@ -28792,7 +28830,11 @@ function sortable_table(headers, rows;
         _row_columns_hidden(r, screen_hidden; folding=!isempty(folded)) for r in body_rows]
     # `data-htmxo-columns`: the table runtime holds the columns' widths
     # (see "Columns keep their widths" above).
-    table_node = h.table(; class=table_class, role, density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
+    # A grid promises arrow keys, which only a selectable table's rows have
+    # (see `role` above); any other table is a plain <table>.
+    role = role === :auto ? (isnothing(selectable) ? nothing : "grid") : role
+    role_attrs = isnothing(role) ? (;) : (; role)
+    table_node = h.table(; class=table_class, role_attrs..., density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
                          data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)..., kwargs...)(
         isempty(screen_hidden) ? thead : _head_columns_hidden(thead, screen_hidden),
         # Keep runtime-sized children as a collection. Splatting heterogeneous
@@ -29785,14 +29827,15 @@ function htmxoMdToggle(row, event, key, slot) {
 }
 // Open or close a row's detail `d`, mirroring the state on the row and on its
 // detail control. A row update re-applies it to the rows it replaces.
-// `aria-expanded` is valid on a row only inside a treegrid, so a flat table's
-// row (`data-htmxo-detail-open` without `data-htmxo-parent`) keeps its state in
+// `aria-expanded` is valid on a row only inside a treegrid, so a
+// `master_detail_table` row (`data-htmxo-detail-open`) states it only when
+// rendered in one (a selectable tree's leaf); otherwise it keeps its state in
 // the data attribute, and its detail control tells assistive technology.
 function htmxoMdShow(row, d, show) {
     d.hidden = !show;
     if (row.dataset.htmxoDetailOpen !== undefined) row.dataset.htmxoDetailOpen = String(show);
     if (row.dataset.htmxoTreeOpen === undefined &&
-        (row.dataset.htmxoDetailOpen === undefined || row.dataset.htmxoParent !== undefined))
+        (row.dataset.htmxoDetailOpen === undefined || row.hasAttribute('aria-expanded')))
         row.setAttribute('aria-expanded', show);
     var control = row.querySelector('[data-htmxo-detail-toggle]');
     if (control) {
@@ -30133,7 +30176,7 @@ _md_attr_name(key) = Symbol(replace(string(key), '_' => '-'))
 # Attributes the helpers write on a master row: its pairing id, toggle,
 # expansion state and place in a hierarchy.
 const _MD_ROW_ATTRS = Symbol.(("id", "onclick", "aria-expanded", "aria-level", "hidden",
-    "data-htmxo-parent", "data-htmxo-tree-open", "data-htmxo-detail-open",
+    "data-htmxo-parent", "data-htmxo-level", "data-htmxo-tree-open", "data-htmxo-detail-open",
     "data-htmxo-search", "data-htmxo-tree-row-toggle", "data-htmxo-link-key"))
 
 # A row's own attributes join `attrs`, the row attributes `master_attrs` gave.
@@ -30397,10 +30440,15 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   plain rows with left headers use `density=:compact, header_align=:left,
   class=""`. Detail panels keep their usual spacing and type size.
 - `key(item)`: function returning the row key (sanitised internally).
-- A flat table's row shows its state as `data-htmxo-detail-open="true"|"false"`;
-  key CSS off that. `aria-expanded` sits on the row's native detail control
-  (and on a row only in a hierarchy or grouped table, whose `role="treegrid"`
-  allows it). HTMXObjects ≥ 0.1.35.
+- A row shows its detail's state as `data-htmxo-detail-open="true"|"false"`,
+  a tree or grouped table's branch row its own as `data-htmxo-tree-open`, and
+  a tree row its depth as `data-htmxo-level` (1 for a root); key CSS off
+  those. `aria-expanded` sits on the row's native controls (HTMXObjects
+  ≥ 0.1.35). The table is a plain `<table>` unless it is `selectable`:
+  then it is `role="grid"`, and a tree or grouped table is
+  `role="treegrid"`, whose rows also carry `aria-level` and `aria-expanded`
+  (ARIA allows them on a row only there; see `CHANGELOG.md` for the release
+  before which every table was a grid or treegrid). `role=` overrides it.
 - `master(item)`: function returning the master row's `<td>` cells
   (vector or tuple of nodes), or one `<tr>` holding them. A bare float among
   them becomes a [`number_cell`](@ref) in the table's language (`texts`), and
@@ -30411,7 +30459,7 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   return `h.tr(cells...; parts.action_attrs...)`, with the shared result host
   in a cell carrying `parts.result_attrs`. The row may not set what the helper
   writes itself (`id`, `onclick`, `aria-expanded`, `aria-level`, `hidden`, the
-  `data-htmxo-*` hierarchy and search attributes), `class` when `master_class`
+  `data-htmxo-*` hierarchy, level and search attributes), `class` when `master_class`
   is given, or an attribute `master_attrs` also sets; each throws an
   `ArgumentError`. The first cell (a `<td>` node) is rebuilt to hold the row's
   controls, keeping its attributes; the row passed in is not modified.
@@ -40275,6 +40323,15 @@ receives `htmxo-refresh`. This script sends that event:
 A region keeps the current choice when it is still offered, so a value an
 import just made valid appears without a page reload.
 
+A redrawn region keeps the reader's place: the field that had the keyboard
+focus when its region was drawn again (a committed edit: Enter, Tab to the
+next field, an arrow key on a radio pill, a checked `Records` card) takes it
+back, with its caret. htmx returns the focus only to an element with the same
+`id`, and a generated field has none, so the field is found again by its name
+and type (and value, for a radio or checkbox; the checked one when that value
+is no longer offered), a control without a name by its tag and position. A
+focus that htmx returned, or that the reader moved elsewhere meanwhile, stays.
+
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
 generated form) on that default until the reader sets it: no request sends
@@ -40436,6 +40493,70 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // finishes. Both context-control and operation-form refreshes use it.
     window.htmx.trigger(prior.elt,
       prior.elt.getAttribute('hx-trigger') === 'htmxo-refresh' ? 'htmxo-refresh' : 'change');
+  });
+  // A redrawn region keeps the reader's place. htmx returns the focus after a
+  // swap only to an element with the same id, and a generated field has none:
+  // a committed edit (Enter, Tab, an arrow key on a radio pill) that redraws
+  // the controls around the focused field would leave the focus on the page.
+  // The field is found again in the redrawn region by its name and type (and
+  // its value, for a radio or checkbox; the checked one when that value is no
+  // longer offered), a control without a name by its tag and position, and it
+  // takes the focus and its caret back. A focus the reader moved elsewhere
+  // meanwhile, or one htmx returned, stays where it is.
+  var places = new WeakMap();
+  var PLACES = 'input:not([type="hidden"]), select, textarea, button, [tabindex]';
+  function placeIn(root, el) {
+    var all = Array.prototype.filter.call(root.querySelectorAll(PLACES), function(c) {
+      return c.tagName === el.tagName && (c.name || '') === (el.name || '') &&
+        (c.type || '') === (el.type || '');
+    });
+    var place = {tag: el.tagName, name: el.name || '', type: el.type || '',
+                 value: el.value, index: all.indexOf(el)};
+    try {
+      if (typeof el.selectionStart === 'number') {
+        place.start = el.selectionStart; place.end = el.selectionEnd;
+        place.direction = el.selectionDirection;
+      }
+    } catch (_) {}
+    return place;
+  }
+  function found(root, place) {
+    var all = [];
+    if (root.matches && root.matches(PLACES)) all.push(root);
+    Array.prototype.push.apply(all, root.querySelectorAll ? root.querySelectorAll(PLACES) : []);
+    all = all.filter(function(c) {
+      return c.tagName === place.tag && (c.name || '') === place.name && (c.type || '') === place.type &&
+        !c.disabled && c.getClientRects().length > 0;
+    });
+    if (!all.length) return null;
+    if (place.type === 'radio' || place.type === 'checkbox') {
+      var same = all.filter(function(c) { return c.value === place.value; });
+      if (same.length) return same[0];
+      var checked = all.filter(function(c) { return c.checked; });
+      return checked[0] || all[0];
+    }
+    return all[Math.min(Math.max(place.index, 0), all.length - 1)];
+  }
+  document.addEventListener('htmx:beforeSwap', function(e) {
+    var d = e.detail, config = d && d.requestConfig, target = d && d.target;
+    if (!d.shouldSwap || !config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    var active = document.activeElement;
+    if (!active || active === document.body || !target.contains(active)) return;
+    places.set(d.xhr, placeIn(target, active));
+  });
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var d = e.detail, place = d && d.xhr && places.get(d.xhr);
+    if (!place) return;
+    var active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) { places.delete(d.xhr); return; }
+    // An outer swap of several top-level elements reports each; the field is in one.
+    var el = e.target && found(e.target, place);
+    if (!el) return;
+    places.delete(d.xhr);
+    el.focus({preventScroll: true});
+    if (place.start != null && el.setSelectionRange && el.value === place.value) {
+      try { el.setSelectionRange(place.start, place.end, place.direction); } catch (_) {}
+    }
   });
   document.addEventListener('change', function(e) {
     var t = e.target;

@@ -182,8 +182,7 @@ end
     @test all(id -> contains(row(nested, id), "<th scope=\"row\"><span data-htmxo-row-label=\"\"><button "), ("row-g", "row-l1", "row-l2"))
     # The level's indentation reaches the header cell, and the row controls
     # are styled in it.
-    @test contains(nested, "> tr[aria-level=\"2\"] > :is(td, th):first-child { padding-inline-start:") ||
-          contains(nested, "> tr[data-htmxo-level=\"2\"] > :is(td, th):first-child { padding-inline-start:")
+    @test contains(nested, "> tr[data-htmxo-level=\"2\"] > :is(td, th):first-child { padding-inline-start:")
     @test contains(nested, ":is(td, th) > button[data-htmxo-disclosure]")
     # A control's glyph is drawn by the stylesheet and is no part of a name.
     @test contains(nested, "[data-htmxo-tree-label]::before { content: \"▸\\2060\"; content: \"▸\\2060\" / \"\";")
