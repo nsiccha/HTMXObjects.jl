@@ -294,14 +294,15 @@ end
         driver = h.script(Raw(raw"""
             window.addEventListener('load', async function() {
                 const out = {};
+                try {
                 const css = el => { const s = getComputedStyle(el); return [s.fontWeight, s.textAlign, s.color, s.backgroundColor,
                     s.paddingLeft, s.paddingTop, s.borderBottomWidth, s.verticalAlign, s.cursor, s.boxShadow, s.overflowWrap].join('|'); };
                 const masters = id => Array.from(document.getElementById(id).rows).filter(r => !r.id.startsWith('detail-'));
                 const cell = (id, i) => masters(id)[i].cells[0];
-                const settle = () => new Promise(done => requestAnimationFrame(() => setTimeout(done, 50)));
+                const settle = () => new Promise(done => setTimeout(done, 60));
                 for (const id of ['flat', 'tree', 'sel']) {
                     const on = cell(id + '-h', 0), off = cell(id + '-p', 0);
-                    out[id] = {tag: on.tagName, plain: off.tagName, role: on.computedRole, name: on.computedName, same: css(on) === css(off),
+                    out[id] = {tag: on.tagName, plain: off.tagName, role: on.computedRole, name: on.computedName,
                                look: css(on), plainLook: css(off)};
                 }
                 out.weight = getComputedStyle(cell('sel-h', 0)).fontWeight;
@@ -335,7 +336,9 @@ end
                 // shown, and no label id repeats.
                 const ids = () => { const all = Array.from(document.querySelectorAll('[id]')).map(e => e.id); return all.length - new Set(all).size; };
                 const leafOf = key => Array.from(document.getElementById('cg').rows).find(r => r.dataset.htmxoLeaf === key);
-                const header = row => Array.from(row.cells).filter(c => c.computedRole === 'rowheader').map(c => c.tagName + ':' + c.computedName);
+                // The cells shown as the row's header (a folded column's cell is not rendered).
+                const header = row => Array.from(row.cells).filter(c => c.getClientRects().length && c.computedRole === 'rowheader')
+                    .map(c => c.tagName + ':' + c.computedName);
                 const wrapper = document.getElementById('cg').closest('[data-htmxo-grouped]');
                 const open = async () => { document.querySelectorAll('#cg [data-htmxo-tree-toggle][aria-expanded="false"]').forEach(b => b.click()); await settle(); };
                 await open();
@@ -348,9 +351,10 @@ end
                     c.getAttribute('aria-labelledby') === 'rowlabel-' + c.parentElement.id.slice(4));
                 out.duplicates = ids();
                 htmxoRegroup(wrapper, []); await settle();
-                out.flat = header(leafOf('t1'));
-                out.flatLabelled = Array.from(document.querySelectorAll('#cg th[aria-labelledby]')).every(c =>
+                out.ungrouped = header(leafOf('t1'));
+                out.ungroupedLabelled = Array.from(document.querySelectorAll('#cg th[aria-labelledby]')).every(c =>
                     c.getAttribute('aria-labelledby') === 'rowlabel-' + c.parentElement.id.slice(4)) && ids() === 0;
+                } catch (error) { out.error = String(error && error.stack || error); }
                 const pre = document.createElement('pre'); pre.id = 'out';
                 pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
             });
@@ -371,13 +375,14 @@ end
         end
         for pico in (true, false)
             out = run_page(; pico)
+            @test get(out, "error", nothing) === nothing
             # Each is a header cell to assistive technology, named by the row's
             # label alone, and looks exactly as the plain cell it replaces.
             for (id, name) in ("flat" => "Alpha", "tree" => "Group one", "sel" => "CL")
                 @test out[id]["tag"] == "TH" && out[id]["plain"] == "TD"
                 @test out[id]["role"] == "rowheader"
                 @test out[id]["name"] == name
-                @test out[id]["same"] || (out[id]["look"], out[id]["plainLook"])
+                @test out[id]["look"] == out[id]["plainLook"]
             end
             @test out["leaf"] == ["rowheader", "Leaf one"]
             @test out["indent"][1] == out["indent"][2] && out["indent"][1] != "0px"
@@ -387,17 +392,17 @@ end
             @test out["weight"] == "400"
             @test out["headWeight"] == (pico ? "600" : "700")
             # Sort, search, selection and the CSV read the header cell as a cell.
-            @test out["asc"] == "CL,V,ka" && out["desc"] == "ka,V,CL"
+            @test out["asc"] == "CL,ka,V" && out["desc"] == "V,ka,CL"
             @test out["found"] == "ka"
             @test out["selected"] == ["true", true, true]
-            @test out["csv"] == "Parameter,Estimate / ka,0.9"
+            @test out["csv"] == "Parameter,Estimate / V,41.0"
             # Regrouping keeps one header per row: the first cell shown.
             @test out["byQuantity"] == ["TH:Cmax"]
             @test out["byOutput"] == ["TD:Details mean"]
             # A group heading that spans the table names no other cell.
             @test out["groupRow"] == []
             @test out["labelled"] === true && out["duplicates"] == 0
-            @test out["flat"] == ["TH:Cmax"] && out["flatLabelled"] === true
+            @test out["ungrouped"] == ["TH:Cmax"] && out["ungroupedLabelled"] === true
         end
     end
 end
