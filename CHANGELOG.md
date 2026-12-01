@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 0.1.211
+
+- A table keeps its search in the page address, as a `tabset` keeps its open
+  tab: typing into a searchable `sortable_table`, `render_table` or
+  `master_detail_table` writes the query as `?q.<id>=…` (`q` for a table
+  without an `id`), clearing it removes it, and a page opened with it fills
+  the field and filters on first paint, live and in a static export. A plain
+  `?q=…` fills every table of the page that has no parameter of its own. New
+  keyword `search_param`: a name of the table's own, or `nothing` to keep the
+  table out of the address (it needs `searchable=true`). `htmxoTableSearch`
+  does not write the address.
+- A link reaches a `master_detail_table` row by its item's `key`: `#<key>` or
+  `#row-<key>` opens the row in whatever grouping the table shows (a grouped
+  leaf's id carries its group path, so no id named it), with its groups (a
+  group whose rows load on demand loads them) and its detail, and a fresh
+  navigation scrolls it in just below the sticky line and header
+  (`url_anchor_script`). Opening a row's detail writes that link into the
+  address (`#row-<key>` while another element has the id `<key>`), closing the
+  row removes it, so the address bar is the row's link. A reload opens what
+  the address names, the containing groups and details of an `#id` target
+  included; it still keeps the browser's scroll position.
+
 ## 0.1.210
 
 - `IntervalEstimate`, `format_interval` and `interval_cell` read a `NaN` as no

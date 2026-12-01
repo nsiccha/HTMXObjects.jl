@@ -31,6 +31,7 @@ function _master_detail_table(headers, items;
                              select_submit=nothing,
                              expand_controls::Bool=false,
                              search_query::AbstractString="",
+                             search_param=:auto,
                              groupings=nothing,
                              group_by=nothing,
                              group_master=nothing,
@@ -64,6 +65,7 @@ function _master_detail_table(headers, items;
     # `id=nothing` is no id: no element is named after it, and the names a
     # table without an id makes for itself are not overridden by it.
     get(kwargs, :id, missing) === nothing && (kwargs = pairs(Base.structdiff(values(kwargs), NamedTuple{(:id,)})))
+    _check_search_param("master_detail_table", search_param, searchable)
     if !isnothing(groupings)
         # A `name => :children` grouping regroups the leaves of the tree
         # `children` builds: the other groupings list each leaf once.
@@ -72,7 +74,7 @@ function _master_detail_table(headers, items;
             key = isnothing(tree) ? key : tree.leaf, master, detail, detail_url, detail_instance, master_attrs, master_class, detail_class,
             initially_open, initially_open_detail, outline=tree, branches_collapsible, detail_toggle, searchable,
             search_text, selectable, select_form, select_value, select_submit,
-            expand_controls, search_query, groupings, group_by, group_master, group_by_url,
+            expand_controls, search_query, search_param, groupings, group_by, group_master, group_by_url,
             group_rows_url, group_rows, group_summary, group_order, group_masters, update_rows, update_groups, link, link_key, sticky, texts,
             column_menu, hidden_columns, kwargs...)
     end
@@ -416,7 +418,7 @@ function _master_detail_table(headers, items;
     menu = _table_end_controls(relative, menu_on, texts)
     searched = scaffold ?
         _searchable_table(table, rows; field=searchable, controls, query=search_query, texts, pending,
-            sticky, selection=bar, columns=menu) : table
+            sticky, selection=bar, columns=menu, search_param) : table
     _with_table_texts(selecting ?
         _selectable_table(searched, rows, selectable; form=select_form, texts, sticky, toolbar=!scaffold,
             columns=scaffold ? nothing : menu) :
