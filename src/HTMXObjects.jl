@@ -45238,6 +45238,25 @@ function _tabset(sidebar, tabs; active=1, preload=nothing, url_param="tab", name
     )
 end
 
+# How `htmx_tabset` and `nav_sidebar` move their active mark in the browser:
+# the clicked link takes the classes in its row's `data-active-class`, and
+# every other link of the row those in `data-inactive-class`. The row holds
+# this one click handler as its `onclick` attribute, so the mark moves without
+# hyperscript or a page script, and in markup swapped in later. A handler on
+# each link would be replaced by a caller's own `onclick` (`htmx_tabset`'s
+# `tab_attrs`). A Ctrl/Cmd- or Shift-click that opens the link elsewhere never
+# reaches it (`modifier_click_script`).
+const _LINK_ROW_MARK = "const a = event.target instanceof Element ? event.target.closest('a') : null;" *
+    "if (!a || !this.contains(a)) return;" *
+    "const on = this.dataset.activeClass.split(/\\s+/).filter(Boolean);" *
+    "const off = this.dataset.inactiveClass.split(/\\s+/).filter(Boolean);" *
+    "this.querySelectorAll('a').forEach(l => { l.classList.remove(...on); l.classList.add(...off); });" *
+    "a.classList.remove(...off);" *
+    "a.classList.add(...on);"
+
+_link_row_mark_attrs(active_class, inactive_class) =
+    (; data_active_class=active_class, data_inactive_class=inactive_class, onclick=_LINK_ROW_MARK)
+
 """
     htmx_tabset(items; active=nothing, target="#content", preload=nothing, ...)
 
@@ -45249,18 +45268,18 @@ HTMX-driven tab row: each tab click fetches content from the server.
 `preload=true` starts fetching a tab while the pointer rests on it (see
 [`hx_link`](@ref)).
 The active tab is a `contrast` outline button and the others `secondary`, as in
-[`nav_sidebar`](@ref); `active_class` / `inactive_class` change them.
+[`nav_sidebar`](@ref); `active_class` / `inactive_class` change them. A click
+moves the active class to the clicked tab, also on a page without hyperscript.
 """
 function htmx_tabset(items; active=nothing, target="#content",
                      active_class="contrast", inactive_class="secondary",
                      btn_class="outline btn-xs",
                      tab_attrs=Returns(NamedTuple()), preload=nothing)
-    h.div(; class="tab-row")(
+    h.div(; class="tab-row", _link_row_mark_attrs(active_class, inactive_class)...)(
         [h.a(label; role="button",
             class=((active == label ? active_class : inactive_class) * " " * btn_class),
             hx_get=url,
             hx_target=target, hx_swap="outerHTML",
-            _="on click remove .$active_class from <a/> in closest <.tab-row/> then add .$inactive_class to <a/> in closest <.tab-row/> then remove .$inactive_class from me then add .$active_class to me",
             _preload_attrs(preload)...,
             tab_attrs(label)...)
          for (label, url) in items]...
@@ -45302,8 +45321,9 @@ end
     nav_sidebar(items::Vector{<:Pair}; prefix="", target="#content", active_class="contrast", inactive_class="secondary", preload=nothing)
 
 Render a Pico CSS sidebar `<aside>` with HTMX-enabled navigation links.
-Each item is a `"Label" => "/path"` pair. Links use hyperscript to toggle active styling.
-A click swaps the page into `target` and records its address; a Ctrl/Cmd-,
+Each item is a `"Label" => "/path"` pair. A click marks its link with
+`active_class` and the other links with `inactive_class`, also on a page
+without hyperscript. A click swaps the page into `target` and records its address; a Ctrl/Cmd-,
 Shift- or middle-click opens it in a new tab or window instead (on an
 [`htmx`](@ref) page, see [`modifier_click_script`](@ref)).
 `preload=true` starts fetching a page while the pointer rests on its link (see
@@ -45313,14 +45333,13 @@ Shift- or middle-click opens it in a new tab or window instead (on an
 """
 function nav_sidebar(items::Union{AbstractVector{<:Pair}, Tuple{Vararg{Pair}}}; prefix="", target="#content", active_class="contrast", inactive_class="secondary", preload=nothing)
     h.aside(
-        h.nav(
+        h.nav(; _link_row_mark_attrs(active_class, inactive_class)...)(
             h.ul(
                 [h.li(h.a(label;
                     href=prefix * path,
                     hx_get=prefix * path,
                     hx_target=target,
                     hx_push_url=prefix * path,
-                    _="on click remove .$active_class from <a/> in closest <nav/> then add .$inactive_class to <a/> in closest <nav/> then remove .$inactive_class from me then add .$active_class to me",
                     class=inactive_class,
                     _preload_attrs(preload)...,
                 )) for (label, path) in items]...

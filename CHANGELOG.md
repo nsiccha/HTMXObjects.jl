@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.1.211
+
+- `htmx_tabset` and `nav_sidebar` move their active mark without
+  hyperscript. A click gives the clicked link `active_class` and the row's
+  other links `inactive_class`, through one click handler on the tab row or on
+  the sidebar's `<nav>`, which names the two classes as `data-active-class`
+  and `data-inactive-class`. Until now each link did this in a hyperscript `_`
+  attribute, so on a page built with `htmx(...; hyperscript_version=nothing)`
+  a click loaded the link's content and left the mark on the old link, with no
+  message. The links no longer carry a `_` attribute. A caller's own
+  `onclick` in `htmx_tabset`'s `tab_attrs` still runs, and a Ctrl/Cmd- or
+  Shift-click that opens the link elsewhere still leaves the mark.
+
 ## 0.1.210
 
 - `IntervalEstimate`, `format_interval` and `interval_cell` read a `NaN` as no
