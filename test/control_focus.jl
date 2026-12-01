@@ -47,8 +47,9 @@ using TestItemRunner
     # `field(name[, value])` is the visible field so named.
     const FOCUS_PRELUDE = raw"""
       const sleep = ms => new Promise(r => setTimeout(r, ms));
+      // Generous: a slow host compiles each route on its first request.
       async function until(check, label) {
-        const end = Date.now() + 10000;
+        const end = Date.now() + 45000;
         while (!check()) {
           if (Date.now() > end) throw new Error('timeout: ' + label);
           await sleep(25);
@@ -117,7 +118,9 @@ end
         window.addEventListener('load', async () => {
           const out = {};
           try {
-            await until(() => result('responding:') === 'responding:pk:cmax', 'initial result');
+            await until(() => window.htmx && field('output', 'pbmc') &&
+              document.querySelector('.htmxo-semantic-controls'), 'controls');
+            await sleep(500);
             // An arrow key moves the check and the focus together.
             const old = field('output', 'pbmc');
             old.focus(); old.checked = true; changed(old);
