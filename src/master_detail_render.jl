@@ -315,6 +315,10 @@ function _master_detail_table(headers, items;
     # Every row this call renders (a whole table, a row update, lazy rows, the
     # browser's group-row template) aligns the cells of an aligned column.
     rows = _aligned_rows(rows, headers)
+    # A master row's first cell holds its label and controls: it is the row's
+    # header (`row_header=true` by default; `false` leaves every cell a `<td>`).
+    rows = _row_header_rows(rows, _row_header_column(get(kwargs, :row_header, true), headers,
+        get(kwargs, :header_groups, nothing)))
     _rows_only && return rows
     isnothing(update) || return _md_row_update(rows, get(kwargs, :id, nothing);
         something(_update_scope, (; ids=["row-" * _md_safe_key(k) for k in update_keys]))...,
@@ -357,11 +361,11 @@ function _master_detail_table(headers, items;
     # disagree on which style governs a break beside an atomic button, so a
     # control after the label and a glyph before it are joined by U+2060.
     rules = """
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-tree-toggle] { width: auto; margin: 0 .35em 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; line-height: inherit; vertical-align: baseline; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-tree-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-detail-toggle] { width: auto; margin: 0 0 0 .5em; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    [data-htmxo-group-columns] td > * + [data-htmxo-fold-summary] { margin-inline-start: .5em; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle] { width: auto; margin: 0 .35em 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; line-height: inherit; vertical-align: baseline; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-detail-toggle] { width: auto; margin: 0 0 0 .5em; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    [data-htmxo-group-columns] :is(td, th) > * + [data-htmxo-fold-summary] { margin-inline-start: .5em; }
     [data-htmxo-hierarchy] > tbody > tr[hidden] { display: none !important; }
     .htmxo-tree-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
     .htmxo-tree-controls > button { width: auto; margin: 0; padding: .15em .7em; font-size: .875em; }
@@ -380,25 +384,25 @@ function _master_detail_table(headers, items;
     .htmxo-group-pills[role="group"] > .htmxo-group-pill[data-htmxo-drop="before"] { box-shadow: -3px 0 0 var(--pico-contrast, CanvasText); }
     .htmxo-group-pills[role="group"] > .htmxo-group-pill[data-htmxo-drop="after"] { box-shadow: 3px 0 0 var(--pico-contrast, CanvasText); }
     .htmxo-group-pills .htmxo-group-level { margin-inline-end: .35em; font-size: .85em; opacity: .8; }
-    [data-htmxo-group] > td:first-child { white-space: nowrap; }
-    [data-htmxo-group] > td select { width: auto; margin: 0; padding-block: .15em; }
+    [data-htmxo-group] > :is(td, th):first-child { white-space: nowrap; }
+    [data-htmxo-group] > :is(td, th) select { width: auto; margin: 0; padding-block: .15em; }
     tr[aria-busy="true"] [data-htmxo-tree-toggle] { cursor: progress; opacity: .6; }
     [data-htmxo-row-label] > [data-htmxo-tree-label] { width: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; text-align: start; white-space: normal; font: inherit; }
-    [data-htmxo-row-label] > [data-htmxo-tree-label]::before { content: "▸\\2060"; margin-right: .35em; }
-    [data-htmxo-row-label] > [data-htmxo-tree-label][aria-expanded="true"]::before { content: "▾\\2060"; }
+    [data-htmxo-row-label] > [data-htmxo-tree-label]::before { content: "▸\\2060"; content: "▸\\2060" / ""; margin-right: .35em; }
+    [data-htmxo-row-label] > [data-htmxo-tree-label][aria-expanded="true"]::before { content: "▾\\2060"; content: "▾\\2060" / ""; }
     [data-htmxo-row-label] > [data-htmxo-tree-label]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .2em; }
     [data-htmxo-row-label] > [data-htmxo-detail-toggle] { width: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-primary, LinkText); text-align: start; text-decoration: underline; white-space: normal; }
     [data-htmxo-hierarchy] [data-htmxo-row-label] > [data-htmxo-detail-toggle] { color: inherit; text-decoration: none; font: inherit; }
-    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle]::before { content: "▸\\2060"; margin-right: .35em; }
-    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle][aria-expanded="true"]::before { content: "▾\\2060"; }
+    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle]::before { content: "▸\\2060"; content: "▸\\2060" / ""; margin-right: .35em; }
+    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle][aria-expanded="true"]::before { content: "▾\\2060"; content: "▾\\2060" / ""; }
     [data-htmxo-row-label] > [data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .2em; }
-    td > button[data-htmxo-disclosure] { width: auto; margin: 0 .4em 0 0; padding: 0 .2em; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
-    td > button[data-htmxo-disclosure]:hover { color: var(--pico-primary, LinkText); }
-    td > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    td:has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
-    td > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
-    td > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; }
-    """ * join(("[data-htmxo-hierarchy] > tbody > tr[aria-level=\"$level\"] > td:first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
+    :is(td, th) > button[data-htmxo-disclosure] { width: auto; margin: 0 .4em 0 0; padding: 0 .2em; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
+    :is(td, th) > button[data-htmxo-disclosure]:hover { color: var(--pico-primary, LinkText); }
+    :is(td, th) > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    :is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
+    :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
+    :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
+    """ * join(("[data-htmxo-hierarchy] > tbody > tr[aria-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
                   for level in 2:max(max_level[], _max_level)), "\n")
     table = h.div(h.style(Raw(rules)), table, (isempty(details) ? () : (_MDDetailsMarkdown(details),))...)
     # A hierarchy always carries the (possibly hidden) search scaffold: its
@@ -516,6 +520,19 @@ function _place_fold_controls!(cells)
     if !(isempty(moved) && isempty(summaries))
         cell = cells[shown]
         cells[shown] = Node(HTMX.tag(cell), HTMX.attrs(cell), Any[moved..., HTMX.children(cell)..., summaries...])
+    end
+    # The row's header follows its controls: while the row-header column is
+    # folded into a group heading, the first cell shown names the row's other
+    # shown cells. The mark lets the runtime take the role back when the
+    # column shows again (`htmxoColumnsShow`).
+    cell = cells[shown]
+    hidden_cell(c) = !isnothing(_node_attr(c, "data-htmxo-column-hidden"))
+    if HTMX.tag(cell) === :td && !haskey(HTMX.attrs(cell), :role) && count(c -> _is_cell(c) && !hidden_cell(c), cells) >= 2 &&
+            any(c -> _is_cell(c) && HTMX.tag(c) === :th && _node_attr(c, "scope") == "row" && hidden_cell(c), cells)
+        attrs = copy(HTMX.attrs(cell))
+        attrs[:role] = "rowheader"
+        attrs[Symbol("data-htmxo-row-header")] = ""
+        cells[shown] = Node(:td, attrs, HTMX.children(cell))
     end
     cells
 end

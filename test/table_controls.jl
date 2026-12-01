@@ -85,15 +85,16 @@ end
         @test endswith(control, ">$glyph</button>")
     end
     # The control sits beside the cell's own content, never around the link,
-    # and the cell keeps its attributes; the row click stays.
-    @test contains(html, "<td data-sort-value=\"1\"><button")
-    @test contains(html, "</button><span data-htmxo-row-label=\"\"><a href=\"/invoice/1\">0001</a><small> (credit)</small></span></td>")
+    # and the cell keeps its attributes; the row click stays. The cell is the
+    # row's header and names its label alone, without the control beside it.
+    @test contains(html, "<th data-sort-value=\"1\" scope=\"row\" aria-labelledby=\"rowlabel-invoice-1\"><button")
+    @test contains(html, "</button><span data-htmxo-row-label=\"\" id=\"rowlabel-invoice-1\"><a href=\"/invoice/1\">0001</a><small> (credit)</small></span></th>")
     masters = [m.match for m in eachmatch(r"<tr[^>]*id=\"row-[^\"]*\"[^>]*>", html)]
     @test length(masters) == 2 && all(contains(t, "onclick=") for t in masters)
     @test contains(html, "button[data-htmxo-disclosure]")
     # The control stays on its label's line; the browser item "row controls
     # stay on their label's line in a narrow first column" measures it.
-    @test contains(html, "td:has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }")
+    @test contains(html, ":is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }")
     # Markdown keeps the cell content and drops the control.
     md = to_markdown_string(table())
     @test contains(md, "0001") && contains(md, "0002")

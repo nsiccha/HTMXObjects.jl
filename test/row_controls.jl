@@ -36,7 +36,7 @@ end
             key=r -> "k-$(r.id)", master=r -> (h.td(cell(r)), h.td("1")), detail_url=r -> "/d/$(r.id)",
             (shape === :flat ? (;) : (; groupings, group_by=[shape === :grouped ? "Region" : "None"]))..., kw...)
     shapes = (:flat, :tree, :grouped, :grouped_flat_view)
-    leaf(html, id) = match(Regex("<tr[^>]*id=\"[^\"]*row-[^\"]*k-$id\"[^>]*>.*?</td>", "s"), html).match
+    leaf(html, id) = match(Regex("<tr[^>]*id=\"[^\"]*row-[^\"]*k-$id\"[^>]*>.*?</t[dh]>", "s"), html).match
     # What HTML forbids: a control anywhere inside a <button>.
     nested(html) = any(m -> occursin(r"<(?:a|button|input|select|textarea|label|details)[\s/>]",
         m.captures[1]), eachmatch(r"<button\b[^>]*>(.*?)</button>"s, html))
@@ -58,9 +58,9 @@ end
         @test contains(row, "aria-expanded=\"false\"")
         @test !contains(row, "data-htmxo-label=")
         if shape === :flat
-            @test contains(row, ">▸</button><span data-htmxo-row-label=\"\">")
+            @test contains(row, ">▸</button><span data-htmxo-row-label=\"\" id=\"rowlabel-k-a\">")
         else
-            @test endswith(row, ">ⓘ</button></td>")
+            @test endswith(row, ">ⓘ</button></th>")
         end
     end
     # A plain label is still the control under `:label`, whatever writes it.
@@ -82,9 +82,10 @@ end
         @test contains(md, "[Name a](/s/a)")
         @test !contains(md, "ⓘ") && !contains(md, "▸")
     end
-    # Sorting, search and CSV read the label's span, which holds the link alone.
+    # Sorting, search and CSV read the label's span, which holds the link alone;
+    # the row's header cell names it by its id, not the control beside it.
     @test contains(leaf(repr("text/html", table(r -> h.a("Name $(r.id)"; href="/s/$(r.id)"), :grouped; detail_toggle=:label)), "a"),
-        "<span data-htmxo-row-label=\"\"><a href=\"/s/a\">Name a</a></span>")
+        "<span data-htmxo-row-label=\"\" id=\"rowlabel-group--North--k-a\"><a href=\"/s/a\">Name a</a></span>")
 end
 
 @testitem "a first-cell link and the row's detail control each do their own thing" setup=[ChromeDump] tags=[:unit, :browser] begin

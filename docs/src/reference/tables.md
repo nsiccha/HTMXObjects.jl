@@ -20,6 +20,15 @@ and page. The CSV download writes the shown columns; Markdown and PDF write
 the columns the table opens with. The options work with `render_table`,
 `sortable_table` and `master_detail_table`.
 
+A table names its rows for screen readers. The cell that names a row is a row
+header (`<th scope="row">`), so a reader who moves down a column of numbers
+hears the row's label with each value. `master_detail_table` marks each row's
+first cell, and `render_table` its first column when that holds text (names,
+labels, days) rather than numbers. `row_header="Parameter"` (a column's label
+or 1-based position) names another column and `row_header=false` none.
+`sortable_table`, whose rows are built already, marks a column only when
+`row_header` names it. A row header looks and behaves as any other cell.
+
 A regroupable table can use its own columns as levels. For example,
 `groupings=["Output", "Quantity", "None" => nothing]` with
 `group_by=["Output", "Quantity"]` opens a `master_detail_table` grouped by
