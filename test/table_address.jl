@@ -182,14 +182,15 @@ end
             try {
                 const c = params.get('case');
                 if (c === 'grouped') {
-                    const row = leaf('i4');
+                    const row = leaf('i4'), grouped = row.id;
                     check('row-open', open(row) && document.getElementById(row.dataset.htmxoParent).dataset.htmxoTreeOpen === 'true');
                     check('landed ' + Math.round(row.getBoundingClientRect().top), landed(row));
                     check('others-closed', detailOf(leaf('i2')).hidden && leaf('i1').hidden);
                     // In another grouping the same link names the item's new row.
                     htmxoGroupRequest(document.querySelector('.htmxo-group-pills'), [], null);
                     const moved = htmxoMdRowOf(location.hash.slice(1));
-                    check('regrouped ' + (moved && moved.id), moved && moved.id !== row.id &&
+                    // A leaf keeps one element in every grouping; its id changes.
+                    check('regrouped ' + (moved && moved.id), moved && moved.id !== grouped &&
                         (moved.dataset.htmxoLeaf || moved.id.slice(4)) === 'i4');
                 } else if (c === 'flat') {
                     const row = document.getElementById('row-f2');

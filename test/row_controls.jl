@@ -118,10 +118,11 @@ end
                     const box = control.getBoundingClientRect();
                     const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
                     check(prefix + '-tap-hits-control', hit === control);
-                    const hash = location.hash;
                     control.click();
                     check(prefix + '-control-opens', !detail.hidden && control.getAttribute('aria-expanded') === 'true');
-                    check(prefix + '-control-stays-on-page', location.hash === hash);
+                    // The control does not follow the link: the address names
+                    // the opened row (`#<key>`), not the link's target.
+                    check(prefix + '-control-stays-on-page', location.hash === (prefix === 'glink' ? '#g-a' : '#f-a'));
                     control.click();
                     check(prefix + '-control-closes', detail.hidden);
                     link.click();

@@ -13823,13 +13823,20 @@ url_anchor_script() = h.script(Raw(raw"""
   document.addEventListener('DOMContentLoaded', function () {
     var target = find();
     if (target) { reached = true; land(target, false); return; }
-    // A leaf of a group whose rows load on demand: open the group (its
-    // groups first); its rows arrive in a swap.
+    // A leaf of a group whose rows load on demand: open the group's groups
+    // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
+    // without an htmx swap), then land on the row as after a swap.
     var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
-    if (group) {
+    if (group && typeof htmxoLoadRows === 'function') {
       if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
-      var toggle = group.querySelector('[data-htmxo-tree-toggle]');
-      if (toggle && group.dataset.htmxoTreeOpen === 'false') toggle.click();
+      Promise.resolve(htmxoLoadRows(group)).then(function () {
+        var target = find();
+        if (!target || reached || !pending) return;
+        // A page scrolled by any other means meanwhile stays where it is.
+        if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+        reached = true;
+        land(target, true);
+      });
     }
   });
   // The table runtime measures its sticky line and header after the page is
