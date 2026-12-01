@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.1.215
+
+- A link to a table row or an `#id` followed on a page that is already open
+  lands as a fresh navigation does: `url_anchor_script` follows every change of
+  the address's `#` (a link on the page, a script setting `location.hash`, an
+  address pasted in the same tab) and a link to the address the page already
+  has. `#<key>` / `#row-<key>` opens the row's groups (a lazy group loads its
+  rows) and its detail and scrolls the row in just below the sticky line and
+  header; an `#id` inside a closed detail opens what holds it. Back and Forward
+  keep the position the browser restores, as a reload does, and open what holds
+  the target. Before, only the address the page was opened at was followed.
+
 ## 0.1.214
 
 - A table claims a grid only where its rows have the arrow keys a grid

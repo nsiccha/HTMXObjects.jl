@@ -47,9 +47,10 @@ also in a static export. Typing into a searchable table writes its query as
 the parameter and `search_param=nothing` leaves the table out. A plain `?q=…`
 fills every table of the page that has no parameter of its own. Opening a
 `master_detail_table` row's detail writes `#<key>`, the item's `key`, and
-closing it removes it. A link to `#<key>` or `#row-<key>` opens that row in
-whatever grouping the table shows, with its groups and its detail, and scrolls
-it in just below the sticky toolbar and header.
+closing it removes it. A link to `#<key>` or `#row-<key>`, from another page or
+followed on the same one, opens that row in whatever grouping the table shows,
+with its groups and its detail, and scrolls it in just below the sticky toolbar
+and header.
 
 Entries show the signature and opening contract. The source link on each entry
 opens the full docstring; the guides contain executed usage examples.
