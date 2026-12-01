@@ -6577,7 +6577,7 @@ end
     node = nav_sidebar(["Home" => "/", "About" => "/about"]; prefix="/app")
     html = repr("text/html", node)
     @test contains(html, "<aside>")
-    @test contains(html, "<nav>")
+    @test contains(html, "<nav ")
     @test contains(html, "href=\"/app/\"")
     @test contains(html, "href=\"/app/about\"")
     @test contains(html, "hx-get=\"/app/\"")
