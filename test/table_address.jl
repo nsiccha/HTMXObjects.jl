@@ -313,8 +313,10 @@ end
                 // An element inside a closed detail.
                 location.hash = 'memo-f1';
                 await sleep(300);
+                // At the top of the window, as after a fresh navigation.
                 const memo = document.getElementById('memo-f1'), r = memo.getBoundingClientRect();
-                check('element ' + Math.round(r.top), r.height > 0 && r.top >= 0 && r.bottom <= innerHeight);
+                check('element top=' + r.top.toFixed(1) + ' height=' + r.height.toFixed(1),
+                    r.height > 0 && Math.abs(r.top) < 2 && scrollY > 0);
                 history.back();
                 for (let n = 0; n < 50 && location.hash !== '#i2'; n++) await sleep(20);
                 await sleep(300);
