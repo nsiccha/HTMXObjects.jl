@@ -3669,7 +3669,7 @@ end
                 const flatExport = csv();
                 check(flatExport.split('\n').length === 4 && flatExport.split('\n')[0].split(',').length === 9, 'flat shape');
                 check(flatExport.includes('Plasma,Peak,5th,8.12345,0.12345,10.23456'), 'exact fields');
-                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] td').colSpan === 2, 'fold and span');
+                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] > :is(td, th)').colSpan === 2, 'fold and span');
                 const total = () => body.querySelector('[data-htmxo-group-summary]');
                 check(visible(total()) && total().textContent.trim() === '3', 'group summary');
                 const toggle = leaf().querySelector('[data-htmxo-detail-toggle]');

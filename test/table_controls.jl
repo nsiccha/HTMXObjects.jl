@@ -899,7 +899,7 @@ end
         # The body cells are red, so red inside the stuck header is a row showing
         # through it. Control: the same table with Pico's collapsed borders back.
         style = h.style(Raw("""
-            table > tbody > tr > td { background-color: rgb(255, 0, 0) !important; }
+            table > tbody > tr > :is(td, th) { background-color: rgb(255, 0, 0) !important; }
             table:has(> #control) { border-collapse: collapse; }"""))
         filler = h.p(repeat("Filler text. ", 200))
         content = h.main(; class="container")(style, h.section(table("fixed")), filler,
