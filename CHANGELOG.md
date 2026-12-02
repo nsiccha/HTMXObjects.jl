@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.219
+
+- An `__error__` hook can return `default_error()` to delegate an exception to
+  the standard article, preserving its recorded id, caller-fault message,
+  language and cause-display settings. Error capture and `__on_error__` run
+  once. Returning `nothing` still produces empty content. A hook can thus
+  return a retryable 503 for one exception and keep the standard rendering
+  for all others.
+
 ## 0.1.218
 
 - A response containing `master_detail_table(...; update_rows, update_groups)`

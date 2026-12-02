@@ -307,6 +307,7 @@ names = [
     "collect_and_measure!",
     "configure_job_queue!",
     "configure_runtime!",
+    "default_error",
     "dispatch_parent",
     "e",
     "error_texts",
