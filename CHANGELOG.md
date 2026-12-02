@@ -6,7 +6,7 @@
 
 - Crowded tables first tighten default Pico cell spacing, then wrap overly
   wide text columns below their preferred width when needed to fit the
-  container. Explicit density, table widths, styled padding, controls and
+  container. Compact density, inline table widths, styled padding, controls and
   nonbreaking content retain their constraints; opening or filtering rows
   keeps the resulting column widths stable.
 

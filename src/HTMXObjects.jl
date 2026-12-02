@@ -28704,7 +28704,7 @@ table holds, shown or hidden: the leaves of collapsed groups and branches and
 the rows a search hides count, detail rows do not. It then holds those widths
 (`table-layout: fixed` and a `<colgroup>`), so a row shown later wraps its
 text inside its column, breaking a word too long for it. A crowded Pico table
-first halves its horizontal cell padding unless it has an explicit density
+first halves its horizontal cell padding unless it uses compact density
 or inline table width; author-styled padding keeps its precedence. If the
 columns still do not fit, a column whose widest word exceeds 16rem, or 40%
 of the room if that is less, narrows until the table fits. That threshold is
