@@ -30667,7 +30667,6 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   `initially_open=true` every rendered group is open and lazy groups stay lazy.
   An `initially_open_detail` predicate is called with leaves only too and
   decides their details; the groups still open by `initially_open`.
-  See *Regroupable tables* in `docs/src/components.md`.
 - `group_by`: the active levels, an ordered list of grouping names that nests
   the groups level by level, the first outermost (`["Review stage",
   "Document type"]`); a single name (default: the first grouping) is a
@@ -30838,7 +30837,7 @@ In Markdown (`?plain`, `to_markdown_string`, [`pdf_report`](@ref)) the table
 holds the master rows only. Each eager detail whose Markdown is not empty
 follows the table (a captioned table's figure) under its row's label in bold,
 in row order, once per item; an `html_only` detail and a lazy one write
-nothing. See *Details in Markdown* in `docs/src/components.md`.
+nothing.
 
 The tree rows, Expand all / Collapse all, sorting and search run on
 [`sortable_table_js`](@ref), and the master/detail hover and detail-cell reset
