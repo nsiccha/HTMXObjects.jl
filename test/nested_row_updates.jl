@@ -28,7 +28,18 @@ using TestItemRunner
             const input = document.getElementById('edit-b');
             input.value = 'unsaved'; input.focus();
             const before = document.getElementById('status');
+            // The request promise resolves before htmx initializes the new
+            // controls in its settle phase. Observe that phase before clicking.
+            const settled = new Promise(resolve => {
+              const listener = e => {
+                if (e.target.id !== 'status') return;
+                document.removeEventListener('htmx:afterSettle', listener);
+                resolve();
+              };
+              document.addEventListener('htmx:afterSettle', listener);
+            });
             await request('/nested', '#status');
+            await settled;
             check('nested-rows', text('cell-b') === 'new-b' && text('cell-c') === 'new-c');
             check('status-replaced', document.getElementById('status') !== before && text('status') === 'readyContinue');
             check('status-polls', document.getElementById('status').getAttribute('hx-trigger') === 'every 30s');
