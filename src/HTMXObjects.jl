@@ -10960,6 +10960,19 @@ function _notify_managed_root_releases(events)
     nothing
 end
 
+# Removing an entry commits its release even if constructing or priming its
+# replacement fails. Deliver those events after unlocking on every exit path.
+function _with_managed_root_releases(f, factory::_ManagedRootFactory)
+    released = Any[]
+    try
+        lock(factory.lock) do
+            f(released)
+        end
+    finally
+        _notify_managed_root_releases(released)
+    end
+end
+
 function _prune_managed_roots!(factory::_ManagedRootFactory, now::Float64,
         scope::Symbol)
     released = Any[]
@@ -11029,8 +11042,7 @@ end
 
 function (factory::_ManagedRootFactory)(RootT, context::OperationContext)
     now = Float64(factory.clock())
-    released = Any[]
-    root = lock(factory.lock) do
+    _with_managed_root_releases(factory) do released
         append!(released, _prune_managed_roots!(factory, now, context.scope))
         store_key = (RootT, context.key)
         if haskey(factory.entries, store_key)
@@ -11056,11 +11068,6 @@ function (factory::_ManagedRootFactory)(RootT, context::OperationContext)
         factory.entries[store_key] = _RetainedRoot(root, now)
         root
     end
-    # Release notifications may hand ownership back to DynamicObjects. Never
-    # invoke framework code while holding the provider lock: an executor may
-    # synchronously inspect or reacquire the same semantic root.
-    _notify_managed_root_releases(released)
-    root
 end
 
 function RootProvider(; scope::Symbol=:request, key=nothing, retention=nothing)
@@ -36856,8 +36863,7 @@ function _seed_semantic_root!(provider::RootProvider, root)
         ""
     end
     now = Float64(provider.factory.clock())
-    released = Any[]
-    lock(provider.factory.lock) do
+    _with_managed_root_releases(provider.factory) do released
         append!(released, _prune_managed_roots!(
             provider.factory, now, provider.scope))
         store_key = (RootT, prefix)
@@ -36870,7 +36876,6 @@ function _seed_semantic_root!(provider::RootProvider, root)
         rooted = _prime_managed_root!(root)
         provider.factory.entries[store_key] = _RetainedRoot(rooted, now)
     end
-    _notify_managed_root_releases(released)
     nothing
 end
 
