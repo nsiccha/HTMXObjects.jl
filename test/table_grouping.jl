@@ -372,7 +372,7 @@ end
     # the full table's, with its detail, plus the summary row of each group it
     # is in (computed over all members).
     upd = html(grouped(group_by="rule", selectable="tx", id="g", update_rows="p3"))
-    @test startswith(upd, "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;rule&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-leaves=\"[&quot;p3&quot;]\"")
+    @test startswith(upd, "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;rule&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-leaves=\"[&quot;p3&quot;]\"")
     for id in ("row-group--Shops--p3", "row-group--Media--p3", "detail-group--Shops--p3")
         @test row(upd, id) == row(full, id)
     end
@@ -405,7 +405,7 @@ end
     @test contains(both, "id=\"row-group--Acme--p1\"") && contains(both, "id=\"row-group--Bakery--p4\"") &&
         !contains(both, "id=\"row-group--Bakery--p6\"")
     @test html(grouped(group_by=["party"], update_groups="[\"Gone\"]", id="g")) ==
-        "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;party&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-groups=\"[&quot;row-g--group--Gone&quot;]\"></tbody>"
+        "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;party&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-groups=\"[&quot;row-g--group--Gone&quot;]\"></tbody></template>"
     # The flat view names its leaves; it has no groups to update.
     flat = html(grouped(group_by=["none"], selectable="tx", update_rows=["p1", "gone"], update_groups="[\"Acme\"]"))
     @test contains(flat, "data-htmxo-grouped=\"[]\"") &&
@@ -415,7 +415,7 @@ end
     # place (parent and level) without rendering the other rows.
     plain = html(master_detail_table(["Party"], TX; key=t -> t.id, master=t -> (h.td(t.party),),
         detail=t -> h.p(t.memo), update_rows="p2", id="t"))
-    @test startswith(plain, "<tbody data-htmxo-row-update=\"t\" data-htmxo-update-ids=\"[&quot;row-p2&quot;]\" " *
+    @test startswith(plain, "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"t\" data-htmxo-update-ids=\"[&quot;row-p2&quot;]\" " *
         "data-htmxo-update-places=\"{&quot;row-p2&quot;:[&quot;row-p1&quot;,&quot;row-p3&quot;]}\"><tr id=\"row-p2\"")
     @test places(html(master_detail_table(["Party"], TX; key=t -> t.id, master=t -> (h.td(t.party),),
         detail=t -> h.p(t.memo), update_rows=["p7", "p3", "p2"]))) ==
@@ -463,7 +463,7 @@ end
         @test masters[] == 0 && group_rows[] == length(group_ids(answer))
         # A row update marked as the group rows of this grouping: nothing in
         # its scope to remove, only where the first row of each level goes.
-        @test startswith(answer, "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"" *
+        @test startswith(answer, "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"" *
             replace(HTMXObjects.JSON.json(group_by), "\"" => "&quot;") * "\" data-htmxo-group-scope=\"g:\" data-htmxo-group-masters=\"\" data-htmxo-update-places=")
         @test !contains(answer, "data-htmxo-update-ids") && !contains(answer, "data-htmxo-update-leaves") &&
             !contains(answer, "data-htmxo-update-groups")
@@ -477,7 +477,7 @@ end
         "'row-g--group--Media--DE01':['','row-g--group--Media--DE04']}"
     # The flat view has no group rows: an answer with no rows.
     @test html(table(["none"]; group_masters=true)) ==
-        "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[]\" data-htmxo-group-scope=\"g:\" data-htmxo-group-masters=\"\"></tbody>"
+        "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[]\" data-htmxo-group-scope=\"g:\" data-htmxo-group-masters=\"\"></tbody></template>"
     # Refused: no rows of the app's own (the browser builds the default ones),
     # lazy groups (the server regroups that table whole), the other answers,
     # and a table that is not regroupable.
@@ -497,7 +497,7 @@ end
     end
     route!(GroupMastersApp())
     answer = String(dispatch(:GET, "/gm_masters?group_by=iban&q=&group_masters=true").body)
-    @test startswith(answer, "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;iban&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-group-masters")
+    @test startswith(answer, "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;iban&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-group-masters")
     @test group_ids(answer) == ["row-g--group--DE01", "row-g--group--DE02", "row-g--group--DE03", "row-g--group--DE04"]
     whole = String(dispatch(:GET, "/gm_whole?group_by=iban&q=&group_masters=true").body)
     @test contains(whole, "data-htmxo-regroup=") && contains(whole, "data-htmxo-leaf=\"p1\"") &&
@@ -632,7 +632,7 @@ end
     # A leaf update: every copy of the leaf, and the rows of every group it is in.
     full = html(grouped(group_by=by, id="g"))
     upd = html(grouped(group_by=by, id="g", update_rows="p3"))
-    @test startswith(upd, "<tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;rule&quot;,&quot;party&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-leaves=\"[&quot;p3&quot;]\"")
+    @test startswith(upd, "<template data-htmxo-row-updates=\"\"><tbody data-htmxo-row-update=\"g\" data-htmxo-grouped=\"[&quot;rule&quot;,&quot;party&quot;]\" data-htmxo-group-scope=\"g:\" data-htmxo-update-leaves=\"[&quot;p3&quot;]\"")
     # Places come from the full grouping at every level: Acme Prime follows
     # Acme in Shops, and comes first in Media.
     @test replace(match(r"data-htmxo-update-places=\"([^\"]*)\"", upd)[1], "&quot;" => "'") ==
