@@ -3,8 +3,19 @@ using TestItemRunner
 @testitem "service provenance belongs to each response, not a retained route answer" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     kept = HTTP.Response(202, ["Content-Type" => "text/plain",
         "X-Request-ID" => "route-id", "X-HTMXO-Service-Generation" => "route-generation",
-        "Set-Cookie" => "a=1", "Set-Cookie" => "b=2"], "retained answer")
+        "Set-Cookie" => "a=1", "Set-Cookie" => "b=2"], "retained answer";
+        request=HTTP.Request("GET", "/origin"))
+    if hasfield(typeof(kept), :trailers) # HTTP 2.x metadata
+        kept.reason = "Retained"
+        HTTP.setheader(kept.trailers, "X-Trailer" => "preserved")
+        kept.proto_minor = 0
+        kept.close = true
+        kept.request_url = "http://example.test/origin"
+        kept.previous = HTTP.Response(302)
+        kept.redirect_count = 1
+    end
     original_headers = copy(kept.headers)
+    original_fields = map(name -> getfield(kept, name), fieldnames(typeof(kept)))
     @htmx struct SliceRetainedResponse
         answer::HTTP.Response
         @get retained() = answer
@@ -24,6 +35,11 @@ using TestItemRunner
     for response in (first_response, second_response)
         @test response !== kept
         @test response.headers !== kept.headers
+        for (name, value) in zip(fieldnames(typeof(kept)), original_fields)
+            name === :headers && continue
+            @test getfield(response, name) === value
+            @test getfield(kept, name) === value
+        end
         @test response.status == 202
         @test String(copy(response.body)) == "retained answer"
         @test HTTP.header(response, "Content-Type") == "text/plain"

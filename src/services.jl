@@ -677,8 +677,11 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         # A route or middleware may keep its response for later requests.
         # Stamp this request's provenance on detached headers, as the trace
         # and compression middleware do, without rewriting that shared answer.
-        response = HTTP.Response(answer.status, copy(answer.headers), answer.body;
-                                 request=answer.request)
+        # Preserve the complete response, including the metadata added in
+        # HTTP 2.x, while sharing bodies (which may be streams) unchanged.
+        response = typeof(answer)(map(fieldnames(typeof(answer))) do name
+            name === :headers ? copy(answer.headers) : getfield(answer, name)
+        end...)
         HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
         HTTP.setheader(response, "X-Request-ID" => HTTP.header(req, "X-Request-ID"))
         response
