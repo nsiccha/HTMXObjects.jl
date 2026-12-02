@@ -85,15 +85,16 @@ end
         @test endswith(control, ">$glyph</button>")
     end
     # The control sits beside the cell's own content, never around the link,
-    # and the cell keeps its attributes; the row click stays.
-    @test contains(html, "<td data-sort-value=\"1\"><button")
-    @test contains(html, "</button><span data-htmxo-row-label=\"\"><a href=\"/invoice/1\">0001</a><small> (credit)</small></span></td>")
+    # and the cell keeps its attributes; the row click stays. The cell is the
+    # row's header and names its label alone, without the control beside it.
+    @test contains(html, "<th data-sort-value=\"1\" scope=\"row\" aria-labelledby=\"rowlabel-invoice-1\"><button")
+    @test contains(html, "</button><span data-htmxo-row-label=\"\" id=\"rowlabel-invoice-1\"><a href=\"/invoice/1\">0001</a><small> (credit)</small></span></th>")
     masters = [m.match for m in eachmatch(r"<tr[^>]*id=\"row-[^\"]*\"[^>]*>", html)]
     @test length(masters) == 2 && all(contains(t, "onclick=") for t in masters)
     @test contains(html, "button[data-htmxo-disclosure]")
     # The control stays on its label's line; the browser item "row controls
     # stay on their label's line in a narrow first column" measures it.
-    @test contains(html, "td:has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }")
+    @test contains(html, ":is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }")
     # Markdown keeps the cell content and drops the control.
     md = to_markdown_string(table())
     @test contains(md, "0001") && contains(md, "0002")
@@ -184,7 +185,7 @@ end
         content = h.main(; class="container")(tables("")...,
             flat("flatlong", [leaf("n1", "101"), leaf("n2", long)]),
             tree("treelong", [(; key="b1", label="201", children=[leaf("l1", long)])]),
-            h.style(Raw(".unglued td, .unglued td * { text-wrap-mode: wrap !important; }")),
+            h.style(Raw(".unglued :is(td, th), .unglued :is(td, th) * { text-wrap-mode: wrap !important; }")),
             h.div(; class="unglued")(tables("c-")...), driver)
         dom = mktempdir() do directory
             copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
@@ -898,7 +899,7 @@ end
         # The body cells are red, so red inside the stuck header is a row showing
         # through it. Control: the same table with Pico's collapsed borders back.
         style = h.style(Raw("""
-            table > tbody > tr > td { background-color: rgb(255, 0, 0) !important; }
+            table > tbody > tr > :is(td, th) { background-color: rgb(255, 0, 0) !important; }
             table:has(> #control) { border-collapse: collapse; }"""))
         filler = h.p(repeat("Filler text. ", 200))
         content = h.main(; class="container")(style, h.section(table("fixed")), filler,
@@ -1046,31 +1047,64 @@ end
     end
 end
 
-@testitem "a flat table's detail state sits on its control, a tree row's on the row too" tags=[:unit] begin
+@testitem "a flat table's detail state sits on its control, a treegrid row's on the row too" tags=[:unit] begin
     using HTMXObjects
     row_tag(html, id) = match(Regex("<tr[^>]*id=\"$id\"[^>]*>"), html).match
+    table_tag(html) = match(r"<table[^>]*>", html).match
     items = [(; id="a", children=()), (; id="b", children=())]
     cells(x) = (h.td(x.id),)
     for kw in ((;), (; detail_toggle=:label), (; selectable="x"))
         html = repr("text/html", master_detail_table(["Name"], items; key=x -> x.id, master=cells,
             detail=x -> "body", initially_open=x -> x.id == "b", kw...))
-        @test contains(html, "role=\"grid\"")
+        # Only a selectable table's rows move with the arrow keys a grid promises.
+        @test contains(table_tag(html), "role=\"grid\"") == haskey(kw, :selectable)
         for (id, open) in (("a", "false"), ("b", "true"))
             @test !contains(row_tag(html, "row-$id"), "aria-expanded")
             @test contains(row_tag(html, "row-$id"), "data-htmxo-detail-open=\"$open\"")
             @test !isnothing(match(Regex("<button[^>]*aria-controls=\"detail-$id\"[^>]*aria-expanded=\"$open\""), html))
         end
     end
-    # A treegrid allows the attribute on its rows.
-    tree = repr("text/html", master_detail_table(["Name"], items; key=x -> x.id, master=cells,
-        children=x -> x.children, detail=x -> "body"))
-    @test contains(tree, "role=\"treegrid\"") && contains(row_tag(tree, "row-a"), "aria-expanded=\"false\"")
-    grouped = repr("text/html", master_detail_table(["Name"], items; key=x -> x.id, master=cells, detail=x -> "body",
-        groupings=["None" => nothing, "Id" => x -> x.id], group_by=["None"]))
-    @test contains(grouped, "role=\"treegrid\"") && contains(row_tag(grouped, "row-a"), "aria-expanded=\"false\"")
+    # A tree or grouped table is a plain table, whose rows state their depth
+    # and open state in data attributes; a selectable one is a treegrid,
+    # which allows the ARIA attributes on its rows.
+    for kw in ((;), (; selectable="x"))
+        tree = repr("text/html", master_detail_table(["Name"], items; key=x -> x.id, master=cells,
+            children=x -> x.children, detail=x -> "body", kw...))
+        grouped = repr("text/html", master_detail_table(["Name"], items; key=x -> x.id, master=cells, detail=x -> "body",
+            groupings=["None" => nothing, "Id" => x -> x.id], group_by=["None"], kw...))
+        for html in (tree, grouped)
+            treegrid = haskey(kw, :selectable)
+            @test contains(table_tag(html), "role=\"treegrid\"") == treegrid
+            @test !contains(table_tag(html), "role=\"grid\"")
+            @test contains(row_tag(html, "row-a"), "data-htmxo-level=\"1\"")
+            @test contains(row_tag(html, "row-a"), "aria-level=\"1\"") == treegrid
+            @test contains(row_tag(html, "row-a"), "aria-expanded=\"false\"") == treegrid
+            @test contains(row_tag(html, "row-a"), "data-htmxo-detail-open=\"false\"")
+        end
+    end
     # A hand-built pair has no control of its own, so its row keeps the state.
     master, _ = master_detail_pair("a", (h.td("a"),), "body", 1)
     @test contains(repr("text/html", master), "aria-expanded=\"false\"")
+end
+
+@testitem "a table claims a grid role only where its rows have arrow keys" tags=[:unit] begin
+    using HTMXObjects
+    table_tag(node) = match(r"<table[^>]*>", repr("text/html", node)).match
+    rows = [h.tr(h.td("a"); data_htmxo_select_key="a"), h.tr(h.td("b"); data_htmxo_select_key="b")]
+    # A static table is a plain <table>, read with a screen reader's own
+    # table commands; a selectable one moves its rows with ↑/↓.
+    @test !contains(table_tag(sortable_table(["Name"], rows)), "role=")
+    @test !contains(table_tag(render_table((; Name=["a", "b"]))), "role=")
+    @test contains(table_tag(sortable_table(["Name"], rows; selectable="ids")), "role=\"grid\"")
+    # A caller's role is written as given.
+    @test contains(table_tag(sortable_table(["Name"], rows; role="grid")), "role=\"grid\"")
+    @test !contains(table_tag(sortable_table(["Name"], rows; selectable="ids", role=nothing)), "role=")
+    items = [(; id="g", kids=[(; id="l", kids=[])])]
+    tree(; kw...) = master_detail_table(["Name"], items; key=x -> x.id, master=x -> (h.td(x.id),),
+        children=x -> x.kids, detail=x -> "body", initially_open=x -> true, kw...)
+    @test contains(table_tag(tree(; role="treegrid")), "role=\"treegrid\"")
+    @test contains(repr("text/html", tree(; role="treegrid")), "aria-level=\"2\"")
+    @test !contains(repr("text/html", tree(; selectable="ids", role=nothing)), "aria-level")
 end
 
 @testitem "a browser keeps a flat row free of aria-expanded while its detail opens and closes" setup=[ChromeDump] tags=[:browser] begin
@@ -1088,9 +1122,12 @@ end
             const control = row.querySelector('[data-htmxo-detail-toggle]');
             const state = (open) => detail.hidden === !open && row.dataset.htmxoDetailOpen === String(open) &&
                 control.getAttribute('aria-expanded') === String(open) && !row.hasAttribute('aria-expanded');
-            // Positive control: the tree row of this page does take the attribute.
+            // Positive control: a treegrid's row (a selectable tree) does take
+            // the attribute; a plain tree's row leaves it to its control.
             const treeRow = document.getElementById('row-t');
             const treeControl = treeRow.querySelector('[data-htmxo-detail-toggle]');
+            const plainRow = document.getElementById('row-p');
+            const plainControl = plainRow.querySelector('[data-htmxo-detail-toggle]');
             check('starts-closed', state(false));
             control.click();
             check('control-opens', state(true));
@@ -1102,6 +1139,9 @@ end
             check('row-click-closes', state(false));
             treeControl.click();
             check('tree-row-mirrors', treeRow.getAttribute('aria-expanded') === 'true');
+            plainControl.click();
+            check('plain-tree-row-free', !plainRow.hasAttribute('aria-expanded') && plainRow.dataset.htmxoDetailOpen === 'true' &&
+                plainControl.getAttribute('aria-expanded') === 'true');
             const out = document.createElement('pre');
             out.id = 'checks';
             out.textContent = checks.join('\n');
@@ -1111,7 +1151,9 @@ end
         page = repr("text/html", h.html(h.head(sortable_table_js()), h.body(
             master_detail_table(["Name"], items; key=x -> x.id, master=x -> (h.td(x.id),), detail=x -> "body", id="flat"),
             master_detail_table(["Name"], [(; id="t", children=())]; key=x -> x.id, master=x -> (h.td(x.id),),
-                children=x -> x.children, detail=x -> "body", id="tree"),
+                children=x -> x.children, detail=x -> "body", id="tree", selectable="t"),
+            master_detail_table(["Name"], [(; id="p", children=())]; key=x -> x.id, master=x -> (h.td(x.id),),
+                children=x -> x.children, detail=x -> "body", id="plain-tree"),
             driver)))
         mktempdir() do dir
             file = joinpath(dir, "page.html")
@@ -1121,7 +1163,7 @@ end
             @test !isnothing(checks)
             if !isnothing(checks)
                 lines = split(checks[1], '\n')
-                @test length(lines) == 6
+                @test length(lines) == 7
                 for line in lines
                     @test endswith(line, ":true")
                 end

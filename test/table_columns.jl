@@ -267,7 +267,7 @@ end
         const report = body => fetch('/complete', {method: 'POST', body});
         window.addEventListener('error', e => report('error ' + e.message));
         const table = id => document.getElementById(id).closest('table');
-        const cells = id => Array.from(table(id).querySelectorAll(':scope > tbody > tr[id^="row-"] > td'));
+        const cells = id => Array.from(table(id).querySelectorAll(':scope > tbody > tr[id^="row-"] > :is(td, th)'));
         // How far the table reaches past its room, a cell's content past the
         // cell, and an inline block (`code`) past its cell (<= 0: inside).
         const over = id => { const t = table(id); return t.getBoundingClientRect().width - t.parentElement.clientWidth; };

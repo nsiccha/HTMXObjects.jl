@@ -10,9 +10,12 @@
         initially_open=x -> x.key == "group", searchable=true, id="tree")
     html = repr("text/html", node)
     @test repr("text/html", shared_cell) == before
-    @test contains(html, "role=\"treegrid\"")
+    # Not selectable, so no arrow keys: a plain table, whose rows keep their
+    # depth in a data attribute (ARIA allows `aria-level` only in a treegrid).
+    @test !contains(html, "role=\"treegrid\"")
     @test contains(html, "data-htmxo-parent=\"row-group\"")
-    @test contains(html, "aria-level=\"2\"")
+    @test contains(html, "data-htmxo-level=\"2\"")
+    @test !contains(html, "aria-level")
     @test contains(html, "data-htmxo-tree-open=\"true\"")
     @test contains(html, "onclick=\"htmxoTreeRow(this,event)\"")
     @test contains(html, "data-htmxo-tree-label=\"\"")
@@ -58,7 +61,7 @@ end
     # demo, say) stays closed, as after a click on its row or Expand all.
     page = tree(initially_open=x -> x.key == "section")
     @test contains(tr(page, "row-section"), "data-htmxo-tree-open=\"true\"")
-    @test contains(tr(page, "row-section"), "aria-expanded=\"true\"")
+    @test !contains(tr(page, "row-section"), "aria-expanded")
     @test contains(tr(page, "row-section"), "data-htmxo-detail-open=\"false\"")
     @test contains(control(page, "section"), "aria-expanded=\"false\"")
     @test contains(tr(page, "detail-section"), "hidden")
@@ -171,7 +174,7 @@ end
         children=x -> x.children, detail_url=x -> "/detail/$(x.key)",
         detail_toggle=:label, master_class="item", searchable=true))
     leaf = only(t for t in tags("tr", tree) if contains(t, " id=\"row-l\""))
-    for attr in ("data-status=\"l\"", "data-htmxo-parent=\"row-g\"", "aria-level=\"2\"",
+    for attr in ("data-status=\"l\"", "data-htmxo-parent=\"row-g\"", "data-htmxo-level=\"2\"",
                  "class=\"item\"")
         @test contains(leaf, attr)
     end

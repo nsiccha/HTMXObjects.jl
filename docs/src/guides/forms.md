@@ -262,7 +262,7 @@ form, which knows the previous source value.
 
 ## Choices in a table
 
-Option records with `columns` draw a single-choice table. From 0.1.213,
+Option records with `columns` draw a single-choice table. From 0.1.217,
 `table_options` can set its opening hidden columns in the declaration:
 
 ```julia

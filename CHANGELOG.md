@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.1.213
+## 0.1.217
 
 - `table_options(options; hidden_columns=["Draws"])` sets a generated
   single-choice table's opening columns in its `@options` declaration.
@@ -10,6 +10,87 @@
   wrapping an existing `option_domain`. Hidden columns use the shared
   Columns menu, can be revealed or reset, and keep their defaults when
   the control refreshes. The radio/label column always stays visible.
+
+## 0.1.216
+
+- Tables name their rows: the cell that names a row is a row header,
+  `<th scope="row">`, so a screen reader that moves down a column of numbers
+  says the row's label with each value ("Clearance, 3.2"; WCAG 1.3.1).
+  `master_detail_table` marks each master row's first cell (leaf rows, tree
+  branches and group rows), and `render_table` (so `SemanticTable` too) its
+  first column when that holds text, symbols, days or codes whose
+  `ColumnSpec(labels)` name every value; a first column of numbers, Booleans
+  or intervals is data and stays as it was. New keyword `row_header` on
+  `sortable_table`, `render_table` and `master_detail_table`: `true` (the
+  first column), a column's label or 1-based position, or `false` (none).
+  `sortable_table`'s rows are built already, so it marks a column only when
+  `row_header` names it, and keeps a cell written as `h.th(...; scope="row")`.
+  A row of one cell (a table of one column, a heading spanning the table)
+  has no header: there is no other cell for it to name.
+  A row header looks and behaves as the cell it replaces (sort, search, CSV,
+  the *Columns* menu, held widths, selection, hover linking, tree indentation),
+  on a page without Pico too; Markdown and PDF are unchanged.
+- In a `master_detail_table` the header cell also holds the row's controls,
+  so it names its label alone (`aria-labelledby` the label, whose id is
+  `rowlabel-<key>` beside the row's `row-<key>`): a screen reader says
+  "Alpha", not "Details Alpha". The ▸/▾ glyphs the stylesheet draws on a
+  label button are no longer part of that button's accessible name. While a
+  table is grouped by its first column, which folds into the group headings,
+  a leaf's first cell shown is its header instead.
+- **Breaking** for a page whose own CSS or script selects the first cell of a
+  `master_detail_table` row, or of a `render_table` row with a text first
+  column, as `td` (`tr > td:first-child`, `row.querySelector('td')`): that
+  cell is a `th` now. Select it without its tag (`tr > :first-child`,
+  `row.cells[0]`), or pass `row_header=false` to keep every cell a `<td>`.
+
+## 0.1.215
+
+- A link to a table row or an `#id` followed on a page that is already open
+  lands as a fresh navigation does: `url_anchor_script` follows every change of
+  the address's `#` (a link on the page, a script setting `location.hash`, an
+  address pasted in the same tab) and a link to the address the page already
+  has. `#<key>` / `#row-<key>` opens the row's groups (a lazy group loads its
+  rows) and its detail and scrolls the row in just below the sticky line and
+  header; an `#id` inside a closed detail opens what holds it. Back and Forward
+  keep the position the browser restores, as a reload does, and open what holds
+  the target. Before, only the address the page was opened at was followed.
+
+## 0.1.214
+
+- A table claims a grid only where its rows have the arrow keys a grid
+  promises. `sortable_table`, `render_table` and `master_detail_table` (flat,
+  tree and grouped) write a plain `<table>`, which a screen reader reads with
+  its own table commands, each cell announced with its column header. Before,
+  every table was `role="grid"`, and tree and grouped tables
+  `role="treegrid"`. A `selectable` table, whose rows move with ↑/↓, stays
+  `role="grid"`, and a selectable tree or grouped table stays
+  `role="treegrid"`. `sortable_table`'s `role` keyword now defaults to
+  `:auto` (that choice); a string writes that role and `nothing` writes none.
+- **Breaking** for a page that reads a tree row's ARIA: outside a treegrid,
+  a tree or grouped table's row states its depth as `data-htmxo-level`, and
+  no longer carries `aria-level` or `aria-expanded`, which ARIA allows on a
+  row only in a treegrid. Its ▸/▾ buttons carry `aria-expanded`, and
+  `data-htmxo-tree-open` / `data-htmxo-detail-open` keep the open state.
+  Read those instead (CSS: `tr[data-htmxo-level="2"]`). Rows of a selectable
+  tree still carry both.
+- In a selectable tree or grouped `master_detail_table`, → opens a closed
+  branch row or moves to its first child row, and ← closes an open one or
+  moves to its parent row, as in an ARIA treegrid.
+
+## 0.1.213
+
+- A committed edit keeps the keyboard focus where the reader was. When a
+  `semantic_app` form draws its controls again (a choice whose options read
+  another input, a shared sidebar input another control reads, a checked
+  `Records` list after any card edit), the field that had the focus takes it
+  back, with its caret: the edited field after Enter, the next field after
+  Tab, the newly chosen radio pill after an arrow key. Until now the focus
+  fell back to the page, because htmx returns it after a swap only to an
+  element with the same `id` and generated fields have none. The field is
+  found again by its name and type (and value, for a radio or checkbox; the
+  checked one when that value is no longer offered). A focus the reader moved
+  elsewhere meanwhile stays. Automatic, through `semantic_refresh_script`;
+  the generated markup is unchanged.
 
 ## 0.1.212
 

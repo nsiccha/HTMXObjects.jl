@@ -13765,10 +13765,14 @@ opens a row's detail writes that link into the address (see
 [`master_detail_table`](@ref), *Row links*), so the address bar is the row's
 link. A row the address's search hides stays hidden.
 
-It scrolls only after a fresh navigation (a reload or Back keeps the position
-the browser restores, though what holds the target still opens), and only until
-the reader scrolls, clicks or types. A page scrolled before a swap brings the
-element stays where it is.
+It scrolls after a fresh navigation and whenever the `#id` changes on the open
+page, as a fresh navigation would: a link followed on the page (one to the
+address the page already has too), a script setting `location.hash`, an address
+pasted in the same tab. A reload, Back or Forward keeps the position the browser
+restores, though what holds the target still opens (Back and Forward are told
+apart where the browser has the Navigation API). It scrolls only until the
+reader scrolls, clicks or types. A page scrolled before a swap brings the
+element it was opened at stays where it is.
 
 Safe to include more than once. Auto-included by [`htmx`](@ref); include it
 yourself only on pages built without the shell.
@@ -13778,13 +13782,15 @@ url_anchor_script() = h.script(Raw(raw"""
   'use strict';
   if (window.htmxoUrlAnchor) return;
   window.htmxoUrlAnchor = true;
-  var hash = location.hash;
-  if (hash.length < 2) return;
-  var id = hash.slice(1);
-  try { id = decodeURIComponent(id); } catch (e) {}
+  // The address's `#id` the page follows; `pending` while the page should land
+  // on its target, until the reader scrolls, clicks or types or the address
+  // names something else; `reached` once the target was on the page; `first`
+  // while that address is the one the page was opened at.
+  var hash = '', id = '', pending = false, reached = false, queued = false, first = true;
   // The element with that id, else a table row named by its item's key
   // (`#<key>`, `#row-<key>`) in whatever grouping its table shows.
   function find() {
+    if (id === '') return null;
     return document.getElementById(id) ||
       (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
   }
@@ -13794,35 +13800,38 @@ url_anchor_script() = h.script(Raw(raw"""
     if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
-  // A reload or Back restores its own scroll position, which wins over the
-  // `#id` here as it does for an element the page carries; what holds the
-  // target still opens, so the page shows what its address names.
-  var nav = window.performance && performance.getEntriesByType ?
-    performance.getEntriesByType('navigation')[0] : null;
-  if (nav && nav.type !== 'navigate') {
-    document.addEventListener('DOMContentLoaded', function () {
-      var target = find();
-      if (target) open(target);
-    });
-    return;
-  }
-  var pending = true, reached = false, queued = false;
   var stop = function () { pending = false; };
-  // The reader has taken over, or the address names something else now.
+  // The reader has taken over, or (a history entry of its own) the page shows
+  // something else; a new `#id` is followed below.
   ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (type) {
     window.addEventListener(type, stop, { capture: true, passive: true });
   });
-  window.addEventListener('hashchange', stop);
   window.addEventListener('popstate', stop);
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
     var opened = open(target);
-    // The browser already handles a visible anchor parsed with the page; a
-    // row found by its key has no such id.
+    // The browser already scrolls to a visible element of that id; a row
+    // found by its key has no such id.
     if (opened || afterSwap || target.id !== id) target.scrollIntoView();
   }
-  document.addEventListener('DOMContentLoaded', function () {
+  // A page scrolled by any other means before the target of the address it
+  // was opened at arrives stays where it is.
+  function scrolled() { return first && (window.scrollX !== 0 || window.scrollY !== 0); }
+  // Follow the address's `#id`. With `scroll` the page lands on its target
+  // (`reach`) and keeps it there as swaps settle; without (a reload, Back or
+  // Forward, which keep the position the browser restores, as for an element
+  // the page carries) what holds the target only opens, so the page shows
+  // what its address names.
+  function follow(scroll) {
+    hash = location.hash;
+    id = hash.slice(1);
+    try { id = decodeURIComponent(id); } catch (e) {}
+    pending = scroll && id !== '';
+    reached = false;
+  }
+  function reach() {
     var target = find();
+    if (!pending) { if (target) open(target); return; }
     if (target) { reached = true; land(target, false); return; }
     // A leaf of a group whose rows load on demand: open the group's groups
     // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
@@ -13830,16 +13839,21 @@ url_anchor_script() = h.script(Raw(raw"""
     var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
     if (group && typeof htmxoLoadRows === 'function') {
       if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
+      var followed = hash;
       Promise.resolve(htmxoLoadRows(group)).then(function () {
         var target = find();
-        if (!target || reached || !pending) return;
-        // A page scrolled by any other means meanwhile stays where it is.
-        if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+        if (hash !== followed || !target || reached || !pending) return;
+        if (scrolled()) { stop(); return; }
         reached = true;
         land(target, true);
       });
     }
-  });
+  }
+  var nav = window.performance && performance.getEntriesByType ?
+    performance.getEntriesByType('navigation')[0] : null;
+  follow(!nav || nav.type === 'navigate');
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reach);
+  else reach();
   // The table runtime measures its sticky line and header after the page is
   // parsed, so a row lands below them once more when the page has loaded.
   window.addEventListener('load', function () {
@@ -13857,14 +13871,45 @@ url_anchor_script() = h.script(Raw(raw"""
     if (!reached) {
       var target = find();
       if (!target || !e.target.contains(target)) return;
-      // A page scrolled by any other means stays where it is.
-      if (window.scrollX !== 0 || window.scrollY !== 0) { stop(); return; }
+      if (scrolled()) { stop(); return; }
       reached = true;
     }
     // Every swap may move the element: content loading above it pushes it
     // down, and content loading into or below it lets a page that was too
     // short bring it to the top.
     if (!queued) { queued = true; requestAnimationFrame(afterSwap); }
+  });
+  // A new `#id` on the open page (a link followed on it, a script, an address
+  // pasted in the same tab) lands as a fresh navigation does. Back and Forward
+  // keep the position the browser restores, as a reload does, where the
+  // browser tells them apart (the Navigation API).
+  var traverse = false;
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function (e) {
+      traverse = e.navigationType === 'traverse';
+    });
+  }
+  window.addEventListener('hashchange', function () {
+    first = false;
+    follow(!traverse);
+    traverse = false;
+    reach();
+  });
+  // A link to the address the page already has changes nothing, so the
+  // browser fires no `hashchange`: follow it once the browser has.
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    var a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+    if (!(a instanceof HTMLAnchorElement) || (a.target && a.target !== '_self') ||
+        a.hasAttribute('download')) return;
+    if (a.hash.length < 2 || a.hash !== location.hash || a.origin !== location.origin ||
+        a.pathname !== location.pathname || a.search !== location.search) return;
+    setTimeout(function () {
+      if (location.hash !== a.hash) return;
+      first = false;
+      follow(true);
+      reach();
+    });
   });
 })();
 """))
@@ -23590,6 +23635,91 @@ _cell_blank(::Nothing) = true
 _cell_blank(x::Node) = all(_cell_blank, HTMX.children(x))
 _cell_blank(_) = false
 
+# --- Row headers ---
+# The column whose cells name their rows (`row_header`): each master row's
+# cell that starts in it is a `<th scope="row">`, which a screen reader says
+# with the row's other cells. The cell keeps its attributes and content, and
+# the stylesheets and the table runtime treat it as the `<td>` it replaces.
+# The 1-based column `row_header` names, or `nothing` for none: `true` is the
+# first column, else a position, a header label or "Group / Leaf" under a
+# `header_groups` heading, as `hidden_columns` names a column.
+function _row_header_column(row_header, headers, header_groups)
+    (isnothing(row_header) || row_header === false) && return nothing
+    n = length(headers)
+    row_header === true && return n == 0 ? nothing : 1
+    row_header isa Union{Integer,AbstractString,Symbol} || throw(ArgumentError(string("row_header: true (the first ",
+        "column), false or nothing (no row header), or one column by its label or 1-based position; got ",
+        repr(row_header))))
+    only(_named_column_positions(row_header, n, _header_group_names(header_groups, n),
+        i -> _relative_label(headers[i]), "row_header"))
+end
+
+# A copy of a master row whose cell starting in `column` is its row header;
+# the caller's row is untouched. A row whose cell there is one already (a
+# `<th>` with a `scope` of its own), a row with no cell starting there (a
+# cell spanning into it), and a `detail-<key>` companion are returned as
+# they are. So is a row of one cell (a table of one column, a group heading
+# or a note spanning the table): a header names the row's other cells, and
+# one without any heads nothing. A group row whose key and count sit in
+# another column (a `group_summary` took the first,
+# `_md_default_group_master`) is named by that cell: its first cell holds a sum.
+_row_header_row(row, column::Int) = row
+function _row_header_row(row::Node, column::Int)
+    HTMX.tag(row) === :tr && _is_master_row(row) || return row
+    kids = HTMX.children(row)
+    count(_is_cell, kids) >= 2 || return row
+    k = something(_group_caption_cell(kids), _cell_starting_in(kids, column), Some(nothing))
+    isnothing(k) && return row
+    cell = kids[k]
+    HTMX.tag(cell) === :th && haskey(HTMX.attrs(cell), :scope) && return row
+    attrs = copy(HTMX.attrs(cell))
+    get!(attrs, :scope, "row")
+    out = Any[kids...]
+    out[k] = Node(:th, attrs, _row_header_named!(attrs, HTMX.children(cell), row))
+    Node(HTMX.tag(row), copy(HTMX.attrs(row)), out)
+end
+# The index among `kids` of the cell that starts in `column`, or `nothing`.
+function _cell_starting_in(kids, column::Int)
+    col = 1
+    for (k, cell) in enumerate(kids)
+        _is_cell(cell) || continue
+        col == column && return k
+        col > column && return nothing
+        col += _cell_span(cell)
+    end
+    nothing
+end
+# The index among `kids` of the cell holding a default group row's key and
+# count (marked `data-htmxo-group-caption`, or holding the
+# `data-htmxo-group-label` itself), or `nothing` for any other row.
+_group_caption_cell(kids) = findfirst(c -> _is_cell(c) && (!isnothing(_node_attr(c, "data-htmxo-group-caption")) ||
+    any(x -> x isa Node && !isnothing(_node_attr(x, "data-htmxo-group-label")), HTMX.children(c))), kids)
+_row_header_rows(rows, ::Nothing) = rows
+_row_header_rows(rows, column::Int) = Any[_row_header_row(row, column) for row in rows]
+
+const _ROW_LABEL_ATTR = "data-htmxo-row-label"
+# A row header's name is the row's label. A master/detail row's first cell
+# also holds the row's controls (▸, ⓘ), whose names would join the header's
+# and be said with every cell of the row ("Details Alpha, 1.5"). So that cell
+# names its label alone: the label gets the id `rowlabel-<key>` (the row is
+# `row-<key>`; the table runtime keeps both in step, `htmxoRowLabelId`) and
+# `attrs`, the header's, `aria-labelledby` it. A cell that is only its label,
+# a row without an id and a cell that names itself already keep their content.
+function _row_header_named!(attrs, kids, row::Node)
+    at = findfirst(k -> k isa Node && !isnothing(_node_attr(k, _ROW_LABEL_ATTR)), kids)
+    (isnothing(at) || !any(k -> k isa Node && k !== kids[at], kids)) && return kids
+    id = string(something(_node_attr(row, "id"), ""))
+    startswith(id, "row-") || return kids
+    any(k -> haskey(attrs, k), (Symbol("aria-labelledby"), Symbol("aria-label"))) && return kids
+    label = kids[at]
+    label_attrs = copy(HTMX.attrs(label))
+    label_id = string(get!(label_attrs, :id, "rowlabel-" * id[5:end]))
+    attrs[Symbol("aria-labelledby")] = label_id
+    out = Any[kids...]
+    out[at] = Node(HTMX.tag(label), label_attrs, HTMX.children(label))
+    out
+end
+
 # A table's header-only alignment wins over its column's alignment and number
 # inference. A pre-built `<th>` is the caller's own.
 function _aligned_th(th, hdr, numeric::Bool, header_align=nothing)
@@ -24296,7 +24426,8 @@ function htmxoFilterTable(target) {
             // reveals the rows that matched.
             const pending = 'htmxoLazyRows' in row.dataset;
             const open = pending ? false : query.length > 0 ? !collapsed || shownParents.has(row.id) : row.dataset.htmxoTreeOpen === 'true';
-            row.setAttribute('aria-expanded', open);
+            // Only a treegrid's row states it (`master_detail_table`'s role).
+            if (row.hasAttribute('aria-expanded')) row.setAttribute('aria-expanded', open);
             branch.setAttribute('aria-expanded', open);
             if (!branch.hasAttribute('data-htmxo-tree-label'))
                 branch.textContent = open ? '▾' : '▸';
@@ -24704,7 +24835,7 @@ function htmxoUpdateRows(update, origin) {
         if (p) { if (!kidsOf.has(p)) kidsOf.set(p, []); kidsOf.get(p).push(r.id); }
     });
     touched.forEach(b => {
-        const toggle = b.isConnected && b.querySelector(':scope > td [data-htmxo-tree-toggle]');
+        const toggle = b.isConnected && b.querySelector(':scope > :is(td, th) [data-htmxo-tree-toggle]');
         if (!toggle) return;
         const kids = kidsOf.get(b.id) || [];
         if (kids.length) toggle.setAttribute('aria-controls', kids.join(' '));
@@ -25213,6 +25344,20 @@ function htmxoColumnsCell(cell, col, hidden) {
     else if ('htmxoSpan' in cell.dataset) { delete cell.dataset.htmxoSpan; cell.colSpan = span; }
     return span;
 }
+// A body cell as the other kind of cell (`td`, `th`): a new element with the
+// same attributes and the same child nodes, in its place. A cell that htmx or
+// _hyperscript wired itself (`hx-*`, `_`) is left as it is: its replacement
+// would carry the attributes without their listeners.
+function htmxoRetaggable(cell) {
+    return cell.tagName === 'TD' && !Array.from(cell.attributes).some(a => /^(data-)?hx-|^_$/.test(a.name));
+}
+function htmxoRetagCell(cell, tag) {
+    const next = document.createElement(tag);
+    Array.from(cell.attributes).forEach(a => next.setAttribute(a.name, a.value));
+    while (cell.firstChild) next.appendChild(cell.firstChild);
+    cell.replaceWith(next);
+    return next;
+}
 // Write the table's header and the rows not written yet for the columns it
 // hides; true when those columns changed. Rows that come later are written
 // relative to the reader's reference column too (`htmxoRelativeShow`).
@@ -25249,6 +25394,25 @@ function htmxoColumnsShow(table) {
                     else target.prepend(el);
                 }
             });
+            // The row's header follows its controls: while the row-header
+            // column is folded into a group heading, the first cell shown is
+            // the row's header in its place, and a cell again once the
+            // column shows (`_place_fold_controls!` writes the same). ARIA
+            // allows a `td` in a table no `rowheader` role, so the cell
+            // itself is written as a `th` (`htmxoRetagCell`).
+            const declared = row.querySelector(':scope > th[scope="row"]:not([data-htmxo-row-header])');
+            const shown = Array.from(row.cells).filter(c => !c.hasAttribute('data-htmxo-column-hidden'));
+            const standin = declared && declared.hasAttribute('data-htmxo-column-hidden') && shown.length >= 2 &&
+                (shown[0].hasAttribute('data-htmxo-row-header') || htmxoRetaggable(shown[0])) ? shown[0] : null;
+            row.querySelectorAll(':scope > th[data-htmxo-row-header]').forEach(cell => {
+                if (cell === standin) return;
+                const back = htmxoRetagCell(cell, 'td');
+                back.removeAttribute('scope'); back.removeAttribute('data-htmxo-row-header');
+            });
+            if (standin && standin.tagName === 'TD') {
+                const header = htmxoRetagCell(standin, 'th');
+                header.setAttribute('scope', 'row'); header.setAttribute('data-htmxo-row-header', '');
+            }
         }
         if (stamp) row.dataset.htmxoCols = stamp; else delete row.dataset.htmxoCols;
     }));
@@ -26004,6 +26168,24 @@ function htmxoSelectionKeydown(root, row, e) {
         next.scrollIntoView({block: 'nearest', inline: 'nearest'});
         e.preventDefault();
         return;
+    } else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !e.shiftKey && 'htmxoParent' in row.dataset) {
+        // A selectable tree is a treegrid, whose rows open and close with
+        // →/←: → opens a closed branch, else moves to its first shown child
+        // row; ← closes an open branch, else moves to its parent row.
+        e.preventDefault();
+        const toggle = row.querySelector('[data-htmxo-tree-toggle]');
+        const open = row.dataset.htmxoTreeOpen === 'true', right = e.key === 'ArrowRight';
+        if (toggle && !toggle.disabled && open !== right) { htmxoTreeToggle(toggle); return; }
+        const shown = htmxoSelectionShown(root);
+        const next = right ? shown.find(r => r.dataset.htmxoParent === row.id)
+                           : shown.find(r => r.id === row.dataset.htmxoParent);
+        if (!next) return;
+        state.keys = new Set([htmxoSelectionKey(next)]);
+        state.anchor = state.active = htmxoSelectionKey(next);
+        htmxoSelectionUpdate(root);
+        next.focus({preventScroll: true});
+        next.scrollIntoView({block: 'nearest', inline: 'nearest'});
+        return;
     } else if (e.key === 'Escape') {
         state.keys = new Set([key]);
         state.anchor = key;
@@ -26191,6 +26373,16 @@ function htmxoRegroupConfig(wrapper) {
 }
 // `_md_safe_key` and JSON.jl string arrays, as the server writes them.
 function htmxoSafeKey(key) { return String(key).replace(/[^A-Za-z0-9_\-]/gu, '--'); }
+// A row header that names its label alone (`aria-labelledby`, as
+// `_row_header_named!` writes it): the label's id, `rowlabel-<key>`, follows
+// the id of its row, `row-<key>`, wherever the runtime renames a row.
+function htmxoRowLabelId(row) {
+    const cell = row.querySelector(':scope > th[aria-labelledby]');
+    const label = cell && cell.querySelector(':scope > [data-htmxo-row-label]');
+    if (!label || !row.id.startsWith('row-')) return;
+    label.id = 'rowlabel-' + row.id.slice(4);
+    cell.setAttribute('aria-labelledby', label.id);
+}
 // A group row's id holds the name of its table (`data-htmxo-group-scope`,
 // see `_grouped_master_detail_table`). Give `rows`, rendered under the name
 // `from`, the name `to` of the table they join: their group rows' ids and
@@ -26203,6 +26395,7 @@ function htmxoRescope(rows, from, to) {
     const rename = id => id.startsWith(a) ? b + id.slice(a.length) : id;
     rows.forEach(r => {
         r.id = rename(r.id);
+        htmxoRowLabelId(r);
         if (r.dataset.htmxoParent) r.dataset.htmxoParent = rename(r.dataset.htmxoParent);
         r.querySelectorAll('[data-htmxo-tree-toggle][aria-controls]').forEach(t => t.setAttribute('aria-controls',
             t.getAttribute('aria-controls').split(' ').map(rename).join(' ')));
@@ -26321,17 +26514,17 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
     cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true);
 }
 // The scale :tally bars share: the table sets, for each column and level
-// (`aria-level`), the longest total among its rows, hidden ones included (so
+// (`data-htmxo-level`), the longest total among its rows, hidden ones included (so
 // opening a group or searching never rescales), as the custom property
 // `--htmxo-tally-max-<column>-<level>` each bar names. A cell an app builds
 // (`summary_cell`) gets that name here. Run again whenever rows arrive: a
 // regroup, a row update, lazy rows, a page load.
 function htmxoTallyScale(table) {
     const longest = new Map();
-    table.querySelectorAll(':scope > tbody > tr > td [data-htmxo-tally]').forEach(v => {
-        const cell = v.closest('td');
+    table.querySelectorAll(':scope > tbody > tr > :is(td, th) [data-htmxo-tally]').forEach(v => {
+        const cell = v.closest('td, th');
         if (cell.closest('table') !== table) return;
-        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.getAttribute('aria-level') || '0');
+        const name = '--htmxo-tally-max-' + cell.cellIndex + '-' + (cell.parentElement.dataset.htmxoLevel || '0');
         if (!v.style.getPropertyValue('--htmxo-tally-max')) v.style.setProperty('--htmxo-tally-max', 'var(' + name + ')');
         longest.set(name, Math.max(longest.get(name) || 0, Number(v.dataset.htmxoTally) || 0));
     });
@@ -26356,6 +26549,7 @@ function htmxoRekeyLeaf(row, detail, safe) {
     const old = row.id.slice(4), call = "var show=htmxoMdToggle(this,event,'";
     if (old === safe) return;
     row.id = 'row-' + safe;
+    htmxoRowLabelId(row);
     const click = row.getAttribute('onclick');
     if (click && click.startsWith(call + old + "'")) row.setAttribute('onclick', call + safe + click.slice(call.length + old.length));
     row.querySelectorAll('[aria-controls="detail-' + old + '"]').forEach(b => b.setAttribute('aria-controls', 'detail-' + safe));
@@ -26390,7 +26584,7 @@ function htmxoTreeBack(body, stash, store) {
         const m = leaves.get(key);
         if (!m) { if ('htmxoTreePlace' in r.dataset) r.remove(); return; }
         htmxoRekeyLeaf(m.row, m.detail, r.id.slice(4));
-        ['data-htmxo-parent', 'aria-level'].forEach(a =>
+        ['data-htmxo-parent', 'data-htmxo-level', 'aria-level'].forEach(a =>
             r.hasAttribute(a) ? m.row.setAttribute(a, r.getAttribute(a)) : m.row.removeAttribute(a));
         if (details.has(r.id)) details.get(r.id).remove();
         r.replaceWith(...(m.detail ? [m.row, m.detail] : [m.row]));
@@ -26411,6 +26605,15 @@ function htmxoTreeBack(body, stash, store) {
 // flat view). Branches the reader opened and the selection, search and sort
 // apply to the new rows as after a re-render, and a group holding a leaf
 // whose detail is open opens.
+// A tree row's depth is `data-htmxo-level`, which the indentation, the tally
+// scales and hover linking read. Only a treegrid's row (a selectable tree,
+// `master_detail_table`) also states it, and its open state, in ARIA, which
+// allows both on a row nowhere else.
+function htmxoTreegrid(table) { return table.getAttribute('role') === 'treegrid'; }
+function htmxoRowLevel(row, level, table) {
+    row.dataset.htmxoLevel = String(level);
+    if (htmxoTreegrid(table)) row.setAttribute('aria-level', String(level));
+}
 function htmxoRegroup(wrapper, levels) {
     const cfg = htmxoRegroupConfig(wrapper);
     const table = wrapper.querySelector('table'), body = table.tBodies[0];
@@ -26499,7 +26702,7 @@ function htmxoRegroup(wrapper, levels) {
         m.placed = true;
         htmxoRekeyLeaf(row, detail, htmxoSafeKey(path.length ? 'group:' + path.join('/') + '/' + m.key : m.key) + place);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         out.push(row);
         if (detail) out.push(detail);
         return row.id;
@@ -26514,13 +26717,14 @@ function htmxoRegroup(wrapper, levels) {
         } else list.forEach(m => children.push(leaf(m, path, id, level + 1)));
         const open = String(cfg.open || list.some(m => m.open));
         row.id = id;
+        htmxoRowLabelId(row);
         row.dataset.htmxoParent = parent;
-        row.setAttribute('aria-level', String(level));
+        htmxoRowLevel(row, level, table);
         // A table whose branches are not collapsible keeps its groups open,
         // with no toggle (`branches_collapsible=false`).
         if ('htmxoTreeOpen' in row.dataset) {
             row.dataset.htmxoTreeOpen = open;
-            row.setAttribute('aria-expanded', open);
+            if (htmxoTreegrid(table)) row.setAttribute('aria-expanded', open);
             const toggle = row.querySelector('[data-htmxo-tree-toggle]');
             toggle.setAttribute('aria-controls', children.join(' '));
             toggle.setAttribute('aria-expanded', open);
@@ -26785,7 +26989,7 @@ function htmxoLinkMove(to, from) {
 function htmxoLinkLazyDepth(row) {
     const wrapper = row.closest('[data-htmxo-grouped]');
     const levels = wrapper ? JSON.parse(wrapper.dataset.htmxoGrouped).length : 1;
-    return Math.max(1, levels + 1 - Number(row.getAttribute('aria-level') || 1));
+    return Math.max(1, levels + 1 - Number(row.dataset.htmxoLevel || 1));
 }
 // Scroll `row` into view inside the nearest scroll box around it, never the
 // page: a hover on a plot must not move the plot away from the pointer.
@@ -26928,7 +27132,7 @@ const _TINTED_ROW_TONES = ("--pico-primary" => "primary", "--pico-primary-hover"
     "--htmxo-success" => "success", "--htmxo-warning" => "warning", "--htmxo-error" => "error")
 _tinted_row_css(rows) = """
 $rows { $(join(("--htmxo-tinted-$name: color-mix(in srgb, var($token) 40%, var(--pico-contrast, CanvasText));" for (token, name) in _TINTED_ROW_TONES), " ")) }
-$rows > td { $(join(("$token: var(--htmxo-tinted-$name);" for (token, name) in _TINTED_ROW_TONES), " ")) }
+$rows > :is(td, th) { $(join(("$token: var(--htmxo-tinted-$name);" for (token, name) in _TINTED_ROW_TONES), " ")) }
 """
 
 """
@@ -26957,10 +27161,15 @@ function sortable_table_styles()
     h.style(Raw("""
 @layer htmxo {
 .htmxo-sortable-table thead th { cursor: pointer; }
+/* A row header (`row_header`, a `<th scope="row">` in the body) looks as the
+   cells beside it: a browser writes a `th` bold and centred. Pico styles
+   `td` and `th` with one rule; this covers a page without it. In the layer,
+   so an app that wants its row headers to stand out says so. */
+table[data-htmxo-columns] > tbody > tr > th[scope="row"] { font-weight: inherit; text-align: inherit; }
 .htmxo-sortable-table thead th[colspan] { cursor: default; text-align: center; border-bottom: none; }
 /* Body cells with a hyperscript handler are clickable too (htmx-attr cells
    already get cursor:pointer from the global rule in htmxo_utility_styles). */
-.htmxo-sortable-table tbody td[_] { cursor: pointer; }
+.htmxo-sortable-table tbody :is(td, th)[_] { cursor: pointer; }
 /* A :tally group summary (`ColumnSummary(:tally, …)`): the total, then a
    stacked bar as long as the total on the scale the column's rows of one
    level share (`--htmxo-tally-max`, from `htmxoTallyScale`), one segment
@@ -27001,13 +27210,13 @@ function sortable_table_styles()
 .htmxo-sortable-table tbody tr[id^="row-"]:hover {
     background: var(--pico-table-row-stripped-background-color);
 }
-.htmxo-sortable-table tbody tr[id^="row-"][onclick] > td { cursor: pointer; }
+.htmxo-sortable-table tbody tr[id^="row-"][onclick] > :is(td, th) { cursor: pointer; }
 .htmxo-sortable-table tbody tr[id^="detail-"] > td { padding: 0; border: none; }
 /* Column alignment (`ColumnSpec(label; align)`): a number cell sits at the
    right of its column, and a column's `data-htmxo-align`, on its header and
    cells, wins over that. Unlayered, as Pico's `td, th { text-align: start }`
    is; the header's sort button follows its <th> (`text-align: inherit`). */
-td[data-htmxo-number] { text-align: right; }
+:is(td, th)[data-htmxo-number] { text-align: right; }
 :is(th, td)[data-htmxo-align="left"] { text-align: left; }
 :is(th, td)[data-htmxo-align="center"] { text-align: center; }
 :is(th, td)[data-htmxo-align="right"] { text-align: right; }
@@ -27029,11 +27238,11 @@ figure.captioned:has(> .table-wrap > table[data-htmxo-density="compact"]) > figc
    outline, labelled on its top edge by the first cell's note. Neither moves
    the layout or covers the row's own text. */
 table[data-htmxo-link] > tbody > tr[data-htmxo-linked] { outline: 2px solid var(--htmxo-accent, Highlight); outline-offset: -2px; }
-table[data-htmxo-link] > tbody > tr[data-htmxo-linked=""] > td { background-color: var(--htmxo-linked-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 18%, transparent)); }
+table[data-htmxo-link] > tbody > tr[data-htmxo-linked=""] > :is(td, th) { background-color: var(--htmxo-linked-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 18%, transparent)); }
 $(_tinted_row_css("table[data-htmxo-link] > tbody > tr[data-htmxo-linked=\"\"]"))
 table[data-htmxo-link] > tbody > tr[data-htmxo-linked="inside"] { outline-style: dashed; }
-table[data-htmxo-link] > tbody > tr > td[data-htmxo-linked-note] { position: relative; }
-table[data-htmxo-link] > tbody > tr > td[data-htmxo-linked-note]::after { content: attr(data-htmxo-linked-note); position: absolute; z-index: 1; inset-inline-start: .5rem; top: 0; transform: translateY(-50%); padding: 0 .5em; border: 1px dashed var(--htmxo-accent, Highlight); border-radius: 1em; background: var(--pico-background-color, Canvas); color: var(--pico-color, CanvasText); font-size: .7em; line-height: 1.5; white-space: nowrap; pointer-events: none; }
+table[data-htmxo-link] > tbody > tr > :is(td, th)[data-htmxo-linked-note] { position: relative; }
+table[data-htmxo-link] > tbody > tr > :is(td, th)[data-htmxo-linked-note]::after { content: attr(data-htmxo-linked-note); position: absolute; z-index: 1; inset-inline-start: .5rem; top: 0; transform: translateY(-50%); padding: 0 .5em; border: 1px dashed var(--htmxo-accent, Highlight); border-radius: 1em; background: var(--pico-background-color, Canvas); color: var(--pico-color, CanvasText); font-size: .7em; line-height: 1.5; white-space: nowrap; pointer-events: none; }
 """))
 end
 
@@ -27563,7 +27772,7 @@ _with_table_texts(node, texts::TableTexts) = _table_browser_texts(texts) == _EN_
 _table_count_text(texts::TableTexts, shown, total) = _table_text(texts, :count; shown, total)
 
 """
-    render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, kwargs...)
+    render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, row_header=:auto, kwargs...)
 
 Render any Tables.jl-compatible table (DataFrame, NamedTuple of vectors, etc.)
 as an `h.table` HTML node inside a `<div class="table-wrap">` scroll container,
@@ -27623,6 +27832,16 @@ so a wide table scrolls inside its own wrapper instead of widening the page.
   (`link_key = :kenn`): each row is keyed by its value there, a number as the
   browser's `String(x)` writes it (`20` for 20.0), as AlgebraOfVega keys a
   plot's marks by the same column (`config(link = (; group, key = :kenn))`).
+- `row_header`: the column whose cells name their rows, written as
+  `<th scope="row">` so a screen reader says the row's label with each of its
+  values. The default `:auto` takes the first column when it holds what names
+  a row (text, symbols, days, or codes whose `ColumnSpec(labels)` name every
+  value) and none when it holds numbers, Booleans or intervals, so a table of
+  plain numbers has no row header, and neither has a table of one column.
+  `row_header="Parameter"` (a column's label or 1-based position) names
+  another column, `true` the first whatever it holds, `false` none. A
+  [`SemanticTable`](@ref) follows the same rule. See *Row headers* in
+  [`sortable_table`](@ref).
 - `texts`: the words of the built-in controls, a [`TableTexts`](@ref) from
   [`table_texts`](@ref) (default English); see [`sortable_table`](@ref)
 - `sticky`: keep the table's control line and column headers in view while
@@ -27662,7 +27881,7 @@ cap = CaptionSpec(; title="Scores", short="Ranked test scores.", long="Data coll
 page = htmx(h.main(render_table(df; download=true, caption=cap)); pico_version="2")
 ```
 """
-function render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, columns=nothing, kwargs...)
+function render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, columns=nothing, row_header=:auto, kwargs...)
     isnothing(link) == isnothing(link_key) || throw(ArgumentError(
         "render_table: `link` names the group and `link_key(row)` keys each row; give both or neither"))
     tcols = Tables.columns(table)
@@ -27674,9 +27893,12 @@ function render_table(table; id=nothing, sortable=true, download=true, download_
     empty_aligns = Any[isnothing(cell) ? _render_empty_align(Tables.getcolumn(tcols, c), headers[j], formats[j]) : nothing
                        for (j, c) in enumerate(cols)]
     row_key = _render_link_key(link_key, cols)
+    # The first column names the rows when it holds text (`row_header=:auto`).
+    row_header === :auto && (row_header = _render_row_header(tcols, cols, formats))
     # A table of browser outputs (`bound(x; columns)`): the page writes its
     # rows again after each computation, from this description of them.
-    bound = _bound_table_attrs(table, cols, headers, formats, empty_aligns; cell, search_text, link_key, kwargs)
+    bound = _bound_table_attrs(table, cols, headers, formats, empty_aligns; cell, search_text, link_key,
+        kwargs=(; kwargs..., row_header))
     # The columns a reader may show relative to one of them: each row's
     # cells in them get its pairing keys (`RelativeTo(...; comparable)`),
     # which a table the browser writes again could not call.
@@ -27695,8 +27917,28 @@ function render_table(table; id=nothing, sortable=true, download=true, download_
     ]
 
     sortable_table(map(_cells_written, headers), body_rows;
-        id, sortable, download, download_filename, caption, class, density, header_align, link, bound..., kwargs...)
+        id, sortable, download, download_filename, caption, class, density, header_align, link, row_header, bound..., kwargs...)
 end
+
+# `render_table`'s `row_header=:auto`: the first column is the rows' header
+# when it holds what names a row (text, days, labels that stand for every
+# value) and data when it holds numbers, Booleans or intervals. A table of
+# one column has no other cell to name, and a first column without a value
+# names nothing.
+function _render_row_header(tcols, cols, formats)
+    length(cols) >= 2 || return nothing
+    format = first(formats)
+    named = false
+    for value in Tables.getcolumn(tcols, first(cols))
+        (value === nothing || value === missing) && continue
+        _names_row(value, format) || return nothing
+        named = true
+    end
+    named ? true : nothing
+end
+_names_row(value, format) = !(value isa Union{Real,IntervalEstimate})
+_names_row(value::Real, format::_DateColumn) = true
+_names_row(value::Real, format::_Labels) = isnothing(format.format)
 
 # What keys a row for hover linking: a function of the row, or the name of a
 # column, whose value keys it as the browser writes it (`_link_key_text`).
@@ -28103,7 +28345,8 @@ end
                    default_sort=nothing, header_groups=nothing,
                    searchable=false, selectable=nothing,
                    select_form=nothing, link=nothing, sticky=true,
-                   column_menu=nothing, hidden_columns=(), relative_to=nothing, texts=table_texts(), kwargs...)
+                   column_menu=nothing, hidden_columns=(), relative_to=nothing, row_header=nothing,
+                   texts=table_texts(), role=:auto, kwargs...)
 
 Lower-level table renderer for pre-built rows. Use when cells need rich
 attributes (`data-status`, `hx-*`, `data-sort-value`, …) that
@@ -28197,12 +28440,23 @@ that fits its column drops that scroll box so its header can stay in view
 - `relative_to`: a [`RelativeTo`](@ref) naming columns a reader may show
   relative to one of them, with a *Relative to* control in the toolbar. See
   *Columns relative to one a reader picks* below.
+- `row_header`: the column whose cells name their rows, written as
+  `<th scope="row">`: `true` for the first column, or one column by its
+  header label or 1-based position; `nothing` (default) or `false` for none.
+  See *Row headers* below.
 - `texts`: the words of the table's built-in controls (the search label,
   count and empty state, the selection bar, the CSV button, lazy-detail
   status lines), as a [`TableTexts`](@ref) from [`table_texts`](@ref), e.g.
   `texts=table_texts(:de)`. Default English. The browser runtime writes the
   live count and status lines from the same texts; give hand-built
   [`master_detail_pair`](@ref) rows the same `texts`.
+- `role`: the table's ARIA role. The default, `:auto`, writes
+  `role="grid"` on a `selectable` table and none on any other table.
+  A grid or treegrid promises arrow-key navigation, and only a selectable
+  table's rows move with ↑/↓. A screen reader reads a plain `<table>` with its
+  own table commands, which announce each cell's column header (before
+  this default, see `CHANGELOG.md`, every table was `role="grid"`). Pass a
+  string to write that role, or `nothing` for none.
 
 Other keyword arguments behave the same as in [`render_table`](@ref).
 
@@ -28324,6 +28578,31 @@ from `comparable`) reads `–` and sorts last. Only the compared cells change,
 so open details, the search, the selection and hidden columns stay as they
 are; the pick is kept like the *Columns* menu's. See [`RelativeTo`](@ref).
 
+# Row headers
+`row_header` names the column whose cells name their rows: `true` for the
+first column, or one column by its header label, its "Group / Leaf" name under
+a `header_groups` heading, or its 1-based position, as `hidden_columns` names
+one. Each row's cell in that column is written as `<th scope="row">` with the
+attributes and content it had, so a screen reader that moves down a column of
+numbers says the row's label with each value ("Clearance, 3.2"). The default
+`nothing` (or `false`) writes none: these rows are built already, and the
+table cannot tell what a pre-built first cell holds. A cell you write as
+`h.th(...; scope="row")` yourself is kept as it is. [`render_table`](@ref)
+picks the first column itself when it holds text, and
+[`master_detail_table`](@ref) marks its first cell by default.
+
+A row header behaves and looks as the cell it replaces: sort, search, the
+⬇ CSV, the *Columns* menu, held column widths, selection, hover linking and
+tree indentation treat it as a cell, and it keeps the weight and alignment of
+the cells beside it, on a page without Pico too (a rule in the `htmxo` layer;
+an app that wants its row headers to stand out says so in its own CSS).
+Markdown (`?plain`, [`pdf_report`](@ref)) has no row headers and is unchanged.
+A row whose cell spans into the column has no cell starting there and gets no
+header, and neither does a row of one cell (a table of one column, a heading
+or note spanning the table): a header names the row's other cells. A
+`detail-<key>` companion is never one. An unknown column name, a position
+outside the table and any other value throw an `ArgumentError`.
+
 # Controls and headers stay in view
 The controls a table draws itself share one line above it (`div.htmxo-table-toolbar`):
 the search field with its count, then a [`master_detail_table`](@ref)'s *Group
@@ -28380,11 +28659,14 @@ columns give it. Nothing here reaches Markdown or PDF output.
 # Row selection
 With `selectable=name`, every keyed row (`data-htmxo-select-key`, else its
 `id`; `detail-<key>` companions excluded) becomes a selectable grid row:
-`aria-selected` on rows, `aria-multiselectable` on the table, and one roving
+`role="grid"` and `aria-multiselectable` on the table, `aria-selected` on rows, and one roving
 `tabindex="0"`. A click selects one row, Ctrl/Cmd-click toggles one,
 Shift-click and Shift+↑/↓ (or Shift+J/K) select the shown range from the
 anchor, ↑/↓ or j/k move, Ctrl/Cmd+A selects every shown row, Escape collapses
-to the focused row and Space/Enter toggle it. Shift-click does not select page
+to the focused row and Space/Enter toggle it. In a selectable tree or grouped
+[`master_detail_table`](@ref), → opens a closed branch row or moves to its
+first child row, and ← closes an open one or moves to its parent row.
+Shift-click does not select page
 text. Clicks on a row's own links, buttons, inputs, labels and forms keep their
 behaviour.
 "Shown" means not hidden, e.g. by the search.
@@ -28502,12 +28784,12 @@ Pair with [`sortable_table_js`](@ref) (which ships `htmxoSortState`) and
 function sortable_table(headers, rows;
                         sortable=true, class="striped", density=:normal, header_align=nothing, id=nothing,
                         download=false, download_filename=nothing,
-                        caption=nothing, default_sort=nothing, role="grid",
+                        caption=nothing, default_sort=nothing, role=:auto,
                         header_groups=nothing,
                         searchable::Bool=false, search_query::AbstractString="", search_param=:auto,
                         selectable=nothing, select_form=nothing, link=nothing,
                         sticky::Bool=true, column_menu=nothing, hidden_columns=(),
-                        relative_to=nothing,
+                        relative_to=nothing, row_header=nothing,
                         texts::TableTexts=_EN_TABLE_TEXTS, _stamp_texts::Bool=true,
                         _presorted::Bool=false, _columns_placed::Bool=false,
                         _relative_projected::Bool=false, _column_groups=nothing, kwargs...)
@@ -28531,6 +28813,8 @@ function sortable_table(headers, rows;
     # A `ColumnSpec(align)` aligns its column's cells; a column of number
     # cells right-aligns its header (see *Column alignment* in `ColumnSpec`).
     rows = _aligned_rows(rows, headers)
+    # The cells of the `row_header` column name their rows (`<th scope="row">`).
+    rows = _row_header_rows(rows, _row_header_column(row_header, headers, header_groups))
     number_cols = _number_columns(rows, length(headers))
     ds = _resolve_default_sort(default_sort, headers)
     # Its rows are built already: a column's sort keys name the orders, and
@@ -28593,7 +28877,11 @@ function sortable_table(headers, rows;
         _row_columns_hidden(r, screen_hidden; folding=!isempty(folded)) for r in body_rows]
     # `data-htmxo-columns`: the table runtime holds the columns' widths
     # (see "Columns keep their widths" above).
-    table_node = h.table(; class=table_class, role, density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
+    # A grid promises arrow keys, which only a selectable table's rows have
+    # (see `role` above); any other table is a plain <table>.
+    role = role === :auto ? (isnothing(selectable) ? nothing : "grid") : role
+    role_attrs = isnothing(role) ? (;) : (; role)
+    table_node = h.table(; class=table_class, role_attrs..., density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
                          data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)..., kwargs...)(
         isempty(screen_hidden) ? thead : _head_columns_hidden(thead, screen_hidden),
         # Keep runtime-sized children as a collection. Splatting heterogeneous
@@ -29184,9 +29472,9 @@ _selection_css() = """
 .htmxo-selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
 .htmxo-selection-bar > button { width: auto; margin: 0; padding: .15em .7em; font-size: .875em; }
 .htmxo-selectable-table tbody > tr[aria-selected] { cursor: default; }
-.htmxo-selectable-table tbody > tr[aria-selected="true"] > td { box-shadow: inset 0 0 0 100vmax var(--htmxo-selected-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 22%, transparent)); }
-.htmxo-selectable-table tbody > tr[data-htmxo-active] > td:first-child { box-shadow: inset 3px 0 0 var(--htmxo-accent, Highlight); }
-.htmxo-selectable-table tbody > tr[aria-selected="true"][data-htmxo-active] > td:first-child { box-shadow: inset 3px 0 0 var(--htmxo-accent, Highlight), inset 0 0 0 100vmax var(--htmxo-selected-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 22%, transparent)); }
+.htmxo-selectable-table tbody > tr[aria-selected="true"] > :is(td, th) { box-shadow: inset 0 0 0 100vmax var(--htmxo-selected-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 22%, transparent)); }
+.htmxo-selectable-table tbody > tr[data-htmxo-active] > :is(td, th):first-child { box-shadow: inset 3px 0 0 var(--htmxo-accent, Highlight); }
+.htmxo-selectable-table tbody > tr[aria-selected="true"][data-htmxo-active] > :is(td, th):first-child { box-shadow: inset 3px 0 0 var(--htmxo-accent, Highlight), inset 0 0 0 100vmax var(--htmxo-selected-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 22%, transparent)); }
 .htmxo-selectable-table tbody > tr[aria-selected]:focus-visible { outline: 2px solid var(--htmxo-accent, Highlight); outline-offset: -2px; }
 $(_tinted_row_css(".htmxo-selectable-table tbody > tr[aria-selected=\"true\"]"))"""
 
@@ -29586,14 +29874,15 @@ function htmxoMdToggle(row, event, key, slot) {
 }
 // Open or close a row's detail `d`, mirroring the state on the row and on its
 // detail control. A row update re-applies it to the rows it replaces.
-// `aria-expanded` is valid on a row only inside a treegrid, so a flat table's
-// row (`data-htmxo-detail-open` without `data-htmxo-parent`) keeps its state in
+// `aria-expanded` is valid on a row only inside a treegrid, so a
+// `master_detail_table` row (`data-htmxo-detail-open`) states it only when
+// rendered in one (a selectable tree's leaf); otherwise it keeps its state in
 // the data attribute, and its detail control tells assistive technology.
 function htmxoMdShow(row, d, show) {
     d.hidden = !show;
     if (row.dataset.htmxoDetailOpen !== undefined) row.dataset.htmxoDetailOpen = String(show);
     if (row.dataset.htmxoTreeOpen === undefined &&
-        (row.dataset.htmxoDetailOpen === undefined || row.dataset.htmxoParent !== undefined))
+        (row.dataset.htmxoDetailOpen === undefined || row.hasAttribute('aria-expanded')))
         row.setAttribute('aria-expanded', show);
     var control = row.querySelector('[data-htmxo-detail-toggle]');
     if (control) {
@@ -29934,7 +30223,7 @@ _md_attr_name(key) = Symbol(replace(string(key), '_' => '-'))
 # Attributes the helpers write on a master row: its pairing id, toggle,
 # expansion state and place in a hierarchy.
 const _MD_ROW_ATTRS = Symbol.(("id", "onclick", "aria-expanded", "aria-level", "hidden",
-    "data-htmxo-parent", "data-htmxo-tree-open", "data-htmxo-detail-open",
+    "data-htmxo-parent", "data-htmxo-level", "data-htmxo-tree-open", "data-htmxo-detail-open",
     "data-htmxo-search", "data-htmxo-tree-row-toggle", "data-htmxo-link-key"))
 
 # A row's own attributes join `attrs`, the row attributes `master_attrs` gave.
@@ -30198,10 +30487,15 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   plain rows with left headers use `density=:compact, header_align=:left,
   class=""`. Detail panels keep their usual spacing and type size.
 - `key(item)`: function returning the row key (sanitised internally).
-- A flat table's row shows its state as `data-htmxo-detail-open="true"|"false"`;
-  key CSS off that. `aria-expanded` sits on the row's native detail control
-  (and on a row only in a hierarchy or grouped table, whose `role="treegrid"`
-  allows it). HTMXObjects ≥ 0.1.35.
+- A row shows its detail's state as `data-htmxo-detail-open="true"|"false"`,
+  a tree or grouped table's branch row its own as `data-htmxo-tree-open`, and
+  a tree row its depth as `data-htmxo-level` (1 for a root); key CSS off
+  those. `aria-expanded` sits on the row's native controls (HTMXObjects
+  ≥ 0.1.35). The table is a plain `<table>` unless it is `selectable`:
+  then it is `role="grid"`, and a tree or grouped table is
+  `role="treegrid"`, whose rows also carry `aria-level` and `aria-expanded`
+  (ARIA allows them on a row only there; see `CHANGELOG.md` for the release
+  before which every table was a grid or treegrid). `role=` overrides it.
 - `master(item)`: function returning the master row's `<td>` cells
   (vector or tuple of nodes), or one `<tr>` holding them. A bare float among
   them becomes a [`number_cell`](@ref) in the table's language (`texts`), and
@@ -30212,7 +30506,7 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   return `h.tr(cells...; parts.action_attrs...)`, with the shared result host
   in a cell carrying `parts.result_attrs`. The row may not set what the helper
   writes itself (`id`, `onclick`, `aria-expanded`, `aria-level`, `hidden`, the
-  `data-htmxo-*` hierarchy and search attributes), `class` when `master_class`
+  `data-htmxo-*` hierarchy, level and search attributes), `class` when `master_class`
   is given, or an attribute `master_attrs` also sets; each throws an
   `ArgumentError`. The first cell (a `<td>` node) is rebuilt to hold the row's
   controls, keeping its attributes; the row passed in is not modified.
@@ -30316,6 +30610,22 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   *Collapse all*, selection bar) and the column headers at the top of the
   window while the rows scroll (default `true`). See *Controls and headers
   stay in view* in [`sortable_table`](@ref).
+- `row_header`: a master row's first cell holds its label and controls and is
+  the row's header, `<th scope="row">` (default `true`): leaf rows, tree
+  branches and group rows alike, so a screen reader says the row's label with
+  each of its values. Where the cell also holds a control (▸, ⓘ) it names its
+  label alone (`aria-labelledby` the label's id, `rowlabel-<key>`): the reader
+  hears "Alpha", not "Details Alpha". A group row whose key and count sit in
+  another column (a `group_summary` took the first) is named by that cell,
+  and a row of one cell (a table of one column, a group heading spanning the
+  table) has no header. While a table is grouped by its first column, which
+  then folds into the group headings, a leaf's first cell shown is its header
+  instead. `row_header=false`
+  writes every cell as a `<td>`; a label or 1-based position names another
+  column. A page's own CSS or script that selects a master row's first cell
+  as `td` (`tr > td:first-child`) must name the cell without its tag
+  (`tr > :first-child`) or turn the header off. See *Row headers* in
+  [`sortable_table`](@ref).
 - `texts`: the words of every built-in control — search, selection bar,
   *Expand all* / *Collapse all*, *Group by* and its pills, the ▸/ⓘ controls'
   accessible names, lazy-detail status lines, the CSV button — as a
@@ -30514,10 +30824,11 @@ a [`tabset`](@ref)'s open tab: opening a row's detail writes `#<key>` (the
 item's `key`; `#row-<key>` while another element of the page has the id
 `<key>`), and closing the row the address names removes it, replacing the
 history entry. Opening the page at `#<key>` or `#row-<key>`, a shared link or a
-reload, opens that row in whatever grouping shows (its groups open, a lazy
-group loads its rows) with its detail, and a fresh navigation scrolls the row in
-just below the sticky line and header ([`url_anchor_script`](@ref), carried by
-[`htmx`](@ref) pages). It needs no app id and works in a static export. An
+reload, or following a link to it on the page opens that row in whatever
+grouping shows (its groups open, a lazy group loads its rows) with its detail,
+and a fresh navigation or a followed link scrolls the row in just below the
+sticky line and header ([`url_anchor_script`](@ref), carried by [`htmx`](@ref)
+pages). It needs no app id and works in a static export. An
 element whose own id is the key wins.
 
 For **lazy** detail loading (fetch each row's detail on first expand rather
@@ -40110,6 +40421,15 @@ receives `htmxo-refresh`. This script sends that event:
 A region keeps the current choice when it is still offered, so a value an
 import just made valid appears without a page reload.
 
+A redrawn region keeps the reader's place: the field that had the keyboard
+focus when its region was drawn again (a committed edit: Enter, Tab to the
+next field, an arrow key on a radio pill, a checked `Records` card) takes it
+back, with its caret. htmx returns the focus only to an element with the same
+`id`, and a generated field has none, so the field is found again by its name
+and type (and value, for a radio or checkbox; the checked one when that value
+is no longer offered), a control without a name by its tag and position. A
+focus that htmx returned, or that the reader moved elsewhere meanwhile, stays.
+
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
 generated form) on that default until the reader sets it: no request sends
@@ -40271,6 +40591,70 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // finishes. Both context-control and operation-form refreshes use it.
     window.htmx.trigger(prior.elt,
       prior.elt.getAttribute('hx-trigger') === 'htmxo-refresh' ? 'htmxo-refresh' : 'change');
+  });
+  // A redrawn region keeps the reader's place. htmx returns the focus after a
+  // swap only to an element with the same id, and a generated field has none:
+  // a committed edit (Enter, Tab, an arrow key on a radio pill) that redraws
+  // the controls around the focused field would leave the focus on the page.
+  // The field is found again in the redrawn region by its name and type (and
+  // its value, for a radio or checkbox; the checked one when that value is no
+  // longer offered), a control without a name by its tag and position, and it
+  // takes the focus and its caret back. A focus the reader moved elsewhere
+  // meanwhile, or one htmx returned, stays where it is.
+  var places = new WeakMap();
+  var PLACES = 'input:not([type="hidden"]), select, textarea, button, [tabindex]';
+  function placeIn(root, el) {
+    var all = Array.prototype.filter.call(root.querySelectorAll(PLACES), function(c) {
+      return c.tagName === el.tagName && (c.name || '') === (el.name || '') &&
+        (c.type || '') === (el.type || '');
+    });
+    var place = {tag: el.tagName, name: el.name || '', type: el.type || '',
+                 value: el.value, index: all.indexOf(el)};
+    try {
+      if (typeof el.selectionStart === 'number') {
+        place.start = el.selectionStart; place.end = el.selectionEnd;
+        place.direction = el.selectionDirection;
+      }
+    } catch (_) {}
+    return place;
+  }
+  function found(root, place) {
+    var all = [];
+    if (root.matches && root.matches(PLACES)) all.push(root);
+    Array.prototype.push.apply(all, root.querySelectorAll ? root.querySelectorAll(PLACES) : []);
+    all = all.filter(function(c) {
+      return c.tagName === place.tag && (c.name || '') === place.name && (c.type || '') === place.type &&
+        !c.disabled && c.getClientRects().length > 0;
+    });
+    if (!all.length) return null;
+    if (place.type === 'radio' || place.type === 'checkbox') {
+      var same = all.filter(function(c) { return c.value === place.value; });
+      if (same.length) return same[0];
+      var checked = all.filter(function(c) { return c.checked; });
+      return checked[0] || all[0];
+    }
+    return all[Math.min(Math.max(place.index, 0), all.length - 1)];
+  }
+  document.addEventListener('htmx:beforeSwap', function(e) {
+    var d = e.detail, config = d && d.requestConfig, target = d && d.target;
+    if (!d.shouldSwap || !config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    var active = document.activeElement;
+    if (!active || active === document.body || !target.contains(active)) return;
+    places.set(d.xhr, placeIn(target, active));
+  });
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var d = e.detail, place = d && d.xhr && places.get(d.xhr);
+    if (!place) return;
+    var active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) { places.delete(d.xhr); return; }
+    // An outer swap of several top-level elements reports each; the field is in one.
+    var el = e.target && found(e.target, place);
+    if (!el) return;
+    places.delete(d.xhr);
+    el.focus({preventScroll: true});
+    if (place.start != null && el.setSelectionRange && el.value === place.value) {
+      try { el.setSelectionRange(place.start, place.end, place.direction); } catch (_) {}
+    }
   });
   document.addEventListener('change', function(e) {
     var t = e.target;
@@ -42479,10 +42863,10 @@ htmxo_utility_styles() = h.style(Raw("""
     --pico-background-color: color-mix(in srgb, var(--pico-primary, #0172ad) 12%, transparent);
     --pico-table-row-stripped-background-color: color-mix(in srgb, var(--pico-primary, #0172ad) 12%, transparent);
 }
-.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > td {
+.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > :is(td, th) {
     font-weight: 600;
 }
-.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > td:first-child {
+.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > :is(td, th):first-child {
     box-shadow: inset 3px 0 0 var(--pico-primary, currentColor);
 }
 .htmxo-error-log { max-height: 30rem; overflow: auto; font-size: 0.8em; }
@@ -43344,10 +43728,10 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
 }
 table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-interval-bounds { white-space: nowrap; }
 table[data-htmxo-columns^="sizing"] > tbody > tr[hidden]:not([id^="detail-"]) { display: table-row !important; visibility: collapse; }
-table[data-htmxo-columns^="sizing"][data-htmxo-columns-break] > tbody > tr:not([id^="detail-"]) > td { overflow-wrap: anywhere; }
+table[data-htmxo-columns^="sizing"][data-htmxo-columns-break] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
 table[data-htmxo-columns="held"] { table-layout: fixed; }
-table[data-htmxo-columns="held"] > tbody > tr > td { overflow-wrap: break-word; }
-table[data-htmxo-columns="held"] > tbody > tr:not([id^="detail-"]) > td { overflow-wrap: anywhere; }
+table[data-htmxo-columns="held"] > tbody > tr > :is(td, th) { overflow-wrap: break-word; }
+table[data-htmxo-columns="held"] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
 tr[id^="detail-"] > td > :is(.htmxo-md-detail, .htmxo-md-detail-slot) { contain: inline-size; }
 
 /* A number input with a range (`number_domain`): the slider, then the number

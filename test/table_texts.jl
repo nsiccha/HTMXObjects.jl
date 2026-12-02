@@ -330,7 +330,7 @@ end
             [...root('de').querySelectorAll('.htmxo-group-pills button')].find(b => b.textContent.includes('Land')).click();
             const groupCount = key => {
                 const label = [...document.querySelectorAll('#de [data-htmxo-group-label]')].find(l => l.textContent === key);
-                return label && label.closest('td').querySelector('[data-htmxo-group-count]').textContent;
+                return label && label.closest('td, th').querySelector('[data-htmxo-group-count]').textContent;
             };
             check('group-count', await wait(() => groupCount('Bayern') === '(1.200)'));
             check('short-group-count', groupCount('Hessen') === '(472)');

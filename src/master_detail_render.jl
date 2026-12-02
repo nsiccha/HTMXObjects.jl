@@ -93,6 +93,16 @@ function _master_detail_table(headers, items;
     selecting = !isnothing(selectable)
     selecting || all(isnothing, (select_form, select_value, select_submit)) || throw(ArgumentError(
         "master_detail_table: select_form/select_value/select_submit require selectable=<input name>"))
+    # The table's ARIA role promises its keys. A selectable table's rows move
+    # with ↑/↓ (and a tree's branches open with →/←), so it is a grid, or a
+    # treegrid whose rows state their level and open state in ARIA. Any other
+    # table is a plain <table>, which a screen reader reads with its own table
+    # commands. ARIA allows a row's `aria-level` and `aria-expanded` only in a
+    # treegrid, so elsewhere a tree row's depth is `data-htmxo-level`, and its
+    # native ▸/▾ buttons carry the open state. A caller's `role` wins.
+    role = haskey(kwargs, :role) ? kwargs[:role] :
+        selecting ? (isnothing(children) ? "grid" : "treegrid") : nothing
+    tree_aria = !isnothing(children) && role == "treegrid"
     ncols = length(headers)
     (!isnothing(children) || !isnothing(detail_url) || !isnothing(detail)) || throw(ArgumentError(
         "master_detail_table: supply `detail` (eager body) or `detail_url` (lazy URL)"))
@@ -155,11 +165,12 @@ function _master_detail_table(headers, items;
         end
         if !isnothing(children)
             attrs[:data_htmxo_parent] = parent
-            attrs[:aria_level] = string(level)
+            attrs[:data_htmxo_level] = string(level)
+            tree_aria && (attrs[:aria_level] = string(level))
             ancestors_open || (attrs[:hidden] = true)
             if branch && branches_collapsible
                 attrs[:data_htmxo_tree_open] = string(open)
-                attrs[:aria_expanded] = string(open)
+                tree_aria && (attrs[:aria_expanded] = string(open))
             end
             if !isnothing(lazy_rows)
                 attrs[:data_htmxo_lazy_rows] = lazy_rows.url
@@ -298,7 +309,7 @@ function _master_detail_table(headers, items;
             (m, d) = master_detail_pair(item_key, cells, body, ncols;
                                     master_class, detail_class, master_attrs=attrs,
                                     initially_open=detail_open && ancestors_open, detail_url=url, detail_instance,
-                                    row_toggle=!selecting, texts, _row_expanded=!isnothing(children))
+                                    row_toggle=!selecting, texts, _row_expanded=tree_aria)
             push!(rows, m, d)
         end
         visit_children(descendants, safe, level, ancestors_open && branch_open)
@@ -315,11 +326,15 @@ function _master_detail_table(headers, items;
     # Every row this call renders (a whole table, a row update, lazy rows, the
     # browser's group-row template) aligns the cells of an aligned column.
     rows = _aligned_rows(rows, headers)
+    # A master row's first cell holds its label and controls: it is the row's
+    # header (`row_header=true` by default; `false` leaves every cell a `<td>`).
+    rows = _row_header_rows(rows, _row_header_column(get(kwargs, :row_header, true), headers,
+        get(kwargs, :header_groups, nothing)))
     _rows_only && return rows
     isnothing(update) || return _md_row_update(rows, get(kwargs, :id, nothing);
         something(_update_scope, (; ids=["row-" * _md_safe_key(k) for k in update_keys]))...,
         places=placed)
-    table_attrs = isnothing(children) ? (;) : (; data_htmxo_hierarchy="", role="treegrid")
+    table_attrs = (; (isnothing(children) ? (;) : (; data_htmxo_hierarchy=""))..., role)
     selecting && (table_attrs = (; table_attrs..., aria_multiselectable="true"))
     # The expand controls name the body they drive; a body without a caller id
     # gets one from its root keys, which are unique on the page.
@@ -357,11 +372,11 @@ function _master_detail_table(headers, items;
     # disagree on which style governs a break beside an atomic button, so a
     # control after the label and a glyph before it are joined by U+2060.
     rules = """
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-tree-toggle] { width: auto; margin: 0 .35em 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; line-height: inherit; vertical-align: baseline; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-tree-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-detail-toggle] { width: auto; margin: 0 0 0 .5em; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
-    [data-htmxo-hierarchy] > tbody > tr > td > button[data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    [data-htmxo-group-columns] td > * + [data-htmxo-fold-summary] { margin-inline-start: .5em; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle] { width: auto; margin: 0 .35em 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; line-height: inherit; vertical-align: baseline; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-detail-toggle] { width: auto; margin: 0 0 0 .5em; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
+    [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    [data-htmxo-group-columns] :is(td, th) > * + [data-htmxo-fold-summary] { margin-inline-start: .5em; }
     [data-htmxo-hierarchy] > tbody > tr[hidden] { display: none !important; }
     .htmxo-tree-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
     .htmxo-tree-controls > button { width: auto; margin: 0; padding: .15em .7em; font-size: .875em; }
@@ -380,25 +395,25 @@ function _master_detail_table(headers, items;
     .htmxo-group-pills[role="group"] > .htmxo-group-pill[data-htmxo-drop="before"] { box-shadow: -3px 0 0 var(--pico-contrast, CanvasText); }
     .htmxo-group-pills[role="group"] > .htmxo-group-pill[data-htmxo-drop="after"] { box-shadow: 3px 0 0 var(--pico-contrast, CanvasText); }
     .htmxo-group-pills .htmxo-group-level { margin-inline-end: .35em; font-size: .85em; opacity: .8; }
-    [data-htmxo-group] > td:first-child { white-space: nowrap; }
-    [data-htmxo-group] > td select { width: auto; margin: 0; padding-block: .15em; }
+    [data-htmxo-group] > :is(td, th):first-child { white-space: nowrap; }
+    [data-htmxo-group] > :is(td, th) select { width: auto; margin: 0; padding-block: .15em; }
     tr[aria-busy="true"] [data-htmxo-tree-toggle] { cursor: progress; opacity: .6; }
     [data-htmxo-row-label] > [data-htmxo-tree-label] { width: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; text-align: start; white-space: normal; font: inherit; }
-    [data-htmxo-row-label] > [data-htmxo-tree-label]::before { content: "▸\\2060"; margin-right: .35em; }
-    [data-htmxo-row-label] > [data-htmxo-tree-label][aria-expanded="true"]::before { content: "▾\\2060"; }
+    [data-htmxo-row-label] > [data-htmxo-tree-label]::before { content: "▸\\2060"; content: "▸\\2060" / ""; margin-right: .35em; }
+    [data-htmxo-row-label] > [data-htmxo-tree-label][aria-expanded="true"]::before { content: "▾\\2060"; content: "▾\\2060" / ""; }
     [data-htmxo-row-label] > [data-htmxo-tree-label]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .2em; }
     [data-htmxo-row-label] > [data-htmxo-detail-toggle] { width: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-primary, LinkText); text-align: start; text-decoration: underline; white-space: normal; }
     [data-htmxo-hierarchy] [data-htmxo-row-label] > [data-htmxo-detail-toggle] { color: inherit; text-decoration: none; font: inherit; }
-    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle]::before { content: "▸\\2060"; margin-right: .35em; }
-    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle][aria-expanded="true"]::before { content: "▾\\2060"; }
+    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle]::before { content: "▸\\2060"; content: "▸\\2060" / ""; margin-right: .35em; }
+    [data-htmxo-hierarchy] tr:not([data-htmxo-tree-open]) [data-htmxo-row-label] > [data-htmxo-detail-toggle][aria-expanded="true"]::before { content: "▾\\2060"; content: "▾\\2060" / ""; }
     [data-htmxo-row-label] > [data-htmxo-detail-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .2em; }
-    td > button[data-htmxo-disclosure] { width: auto; margin: 0 .4em 0 0; padding: 0 .2em; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
-    td > button[data-htmxo-disclosure]:hover { color: var(--pico-primary, LinkText); }
-    td > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    td:has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
-    td > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
-    td > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; }
-    """ * join(("[data-htmxo-hierarchy] > tbody > tr[aria-level=\"$level\"] > td:first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
+    :is(td, th) > button[data-htmxo-disclosure] { width: auto; margin: 0 .4em 0 0; padding: 0 .2em; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
+    :is(td, th) > button[data-htmxo-disclosure]:hover { color: var(--pico-primary, LinkText); }
+    :is(td, th) > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
+    :is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
+    :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
+    :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
+    """ * join(("[data-htmxo-hierarchy] > tbody > tr[data-htmxo-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
                   for level in 2:max(max_level[], _max_level)), "\n")
     table = h.div(h.style(Raw(rules)), table, (isempty(details) ? () : (_MDDetailsMarkdown(details),))...)
     # A hierarchy always carries the (possibly hidden) search scaffold: its
@@ -516,6 +531,24 @@ function _place_fold_controls!(cells)
     if !(isempty(moved) && isempty(summaries))
         cell = cells[shown]
         cells[shown] = Node(HTMX.tag(cell), HTMX.attrs(cell), Any[moved..., HTMX.children(cell)..., summaries...])
+    end
+    # The row's header follows its controls: while the row-header column is
+    # folded into a group heading, the first cell shown is the row's header
+    # in its place, naming the row's other shown cells. ARIA allows a `td` in
+    # a table no `rowheader` role, so the cell itself is written as a `th`.
+    # The mark lets the runtime write it as a `td` again when the column shows
+    # (`htmxoColumnsShow`, which leaves a cell htmx or _hyperscript wired
+    # alone, as this does).
+    cell = cells[shown]
+    hidden_cell(c) = !isnothing(_node_attr(c, "data-htmxo-column-hidden"))
+    wired(c) = any(k -> (n = replace(string(k), '_' => '-'); n == "-" || startswith(n, "hx-") || startswith(n, "data-hx-")),
+        keys(HTMX.attrs(c)))
+    if HTMX.tag(cell) === :td && !wired(cell) && count(c -> _is_cell(c) && !hidden_cell(c), cells) >= 2 &&
+            any(c -> _is_cell(c) && HTMX.tag(c) === :th && _node_attr(c, "scope") == "row" && hidden_cell(c), cells)
+        attrs = copy(HTMX.attrs(cell))
+        attrs[:scope] = "row"
+        attrs[Symbol("data-htmxo-row-header")] = ""
+        cells[shown] = Node(:th, attrs, HTMX.children(cell))
     end
     cells
 end

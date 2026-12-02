@@ -314,7 +314,7 @@ end
     # p3 is in both rule groups: each opens, and each copy shows with its detail open.
     for g in ("Shops", "Media")
         @test contains(tr(page, group_row(page, g)), "data-htmxo-tree-open=\"true\"")
-        @test contains(tr(page, group_row(page, g)), "aria-expanded=\"true\"")
+        @test !contains(tr(page, group_row(page, g)), "aria-expanded")
         leaf = tr(page, "row-group--$g--p3")
         @test contains(leaf, "data-htmxo-detail-open=\"true\"") && !contains(leaf, "hidden")
         @test !contains(tr(page, "detail-group--$g--p3"), "hidden")
@@ -424,7 +424,7 @@ end
     treeargs = (; key=n -> n.id, master=n -> (h.td(n.id),), children=n -> n.kids, detail=n -> "d")
     deep = html(master_detail_table(["Id"], tree; treeargs..., update_rows="c"))
     @test row(deep, "row-c") == row(html(master_detail_table(["Id"], tree; treeargs...)), "row-c")
-    @test contains(deep, "data-htmxo-parent=\"row-b\"") && contains(deep, "aria-level=\"3\"") && count("<tr", deep) == 2
+    @test contains(deep, "data-htmxo-parent=\"row-b\"") && contains(deep, "data-htmxo-level=\"3\"") && count("<tr", deep) == 2
     @test places(deep) == "{'row-c':['','']}"
     wide = [(; id="a", kids=[(; id="b", kids=[]), (; id="c", kids=[])]), (; id="d", kids=[])]
     @test places(html(master_detail_table(["Id"], wide; treeargs..., update_rows=["c", "d"]))) ==
@@ -1360,7 +1360,7 @@ end
             check('reparented', kids('kz46') === 'r3' && kids('needs') === '' && row('r3').previousElementSibling === row('kz46') &&
                 kids() === 'kz10,kz81,kz93,kz46,kz49,kz66,needs,none' && paired('vat'));
             check('reparented-controls', row('kz46').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-controls') === 'row-r3' &&
-                row('r3').getAttribute('aria-level') === '2');
+                row('r3').dataset.htmxoLevel === '2' && !row('r3').hasAttribute('aria-level'));
             // A parent's key re-renders the parent row alone; a named child
             // that is gone leaves with its detail.
             const r9 = row('r9'), kz93 = row('kz93');
@@ -1488,7 +1488,7 @@ end
             await wait(() => detail('group--Shops--p3').textContent.includes('memo 3') && detail('group--Media--p3').textContent.includes('memo 3'));
             check('rule-details', !detail('group--Shops--p3').hidden && detail('group--Shops--p3').textContent.includes('memo 3') &&
                 !detail('group--Media--p3').hidden && detail('group--Media--p3').textContent.includes('memo 3'));
-            check('rule-aria', row('g-rule--group--Shops').getAttribute('aria-expanded') === 'true' &&
+            check('rule-aria', row('g-rule--group--Shops').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-expanded') === 'true' && !row('g-rule--group--Shops').hasAttribute('aria-expanded') &&
                 row('group--Shops--p3').querySelector('[data-htmxo-detail-toggle]').getAttribute('aria-expanded') === 'true');
             check('rule-others-closed', detail('group--Shops--p1').hidden);
             // Party grouping, p1 opened: lazy-sized Acme renders eagerly and open.
@@ -1601,7 +1601,7 @@ end
             await openDetail('group--Review--a1');
             await act(detail('group--Review--a1').querySelector('[data-approve]'), row('group--Review--a1'));
             check('new-group-opens', row('docs--group--Approved') && row('docs--group--Approved').dataset.htmxoTreeOpen === 'true' &&
-                row('docs--group--Approved').getAttribute('aria-expanded') === 'true' && !row('group--Review--a1'));
+                row('docs--group--Approved').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-expanded') === 'true' && !row('docs--group--Approved').hasAttribute('aria-expanded') && !row('group--Review--a1'));
             check('new-group-detail', shownOpen('group--Approved--a1'));
             check('new-group-focus', document.activeElement === control('group--Approved--a1'));
             await wait(() => detail('group--Approved--a1').textContent.includes('a1 Approved'));
@@ -2110,7 +2110,7 @@ end
     @test cell(row(sums, group_row(sums, "Acme")), 0) == "-100.0" && cell(row(sums, group_row(sums, "Prime Video")), 0) == "-50.0"
     @test number(row(sums, group_row(sums, "Acme")), 0) == "-100.0"
     # The other columns stay blank; the first holds the key and count.
-    @test contains(row(sums, group_row(sums, "Acme")), "<small data-htmxo-group-count=\"\">(3)</small></button></span></td><td></td>")
+    @test contains(row(sums, group_row(sums, "Acme")), "<small data-htmxo-group-count=\"\">(3)</small></button></span></th><td></td>")
     each = html(grouped(group_by="party", group_summary=[
         "IBAN" => ColumnSummary(:count),
         "Amount" => ColumnSummary(:mean, t -> t.amount)]))
@@ -2165,7 +2165,7 @@ end
     @test !contains(table_rows(replace(page, store => "")), "data-htmxo-leaf=\"p1\"")
     # Deep enough indentation for every level the pills can nest, however
     # `group_by` is written.
-    @test contains(html(grouped(group_by=["party"])), "tr[aria-level=\"4\"]") && contains(html(grouped(group_by="party")), "tr[aria-level=\"4\"]")
+    @test contains(html(grouped(group_by=["party"])), "tr[data-htmxo-level=\"4\"]") && contains(html(grouped(group_by="party")), "tr[data-htmxo-level=\"4\"]")
     # Markdown: the summaries, none of the browser's scaffolding. "Acme Prime"
     # names its group row, its leaf row and, after the table, that leaf's detail.
     md = to_markdown_string(grouped(group_by="party", group_summary=["Amount" => ColumnSummary(:sum, t -> t.amount)]))
@@ -2320,9 +2320,11 @@ end
     first_col = html(grouped(group_by="party", group_summary=["Party" => ColumnSummary(:tally, t -> t.iban),
         "IBAN" => ColumnSummary(:count)]))
     acme_row = row(first_col, group_row(first_col, "Acme"))
-    tds = [m.match for m in eachmatch(r"<td[^>]*>.*?</td>"s, acme_row)]
+    tds = [m.match for m in eachmatch(r"<t[dh][^>]*>.*?</t[dh]>"s, acme_row)]
     @test length(tds) == 3 && contains(tds[1], "data-htmxo-group-summary=\"0\"") && contains(tds[1], "aria-label=\"Toggle child rows\"")
     @test !contains(tds[1], "data-htmxo-group-label") && contains(tds[3], "<strong data-htmxo-group-label=\"\">Acme</strong>")
+    # The cell holding the key and count names the row, not the sum before it.
+    @test startswith(tds[1], "<td") && startswith(tds[3], "<th scope=\"row\">")
     @test contains(tds[2], ">3</td>")
     number_first = html(grouped(group_by="party", group_summary=["Party" => ColumnSummary(:count)]))
     @test contains(row(number_first, group_row(number_first, "Acme")), "<span data-htmxo-summary-value=\"\">3</span>")
@@ -2846,7 +2848,7 @@ end
             // Sorting by Amount orders the groups by their low ends: Acme
             // (−105), Bakery (−100), Prime Video (−55), Acme Prime (−30).
             s().querySelectorAll('thead th')[2].click();
-            const groups = Array.from(s().querySelector('table').tBodies[0].rows).filter(r => r.getAttribute('aria-level') === '1').map(r => r.id).join(',');
+            const groups = Array.from(s().querySelector('table').tBodies[0].rows).filter(r => r.dataset.htmxoLevel === '1').map(r => r.id).join(',');
             check('sorted', groups === 'row-r--group--Acme,row-r--group--Bakery,row-r--group--Prime--Video,row-r--group--Acme--Prime' || groups);
             finish();
         });
@@ -3667,7 +3669,7 @@ end
                 const flatExport = csv();
                 check(flatExport.split('\n').length === 4 && flatExport.split('\n')[0].split(',').length === 9, 'flat shape');
                 check(flatExport.includes('Plasma,Peak,5th,8.12345,0.12345,10.23456'), 'exact fields');
-                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] td').colSpan === 2, 'fold and span');
+                check(cols() === 3 && body.querySelector('tr[data-htmxo-group] > :is(td, th)').colSpan === 2, 'fold and span');
                 const total = () => body.querySelector('[data-htmxo-group-summary]');
                 check(visible(total()) && total().textContent.trim() === '3', 'group summary');
                 const toggle = leaf().querySelector('[data-htmxo-detail-toggle]');
