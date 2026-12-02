@@ -364,7 +364,7 @@ end
 
 @testitem "an error hook delegates selectively without recording or notifying twice" tags=[:unit, :server] begin
     using HTMXObjects, HTTP, Logging
-    import HTMXObjects: h, _invoke_error_handler
+    import HTMXObjects: h, _invoke_error_handler, to_markdown_string
 
     struct StoragePressure <: Exception end
     Base.showerror(io::IO, ::StoragePressure) = print(io, "synthetic storage pressure")
