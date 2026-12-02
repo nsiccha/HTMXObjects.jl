@@ -34,7 +34,7 @@ export MarkdownRenderer, DefaultMarkdownRenderer, markdown_node,
     markdown_children, markdown_text_run, markdown_parser
 export decorated_link
 export Glossary, GlossaryTerm, glossary_section, term, link_terms, glossary_script
-export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts
+export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts, default_error
 export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
@@ -15267,6 +15267,38 @@ record_error(err, bt, req) = _record_error(err, bt, req; status=nothing)
 
 include("error_recorder.jl")
 
+struct _DefaultError end
+
+"""
+    default_error()
+
+Return this marker from an `__error__` hook to use the framework's standard
+error article for that exception. It preserves the recorded error id, caller-fault
+message, `__error_texts__` and `__show_error_cause__` settings. It does not record
+again or repeat `__on_error__`. Returning `nothing` still means empty content.
+
+For example, handle a known transient server exception on a synchronous route
+and delegate every other error:
+
+```julia
+__error__(err, uid) = unwrap_error(err) isa StoragePressure ?
+    HTTP.Response(503, ["Retry-After" => "30", "Content-Type" => "text/plain"];
+                  body="Storage temporarily unavailable; error id=\$uid") :
+    default_error()
+```
+
+Here `StoragePressure` is an application-defined exception, not a [`CallerFault`](@ref)
+(which requires a 4xx status). A hook's `HTTP.Response` keeps its own status and
+headers, including for htmx requests, and gains `X-HTMXO-Error-Id`. The error log
+is captured before rendering: its `status:` remains the exception's classification
+(500 for this server exception), not the hook's final 503. A response cannot change
+the status after streaming has begun.
+
+The marker is interpreted by the error dispatcher, including [`safely`](@ref);
+it is not itself an article or a route response.
+"""
+default_error() = _DefaultError()
+
 """
     _default_error_render(uid, path, texts=_EN_ERROR_TEXTS)
 
@@ -15383,7 +15415,8 @@ end
 # after the error is recorded but before rendering — the hook point for running
 # an extra command once HTMXObjects' built-in logging has run. A failure inside
 # the hook is logged, never swallowed silently. Then invoke the user's
-# `__error__` render hook if present, else fall back to the default article in
+# `__error__` render hook if present, falling back when it returns
+# `default_error()` or is absent, to the default article in
 # the object's `__error_texts__`. `__error__` is called with the exception, plus
 # the recorded error id when it takes two arguments, so `__error__ = rethrow`
 # works.
@@ -15400,7 +15433,8 @@ function _invoke_error_handler(obj, err, uid, path)
     end
     if obj !== nothing && hasproperty(obj, :__error__)
         hook = getproperty(obj, :__error__)
-        return _error_hook_takes_id(obj, hook, err, uid) ? hook(err, uid) : hook(err)
+        rendered = _error_hook_takes_id(obj, hook, err, uid) ? hook(err, uid) : hook(err)
+        rendered isa _DefaultError || return rendered
     end
     texts = _error_texts(obj)
     inner = unwrap_error(err)
@@ -15553,8 +15587,8 @@ whole page.
         h.article(... expensive rendering ...)
     end
 
-If `obj` defines `__error__`, that hook is used; otherwise the default article
-with the recorded uid is returned.
+If `obj` defines `__error__`, that hook is used. If it returns [`default_error()`](@ref),
+or no hook is defined, the default article with the recorded uid is returned.
 """
 function safely(f; obj=nothing, req=nothing)
     try
