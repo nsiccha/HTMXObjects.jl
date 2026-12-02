@@ -33,7 +33,7 @@ export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, math_script, math_style
 export MarkdownRenderer, DefaultMarkdownRenderer, markdown_node,
     markdown_children, markdown_text_run, markdown_parser
 export decorated_link
-export Glossary, GlossaryTerm, glossary_section, term, link_terms, glossary_script
+export Glossary, GlossaryTerm, glossary_section, glossary_terms, term, link_terms, glossary_script
 export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts, default_error
 export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt

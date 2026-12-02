@@ -100,8 +100,8 @@ function _glossary_slug(term::AbstractString)
 end
 
 """
-    Glossary(terms; href="", title="Glossary")
-    Glossary(["topic" => terms, …]; href="", title="Glossary")
+    Glossary(terms; href="", title="Glossary", link_attrs=(;))
+    Glossary(["topic" => terms, …]; href="", title="Glossary", link_attrs=(;))
 
 An app's glossary: its [`GlossaryTerm`](@ref)s (a `"term" => "definition"`
 pair stands for a term without other forms) and `href`, the address of the
@@ -110,6 +110,14 @@ page that shows it with [`glossary_section`](@ref). A term's link is
 page they are on, for a glossary on the same page. `title` heads the glossary
 section and the glossary a [`pdf_report`](@ref) appends; write it in the app's
 language (`"Glossar"`).
+
+`link_attrs` is a named tuple of HTML attributes for every generated entry
+link: prose links, the tooltip's entry link, and related-entry links. For an
+app's existing dialog, pass `link_attrs=(data_kb_modal="",)`. Attribute names
+follow `h.a` (underscores become hyphens); `class` adds classes. `href`,
+`aria_describedby` and `tabindex` are reserved for the framework. Markdown
+keeps ordinary links. [`glossary_terms`](@ref) finds the entries used by content,
+including text that automatic linking deliberately leaves alone.
 
 Without topics the glossary lists its terms alphabetically. Given as
 `"topic" => terms` pairs, it lists each topic under its own heading, topics
@@ -155,9 +163,10 @@ struct Glossary
     title::String
     pattern::Regex
     lookup::Dict{String,GlossaryTerm}
+    link_attrs::NamedTuple
 end
 
-function Glossary(items::AbstractVector; href::AbstractString="", title::AbstractString="Glossary")
+function Glossary(items::AbstractVector; href::AbstractString="", title::AbstractString="Glossary", link_attrs=(;))
     isempty(items) && throw(ArgumentError("Glossary: no terms"))
     topics = _glossary_topics(items)
     written = isempty(topics) ? GlossaryTerm[GlossaryTerm(t) for t in items] : reduce(vcat, last.(topics))
@@ -172,7 +181,28 @@ function Glossary(items::AbstractVector; href::AbstractString="", title::Abstrac
     heading = strip(title)
     isempty(heading) && throw(ArgumentError("Glossary: the title is blank"))
     sort!(entries; by=t -> lowercase(Base.Unicode.normalize(replace(t.term, _GLOSSARY_FOLDS...); stripmark=true)))
-    Glossary(entries, topics, String(href), String(heading), _glossary_pattern(keys(lookup)), lookup)
+    Glossary(entries, topics, String(href), String(heading), _glossary_pattern(keys(lookup)), lookup,
+             _glossary_link_attrs(link_attrs))
+end
+
+function _glossary_link_attrs(attrs)
+    attrs isa NamedTuple || throw(ArgumentError("Glossary: link_attrs must be a named tuple of HTML attributes"))
+    normalized = HTMX.attrs(h.a(; attrs...))
+    for key in (:href, Symbol("aria-describedby"), :tabindex)
+        haskey(normalized, key) && throw(ArgumentError("Glossary: link_attrs cannot replace $key"))
+    end
+    (; normalized...)
+end
+
+# Start with framework attributes, then add the app's attributes. The constructor
+# rejects reserved attributes; classes augment the tooltip's runtime hook.
+function _glossary_link(text, g::Glossary; kwargs...)
+    node = h.a(text; kwargs...)
+    attrs = HTMX.attrs(node)
+    for (key, value) in pairs(g.link_attrs)
+        attrs[key] = key === :class && haskey(attrs, key) ? string(attrs[key], " ", value) : value
+    end
+    node
 end
 
 function _glossary_lookup(entries)
@@ -249,6 +279,8 @@ _glossary_pattern(spellings) = Regex(string("(?<!", _GLOSSARY_WORD, ")(?:",
     ")(?!", _GLOSSARY_WORD, ")"))
 
 _glossary_entry(g::Glossary, text::AbstractString) = get(g.lookup, replace(text, r"\s+" => " "), nothing)
+_glossary_matches(g::Glossary, text::AbstractString) =
+    ((m, _glossary_entry(g, m.match)) for m in eachmatch(g.pattern, text))
 
 # The address of a term's entry; `""` in a PDF, whose glossary is appended.
 _glossary_href(g::Glossary, t::GlossaryTerm) = string(g.href, "#term-", t.id)
@@ -328,7 +360,7 @@ function _glossary_entry_html(entries, t, audience, labels)
     links = Any[]
     for (i, (r, href)) in enumerate(related)
         i > 1 && push!(links, ", ")
-        link = isnothing(href) ? r.term : h.a(r.term; href)
+        link = isnothing(href) ? r.term : _glossary_link(r.term, entries.glossary; href)
         push!(links, r.private ? private(link; mark=false) : link)
     end
     see = isempty(links) ? () : (h.small(labels.see, ": ", links...),)
@@ -540,8 +572,7 @@ end
 function _link_text(text::AbstractString, w::_TermWalk)
     pieces = Any[]
     last = firstindex(text)
-    for m in eachmatch(w.glossary.pattern, text)
-        entry = _glossary_entry(w.glossary, m.match)
+    for (m, entry) in _glossary_matches(w.glossary, text)
         (isnothing(entry) || entry.id in w.seen) && continue
         m.offset > last && push!(pieces, text[last:prevind(text, m.offset)])
         push!(pieces, _term_link(w, m.match, entry))
@@ -561,9 +592,9 @@ function _term_link(w::_TermWalk, text::AbstractString, entry::GlossaryTerm)
     id = string("htmxo-term-", entry.id, "-", w.token, "-", w.count)
     href = _glossary_href(w.glossary, entry)
     box = h.span(h.span(entry.definition; id, role="tooltip"),
-                 h.a(w.glossary.title * " →"; href, class="htmxo-term-more", tabindex="-1");
+                 _glossary_link(w.glossary.title * " →", w.glossary; href, class="htmxo-term-more", tabindex="-1");
                  class="htmxo-term-def")
-    link = h.span(h.a(String(text); href, aria_describedby=id), html_only(box); class="htmxo-term")
+    link = h.span(_glossary_link(String(text), w.glossary; href, aria_describedby=id), html_only(box); class="htmxo-term")
     entry.private ? private(link; public=String(text), mark=false) : link
 end
 
@@ -633,6 +664,89 @@ function _link_terms(prose::SemanticProse, w::_TermWalk)
     node = _link_terms(_prose_node(_prose_ast(prose.markdown, prose.math)), w)
     w.count == before ? prose : _LinkedProse(node, strip(to_markdown_string(_md_escaped(node))), prose.math)
 end
+
+"""
+    glossary_terms(value, g::Glossary; audience=...)
+
+The distinct [`GlossaryTerm`](@ref) entries used in `value`, in the glossary's
+alphabetical order. Uses the same whole-word, longest-first, spelling-variant
+matcher as [`link_terms`](@ref), and resolves explicit [`term`](@ref) uses by
+their `of` name or id. Unlike automatic linking, this query also reads headings,
+code, link text and control labels. A string is read as literal text; for Markdown
+pass `render_markdown(text)` so markup and link destinations are not matched.
+
+`audience` defaults to the current answer's reader (`:public` outside a request).
+Only that reader's visible content and entries participate. Private builders run
+only for a private reader, under that audience. Raw HTML, snapshots, attributes,
+scripts, math, and generated definition boxes are not searched. A subtree marked
+`data_htmxo_no_terms=""` is excluded, preserving an embedded card's own glossary.
+Query the original content **before** enclosing its linked result in that boundary.
+
+```julia
+used = glossary_terms(content, g)
+terms_used = h.dl((item for t in used for item in
+    (h.dt(term(t.term; of=t.id)), h.dd(t.definition; data_htmxo_no_terms="")))...)
+card = h.article(link_terms((content, terms_used), g); data_htmxo_no_terms="")
+```
+
+This gives HTML and plain/shared exports the definitions themselves. Omit the
+section when `used` is empty. Query and render for the same audience; rebuild from
+original content when definitions change. Existing generated links are recognized
+by their entry destination, without searching their tooltip definitions.
+"""
+function glossary_terms(value, g::Glossary; audience=_ambient_audience())
+    _with_audience(_check_audience(audience, "glossary_terms")) do
+        used = Set{String}()
+        _glossary_uses!(used, value, g)
+        [t for t in g.terms if t.id in used && _glossary_shown(t, audience)]
+    end
+end
+
+_glossary_uses!(used, value, g) = nothing
+function _glossary_uses!(used, text::AbstractString, g)
+    for (_, entry) in _glossary_matches(g, text)
+        isnothing(entry) || push!(used, entry.id)
+    end
+end
+_glossary_uses!(used, use::TermUse, g) = push!(used, _glossary_entry(g, use).id)
+function _glossary_uses!(used, values::Union{AbstractVector,Tuple}, g)
+    for value in values
+        _glossary_uses!(used, value, g)
+    end
+end
+_glossary_uses!(used, value::Pair, g) = _glossary_uses!(used, first(value), g)
+
+const _GLOSSARY_NON_TEXT = Set{Symbol}([:head, :title, :script, :style, :template,
+    :noscript, :svg, :math, :canvas, :iframe, :object, :video, :audio])
+function _glossary_uses!(used, node::Node, g)
+    attrs = HTMX.attrs(node)
+    (HTMX.tag(node) in _GLOSSARY_NON_TEXT || haskey(attrs, Symbol("data-htmxo-no-terms")) ||
+     haskey(attrs, Symbol("data-htmxo-math"))) && return
+    if _is_term_link(attrs)
+        # A generated link may have an explicit `of` whose visible text differs.
+        # Column-help wrappers and foreign glossary links contribute no entries.
+        kids = HTMX.children(node)
+        if !isempty(kids) && first(kids) isa Node && HTMX.tag(first(kids)) === :a
+            href = get(HTMX.attrs(first(kids)), :href, nothing)
+            for entry in g.terms
+                href == _glossary_href(g, entry) && push!(used, entry.id)
+            end
+        end
+        return
+    end
+    _glossary_uses!(used, HTMX.children(node), g)
+end
+_glossary_uses!(used, doc::HTMLDocument, g) = _glossary_uses!(used, doc.root, g)
+_glossary_uses!(used, response::HXResponse, g) = _glossary_uses!(used, response.value, g)
+_glossary_uses!(used, value::HtmlOnly, g) = _glossary_uses!(used, value.content, g)
+_glossary_uses!(used, value::Private, g) = _glossary_uses!(used, _shown(value), g)
+_glossary_uses!(used, value::_PrivateMark, g) = _glossary_uses!(used, value.content, g)
+_glossary_uses!(used, value::SemanticNode, g) = _glossary_uses!(used, _semantic_html_node(value), g)
+_glossary_uses!(used, value::_GlossaryEntries, g) = nothing
+_glossary_uses!(used, value::_LinkedProse, g) = _glossary_uses!(used, value.node, g)
+_glossary_uses!(used, value::_LabelledControl, g) = _glossary_uses!(used, value.control, g)
+_glossary_uses!(used, value::_MDCompanionRow, g) = _glossary_uses!(used, value.row, g)
+_glossary_uses!(used, value::_TabsetPart, g) = _glossary_uses!(used, value.node, g)
 
 # The rendered prose writes its text verbatim into Markdown, where a character
 # its source had escaped (`\*`, `\$`) would turn into markup again; escaped
