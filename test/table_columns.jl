@@ -63,10 +63,15 @@ using TestItemRunner
             toggle.click(); await pause();
             out.reopenedNotes = measure('normal').openNotes;
             out.detailStable = widths(t) === before;
-            // The automatic tightening is reversible when more room returns.
+            // Tightening is reversible when measured with more room. Force
+            // the measurement here: dump-dom's virtual clock can advance
+            // the timers without delivering a ResizeObserver frame. The
+            // live-browser item below covers automatic resizing.
             document.getElementById('normal-frame').style.width = '1800px';
+            htmxoColumnsMeasure(t, true);
             await pause(); out.resizedWide = measure('normal');
             document.getElementById('normal-frame').style.width = '948px';
+            htmxoColumnsMeasure(t, true);
             await pause(); out.resizedBack = measure('normal');
           } catch (error) { out.error = String(error); }
           const pre = document.createElement('pre'); pre.id = 'out';
