@@ -80,6 +80,7 @@ export KeySubscriptions, subscribe_key!, unsubscribe_key!, serve_key_feed!,
 export semantic_descriptor, operation_form, semantic_app, semantic_control, semantic_follow_script, internal_input, InputSection, set_inputs, open_tab, Records, record_view, all_records
 export checked_records, record_faults
 export NumberDomain, number_domain, number_record, number_control_script
+export TableOptions, table_options
 export browser_module, BrowserModule, bound_columns_attrs, semantic_browser_script
 
 using DynamicObjects, HTTP, Tables
@@ -16129,9 +16130,10 @@ function _declared_input_domain(obj, input, domain, values)
     # Not a list: a range of numbers (`number_domain`, an interval) is its
     # own domain kind, `:interval`; any other domain stays unrestricted.
     normalized === nothing && return _interval_input_domain(declared, domain)
-    Base.invokelatest(getproperty(DynamicObjects, :static_domain), normalized;
+    resolved = Base.invokelatest(getproperty(DynamicObjects, :static_domain), normalized;
         multiple=get(domain, :multiple, false),
         allow_custom=get(domain, :allow_custom, false))
+    merge(resolved, _option_table_settings(declared))
 end
 
 # A declared range of numbers as a resolved domain: no options to list, the
@@ -34586,6 +34588,53 @@ end
 
 # --- A single choice drawn as a table of its options ---
 
+"""
+    TableOptions
+
+Options with a choice table's opening column settings. Construct with
+[`table_options`](@ref); iteration and membership use the machine values.
+"""
+struct TableOptions{D,H}
+    domain::D
+    hidden_columns::H
+end
+
+"""
+    table_options(options; hidden_columns=())
+
+Give a single-choice table its initial hidden columns alongside its options:
+
+```julia
+@options(fit) = table_options([
+    (value="a", label="Fit A", columns=(Model="emax", Subjects=40, Draws=400)),
+    (value="b", label="Fit B", columns=(Model="two-cpt", Subjects=212, Draws=1000)),
+]; hidden_columns=["Draws"])
+```
+
+`options` accepts the same values, pairs and records as `option_domain`, or
+an existing `option_domain`; labels, disabled state, help and extra record
+fields are preserved. Records carrying `columns` select the table renderer;
+other choices keep their normal controls. Iteration and membership use the
+machine values, so the declared domain still validates submitted choices.
+
+`hidden_columns` uses [`sortable_table`](@ref)'s header labels or 1-based
+positions, counting the radio/label column as 1. That first column cannot
+be hidden. The Columns menu can reveal hidden columns and Reset restores
+the opening view. Defaults also apply when generated controls refresh.
+Without this wrapper, choice tables continue opening with every column shown.
+"""
+table_options(options; hidden_columns=()) =
+    TableOptions(option_domain(_option_records(options)), collect(hidden_columns))
+
+Base.iterate(options::TableOptions, state...) = iterate(options.domain, state...)
+Base.length(options::TableOptions) = length(options.domain)
+Base.eltype(::Type{TableOptions{D,H}}) where {D,H} = eltype(D)
+Base.in(value, options::TableOptions) = value in options.domain
+DynamicObjects.option_records(options::TableOptions) = option_records(options.domain)
+_option_records(options::TableOptions) = option_records(options)
+_option_table_settings(_) = (;)
+_option_table_settings(options::TableOptions) = (; hidden_columns=options.hidden_columns)
+
 # Options whose records carry `columns` (a `NamedTuple`, or pairs of a column
 # name and a value): `(value="fit-a", label="Fit A", columns=(Model="emax", Draws=400))`.
 _option_columns(option) = something(get(option, :columns, nothing), (;))
@@ -34625,7 +34674,8 @@ function _semantic_choice_table(name, label, domain, selected; required=false,
     end
     h.fieldset(h.legend(label),
                sortable_table(Any[string(label), columns...], rows;
-                              searchable=length(options) > radio_max, sticky=false);
+                              searchable=length(options) > radio_max, sticky=false,
+                              hidden_columns=get(domain, :hidden_columns, ()));
                class="htmxo-choice-table", data_htmxo_choice_table="")
 end
 
@@ -35590,6 +35640,8 @@ _with_form_owner(node, form_id, name) = _with_field_attr(node, name, :form, form
 # `node` with the attribute `key => value` on each field (input, select,
 # textarea) named `name`.
 _with_field_attr(node, name, key, value) = node
+_with_field_attr(node::HtmlOnly, name, key, value) =
+    html_only(_with_field_attr(node.content, name, key, value))
 function _with_field_attr(node::Node, name, key, value)
     attrs = copy(HTMX.attrs(node))
     field = string(get(attrs, :name, ""))

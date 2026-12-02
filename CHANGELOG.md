@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.1.213
+
+- `table_options(options; hidden_columns=["Draws"])` sets a generated
+  single-choice table's opening columns in its `@options` declaration.
+  It preserves option values, labels and record metadata, including when
+  wrapping an existing `option_domain`. Hidden columns use the shared
+  Columns menu, can be revealed or reset, and keep their defaults when
+  the control refreshes. The radio/label column always stays visible.
+
 ## 0.1.212
 
 - A table keeps its search in the page address, as a `tabset` keeps its open

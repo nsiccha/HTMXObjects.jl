@@ -28,9 +28,9 @@ using TestItemRunner
         fits = sort!(collect(keys(listing)))
         "Fit"
         @param fit::String = first(fits)
-        @options(fit) = option_domain([(value=name, label=FIT_INFO[name].label,
+        @options(fit) = table_options([(value=name, label=FIT_INFO[name].label,
             columns=(Model=FIT_INFO[name].model, Subjects=FIT_INFO[name].subjects,
-                     Draws=FIT_INFO[name].draws)) for name in fits])
+                     Draws=FIT_INFO[name].draws)) for name in fits]; hidden_columns=["Draws"])
         "Dose (mg)"
         @param dose::Float64 = 60.0
         "Time course"
@@ -96,6 +96,52 @@ end
         sections=["Fit" => [:fit]])), "data-htmxo-width=\"short\"><fieldset class=\"htmxo-choice-table\"")
 end
 
+@testitem "table_options preserves domains and sets the opening columns of generated controls" tags=[:unit, :semantic] begin
+    using HTMXObjects
+    using HTMXObjects.DynamicObjects: option_domain, option_records
+
+    records = [(value="a", label="Fit A", columns=(Model="emax", Draws=400), help="First fit"),
+               (value="b", label="Fit B", columns=(Model="two-cpt", Draws=1000), disabled=true)]
+    original = option_domain(records)
+    hidden = ["Draws"]
+    options = table_options(original; hidden_columns=hidden)
+    @test collect(options) == ["a", "b"]
+    @test length(options) == 2 && "a" in options && !("Fit A" in options)
+    @test option_records(options) == option_records(original)
+    empty!(hidden)
+    @test options.hidden_columns == ["Draws"]
+    @test contains(repr("text/html", radio_group((; fit="a"), options)), "Fit A")
+
+    @htmx struct HiddenTableForm
+        @param detailed::Bool = false
+        "Fit"
+        @param fit::String = "a"
+        @options(fit) = table_options([
+            (value="a", label="Fit A", columns=(Model="emax", Draws=400)),
+            (value="b", label="Fit B", columns=(Model="two-cpt", Draws=1000), disabled=true),
+        ]; hidden_columns=detailed ? String[] : ["Draws"])
+        @get run() = h.p(fit)
+    end
+    form = repr("text/html", operation_form(HiddenTableForm(), :run))
+    @test contains(form, "data-htmxo-hidden-columns=\"[3]\"")
+    @test count("data-htmxo-column-hidden", form) == 3 # header and two rows
+    @test contains(form, "htmxo-column-menu-toggle") # even with only three columns
+    @test contains(form, "value=\"b\" disabled=\"true\"")
+    @test !contains(repr("text/html", operation_form(HiddenTableForm(), :run; values=(detailed=true,))),
+                    "data-htmxo-hidden-columns")
+    route!(HiddenTableForm(); prefix="/hidden-choice", operation_policy=:blocking)
+    @test String(dispatch(:GET, "/hidden-choice/run?fit=a").body) == "<p>a</p>"
+    @test dispatch(:GET, "/hidden-choice/run?fit=b").status == 400
+
+    domain = (; kind=:static, options=option_records(original), multiple=false)
+    render_hidden(columns) = HTMXObjects._semantic_choice_table(:fit, "Fit",
+        merge(domain, (; hidden_columns=columns)), "a")
+    # The existing table contract protects the radio/label column and rejects unknown columns.
+    @test_throws ArgumentError render_hidden(["Fit"])
+    @test_throws ArgumentError render_hidden(["Missing"])
+    @test contains(repr("text/html", render_hidden([3])), "data-htmxo-hidden-columns=\"[3]\"")
+end
+
 @testitem "place= draws a sidebar input in an operation's tab, still the sidebar form's" setup=[ChoiceTableFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects, HTTP
 
@@ -124,6 +170,8 @@ end
     refreshed = String(dispatch(:GET, region["hx-get"] * "&fit=synthetic&dose=60";
         headers=["HX-Request" => "true"]).body)
     @test contains(refreshed, "value=\"synthetic\" checked=\"true\" form=\"$(form_id)\"")
+    @test contains(upload, "data-htmxo-hidden-columns=\"[4]\"")
+    @test contains(refreshed, "data-htmxo-hidden-columns=\"[4]\"")
     @test attrs_of(refreshed, r"<div class=\"htmxo-semantic-context-control\"[^>]*>")["hx-include"] == "#" * form_id
 
     # refused: an input that is not the sidebar's, a tab the page lacks, a stacked page.
@@ -179,6 +227,21 @@ end
             await until(() => result().includes('timecourse:pkpd-2024'), 'first result');
             document.querySelector('a[data-tab-name="upload"]').click();
             await sleep(100);
+            const choice = document.querySelector('.htmxo-choice-table');
+            const hiddenDraws = () => getComputedStyle(row('emax').cells[3]).display === 'none';
+            out.hidden = hiddenDraws() && getComputedStyle(row('emax').cells[0]).display !== 'none';
+            choice.querySelector('.htmxo-column-menu-toggle').click();
+            await sleep(100);
+            const menu = choice.querySelector('.htmxo-column-menu');
+            const boxes = menu.querySelectorAll('input[type="checkbox"]');
+            out.menu = boxes.length === 4 && boxes[0].disabled && !boxes[3].checked;
+            boxes[3].click();
+            await sleep(100);
+            out.reveal = !hiddenDraws();
+            menu.querySelector('.htmxo-column-reset').click();
+            await sleep(100);
+            out.reset = hiddenDraws();
+            menu.hidePopover();
             // A click on a row's cell chooses it; the chosen row is marked.
             row('emax').querySelector('td:nth-child(3)').click();
             await sleep(50);
@@ -219,6 +282,7 @@ end
               document.getElementById(tab.getAttribute('aria-controls')).checkVisibility();
             out.toast = Array.from(document.querySelectorAll('.htmxo-toast-success > span'))
               .some(el => el.textContent === 'Added the fit z-fresh');
+            out.refreshed_hidden = getComputedStyle(row('new').cells[3]).display === 'none';
 
             // Both apps offer the same tab and fit names. A response in the
             // second one must affect only its controls, tab and address key.
@@ -281,7 +345,8 @@ end
                     @test timedwait(() -> isready(receipt) || process_exited(process), 60; pollint=0.05) === :ok
                     outcome = isready(receipt) ? Dict(HTTP.URIs.queryparams(HTTP.URI(take!(receipt)))) : Dict{String,String}()
                     @test get(outcome, "error", "") == ""
-                    for key in ("click", "enter", "follow", "added", "ordered", "opened", "toast", "scoped", "unknown")
+                    for key in ("hidden", "menu", "reveal", "reset", "refreshed_hidden",
+                                "click", "enter", "follow", "added", "ordered", "opened", "toast", "scoped", "unknown")
                         @test get(outcome, key, "missing") == "true"
                     end
                 finally

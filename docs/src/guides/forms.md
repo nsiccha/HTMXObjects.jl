@@ -260,6 +260,38 @@ Explicit values in an opened URL remain intentional. A direct request also
 honors its explicit parameters: resetting is a transition in the generated
 form, which knows the previous source value.
 
+## Choices in a table
+
+Option records with `columns` draw a single-choice table. From 0.1.213,
+`table_options` can set its opening hidden columns in the declaration:
+
+```julia
+@htmx struct Fits
+    "Fit"
+    @param fit::String = "a"
+    @options(fit) = table_options([
+        (value="a", label="Fit A", columns=(Model="emax", Subjects=40, Draws=400)),
+        (value="b", label="Fit B", columns=(Model="two-cpt", Subjects=212, Draws=1000)),
+    ]; hidden_columns=["Draws"])
+    @get result() = h.p("Selected fit: ", fit)
+end
+operation_form(Fits(), :result)
+```
+
+An existing labelled domain can be wrapped with
+`table_options(option_domain(records); hidden_columns=["Draws"])`.
+It keeps the machine values, labels, disabled state, help and extra record
+fields. The settings follow the options through generated forms, placed
+sidebar controls and refreshes. Choices whose records have no `columns`
+keep their normal controls.
+
+`hidden_columns` accepts header labels or 1-based positions, including the
+radio/label column as position 1. That first column always remains visible.
+The shared **Columns** menu reveals hidden columns, and **Reset** returns
+to the opening view. Existing declarations without `table_options` show
+all columns initially. See [Tables](../reference/tables.md) for the shared
+column visibility and export contract.
+
 ## Multiple choices
 
 See [Multiple choices](@ref generated-multiple-choices) for generated checkbox
