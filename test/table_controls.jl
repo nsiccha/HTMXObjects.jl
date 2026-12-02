@@ -185,6 +185,9 @@ end
         content = h.main(; class="container")(tables("")...,
             flat("flatlong", [leaf("n1", "101"), leaf("n2", long)]),
             tree("treelong", [(; key="b1", label="201", children=[leaf("l1", long)])]),
+            # Keep the reported geometry for the unglued positive control;
+            # automatic crowding relief otherwise gives its controls room.
+            h.style(Raw(".container :is(td, th) { padding-inline: var(--pico-spacing); }")),
             h.style(Raw(".unglued :is(td, th), .unglued :is(td, th) * { text-wrap-mode: wrap !important; }")),
             h.div(; class="unglued")(tables("c-")...), driver)
         dom = mktempdir() do directory

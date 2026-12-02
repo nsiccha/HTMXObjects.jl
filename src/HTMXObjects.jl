@@ -25829,7 +25829,7 @@ function htmxoColumnsApply(table, held) {
         return col;
     }));
     table.style.width = held.fill ? '100%' : held.width + 'px';
-    table.toggleAttribute('data-htmxo-interval-tight', !!held.tight);
+    table.toggleAttribute('data-htmxo-columns-tight', !!held.tight);
     table.dataset.htmxoColumns = 'held';
 }
 // How much an ancestor's transform or zoom (a report tile scaled to fit)
@@ -25861,14 +25861,14 @@ function htmxoColumnsMeasure(table, force) {
     // Size with the table's own width, if the app gave it one.
     const own = held ? held.own : table.style.width;
     table.style.width = own;
-    table.removeAttribute('data-htmxo-interval-tight');
+    table.removeAttribute('data-htmxo-columns-tight');
     table.dataset.htmxoColumns = 'sizing';
     const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
-    const crowded = table.offsetWidth > room + 1 && table.querySelector(selector);
-    const tight = !!(crowded && !table.hasAttribute('data-htmxo-density') &&
+    const crowded = table.offsetWidth > room + 1;
+    const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
         getComputedStyle(table).getPropertyValue('--pico-spacing'));
-    if (tight) table.setAttribute('data-htmxo-interval-tight', '');
-    const wrap = crowded && (!tight || table.offsetWidth > room + 1);
+    if (tight) table.setAttribute('data-htmxo-columns-tight', '');
+    const wrap = crowded && table.querySelector(selector) && (!tight || table.offsetWidth > room + 1);
     if (wrap)
         table.dataset.htmxoColumns = 'sizing-wrap';
     const box = table.getBoundingClientRect().width, scale = htmxoColumnsScale(table, box);
@@ -25945,10 +25945,11 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // span) must not make the table wider than its room. A table wider than its
 // room has every column at its narrowest, its widest word, as `widths` holds.
 // A column whose widest word is longer than 16rem, or 40% of the room if that
-// is less, narrows until the table fits, but never below that bound nor
-// below what its cells need with words broken anywhere (text kept on one
-// line, a control). Every other column keeps its width, so a table that is
-// wide for its number of columns still holds pixels and scrolls in its box.
+// is less, narrows until the table fits. Prefer that bound, but when it
+// would leave overflow, use what its cells need with words broken anywhere
+// (respecting text kept on one line and controls). Every other column keeps
+// its width, so a table wide for its number of columns still holds pixels
+// and scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
 function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -25960,9 +25961,11 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     delete table.dataset.htmxoColumnsBreak;
     table.style.width = '';
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
-    const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
     const target = sum(widths) - excess;
+    if (sum(floor) > target)
+        widths.forEach((w, i) => { if (w > bound) floor[i] = Math.min(w, broken[i]); });
+    const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     let lo = 0, hi = Math.max(...widths);
     if (sum(at(lo)) < target)
         for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (sum(at(mid)) < target) lo = mid; else hi = mid; }
@@ -26018,7 +26021,7 @@ function htmxoColumnsTrack(elt) {
 function htmxoColumnsRestore(table, cells = htmxoColumnCells(table)) {
     const held = window.htmxoColumnsHeld.get(table);
     if (!held || held.widths.length !== cells.length || cells.length !== cells.filter(Boolean).length) return false;
-    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-interval-tight') !== !!held.tight ||
+    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-columns-tight') !== !!held.tight ||
         !table.querySelector(':scope > colgroup[data-htmxo-columns]')) htmxoColumnsApply(table, held);
     return true;
 }
@@ -28700,14 +28703,16 @@ the columns once, with the browser's own table layout over every row the
 table holds, shown or hidden: the leaves of collapsed groups and branches and
 the rows a search hides count, detail rows do not. It then holds those widths
 (`table-layout: fixed` and a `<colgroup>`), so a row shown later wraps its
-text inside its column, breaking a word too long for it. A word too long for
-the room (an identifier, a URL, a long `code` span) does not make the table
-wider than its room either: when the columns would not fit, a column whose
-widest word is longer than 16rem, or 40% of the room if that is less, narrows
-until the table fits, never below that bound nor below text kept on one line,
-and the word breaks inside it. Every other column keeps the width its words
-give it, so a table that is wide for its number of columns still scrolls in
-its own box. It sizes them again
+text inside its column, breaking a word too long for it. A crowded Pico table
+first halves its horizontal cell padding unless it uses compact density
+or inline table width; author-styled padding keeps its precedence. If the
+columns still do not fit, a column whose widest word exceeds 16rem, or 40%
+of the room if that is less, narrows until the table fits. That threshold is
+a preferred width, not a hard minimum: the column can narrow further when
+needed, but never below its minimum with words breaking anywhere, so controls
+and text kept on one line remain intact. Other columns keep the width their
+words give them. A table whose minimum widths still exceed its room scrolls
+in its own box. It sizes them again
 when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
@@ -43783,7 +43788,7 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    (`break-word`), so a table inside it keeps the widths its words give it.
    `!important` beats Pico's `[hidden] { display: none !important }`. */
 .htmxo-interval-bounds { display: inline-block; max-inline-size: 100%; }
-:where(table[data-htmxo-interval-tight] > thead > tr, table[data-htmxo-interval-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
+:where(table[data-htmxo-columns-tight] > thead > tr, table[data-htmxo-columns-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
     padding-inline: calc(var(--pico-spacing) / 2);
 }
 table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-interval-bounds { white-space: nowrap; }
