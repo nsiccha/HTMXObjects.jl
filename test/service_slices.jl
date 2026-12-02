@@ -10,7 +10,7 @@ using TestItemRunner
         @get retained() = answer
     end
     plan = service_plan(SliceRetainedResponse, [ServiceSlice(:reader; routes=[:retained])])
-    app = SliceRetainedResponse(; answer=kept)
+    app = SliceRetainedResponse(kept)
     first_runtime = ServiceRuntime(plan, :reader, app; token="test-token", contract="fixture/v1")
     second_runtime = ServiceRuntime(plan, :reader, app; token="test-token", contract="fixture/v1")
     first_response = first_runtime(HTTP.Request("GET", "/retained", ["X-Request-ID" => "first"]))
