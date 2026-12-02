@@ -1,5 +1,118 @@
 using TestItemRunner
 
+# ProjectPlans snag master-detail-ta-717528d3: eight ordinary columns and
+# open notes overflowed by 54px because only interval tables shed padding,
+# and long text could not become narrower than 16rem.
+@testitem "crowded ordinary tables shed padding before narrowing long text" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        headers = ["Item"; ["N$j" for j in 1:6]; "Evidence"]
+        function fixture(id; kw...)
+            table = master_detail_table(headers, 1:3; id, key=i -> "$id-$i",
+                master=i -> (h.td("Item000$i"), (h.td("12345678") for _ in 1:6)...,
+                    h.td(h.a(h.code("https://example.org/" * "evidence"^7); href="#target"))),
+                detail=i -> h.p("An open full-width note "^15), initially_open_detail=true,
+                searchable=true, kw...)
+            h.div(table; id="$id-frame", class="case")
+        end
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async () => {
+          const out = {}, pause = () => new Promise(r => setTimeout(r, 200));
+          const table = id => document.getElementById(id).closest('table');
+          const cells = t => Array.from(t.querySelectorAll(':scope > tbody > tr[id^="row-"] > td'));
+          const widths = t => Array.from(t.querySelectorAll(':scope > colgroup > col')).map(c => c.style.width).join(' ');
+          const lines = td => { const r = document.createRange(); r.selectNodeContents(td);
+            return new Set(Array.from(r.getClientRects()).map(b => Math.round(b.top))).size; };
+          const measure = id => {
+            const t = table(id), all = cells(t), td = all[0], evidence = all[7];
+            return {
+              over: t.getBoundingClientRect().width - t.parentElement.clientWidth,
+              pad: parseFloat(getComputedStyle(td).paddingInlineStart),
+              tight: t.hasAttribute('data-htmxo-columns-tight'),
+              evidence: evidence.getBoundingClientRect().width,
+              spill: Math.max(0, ...all.map(c => c.scrollWidth - c.clientWidth)),
+              codeSpill: Math.max(0, ...all.flatMap(c => Array.from(c.querySelectorAll('code')).map(code =>
+                code.getBoundingClientRect().right - c.getBoundingClientRect().right))),
+              brokenNumbers: all.filter(c => c.cellIndex > 0 && c.cellIndex < 7 && lines(c) !== 1).length,
+              openNotes: t.querySelectorAll(':scope > tbody > tr[id^="detail-"]:not([hidden])').length
+            };
+          };
+          try {
+            await pause();
+            for (const theme of ['light', 'dark']) {
+              document.documentElement.dataset.theme = theme;
+              await pause();
+              out[theme] = Object.fromEntries(['normal', 'styled', 'compact', 'own', 'wide'].map(id => [id, measure(id)]));
+            }
+            // Search and detail controls keep the geometry already chosen.
+            const t = table('normal'), before = widths(t);
+            const search = document.querySelector('#normal-frame input[type="search"]');
+            search.value = 'Item0002'; search.dispatchEvent(new Event('input', {bubbles:true}));
+            await pause();
+            out.filtered = Array.from(t.tBodies[0].rows).filter(r => r.id.startsWith('row-') && !r.hidden).length;
+            out.searchStable = widths(t) === before;
+            search.value = ''; search.dispatchEvent(new Event('input', {bubbles:true}));
+            await pause();
+            const toggle = t.querySelector('[data-htmxo-disclosure]');
+            toggle.click(); await pause();
+            out.closedNotes = measure('normal').openNotes;
+            toggle.click(); await pause();
+            out.reopenedNotes = measure('normal').openNotes;
+            out.detailStable = widths(t) === before;
+            // The automatic tightening is reversible when more room returns.
+            document.getElementById('normal-frame').style.width = '1800px';
+            await pause(); out.resizedWide = measure('normal');
+            document.getElementById('normal-frame').style.width = '948px';
+            await pause(); out.resizedBack = measure('normal');
+          } catch (error) { out.error = String(error); }
+          const pre = document.createElement('pre'); pre.id = 'out';
+          pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
+        }, {once:true});
+        """))
+        content = h.main(fixture("normal"), fixture("styled"), fixture("compact"; density=:compact),
+            fixture("own"; style="width:1600px"), fixture("wide"), driver)
+        dom = mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
+            page = htmx(content; assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+                htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)
+            # Geometry/font only: the styled case keeps ordinary author-owned
+            # padding, making the long-text fallback necessary even after the
+            # runtime has tried tightening. No column width is prescribed.
+            css = "<style>.case{width:948px}.case table{font:16px monospace}" *
+                  "#wide-frame{width:1800px}#styled-frame :is(td,th){padding-inline:16px}</style>"
+            path = joinpath(dir, "page.html")
+            write(path, replace(repr("text/html", page), "</head>" => css * "</head>"))
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1920,1080 --virtual-time-budget=8000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$path`)
+        end
+        m = match(r"<pre id=\"out\">([^<]*)</pre>", dom)
+        @test !isnothing(m)
+        out = HTMXObjects.JSON.parse(replace(m[1], "&quot;" => "\"", "&amp;" => "&"))
+        @test !haskey(out, "error")
+        for theme in ("light", "dark")
+            v = out[theme]
+            for id in ("normal", "styled", "compact", "wide")
+                @test v[id]["over"] <= 1
+                @test v[id]["spill"] <= 1 && v[id]["codeSpill"] <= 1
+                @test v[id]["brokenNumbers"] == 0 && v[id]["openNotes"] == 3
+            end
+            @test v["normal"]["pad"] == 8 && v["normal"]["tight"]
+            @test v["styled"]["pad"] == 16 && v["styled"]["evidence"] < 256
+            @test v["compact"]["pad"] == 8 && !v["compact"]["tight"]
+            @test v["own"]["pad"] == 16 && !v["own"]["tight"] && v["own"]["over"] > 100
+            @test v["wide"]["pad"] == 16 && !v["wide"]["tight"]
+        end
+        @test out["filtered"] == 1 && out["searchStable"] && out["detailStable"]
+        @test out["closedNotes"] == 2 && out["reopenedNotes"] == 3
+        @test out["resizedWide"]["pad"] == 16 && !out["resizedWide"]["tight"]
+        @test out["resizedBack"]["pad"] == 8 && out["resizedBack"]["tight"]
+        @test out["resizedBack"]["over"] <= 1
+    end
+end
+
 # Snag master-detail-ta-244b9573: a table's columns jumped to new widths when
 # a row's detail opened, a lazy detail loaded, a group or branch expanded,
 # lazy group rows arrived or a search hid rows. Each scenario runs twice: on
