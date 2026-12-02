@@ -1,5 +1,39 @@
 using TestItemRunner
 
+@testitem "service provenance belongs to each response, not a retained route answer" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    kept = HTTP.Response(202, ["Content-Type" => "text/plain",
+        "X-Request-ID" => "route-id", "X-HTMXO-Service-Generation" => "route-generation",
+        "Set-Cookie" => "a=1", "Set-Cookie" => "b=2"], "retained answer")
+    original_headers = copy(kept.headers)
+    @htmx struct SliceRetainedResponse
+        answer::HTTP.Response
+        @get retained() = answer
+    end
+    plan = service_plan(SliceRetainedResponse, [ServiceSlice(:reader; routes=[:retained])])
+    app = SliceRetainedResponse(; answer=kept)
+    first_runtime = ServiceRuntime(plan, :reader, app; token="test-token", contract="fixture/v1")
+    second_runtime = ServiceRuntime(plan, :reader, app; token="test-token", contract="fixture/v1")
+    first_response = first_runtime(HTTP.Request("GET", "/retained", ["X-Request-ID" => "first"]))
+    second_response = second_runtime(HTTP.Request("GET", "/retained", ["X-Request-ID" => "second"]))
+
+    @test HTTP.header(first_response, "X-Request-ID") == "first"
+    @test HTTP.header(second_response, "X-Request-ID") == "second"
+    @test HTTP.header(first_response, "X-HTMXO-Service-Generation") == first_runtime.generation
+    @test HTTP.header(second_response, "X-HTMXO-Service-Generation") == second_runtime.generation
+    @test kept.headers == original_headers
+    for response in (first_response, second_response)
+        @test response !== kept
+        @test response.headers !== kept.headers
+        @test response.status == 202
+        @test String(copy(response.body)) == "retained answer"
+        @test HTTP.header(response, "Content-Type") == "text/plain"
+        @test [v for (k, v) in response.headers if lowercase(k) == "set-cookie"] == ["a=1", "b=2"]
+        @test count(h -> lowercase(first(h)) == "x-request-id", response.headers) == 1
+        @test count(h -> lowercase(first(h)) == "x-htmxo-service-generation", response.headers) == 1
+    end
+    @test first_runtime.active == second_runtime.active == 0
+end
+
 @testitem "service selections preserve mounts and separate public internal and compile routes" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     writes = Ref(0)
     @htmx struct SliceFixture
