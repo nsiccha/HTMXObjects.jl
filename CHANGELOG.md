@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.222
+
+- `TestRoutes` keeps its test catalog, metadata, current status and summary in
+  Markdown responses (`?plain`, `?markdown` and `Accept: text/markdown`). The
+  shared table omits selection and execution controls from Markdown while
+  retaining them in HTML.
+
 ## 0.1.221
 
 - Crowded tables first tighten default Pico cell spacing, then wrap overly

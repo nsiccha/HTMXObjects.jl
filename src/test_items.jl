@@ -503,7 +503,8 @@ end
 
 Render the current test catalog and isolated run history. The returned value is
 an ordinary `Node`; the HTMXObjects response pipeline owns page, fragment, and
-`?plain` rendering.
+`?plain` rendering. Markdown keeps the catalog metadata, current status and
+summary, while selection and execution controls appear only in HTML.
 """
 function test_list(project; prefix="/tests", notice="")
     catalog = discover_test_items(project)
@@ -516,8 +517,8 @@ function test_list(project; prefix="/tests", notice="")
         job = get(latest, item.id, nothing)
         status = isnothing(job) ? :pending : job.status
         h.tr(
-            h.td(h.input(; type="checkbox", name="names", value=item.id,
-                aria_label="Select $(item.name)")),
+            html_only(h.td(h.input(; type="checkbox", name="names", value=item.id,
+                aria_label="Select $(item.name)"))),
             h.td(
                 h.strong(item.name),
                 h.div(; class="u-text-xs u-text-muted")("$(item.file):$(item.line)"),
@@ -528,8 +529,8 @@ function test_list(project; prefix="/tests", notice="")
                 h.span(; class=_test_status_class(status))(_test_status_label(status)),
                 isnothing(job) || isempty(_test_duration(job)) ? "" : h.div(; class="u-text-xs")(_test_duration(job)),
             ),
-            h.td(h.button("Run"; type="button", hx_post="$(prefix)/run/$(item.id)",
-                hx_target="#tests-container", hx_swap="outerHTML")),
+            html_only(h.td(h.button("Run"; type="button", hx_post="$(prefix)/run/$(item.id)",
+                hx_target="#tests-container", hx_swap="outerHTML"))),
         )
     end
 
@@ -553,7 +554,10 @@ function test_list(project; prefix="/tests", notice="")
         h.h1("Tests"),
         notice_node,
         errors_node,
-        h.form(; hx_post="$(prefix)/run_selected", hx_target="#tests-container",
+        # This form carries the catalog's readable content as well as controls.
+        # Keep its children through the shared chrome projection; HTML-only
+        # columns and tag controls disappear without a second catalog renderer.
+        h.form(; data_htmxo_label="", hx_post="$(prefix)/run_selected", hx_target="#tests-container",
             hx_swap="outerHTML")(
             h.div(; class="u-mb-4")(
                 h.button("Run selected"; type="submit", class="u-mr-2"),
@@ -567,10 +571,10 @@ function test_list(project; prefix="/tests", notice="")
                     hx_target="#tests-container", hx_swap="outerHTML"),
                 h.span(; class="u-ml-4 u-text-sm u-text-muted")(_test_summary(catalog, latest)),
             ),
-            isnothing(tags_node) ? "" : tags_node,
+            isnothing(tags_node) ? "" : html_only(tags_node),
             h.table(
-                h.thead(h.tr(h.th(""), h.th("Test"), h.th("Description"),
-                    h.th("Tags"), h.th("Status"), h.th("Action"))),
+                h.thead(h.tr(html_only(h.th("")), h.th("Test"), h.th("Description"),
+                    h.th("Tags"), h.th("Status"), html_only(h.th("Action")))),
                 h.tbody(rows...),
             ),
         ),
