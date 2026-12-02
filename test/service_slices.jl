@@ -41,7 +41,7 @@ using TestItemRunner
             @test getfield(kept, name) === value
         end
         @test response.status == 202
-        @test String(copy(response.body)) == "retained answer"
+        @test String(HTMXObjects._message_body_bytes(response)) == "retained answer"
         @test HTTP.header(response, "Content-Type") == "text/plain"
         @test [v for (k, v) in response.headers if lowercase(k) == "set-cookie"] == ["a=1", "b=2"]
         @test count(h -> lowercase(first(h)) == "x-request-id", response.headers) == 1
