@@ -111,6 +111,7 @@ names = [
     "generic_html",
     "glossary_script",
     "glossary_section",
+    "glossary_terms",
     "html_escape",
     "html_only",
     "htmx",

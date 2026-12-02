@@ -166,6 +166,165 @@ end
     @test links(with_audience(() -> repr("text/html", p), :public)) == 1
 end
 
+@testitem "card-local glossary boundaries survive nesting and an outer glossary" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    (; html, links, hrefs) = GlossaryFixture
+    alpha = Glossary(["Model" => "Alpha definition."]; href="/alpha/glossary")
+    beta = Glossary(["Model" => "Beta definition."]; href="/beta/glossary")
+    page_glossary = Glossary(["Model" => "Page definition.", "Extra" => "Page-only definition."];
+                            href="/page/glossary")
+    original = h.p("Model, Model. Extra.")
+    original_html = html(original)
+    linked = link_terms(original, beta)
+    # A one-pass transform alone does not reserve the remaining text's glossary.
+    unbounded = link_terms(linked, page_glossary)
+    @test hrefs(html(unbounded)) == ["/beta/glossary#term-model",
+                                    "/page/glossary#term-model", "/page/glossary#term-extra"]
+
+    inner = h.article(linked; data_htmxo_no_terms="")
+    outer = h.article(link_terms(h.div(h.p("Model, Model. Extra."), inner), alpha);
+                      data_htmxo_no_terms="")
+    # An inner card with no matches still reserves its text against the parent.
+    unmatched = h.article(link_terms(h.p("Extra."), alpha); data_htmxo_no_terms="")
+    page = link_terms(h.main(outer, unmatched, h.p("Model outside.")), page_glossary)
+    rendered = html(page)
+    @test hrefs(rendered) == ["/alpha/glossary#term-model", "/beta/glossary#term-model",
+                              "/page/glossary#term-model"]
+    @test links(rendered) == 3
+    @test contains(rendered, "Alpha definition.") && contains(rendered, "Beta definition.")
+    @test !contains(rendered, "Page-only definition.")
+    for m in eachmatch(r"aria-describedby=\"([^\"]+)\"", rendered)
+        @test count("id=\"$(m.captures[1])\"", rendered) == 1
+    end
+    md = to_markdown_string(page)
+    for who in ("alpha", "beta", "page")
+        @test count("[Model](/$who/glossary#term-model)", md) == 1
+    end
+    @test !contains(md, "[Extra]")
+    @test !contains(md, "definition.")
+    @test html(link_terms(page, page_glossary)) == rendered
+    @test to_markdown_string(link_terms(page, page_glossary)) == md
+    @test html(original) == original_html
+    @test links(html(link_terms(h.p("Model"; data_htmxo_no_terms=""), alpha))) == 0
+    @test link_terms("Model", alpha) == "Model"
+
+    # Linked content keeps the definition it was built from; rebuild on correction.
+    corrected = Glossary(["Model" => "Corrected definition."]; href="/beta/glossary")
+    @test contains(html(inner), "Beta definition.")
+    @test contains(html(link_terms(original, corrected)), "Corrected definition.")
+end
+
+@testitem "used glossary entries share matching semantics across prose and labels" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, Raw
+    G = GlossaryFixture.G
+    ids(value, g=G; kwargs...) = getproperty.(glossary_terms(value, g; kwargs...), :id)
+    text = "Modell vor\n Benchmarking, Registerzellen, Posterior, R̂; Registerzellenwerte."
+    @test ids(text) == ["modell-vor-benchmarking", "posterior", "r", "registerzelle"]
+    @test ids("Modell vor Benchmarking") == ["modell-vor-benchmarking"]
+    @test ids("POSTERIOR") == []
+    @test ids(term("an unlisted inflection"; of="registerzelle")) == ["registerzelle"]
+    @test_throws ArgumentError ids(term("missing"))
+    for node in (h.h2(text), h.code(text), h.pre(text), h.button(text), h.label(text),
+                 h.a(text; href="/elsewhere"), h.select(h.option(text)), h.textarea(text), h.th(text))
+        @test ids(node) == ids(text)
+        @test GlossaryFixture.links(GlossaryFixture.html(link_terms(node, G))) == 0
+    end
+    @test ids(h.p("Nothing"; title="Modell", data_label="Registerzelle")) == []
+    for node in (h.script(text), h.style(text), h.template(text), h.svg(text),
+                 h.span(text; data_htmxo_math="inline"), h.div(h.p(text); data_htmxo_no_terms=""),
+                 Raw("<p>Modell</p>"), glossary_section(G))
+        @test ids(node) == []
+    end
+    markdown = render_markdown("## Registerzelle\n\n`Modell`\n\n```julia\nposterior\n```\n\n[label](/R̂)")
+    @test ids(markdown) == ["modell", "posterior", "registerzelle"]
+    @test ids(SemanticCard("Registerzelle", SemanticSection("Modell", SemanticCode("julia", "posterior")))) ==
+        ["modell", "posterior", "registerzelle"]
+    @test ids(hx_response(h.p("Modell"))) == ["modell"]
+    @test ids((h.p("Modell"), h.p("Modell"), h.p("R̂") => "Registerzelle")) == ["modell", "r"]
+
+    g = Glossary(["Model" => "A definition mentioning Extra.", "Extra" => "Another definition."]; href="/outer")
+    linked = link_terms(h.p(term("other spelling"; of="model")), g)
+    @test ids(linked, g) == ["model"] # Neither tooltip text nor its title is content.
+    inner_g = Glossary(["Model" => "A different card's meaning."]; href="/inner")
+    inner = h.article(link_terms(h.p("Model Extra Model"), inner_g); data_htmxo_no_terms="")
+    @test ids(inner, g) == []
+    @test ids(h.article(h.h2("Extra"), inner), g) == ["extra"]
+    @test ids(link_terms(h.p("Model"), inner_g), g) == []
+    # Explicit stable IDs keep different spellings with the same slug distinct.
+    stable = Glossary([GlossaryTerm("R-hat", "One"; id="entry-1"), GlossaryTerm("R hat", "Two"; id="entry-2")])
+    @test ids("R-hat R hat", stable) == ["entry-2", "entry-1"]
+end
+
+@testitem "used glossary entries respect the reader and deferred private content" tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    g = Glossary(["Public" => "Public definition.", "Fallback" => "Replacement definition.",
+                  GlossaryTerm("Secret", "Private definition."; private=true)])
+    calls = Ref(0)
+    content = private(; public=h.button("Fallback")) do
+        calls[] += 1
+        @test HTMXObjects._ambient_audience() === :private
+        h.section(h.h2("Public"), h.code("Secret"))
+    end
+    ids(value; kwargs...) = getproperty.(glossary_terms(value, g; kwargs...), :id)
+    @test ids(content) == ["fallback"]
+    @test calls[] == 0
+    @test ids(content; audience=:private) == ["public", "secret"]
+    @test calls[] == 1
+    @test ids("Secret Public"; audience=:public) == ["public"]
+    @test with_audience(() -> ids(content), :private) == ["public", "secret"]
+    @test ids(private(() -> error("must not build"))) == []
+    @test_throws ArgumentError ids(content; audience=:other)
+
+    for audience in (:public, :private)
+        used = glossary_terms(content, g; audience)
+        terms_used = h.dl((item for t in used for item in
+            (h.dt(term(t.term; of=t.id)), h.dd(t.definition; data_htmxo_no_terms="")))...)
+        card = h.article(link_terms((content, terms_used), g); data_htmxo_no_terms="")
+        plain = to_markdown_string(card; audience)
+        @test occursin(audience === :public ? "Replacement definition." : "Private definition.", plain)
+        @test occursin("Private definition.", plain) == (audience === :private)
+        @test occursin("Replacement definition.", plain) == (audience === :public)
+    end
+end
+
+@testitem "glossary link attributes reach every generated entry link" tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    g = Glossary([GlossaryTerm("Model", "A model."; see=["Data"]), "Data" => "Observations."];
+                 href="/terms", link_attrs=(data_kb_modal="", class="entry-dialog", data_note="a\"<&"))
+    linked = link_terms(h.p("Model"), g)
+    html = repr("text/html", linked)
+    @test count("data-kb-modal=\"\"", html) == 2
+    @test count("data-note=\"a&quot;&lt;&amp;\"", html) == 2
+    @test occursin("class=\"htmxo-term-more entry-dialog\"", html)
+    @test occursin("tabindex=\"-1\"", html)
+    @test occursin("aria-describedby=\"htmxo-term-model-", html)
+    @test to_markdown_string(linked) == "[Model](/terms#term-model)\n\n"
+    section = repr("text/html", glossary_section(g))
+    @test count("data-kb-modal=\"\"", section) == 1
+    @test occursin("href=\"/terms#term-data\"", section)
+    @test !occursin("data-kb-modal", to_markdown_string(glossary_section(g)))
+    @test_throws ArgumentError Glossary(["X" => "Y"]; link_attrs=(href="/wrong",))
+    @test_throws ArgumentError Glossary(["X" => "Y"]; link_attrs=(aria_describedby="wrong",))
+    @test_throws ArgumentError Glossary(["X" => "Y"]; link_attrs=(; Symbol("aria-describedby") => "wrong"))
+    @test_throws ArgumentError Glossary(["X" => "Y"]; link_attrs=(tabindex="-1",))
+    @test_throws ArgumentError Glossary(["X" => "Y"]; link_attrs="bad")
+
+    @htmx struct GlossaryDialogApp
+        __glossary__ = Glossary(["Model" => "A model."]; href=__prefix__ * "/terms", link_attrs=(data_kb_modal="",))
+        @get glossary_dialog_page() = h.p("Model")
+    end
+    route!(GlossaryDialogApp())
+    body = String(HTMXObjects._message_body_bytes(dispatch(:GET, "/glossary_dialog_page"; headers=["HX-Request" => "true"])))
+    @test count("data-kb-modal=\"\"", body) == 2
+    plain = String(HTMXObjects._message_body_bytes(dispatch(:GET, "/glossary_dialog_page?plain")))
+    @test occursin("[Model](/terms#term-model)", plain)
+    @test !occursin("data-kb-modal", plain)
+end
+
 @testitem "glossary_section lists every entry at its address" setup=[GlossaryFixture] tags=[:unit] begin
     using HTMXObjects, Test
     import HTMXObjects: to_markdown_string
@@ -526,6 +685,62 @@ end
             @test contains(inside, "nicht öffentlich")
             @test !contains(public, "Vergleicht die Ketten.")
             @test contains(public, "Auch: Mittelwert")
+        end
+    end
+end
+
+@testitem "glossary entry attributes support a delegated in-place dialog" setup=[ChromeDump] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, Test
+        import HTMXObjects: h, Raw
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        g = Glossary([GlossaryTerm("Model", "A model."; see=["Data"]), "Data" => "Observations."];
+                     href="/entries", link_attrs=(data_kb_modal="", class="entry-dialog-link"))
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', () => {
+          const checks = [];
+          const dialog = document.getElementById('entry-dialog');
+          const check = (name, ok) => checks.push(name + ':' + Boolean(ok));
+          document.addEventListener('click', event => {
+            const link = event.target.closest('a[data-kb-modal]');
+            if (!link) return;
+            event.preventDefault();
+            dialog.dataset.entry = link.getAttribute('href');
+            dialog.showModal();
+          });
+          const first = document.querySelector('.htmxo-term > a');
+          first.focus();
+          const tip = document.getElementById(first.getAttribute('aria-describedby'));
+          check('focus description', tip && tip.textContent === 'A model.');
+          check('tooltip shown', getComputedStyle(tip.closest('.htmxo-term-def')).display === 'block');
+          const links = [...document.querySelectorAll('a[data-kb-modal]')];
+          check('all entry links configured', links.length === 3);
+          check('runtime class retained', !!document.querySelector('.htmxo-term-more.entry-dialog-link'));
+          for (const [i, link] of links.entries()) {
+            link.click();
+            check('dialog ' + i, dialog.open && dialog.dataset.entry === link.getAttribute('href'));
+            dialog.close();
+          }
+          const out = document.createElement('pre'); out.id = 'checks';
+          out.textContent = checks.join('\n'); document.body.appendChild(out);
+        });
+        """))
+        content = h.main(link_terms(h.p("Model"), g), glossary_section(g),
+                         h.dialog(h.p("Entry"); id="entry-dialog"), driver)
+        mktempdir() do dir
+            file = joinpath(dir, "dialog.html")
+            write(file, repr("text/html", htmx(content; htmx_version=nothing, sse_version=nothing,
+                ws_version=nothing, preload_version=nothing, hyperscript_version=nothing,
+                katex_version=nothing, feedback=false)))
+            profile = joinpath(dir, "profile")
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$file`)
+            result = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(result)
+            checks = split(result.captures[1], '\n')
+            @test length(checks) == 7
+            @test all(s -> endswith(s, ":true"), checks)
         end
     end
 end

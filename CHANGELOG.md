@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.1.220
+
+- `glossary_terms(content, glossary; audience)` returns the used entries with
+  the same matching rules as automatic linking, including headings, code and
+  control labels. It respects private content and nested card boundaries, so
+  apps can render nearby definitions in HTML and standalone text exports.
+- `Glossary(...; link_attrs=(data_kb_modal="",))` adds app attributes to term,
+  tooltip-entry and related-entry links for integrations such as entry dialogs.
+  Framework destinations and accessibility attributes remain protected.
+- Document and test independent per-card glossaries: link the original content,
+  then wrap it with `data_htmxo_no_terms=""` before embedding it in another page.
+
 ## 0.1.219
 
 - An `__error__` hook can return `default_error()` to delegate an exception to
