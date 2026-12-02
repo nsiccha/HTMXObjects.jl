@@ -24597,8 +24597,10 @@ function htmxoUpdateRows(update, origin) {
     if (typeof update === 'string') {
         const template = document.createElement('template');
         template.innerHTML = update;
-        update = template.content.querySelector('tbody[data-htmxo-row-update]');
+        update = template.content.querySelector('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]');
     }
+    if (update && update.matches('template[data-htmxo-row-updates]'))
+        update = update.content.querySelector('tbody[data-htmxo-row-update]');
     if (!update) throw new Error('htmxoUpdateRows: no <tbody data-htmxo-row-update> to apply');
     const isDetail = r => r.id.startsWith('detail-');
     const detailId = r => 'detail-' + r.id.slice(r.id.indexOf('-') + 1);
@@ -24986,16 +24988,31 @@ if (!window.htmxoRowUpdateBound) {
         if (!d.shouldSwap || typeof d.serverResponse !== 'string' || !d.serverResponse.includes('data-htmxo-row-update')) return;
         const template = document.createElement('template');
         template.innerHTML = d.serverResponse;
-        const update = template.content.querySelector('tbody[data-htmxo-row-update]');
-        if (!update) return;
+        const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+        if (!updates.length) return;
+        const terminal = updates[0].closest('.treebar-terminal-content');
+        // The helper's template keeps table tags intact even inside a div.
+        // Remove only the transport: the rest is the ordinary htmx response.
+        updates.forEach(update => update.remove());
+        const hasNodes = parent => Array.from(parent.childNodes).some(node =>
+            node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
+        // An automatic terminal is only transport too. With rows alone it
+        // must retire the poller and restore the target, as a bare update does.
+        template.content.querySelectorAll('.treebar-terminal-content[data-htmxo-auto-terminal]').forEach(el => {
+            if (!hasNodes(el)) el.remove();
+        });
+        const remainder = template.innerHTML;
+        const hasContent = hasNodes(template.content);
         d.shouldSwap = false;
-        // Nothing replaces a poller this answer ends: it leaves here, with what
-        // it displaced back first, since that can be the row being updated.
-        // The element that asked is then the one that started the operation.
-        const ended = window.htmxoPollerAnswered ? window.htmxoPollerAnswered(d, update) : null;
+        // A rows-only answer replaces no poller: restore what it displaced
+        // before updating (it can be the row itself). A surrounding response
+        // instead takes the normal swap path, including poller replacement.
+        const ended = !hasContent && window.htmxoPollerAnswered ? window.htmxoPollerAnswered(d, terminal || updates[0]) : null;
         const asked = ended && ended.elt && ended.elt.isConnected ? ended.elt : d.requestConfig && d.requestConfig.elt;
         try {
-            htmxoUpdateRows(update, asked);
+            updates.forEach(update => htmxoUpdateRows(update, asked));
+            d.serverResponse = remainder;
+            d.shouldSwap = hasContent;
         } catch (err) {
             if (window.htmxoToast) window.htmxoToast(err.message, 'error');
             throw err;
@@ -30781,9 +30798,13 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   lazily, and the groups inside a loaded group in turn; *Expand all* loads them
   all.
 - `update_rows`: one key or several. Instead of the table, return the rows of
-  those items as the same call renders them, in a `<tbody data-htmxo-row-update>`
-  that the table runtime puts in place of the rows on the page, whatever the
-  requesting element's `hx-target`. In a regroupable table that is every copy
+  those items as the same call renders them, in a parser-safe `<template>`
+  containing a `<tbody data-htmxo-row-update>`. The table runtime puts them in
+  place of the rows on the page, whatever the requesting element's `hx-target`.
+  A response can contain several updates, including inside a self-replacing
+  status element: the runtime applies each update and removes its template,
+  then htmx swaps the remaining content normally. A response containing only
+  updates leaves the request target unchanged. In a regroupable table that is every copy
   of each leaf in the active grouping, with the rows of the groups it is in
   (their summaries depend on it); in a tree, the item's own row. Rows keep what
   the user did to them: open branches and details, selection, search, focus.
@@ -30801,7 +30822,7 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   per-row action: it renders the same call with `update_rows=key`. A route slow
   enough to answer first with an `:auto` poller keeps that poller in the
   element's `hx-target` until the rows land; it then leaves and the target has
-  what it held before.
+  what it held before when the final response contains only updates.
 - `update_groups` (with `groupings`): one group key or several. Adds each group
   row of the active grouping and all its rows to the update: rows the group no
   longer has leave, new ones join it, and a group that no longer exists leaves
@@ -32712,7 +32733,8 @@ function _md_row_update(rows, id; grouped=nothing, ids=String[], leaves=String[]
     isempty(groups) || push!(attrs, :data_htmxo_update_groups => JSON.json(groups))
     isempty(places) || push!(attrs, :data_htmxo_update_places =>
         JSON.json(JSON.Object(places)))
-    h.tbody(; attrs...)(rows, (isnothing(flat_leaves) ? () : (_group_export_store(flat_leaves),))...)
+    h.template(; data_htmxo_row_updates="")(
+        h.tbody(; attrs...)(rows, (isnothing(flat_leaves) ? () : (_group_export_store(flat_leaves),))...))
 end
 
 # --- Formatting helpers ---

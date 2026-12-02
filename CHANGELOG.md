@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.217
+
+- A response containing `master_detail_table(...; update_rows, update_groups)`
+  can also replace a status element, even when the updates are nested inside
+  that element. Updates travel in inert templates, keeping their table tags
+  intact; the runtime applies all updates and lets htmx swap the remaining
+  content. Rows-only responses retain their target and automatic-poller cleanup.
+
 ## 0.1.216
 
 - Tables name their rows: the cell that names a row is a row header,
