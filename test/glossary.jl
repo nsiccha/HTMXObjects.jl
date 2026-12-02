@@ -166,6 +166,55 @@ end
     @test links(with_audience(() -> repr("text/html", p), :public)) == 1
 end
 
+@testitem "card-local glossary boundaries survive nesting and an outer glossary" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    (; html, links, hrefs) = GlossaryFixture
+    alpha = Glossary(["Model" => "Alpha definition."]; href="/alpha/glossary")
+    beta = Glossary(["Model" => "Beta definition."]; href="/beta/glossary")
+    page_glossary = Glossary(["Model" => "Page definition.", "Extra" => "Page-only definition."];
+                            href="/page/glossary")
+    original = h.p("Model, Model. Extra.")
+    original_html = html(original)
+    linked = link_terms(original, beta)
+    # A one-pass transform alone does not reserve the remaining text's glossary.
+    unbounded = link_terms(linked, page_glossary)
+    @test hrefs(html(unbounded)) == ["/beta/glossary#term-model",
+                                    "/page/glossary#term-model", "/page/glossary#term-extra"]
+
+    inner = h.article(linked; data_htmxo_no_terms="")
+    outer = h.article(link_terms(h.div(h.p("Model, Model. Extra."), inner), alpha);
+                      data_htmxo_no_terms="")
+    # An inner card with no matches still reserves its text against the parent.
+    unmatched = h.article(link_terms(h.p("Extra."), alpha); data_htmxo_no_terms="")
+    page = link_terms(h.main(outer, unmatched, h.p("Model outside.")), page_glossary)
+    rendered = html(page)
+    @test hrefs(rendered) == ["/alpha/glossary#term-model", "/beta/glossary#term-model",
+                              "/page/glossary#term-model"]
+    @test links(rendered) == 3
+    @test contains(rendered, "Alpha definition.") && contains(rendered, "Beta definition.")
+    @test !contains(rendered, "Page-only definition.")
+    for m in eachmatch(r"aria-describedby=\"([^\"]+)\"", rendered)
+        @test count("id=\"$(m.captures[1])\"", rendered) == 1
+    end
+    md = to_markdown_string(page)
+    for who in ("alpha", "beta", "page")
+        @test count("[Model](/$who/glossary#term-model)", md) == 1
+    end
+    @test !contains(md, "[Extra]")
+    @test !contains(md, "definition.")
+    @test html(link_terms(page, page_glossary)) == rendered
+    @test to_markdown_string(link_terms(page, page_glossary)) == md
+    @test html(original) == original_html
+    @test links(html(link_terms(h.p("Model"; data_htmxo_no_terms=""), alpha))) == 0
+    @test link_terms("Model", alpha) == "Model"
+
+    # Linked content keeps the definition it was built from; rebuild on correction.
+    corrected = Glossary(["Model" => "Corrected definition."]; href="/beta/glossary")
+    @test contains(html(inner), "Beta definition.")
+    @test contains(html(link_terms(original, corrected)), "Corrected definition.")
+end
+
 @testitem "glossary_section lists every entry at its address" setup=[GlossaryFixture] tags=[:unit] begin
     using HTMXObjects, Test
     import HTMXObjects: to_markdown_string

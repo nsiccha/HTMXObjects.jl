@@ -455,6 +455,33 @@ containers and [`SemanticProse`](@ref); it leaves alone links, controls, code,
 headings, column headers, the text of an element marked `data-htmxo-no-terms`,
 attribute values (a `title` tooltip), and what is already rendered (`Raw`, an
 [`HTMLSnapshot`](@ref), a plot's own titles).
+
+For cards with different glossaries on one page, link each card's structured
+content and then put it inside a node marked `data_htmxo_no_terms=""`:
+
+```julia
+g = Glossary(["Model" => "The meaning for this card."]; href="/alpha/glossary")
+card = h.article(link_terms(h.p("Model, then Model again."), g);
+                 data_htmxo_no_terms="")
+```
+
+The marker protects the whole card from a later outer glossary walk, including
+when this card is embedded in another card. Apply it **outside** the linked
+content: marking the input before calling `link_terms` skips that input too.
+Pass structured content such as `h.p(text)` or `render_markdown(text)`; a bare
+string passed directly to `link_terms` is left unchanged.
+Already-linked uses are left alone, but without the enclosing marker a later
+walk can link the remaining occurrences or additional terms with its glossary.
+
+This is a non-mutating transformation at call time, not an ambient glossary
+binding or a subscription to later definition changes. Keep the returned value;
+rebuild it from the original content when definitions change. Deferred
+`private() do ... end` content is linked when it is shown. Neither the marker
+nor the transformation adds a glossary section: serve `glossary_section(g)` at
+`g.href`. HTML includes definitions and uses the existing `glossary_script`
+runtime; `to_markdown_string` / `?plain` keeps the links and omits the HTML-only
+definition boxes. Include `glossary_section(g)` explicitly when a standalone
+text answer must contain the definitions as well.
 """
 link_terms(value, g::Glossary) = _link_terms(value, _TermWalk(g))
 
