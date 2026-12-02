@@ -728,8 +728,10 @@ function _glossary_uses!(used, node::Node, g)
         kids = HTMX.children(node)
         if !isempty(kids) && first(kids) isa Node && HTMX.tag(first(kids)) === :a
             href = get(HTMX.attrs(first(kids)), :href, nothing)
-            for entry in g.terms
-                href == _glossary_href(g, entry) && push!(used, entry.id)
+            prefix = string(g.href, "#term-")
+            if href isa AbstractString && startswith(href, prefix)
+                # The final glossary-order filter ignores undeclared ids.
+                push!(used, chopprefix(href, prefix))
             end
         end
         return
