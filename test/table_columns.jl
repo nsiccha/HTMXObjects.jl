@@ -255,6 +255,12 @@ end
         # As in a title written with backticks, and alone in a later column.
         code = md("code", r -> (h.td(r.id == "r2" ? ("Regression: No augmented forward pass found for ", h.code(symbol)) : r.title),
             h.td(r.report), h.td(r.id == "r4" ? h.code(symbol) : r.fix), h.td(r.a), h.td(r.b)))
+        # A leading inline block must leave room for the flat row's disclosure.
+        # Exercise plain and linked code, short labels, and row-header cells.
+        leading_master(r) = (h.td(r.id == "r4" ? h.a(h.code("x"^80); href="#target") :
+            h.code(r.id == "r2" ? "x"^80 : r.id)), rest(r)...)
+        leading = md("leading", leading_master)
+        leading_header = md("leadingheader", leading_master; row_header=true)
         # The same word in a column already wide enough for it: nothing narrows.
         roomy = md("roomy", r -> (h.td(r.title), h.td(r.id), h.td("–"), h.td(r.a), h.td(r.b)))
         nowrap = md("nowrap", r -> (h.td(r.title), h.td(h.span(r.fix * " · " * r.report; style="white-space: nowrap")),
@@ -281,12 +287,22 @@ end
         window.addEventListener('load', async () => {
           await pause(500);
           const out = {};
-          for (const id of ['token', 'code', 'roomy', 'nowrap']) {
+          for (const id of ['token', 'code', 'leading', 'leadingheader', 'roomy', 'nowrap']) {
             out[id + '-over'] = over(id);
             out[id + '-spill'] = spill(id);
             out[id + '-poke'] = poke(id);
             out[id + '-fills'] = table(id).style.width === '100%' ? 1 : 0;
             out[id + '-wide'] = table(id).parentElement.dataset.htmxoWidth === 'wide' ? 1 : 0;
+          }
+          // The disclosure remains beside the code's first line, including
+          // short code that needs no wrapping. Compare actual text geometry.
+          for (const id of ['leading', 'leadingheader']) {
+            out[id + '-split'] = cells(id).filter(td => td.cellIndex === 0).filter(td => {
+              const code = td.querySelector('code'), button = td.querySelector('[data-htmxo-disclosure]');
+              const r = document.createRange(); r.setStart(code.firstChild, 0); r.setEnd(code.firstChild, 1);
+              const c = r.getBoundingClientRect(), b = button.getBoundingClientRect();
+              return !(b.top < c.bottom - 2 && c.top < b.bottom - 2);
+            }).length;
           }
           // The column kept on one line holds its text's width.
           const kept = document.querySelector('#row-nowrap-r1 > td:nth-child(2)');
@@ -307,12 +323,16 @@ end
           const before = widths('token').join(' ');
           htmxoColumnsMeasure(table('token'), true);
           out['token-again'] = widths('token').join(' ') === before ? 1 : 0;
+          // Positive control: Pico's original inline-block box still spills
+          // past the same held cell, so this fixture reaches the defect.
+          table('leading').querySelectorAll('[data-htmxo-row-label] code').forEach(c => c.style.display = 'inline-block');
+          out['control-leading-poke'] = poke('leading');
           report(Object.entries(out).map(([k, v]) => k + ' ' + v).join('\n'));
         });
         """))
         # A room the reported table's columns do not fit, the word aside.
         style = h.style(Raw("main { width: 1000px; margin: 0 auto; }"))
-        content = h.main(style, token, code, roomy, nowrap, numbers, driver)
+        content = h.main(style, token, code, leading, leading_header, roomy, nowrap, numbers, driver)
         vendor = Dict(HTMXObjects._vendor_files(:htmx)..., HTMXObjects._vendor_files(:pico)...)
         page = repr("text/html", htmx(content; assets="/vendor", pico_version=HTMXObjects._PICO_VERSION,
             sse_version=nothing, ws_version=nothing, hyperscript_version=nothing, preload_version=nothing,
@@ -351,19 +371,22 @@ end
         end
         @info "Over-long words in held columns" sort(collect(out))
         # The word breaks inside its column; the table fills its room.
-        for id in ("token", "code", "roomy")
+        for id in ("token", "code", "leading", "leadingheader", "roomy")
             @test out[id * "-over"] <= 0.5
             @test out[id * "-spill"] <= 0.5
             @test out[id * "-poke"] <= 0.5
             @test out[id * "-fills"] == 1
             @test out[id * "-wide"] == 0
         end
+        @test out["leading-split"] == 0
+        @test out["leadingheader-split"] == 0
+        @test out["control-leading-poke"] > 0.5
         @test out["token-again"] == 1
         # Text kept on one line is never squeezed into its neighbours.
         @test out["nowrap-kept"] <= 0.5
         @test out["numbers-px"] == 1
         @test out["numbers-broken"] == 0
-        @test out["status-seen"] == 48
+        @test out["status-seen"] == 72
         @test out["status-split"] == 0
     end
 end

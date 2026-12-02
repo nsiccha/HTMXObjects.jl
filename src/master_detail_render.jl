@@ -371,6 +371,9 @@ function _master_detail_table(headers, items;
     # `text-wrap-mode` leaves an app's `white-space` collapsing alone. Engines
     # disagree on which style governs a break beside an atomic button, so a
     # control after the label and a glyph before it are joined by U+2060.
+    # Pico's inline-block code sizes against the whole cell, ignoring a
+    # disclosure already on the line. Inline code must instead wrap as text
+    # in the space left on each line; preformatted code keeps its block.
     rules = """
     [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle] { width: auto; margin: 0 .35em 0 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: inherit; font: inherit; line-height: inherit; vertical-align: baseline; }
     [data-htmxo-hierarchy] > tbody > tr > :is(td, th) > button[data-htmxo-tree-toggle]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
@@ -412,6 +415,7 @@ function _master_detail_table(headers, items;
     :is(td, th) > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
     :is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
     :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
+    :is(td, th) > [data-htmxo-row-label] code:not(pre code) { display: inline; }
     :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
     """ * join(("[data-htmxo-hierarchy] > tbody > tr[data-htmxo-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
                   for level in 2:max(max_level[], _max_level)), "\n")
