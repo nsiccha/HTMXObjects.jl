@@ -362,6 +362,108 @@ end
     end
 end
 
+@testitem "an error hook delegates selectively without recording or notifying twice" tags=[:unit, :server] begin
+    using HTMXObjects, HTTP, Logging
+    import HTMXObjects: h, _invoke_error_handler
+
+    struct StoragePressure <: Exception end
+    Base.showerror(io::IO, ::StoragePressure) = print(io, "synthetic storage pressure")
+    captured = Any[]
+    rendered = String[]
+    function selective_error(err, uid)
+        push!(rendered, uid)
+        unwrap_error(err) isa StoragePressure ?
+            HTTP.Response(503, ["Retry-After" => "30", "Content-Type" => "text/plain"];
+                          body="Retry later; error id=$uid") : default_error()
+    end
+    @htmx struct SelectiveErrorApp
+        __error_texts__ = error_texts(:de)
+        __show_error_cause__ = true
+        __on_error__ = (err, uid, path) -> push!(captured, (; err, uid, path))
+        __error__(err, uid) = selective_error(err, uid)
+        __page__(body) = h.main(body)
+        @direct @get fallback_transient() = throw(StoragePressure())
+        @direct @get fallback_server() = error("ordinary failure")
+        @direct @get fallback_caller() = throw(CallerFault(409, "request conflict"; param=:n))
+        @direct @get fallback_missing(; n::Int) = h.p(n)
+    end
+    @htmx struct EmptyErrorApp
+        __error__ = err -> nothing
+        @direct @get fallback_empty() = error("still empty")
+    end
+    app = SelectiveErrorApp()
+    route!(app)
+    route!(EmptyErrorApp())
+    standard = (; __error_texts__=error_texts(:de), __show_error_cause__=true)
+    old_dir = HTMXObjects.ERROR_DIR[]
+    mktempdir() do dir
+        HTMXObjects.ERROR_DIR[] = dir
+        try
+            quiet(target; headers=Pair{String,String}[]) =
+                with_logger(NullLogger()) do; dispatch(:GET, target; headers); end
+            for headers in (Pair{String,String}[], ["HX-Request" => "true"])
+                for suffix in ("", "?plain")
+                    before = length(readdir(dir))
+                    resp = quiet("/fallback_transient" * suffix; headers)
+                    uid = HTTP.header(resp, "X-HTMXO-Error-Id", "")
+                    @test resp.status == 503
+                    @test HTTP.header(resp, "Retry-After") == "30"
+                    @test HTTP.header(resp, "Content-Type") == "text/plain"
+                    @test String(resp.body) == "Retry later; error id=$uid"
+                    @test unwrap_error(last(captured).err) isa StoragePressure
+                    @test last(captured).uid == uid == last(rendered)
+                    @test occursin(r"\nstatus: +500\n", read(last(captured).path, String))
+                    @test length(readdir(dir)) == length(captured) == length(rendered) == before + 1
+                end
+                for (target, status) in (("/fallback_server", 500), ("/fallback_caller", 409),
+                                         ("/fallback_missing", 400))
+                    for suffix in ("", "?plain")
+                        before = length(readdir(dir))
+                        resp = quiet(target * suffix; headers)
+                        uid = HTTP.header(resp, "X-HTMXO-Error-Id", "")
+                        @test resp.status == (isempty(headers) ? status : 200)
+                        @test last(captured).uid == uid == last(rendered)
+                        # Same exception, uid, log and settings through the unhooked
+                        # renderer: the fallback must preserve every byte of its article.
+                        c = last(captured)
+                        article = _invoke_error_handler(standard, c.err, c.uid, c.path)
+                        expected = isempty(suffix) ? repr("text/html",
+                            isempty(headers) ? h.main(article) : article) : to_markdown_string(article)
+                        @test String(resp.body) == expected
+                        @test occursin(uid, expected)
+                        if isempty(suffix) && target != "/fallback_server"
+                            @test HTTP.header(resp, "X-HTMXO-Error-Param") == "n"
+                        end
+                        @test occursin(Regex("\\nstatus: +$status\\n"), read(c.path, String))
+                        @test length(readdir(dir)) == length(captured) == length(rendered) == before + 1
+                    end
+                end
+            end
+            before = length(readdir(dir))
+            panel = with_logger(NullLogger()) do
+                safely(; obj=app) do
+                    error("one panel failed")
+                end
+            end
+            c = last(captured)
+            @test repr("text/html", panel) == repr("text/html",
+                _invoke_error_handler(standard, c.err, c.uid, c.path))
+            @test length(readdir(dir)) == length(captured) == length(rendered) == before + 1
+
+            empty = quiet("/fallback_empty")
+            @test empty.status == 500
+            @test isempty(String(empty.body))
+            @test isfile(joinpath(dir, HTTP.header(empty, "X-HTMXO-Error-Id") * ".log"))
+        finally
+            HTMXObjects.ERROR_DIR[] = old_dir
+        end
+    end
+    # One-argument value hooks use the same delegation without changing arity.
+    value_hook = (; __error__=err -> default_error())
+    @test repr("text/html", _invoke_error_handler(value_hook, ErrorException("x"), "u1", nothing)) ==
+        repr("text/html", _invoke_error_handler(nothing, ErrorException("x"), "u1", nothing))
+end
+
 @testitem "a route body's CallerFault is answered and recorded with its status" tags=[:unit, :server] begin
     using HTMXObjects, HTTP, Logging
     import HTMXObjects: h
