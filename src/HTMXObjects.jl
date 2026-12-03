@@ -34934,7 +34934,7 @@ end
 """
     table_options(options; hidden_columns=())
 
-Give a single-choice table its initial hidden columns alongside its options:
+Give a single-choice table its initial hidden columns alongside its options.
 
 ```julia
 @options(fit) = table_options([

@@ -156,6 +156,7 @@ names = [
     "@query_url",
     "Long",
     "NumberDomain",
+    "TableOptions",
     "ainput",
     "choice_list",
     "choice_list_script",
@@ -187,6 +188,7 @@ names = [
     "sinput",
     "sinput_custom",
     "soption",
+    "table_options",
     "tinput",
 ]
 
