@@ -5,6 +5,15 @@ Consumers need no npm, CDN or network connection. `package-lock.json` records
 exact versions and integrity hashes; `LICENSES.txt` contains the licenses of
 all code included in the bundle.
 
+`@codemirror/view` is pinned to upstream commit
+`eea7b5ffabc809408cbdb1c6351c2bc72b2d2d5e`. It includes the
+[DOMReader repair](https://code.haverbeke.berlin/codemirror/view/commit/45438ff87c97012b4da8c684cb0e647059912dff)
+for typing over multiline selections at the end of a document, which is absent
+from npm release 6.44.2. The dependency's version still reads 6.44.2; its exact
+source revision is recorded in `package.json` and `package-lock.json`. Return
+to a published version when it includes that repair. The adapter carries no
+local editing workaround.
+
 To rebuild after changing `editor.js` or deliberately updating a dependency:
 
 ```sh

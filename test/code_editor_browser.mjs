@@ -83,6 +83,36 @@ try {
     assert.equal(await body().evaluate(el => el.contains(document.activeElement)), false);
     assert.equal(await api('getValue', 'helper'), 'f(x) = x + 1\n');
   });
+  await check('typing over multiline selections preserves exact source and form values', async () => {
+    const sources = ['alpha\nbeta', 'alpha\nbeta\n', 'alpha\nbeta\n\n', '\n', '\r\nα\r\n😀', 'α😀\ne\u0301'];
+    for (const source of sources) for (const method of ['type', 'insertText']) {
+      await api('setValue', 'model', source);
+      await body().click();
+      await page.keyboard.press('Control+a');
+      await page.keyboard.press('Control+c');
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), source);
+      await page.keyboard[method]('replacement');
+      await page.waitForFunction(() => window.htmxoCodeEditor.getValue('model') === 'replacement', null, {timeout: 2000});
+      assert.equal(await page.evaluate(() => new FormData(document.querySelector('form')).get('body')), 'replacement');
+      await page.keyboard.press('Control+z');
+      assert.equal(await api('getValue', 'model'), source);
+      await page.keyboard.press('Control+y');
+      assert.equal(await api('getValue', 'model'), 'replacement');
+    }
+    // A selected suffix must keep the preceding line, and an intentional
+    // newline must survive. Trimming getValue()/form values would fail these.
+    await api('setValue', 'model', 'keep\nalpha\nbeta');
+    await body().click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.press('Shift+Home');
+    await page.keyboard.press('Shift+ArrowUp');
+    assert.equal(await page.evaluate(() => window.getSelection().toString()), 'alpha\nbeta');
+    await page.keyboard.insertText('replacement');
+    await page.waitForFunction(() => window.htmxoCodeEditor.getValue('model') === 'keep\nreplacement', null, {timeout: 2000});
+    await page.keyboard.press('Enter');
+    assert.equal(await api('getValue', 'model'), 'keep\nreplacement\n');
+    assert.equal(await page.evaluate(() => new FormData(document.querySelector('form')).get('body')), 'keep\nreplacement\n');
+  });
   await check('diagnostic scalar offsets, first/last positions, validation and stale results', async () => {
     const value = 'α😀e\u0301\n\n';
     await api('setValue', 'model', value);
