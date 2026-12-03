@@ -28,7 +28,7 @@
             panel("notlegacy"; pdfjs="notlegacy/build/"),
             panel("literal"; pdfjs="flat/", pdfjs_resources="auto")]
         driver = h.script(Raw(raw"""
-        window.addEventListener('load', async function () {
+        window.addEventListener('DOMContentLoaded', async function () {
           const checks = [], pages = {};
           const check = (name, value) => checks.push(name + ':' + Boolean(value));
           const tick = async () => { await fetch('/tick'); await new Promise(r => setTimeout(r, 20)); };
@@ -80,14 +80,22 @@
           } catch (e) { check('error ' + e.message, false); }
           const result = document.createElement('pre'); result.id = 'checks';
           result.textContent = checks.join('\n'); document.body.append(result);
+          await fetch('/checks-done');
         });
         """))
-        page = repr("text/html", h.html(h.head(pdf_panel_assets()...), h.body(panels..., driver)))
+        # Keep the page's load event pending until the checks finish, so
+        # --dump-dom observes their result using the browser's real clock.
+        # Virtual time can exhaust a worker wait before PDF.js replies.
+        page = repr("text/html", h.html(h.head(pdf_panel_assets()...,
+            h.script(src="/await-checks.js", async=true)), h.body(panels..., driver)))
+        done = Base.Event()
         requests = Channel{String}(1000)
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2]); close(socket)
         server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
             path = HTTP.URI(req.target).path
+            path == "/await-checks.js" && return (wait(done); HTTP.Response(200, ["Content-Type" => "text/javascript"], ""))
+            path == "/checks-done" && return (notify(done); HTTP.Response(200, "ok"))
             path == "/tick" && return (sleep(0.05); HTTP.Response(200, "ok"))
             put!(requests, path)
             path == "/docs/index.html" && return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page)
@@ -103,7 +111,7 @@
         end
         try
             dom = mktempdir() do profile
-                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,980 --virtual-time-budget=120000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/docs/index.html`; timeout=180)
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,980 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/docs/index.html`; timeout=180)
             end
             checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
             @test !isnothing(checks)
@@ -116,6 +124,7 @@
                 end
             end
         finally
+            notify(done)
             close(server)
             close(requests)
         end
