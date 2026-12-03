@@ -22,6 +22,23 @@ The body check proves that the query reached the route. A status-only check
 would also accept an empty paragraph or a response that ignored the query.
 Use a distinct prefix for each fixture sharing the process router.
 
+### Streaming responses
+
+`dispatch` returns a raw streaming response without reading its source. With
+HTTP.jl 2, read it through `HTTP.body_read!` and close it through
+`HTTP.body_close!`. HTTP.jl 1 IO responses use Julia's `readbytes!` and `close`.
+Always close the returned body in a `finally` block, including when a test
+stops before EOF. EOF and read failures also close the source.
+
+Public streams are checked while reading. A private opening marker split
+across chunks still raises `PrivateContentEscaped` before that marker or the
+content after it reaches the caller. Safe bytes returned by earlier reads
+remain delivered, so checking the status alone cannot validate a stream.
+Tests should assert the bytes they read and exercise close or EOF. Deferred
+reads and cleanup keep the audience selected by `dispatch`, even from a task
+with a different ambient audience. The checker buffers only a bounded chunk
+and a possible marker prefix; it does not collect an unbounded stream.
+
 ## Test discovery
 
 ```@example testing

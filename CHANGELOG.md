@@ -13,6 +13,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.228
+
+- `dispatch` accepts raw streaming response bodies without reading them first.
+  Deferred reads retain the dispatch audience; public streams reject private
+  opening markers across chunk boundaries. EOF, failed reads, rejection and
+  explicit close release the source. HTTP 2 bodies retain the `CallbackBody`
+  read/close interface; HTTP 1 IO bodies retain Julia's IO interface.
+
 ## 0.1.227
 
 - `ExecutionResult.stdout_raw` and `stderr_raw` preserve bounded diagnostic

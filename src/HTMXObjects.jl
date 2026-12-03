@@ -21702,7 +21702,8 @@ for a loopback request.
   fetches Markdown for a public PDF gets the public Markdown without asking.
   An `audience` other than `static`'s is an `ArgumentError`. A public answer
   that still holds private markup rendered before the answer (a `Raw` string)
-  throws [`PrivateContentEscaped`](@ref).
+  throws [`PrivateContentEscaped`](@ref). For a streaming response, checking
+  happens as its body is read; see the streaming lifecycle below.
 - `lang` — the language of the answer, a BCP 47 tag such as `"de-DE"`, in
   place of the one the route's mount chain declares with `__lang__`: the
   route reads it as `HTMXObjects.page_lang()`, the page shell takes
@@ -21724,8 +21725,21 @@ for a loopback request.
   `nothing` is an `ArgumentError`.
 
 Unmatched targets return the router's own 404/405 responses rather than
-throwing, so `(resp.status, String(resp.body))` is the complete fetch
-contract — the same shape `HTTP.get(...; status_exception=false)` yields.
+throwing. Buffered responses can be read with `String(resp.body)`.
+
+A raw streaming response is returned without reading its source. HTTP.jl 2
+stream bodies expose `HTTP.body_read!` and `HTTP.body_close!`; HTTP.jl 1 IO
+bodies expose Julia's read/close operations. Read callbacks and cleanup retain
+the dispatch audience, even when called later from another task or audience.
+Public reads check for private opening markers across chunk boundaries and
+throw [`PrivateContentEscaped`](@ref) before exposing the marker or subsequent
+content. Earlier safe bytes may already have been delivered: a successful
+status alone does not validate future stream contents. Checking uses bounded
+buffers, including a withheld possible marker prefix, and never drains a stream
+at dispatch time. Close the returned body in a `finally` block; reaching EOF,
+rejecting private content, or a read failure also closes the source. A streaming
+response is consumed once. Buffered eager checks and static recording rules
+are unchanged.
 
 Serve-time middleware (the access log, Revise, `serve`'s `middleware`) does
 not run: `dispatch` resolves at the router, beneath the middleware stack.
@@ -21759,8 +21773,10 @@ function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
     resp = _dispatch_result_numbers(req) do
         _with_dispatch_parent(() -> _service_dispatch(req), parent)
     end
-    audience === :public ? _check_public(resp, "the answer to $(req.method) $(req.target)") : resp
+    _dispatch_response(resp, audience, "the answer to $(req.method) $(req.target)")
 end
+
+include("dispatch_stream.jl")
 
 # The audience a dispatched request answers for: the one asked for, a static
 # export's, the calling request's, or else public.
