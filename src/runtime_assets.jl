@@ -94,7 +94,7 @@ function _build_runtime_asset(name::Symbol)
         all(child -> child isa Raw, HTMX.children(node)) || throw(ArgumentError(
             "page runtime block $(repr(name)) must be an attribute-free <$expected> of Raw text; got $(repr(MIME"text/html"(), node))"))
     text = join(String(child) for child in HTMX.children(node))
-    _RuntimeAsset(ext, _runtime_file(name), text, _runtime_version(text))
+    _RuntimeAsset(ext, _runtime_file(name), text, _runtime_version(text), _AssetEncoding(text))
 end
 
 # Content-addressed: any change to a block's text changes its URL.
@@ -107,6 +107,7 @@ struct _RuntimeAsset
     file::String
     text::String
     version::String
+    encoding::_AssetEncoding
 end
 
 struct _RuntimeCatalog

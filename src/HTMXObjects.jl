@@ -670,6 +670,8 @@ _buffered_length(body) = nothing
 
 _carries_content(status::Integer) = !(100 <= status < 200 || status == 204 || status == 304)
 
+include("asset_encoding.jl")
+
 # `serve(; compress=true)`: the response to send for `response`, gzipped when
 # the client admits gzip. Runs after every middleware, before
 # `_frame_buffered!`, so the compressed length is the one that is framed. An
@@ -684,7 +686,7 @@ function _compress_buffered(req::HTTP.Request, response::HTTP.Response)
     bytes = _buffered_bytes(response.body)
     (bytes === nothing || length(bytes) < _COMPRESS_MIN_BYTES) && return response
     gzip = _accepts_gzip(HTTP.header(req, "Accept-Encoding", ""))
-    compressed = gzip ? transcode(CodecZlib.GzipCompressor, bytes) : nothing
+    compressed = gzip ? _gzip_bytes(req, bytes) : nothing
     # Highly random text can come out larger; the original is the better answer.
     compressed !== nothing && length(compressed) >= length(bytes) && (compressed = nothing)
     headers = Pair{String,String}[]
@@ -3516,7 +3518,7 @@ function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
     for pkg in keys(_VENDOR_ASSETS)
         version = _VENDOR_ASSETS[pkg].version
         for (file, path) in _vendor_files(pkg)
-            body = read(path)
+            body = _AssetEncoding(read(path, String))
             handler = req -> _vendor_file_response(req, path, body, version, headers)
             _register_get_route!(route(file), handler)
         end
@@ -3526,7 +3528,7 @@ function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
     for name in keys(_runtime_blocks())
         file = _runtime_file(name)
         handler = req -> let asset = _runtime_asset(name)
-            _vendor_file_response(req, file, asset.text, asset.version, headers)
+            _vendor_file_response(req, file, asset.encoding, asset.version, headers)
         end
         _register_get_route!(route("htmxo/" * file), handler)
     end
@@ -3546,6 +3548,14 @@ function _vendor_file_response(req, path, body, version, headers)
             _requested_version(req) == version ?
                 "public, max-age=31536000, immutable" : "no-cache")
     return response
+end
+
+function _vendor_file_response(req, path, asset::_AssetEncoding, version, headers)
+    response = _vendor_file_response(req, path, asset.text, version, headers)
+    # A hint only: compression still runs after middleware, which can replace
+    # or edit this response. `_gzip_bytes` checks the final bytes before reuse.
+    response.status == 200 && (req.context[:htmxo_asset_encoding] = asset)
+    response
 end
 
 _requested_version(req) = get(HTTP.queryparams(HTTP.URI(req.target)), "v", nothing)
