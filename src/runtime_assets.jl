@@ -69,6 +69,8 @@ _runtime_blocks() = (
     pdf_panel_script = (:js, pdf_panel_script),
     card_deck_styles = (:css, card_deck_styles),
     card_deck_script = (:js, card_deck_script),
+    code_editor_styles = (:css, code_editor_styles),
+    code_editor_script = (:js, code_editor_script),
 )
 
 # The blocks whose text exists in this process: the Treebars poll assets only

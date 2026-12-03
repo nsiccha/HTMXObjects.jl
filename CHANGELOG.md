@@ -8,6 +8,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.226
+
+- Add `code_editor` and `code_editor_assets`: a shared CodeMirror 6 source
+  editor with pinned offline assets, named form values, Unicode-aware source
+  diagnostics, read-only output, and a native textarea fallback. Editing,
+  history, selection, highlighting and HTMX lifecycle belong to the component;
+  applications retain their source rules and compile/share workflows.
+
 ## 0.1.225
 
 - `export_site(; owner, replace=true)` stages and validates a new snapshot
