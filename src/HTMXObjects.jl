@@ -41051,8 +41051,10 @@ url_state=true)`, the default). Each form marked `data-htmxo-address` names
 the inputs it keeps, with what each shows when the address names nothing.
 After the reader changes an input, each kept input whose value differs from
 that is written into the address (`history.replaceState`, no new history
-entry); one back at it, an empty one, one that does not apply (its
-control is hidden) and one that shows its computed default are left out. Other parameters, such as the tab's `?tab=`,
+entry); one back at it, a blank scalar, one that does not apply (its
+control is hidden) and one that shows its computed default are left out.
+An empty collection that differs from its default uses `__htmxo_empty=name`;
+an empty string item stays `name=`. Other parameters, such as the tab's `?tab=`,
 stay. The page shows the values its address names, so a reload or a shared
 link reopens the same inputs and results: the server applies them to a page
 it renders, and the script applies them to the controls when the page loads,
@@ -41269,8 +41271,8 @@ semantic_follow_script() = h.script(Raw(raw"""
   // The page's address keeps the inputs the reader set. Each form marked
   // `data-htmxo-address` names the inputs it keeps and what each shows when
   // the address names nothing. After the reader changes one, every kept input
-  // that differs from that is written into the address; one at it, an empty
-  // one and one that does not apply (hidden) are left out. Other parameters
+  // that differs from that is written into the address; one at it, a blank
+  // scalar and one that does not apply (hidden) are left out. Other parameters
   // (`tab`) stay. The entry is replaced, keeping htmx's history state.
   function valuesOf(form, name) {
     var values = null;
