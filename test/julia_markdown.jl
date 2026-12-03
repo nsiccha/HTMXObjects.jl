@@ -50,13 +50,21 @@ end
         original = HTMX.md_to_node(ast)
         rendered = render_markdown(ast)
         # Current decorated HTMX output retains its exact HTML and ids.
-        @test repr("text/html", rendered) == repr("text/html", original)
+        # After upstream drops policy, compare structure separately below.
+        tables = JuliaMarkdownFixtures.nodes(original, :table)
+        if all(t -> "htmxo-sortable-table" in split(get(HTMX.attrs(t), :class, "")), tables)
+            @test repr("text/html", rendered) == repr("text/html", original)
+            @test repr("application/vnd.hyperview+xml", rendered) == repr("application/vnd.hyperview+xml", original)
+        end
         @test repr("text/markdown", rendered) == repr("text/markdown", original)
-        @test repr("application/vnd.hyperview+xml", rendered) == repr("application/vnd.hyperview+xml", original)
         @test repr(ast) == before
         @test render_markdown(ast) !== rendered
 
         structural = JuliaMarkdownFixtures.structural!(HTMX.md_to_node(ast))
+        rendered_structure = JuliaMarkdownFixtures.structural!(render_markdown(ast))
+        for mime in ("text/html", "text/markdown", "application/vnd.hyperview+xml")
+            @test repr(mime, rendered_structure) == repr(mime, structural)
+        end
         plain_md = repr("text/markdown", structural)
         decorated = HTMXObjects._julia_markdown_tables!(structural, "fixture", Ref(0))
         first_html = repr("text/html", decorated)
@@ -96,9 +104,12 @@ end
         @test HTMX.attrs(detail)[:id] == replace(HTMX.attrs(master)[:id], "row-" => "detail-"; count=1)
         @test HTMX.attrs(only(HTMX.children(detail)))[:colspan] == "3"
     end
-    @test contains(to_markdown_string(grouped; report=true), "rich")
-    @test contains(to_markdown_string(h.div(body); report=true), "extra full row")
+    @test contains(HTMXObjects.to_markdown_string(grouped; report=true), "rich")
+    @test contains(HTMXObjects.to_markdown_string(h.div(body); report=true), "extra full row")
     @test repr("text/html", render_markdown("~~strike~~")) == "<div><p><del>strike</del></p></div>"
+    description = HTMXObjects._test_description((description=sources[3],))
+    @test length(JuliaMarkdownFixtures.nodes(description, :table)) == 1
+    @test occursin("sortTable(3,this)", repr("text/html", description))
 end
 
 @testitem "Julia Markdown tables keep companion rows through both browser sort directions" setup=[JuliaMarkdownFixtures, ChromeDump] tags=[:browser, :markdown] begin
