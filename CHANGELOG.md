@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Table-filter events count hidden items correctly for every predicate name,
+  including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
+
+- Runtime job tracking indexes active computations directly by their job,
+  removing an intermediate ID lookup while preserving job and poll lifecycles.
+
 ## 0.1.224
 
 - Preserve the concrete runtime catalog type across its latest-world build,
@@ -25,12 +31,6 @@
   deadline or when the calling task is interrupted (`SIGTERM`, then
   `SIGKILL`), and releases its slot on every outcome. It enforces no memory
   or task limit: an envelope that requests one is `:unavailable`.
-
-- Table-filter events count hidden items correctly for every predicate name,
-  including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
-
-- Runtime job tracking indexes active computations directly by their job,
-  removing an intermediate ID lookup while preserving job and poll lifecycles.
 
 ## 0.1.222
 
