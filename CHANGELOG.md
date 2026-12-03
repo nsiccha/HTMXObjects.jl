@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.1.224
+
+- Preserve the concrete runtime catalog type across its latest-world build,
+  reducing allocations when pages reuse cached runtime assets.
+- `render_markdown(::Markdown.MD)` retains Julia's Markdown dialect and applies
+  sortable-header and master/detail table policy in HTMXObjects. The string
+  overload continues to use CommonMark. The test catalog adopts the adapter.
+- Report Markdown and `pdf_report` preserve grouped table headers and merged
+  cells with Pandoc grid tables. Ordinary Markdown (`?plain`, `?markdown` and
+  `report=false`) keeps flattened pipe tables; simple tables stay unchanged.
+
 ## 0.1.223
 
 - `command_executor(; concurrency=1)` returns an `Executor` that runs a

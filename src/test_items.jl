@@ -422,7 +422,7 @@ function _test_description(item)
     first_line = first(split(item.description, '\n'; limit=2))
     h.details(
         h.summary(; class="u-pointer")(first_line),
-        h.div(; class="u-mt-2")(HTMX.md_to_node(item.description)),
+        h.div(; class="u-mt-2")(render_markdown(Markdown.parse(item.description))),
     )
 end
 
