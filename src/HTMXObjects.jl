@@ -49,6 +49,7 @@ export Long, option_wire_value, ainput, sinput, sinput_custom, soption, linput, 
 export live_thread, live_thread_page, live_thread_tail, live_thread_unchanged, live_thread_refresh, live_thread_assets, live_thread_styles, live_thread_script, live_thread_texts, LiveThreadTexts
 export pdf_panel, pdf_ref, pdf_toggle, pdf_beside, pdf_overlay, pdf_panel_texts, PdfPanelTexts, pdf_panel_assets, pdf_panel_styles, pdf_panel_script
 export card_deck, card_deck_texts, CardDeckTexts, card_deck_assets, card_deck_styles, card_deck_script
+export code_editor, code_editor_assets, code_editor_styles, code_editor_script
 export htmxo_theme, pico_bridge, vitepress_bridge,
     vitepress_asset_dir, vitepress_theme_install, htmxo_embed_html,
     vitepress_theme_enhanceapp_snippet, vitepress_head_scripts, vitepress_proxy_config
@@ -45337,6 +45338,7 @@ include("live_thread.jl")
 include("pdf_text_layer.jl")
 include("pdf_panel.jl")
 include("card_deck.jl")
+include("code_editor.jl")
 
 """
     loading_indicator_script()
