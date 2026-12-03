@@ -367,6 +367,7 @@ names = [
     "StaticExport",
     "StaticExportRefused",
     "StaticSiteIncomplete",
+    "adopt_export_site",
     "copy_vendorfiles",
     "default_gallery_card",
     "dynamicfiles",

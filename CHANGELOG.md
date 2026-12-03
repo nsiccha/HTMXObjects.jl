@@ -8,6 +8,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.225
+
+- `export_site(; owner, replace=true)` stages and validates a new snapshot
+  before replacing an unchanged snapshot labelled for the same application.
+  `adopt_export_site(dir; owner)` explicitly registers an older snapshot without
+  changing its content. Ownership inventories, exclusive destination locks,
+  protected-path checks and recoverable promotion preserve the previous site
+  on failure. Ordinary exports still refuse nonempty destinations.
+
 ## 0.1.224
 
 - Preserve the concrete runtime catalog type across its latest-world build,
