@@ -1,0 +1,117 @@
+# pdf_resources.pdf is a synthetic three-page document: a solid pink JPX image
+# (OpenJPEG 2.5.4), unembedded Symbol text, and unembedded Japanese text using
+# UniJIS-UCS2-H. Each page exercises a different PDF.js resource directory.
+@testitem "pdf_panel browser: distribution resources and document cache" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        # Custom builds use a complete, local resource set; also cover the
+        # built-in distribution and its default CDN resource root.
+        root = "https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/"
+        paths = ["build/pdf.min.mjs", "build/pdf.worker.min.mjs", "wasm/openjpeg.wasm",
+                 "standard_fonts/FoxitSymbol.pfb", "cmaps/UniJIS-UCS2-H.bcmap", "cmaps/Adobe-Japan1-UCS2.bcmap"]
+        assets = Dict(path => HTTP.get(root * path; readtimeout=60).body for path in paths)
+        pdf = read(joinpath(@__DIR__, "fixtures", "pdf_resources.pdf"))
+        panel(id; kw...) = pdf_overlay(pdf_panel("/fixture.pdf"; id, assets=false, kw...))
+        panels = [
+            panel("default"),
+            panel("auto"; pdfjs="pdfjs/build/"),
+            panel("same"; pdfjs="./pdfjs/build/", pdfjs_resources="pdfjs"),
+            panel("other"; pdfjs="pdfjs/build/", pdfjs_resources="alternate/"),
+            panel("legacy"; pdfjs="pdfjs/legacy/build/"),
+            panel("flat"; pdfjs="flat/", pdfjs_resources="./pdfjs/"),
+            panel("unknown"; pdfjs="flat/"),
+            panel("disabled"; pdfjs="pdfjs/build/", pdfjs_resources=nothing),
+            panel("notlegacy"; pdfjs="notlegacy/build/"),
+            panel("literal"; pdfjs="flat/", pdfjs_resources="auto")]
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+          const checks = [], pages = {};
+          const check = (name, value) => checks.push(name + ':' + Boolean(value));
+          const tick = async () => { await fetch('/tick'); await new Promise(r => setTimeout(r, 20)); };
+          const wait = async condition => {
+            for (let i = 0; i < 400 && !condition(); i++) await tick();
+            if (!condition()) throw new Error('render timed out');
+          };
+          try {
+            for (const id of ['default','auto','same','other','legacy','flat','unknown','disabled','notlegacy','literal']) {
+              const aside = document.getElementById(id), configured = !['unknown','disabled'].includes(id);
+              window.htmxoPdf.show(aside, {url:'/fixture.pdf', page:1});
+              await wait(() => aside.htmxoPdfFile && aside.htmxoPdfFile.boxes.length === 3);
+              pages[id] = aside.htmxoPdfFile.boxes[0].page;
+              for (let n = 1; n <= 3; n++) {
+                window.htmxoPdf.show(aside, {url:'/fixture.pdf', page:n});
+                const entry = aside.htmxoPdfFile.boxes[n - 1];
+                await wait(() => entry.box.hasAttribute('data-htmxo-pdf-drawn'));
+                const canvas = entry.box.querySelector('canvas'), ctx = canvas.getContext('2d');
+                const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                let ink = 0;
+                for (let i = 0; i < pixels.length; i += 4)
+                  if (pixels[i] < 240 || pixels[i + 1] < 240 || pixels[i + 2] < 240) ink++;
+                const words = (await entry.page.getTextContent()).items.map(x => x.str).join(' ');
+                if (n === 1) {
+                  const center = ctx.getImageData(Math.floor(canvas.width / 3), Math.floor(canvas.height / 2), 1, 1).data;
+                  check(id + '-image', configured ? ink > 1000 && center[0] > 200 && center[1] < 60 : ink === 0);
+                }
+                if (n === 2) check(id + '-symbol', ink > 100 && words === 'αβχΑΒΧ');
+                if (n === 3) check(id + '-japanese', configured ? ink > 100 && words === '日本語' : ink === 0 && words === '');
+              }
+              window.htmxoPdf.toggle(aside, false);
+            }
+            check('cache-equivalent-roots', pages.auto === pages.same);
+            check('cache-distinct-roots', pages.auto !== pages.other);
+            check('cache-disabled', pages.auto !== pages.disabled);
+            check('cache-flat-auto', pages.flat !== pages.unknown);
+            check('cache-builds', pages.auto !== pages.legacy);
+          } catch (e) { check('error ' + e.message, false); }
+          const result = document.createElement('pre'); result.id = 'checks';
+          result.textContent = checks.join('\n'); document.body.append(result);
+        });
+        """))
+        page = repr("text/html", h.html(h.head(pdf_panel_assets()...), h.body(panels..., driver)))
+        requests = Channel{String}(1000)
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.URI(req.target).path
+            path == "/tick" && return (sleep(0.05); HTTP.Response(200, "ok"))
+            put!(requests, path)
+            path == "/docs/index.html" && return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page)
+            path == "/fixture.pdf" && return HTTP.Response(200, ["Content-Type" => "application/pdf", "Cache-Control" => "no-store"], pdf)
+            relative = replace(path, r"^/docs/(?:pdfjs/|notlegacy/|alternate/|auto/)" => "")
+            relative = replace(relative, r"^legacy/" => "")
+            startswith(path, "/docs/flat/") && (relative = "build/" * path[length("/docs/flat/") + 1:end])
+            if haskey(assets, relative)
+                mime = endswith(relative, ".mjs") ? "text/javascript" : endswith(relative, ".wasm") ? "application/wasm" : "application/octet-stream"
+                return HTTP.Response(200, ["Content-Type" => mime], assets[relative])
+            end
+            HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,980 --virtual-time-budget=120000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/docs/index.html`; timeout=180)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                lines = split(checks[1], '\n')
+                @test length(lines) == 35
+                for line in lines
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("pdf_panel resources: ", line)
+                end
+            end
+        finally
+            close(server)
+            close(requests)
+        end
+        seen = collect(requests)
+        for prefix in ("pdfjs", "alternate", "notlegacy", "auto"), resource in paths[3:end]
+            @test "/docs/$prefix/$resource" in seen
+        end
+        @test !any(path -> startswith(path, "/docs/flat/wasm/") || startswith(path, "/docs/flat/cmaps/"), seen)
+    end
+end

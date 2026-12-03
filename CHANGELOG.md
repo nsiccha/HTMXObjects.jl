@@ -13,6 +13,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.229
+
+- `pdf_panel` loads PDF.js's image decoders, standard fonts and packed CMaps
+  from standard distribution layouts automatically. `pdfjs_resources` selects
+  an explicit resource root for other layouts, or disables that configuration
+  with `nothing`. The document cache distinguishes resource configurations.
+
 ## 0.1.228
 
 - `dispatch` accepts raw streaming response bodies without reading them first.

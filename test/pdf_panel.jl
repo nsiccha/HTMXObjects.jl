@@ -143,6 +143,14 @@ end
     @test occursin("window.htmxoPdf", html(pdf_panel(; id="x")))                                     # carried by default
     @test occursin("data-htmxo-pdf-link=\"crosswalk\"", html(pdf_panel(; id="x", link="crosswalk", pdfjs="/vendor/pdfjs")))
     @test occursin("data-htmxo-pdfjs=\"/vendor/pdfjs/\"", html(pdf_panel(; id="x", pdfjs="/vendor/pdfjs", assets=false)))
+    @test occursin("data-htmxo-pdfjs-resources-auto=\"\"", s)
+    resources = html(pdf_panel(; id="x", pdfjs_resources="../support", assets=false))
+    @test occursin("data-htmxo-pdfjs-resources=\"../support\"", resources)
+    @test !occursin("data-htmxo-pdfjs-resources-auto", resources)
+    @test !occursin("data-htmxo-pdfjs-resources", html(pdf_panel(; id="x", pdfjs_resources=nothing, assets=false)))
+    for invalid in (:guess, "", false, (wasmUrl="/wasm/",))
+        @test_throws ArgumentError pdf_panel(; id="x", pdfjs_resources=invalid)
+    end
     @test occursin("<span class=\"htmxo-pdf-title\" data-htmxo-pdf-url=\"/one.pdf\">one.pdf</span>", html(pdf_panel("/one.pdf"; id="x", assets=false)))
     # Markdown leaves it out
     @test strip(to_markdown_string(h.div(h.p("Text"), p))) == "Text"
