@@ -13,6 +13,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.231
+
+- `code_editor` keeps typed replacements exact when replacing a multiline
+  selection at the end of the source. Its bundled CodeMirror view includes
+  the upstream DOMReader fix, preventing an extra trailing newline in both
+  `getValue` and the submitted form field. Intentional newlines are preserved.
+
 ## 0.1.230
 
 - `export_site` and `adopt_export_site` resolve existing directory parents to
