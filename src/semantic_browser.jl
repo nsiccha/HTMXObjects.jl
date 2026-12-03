@@ -1088,9 +1088,9 @@ semantic_browser_script() = h.script(Raw(raw"""
   function argument(input, values) {
     if (has(input, 'value')) return decoded(input.value);
     var given = values[input.param];
-    var strings = given && given.length ? given : (input['default'] || []);
+    var strings = given || input['default'] || [];
     var vector = /^(?:Abstract)?Vector\{(.+)\}$/.exec(input.type);
-    if (vector) return strings.filter(function(s) { return s !== ''; })
+    if (vector) return strings.filter(function(s) { return vector[1] === 'String' || s !== ''; })
       .map(function(s) { return scalar(vector[1], s); });
     return scalar(input.type, strings.length ? strings[0] : '');
   }
@@ -1266,7 +1266,7 @@ semantic_browser_script() = h.script(Raw(raw"""
       var path = JSON.parse(el.getAttribute('data-htmxo-bound')), root = path[0], value, shown;
       if (has(results, root)) value = at(results[root], path);
       else {
-        var wire = values[root] && values[root].length ? values[root] : defaults[root];
+        var wire = values[root] || defaults[root];
         value = wire && wire.length ? wire[0] : undefined;
       }
       try { shown = text(value, el.getAttribute('data-htmxo-kind'), formatOf(el)); }
@@ -1301,7 +1301,7 @@ semantic_browser_script() = h.script(Raw(raw"""
   function viewFor(region, values, inputs) {
     var key = {};
     inputs.names.forEach(function(name) {
-      var wire = values[name] && values[name].length ? values[name] : inputs.defaults[name];
+      var wire = values[name] || inputs.defaults[name];
       key[name] = wire && wire.length ? wire[0] : '';
     });
     var view = region.querySelector(':scope > .htmxo-browser-view');
@@ -1341,7 +1341,10 @@ semantic_browser_script() = h.script(Raw(raw"""
     var token = {};
     latest.set(region, token);
     var values = {};
-    pairs.forEach(function(p) { (values[p[0]] = values[p[0]] || []).push(p[1]); });
+    pairs.forEach(function(p) {
+      if (p[0] === '__htmxo_empty') { values[p[1]] = values[p[1]] || []; return; }
+      (values[p[0]] = values[p[0]] || []).push(p[1]);
+    });
     var inputs = JSON.parse(region.getAttribute('data-htmxo-browser-inputs') || '{"names":[],"defaults":{}}');
     var results = {};
     var work = (region.getAttribute('data-htmxo-browser') || '').split(' ').filter(Boolean).map(function(id) {

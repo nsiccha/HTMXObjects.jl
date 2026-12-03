@@ -1546,7 +1546,7 @@ _request_input_of(obj) = _param_request_of(obj,
 # request nothing was set.
 function _query_param_set(obj)
     req = _request_input_of(obj)
-    req === nothing ? (_ -> false) : let present = queryparams(req)
+    req === nothing ? (_ -> false) : let present = _binding_queryparams(req)
         name -> haskey(present, String(name))
     end
 end
@@ -3202,13 +3202,13 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
         quote end
     elseif _is_query_verb
         quote
-            __src__ = $(queryparams)(__req__)
+            __src__ = $(_binding_queryparams)(__req__)
             __fallback__ = nothing
         end
     else
         quote
-            __src__ = $(bodyparams)(__req__)
-            __fallback__ = $(queryparams)(__req__)
+            __src__ = $(_binding_params)($(bodyparams)(__req__))
+            __fallback__ = $(_binding_queryparams)(__req__)
         end
     end
 
@@ -11224,7 +11224,8 @@ _convert_param(val::AbstractString, ::Type{Signed}) = parse(Int, val)
 _convert_param(val::AbstractString, ::Type{AbstractFloat}) = parse(Float64, val)
 _convert_param(val::AbstractString, ::Type{Real}) = parse(Float64, val)
 _convert_param(val::AbstractString, T::Type) = parse(T, val)
-_convert_param(val::AbstractVector, ::Nothing) = val  # multi-value, no type annotation → keep as vector
+_convert_param(val::AbstractVector, ::Nothing) = isempty(val) ?
+    throw(ArgumentError("an empty-collection marker requires a Vector declaration")) : val
 # A repeated value for a scalar parameter is something the request sent, so it
 # is an `ArgumentError` like any other value the type rejects (a 400 through
 # `_convert_submitted`), not a server fault.
@@ -11242,14 +11243,16 @@ _convert_param(val::AbstractVector, T::Type{<:AbstractString}) =
 # and the raw strings surfaced as a TypeError at the first typed callee.
 function _convert_param(val::AbstractVector, ::Type{V}) where {T, V<:AbstractVector{T}}
     val isa V && return val
+    isempty(val) && return convert(V, T[])
     convert(V, _convert_param.(val, T))
 end
 _convert_param(val::AbstractVector, T::Type{<:AbstractVector}) = val  # bare ::Vector / ::AbstractVector (no element type) → keep as-is
 _convert_param(val::AbstractVector, T::Type) = throw(_single_value_error(val))
 # Single (or empty) value declared as an element-typed Vector: wrap the one
-# converted element (empty → an empty `V`).
+# converted element. String elements are literal, including the empty string;
+# other element types retain the legacy blank-as-empty convention.
 _convert_param(val::AbstractString, ::Type{V}) where {T, V<:AbstractVector{T}} =
-    isempty(val) ? V() : convert(V, [_convert_param(val, T)])
+    isempty(val) && !(T <: AbstractString) ? convert(V, T[]) : convert(V, [_convert_param(val, T)])
 _convert_param(val::AbstractString, T::Type{<:AbstractVector}) = isempty(val) ? String[] : [val]  # bare ::Vector (no element type): single/empty → vector
 # Multipart Upload values flow through the same lookup path. Untyped (`::Nothing`)
 # is already covered by the `_convert_param(val, ::Nothing) = val` catch-all above.
@@ -11348,9 +11351,29 @@ end
 
 # Determine whether kwargs come from queryparams (GET/DELETE) or bodyparams (POST/PUT/PATCH).
 const _queryparams_verbs = Set(["GET", "DELETE"])
+# Decode the explicit collection protocol only when binding parameters. Raw
+# readers keep their wire values, and speculative form parsing stays lenient.
+const _EMPTY_VECTOR_PARAM = "__htmxo_empty"
+_binding_params(src::_JSONParams) = src
+function _binding_params(src::AbstractDict)
+    markers = get(src, _EMPTY_VECTOR_PARAM, nothing)
+    markers === nothing && return src
+    result = copy(src)
+    delete!(result, _EMPTY_VECTOR_PARAM)
+    for name in (markers isa AbstractVector ? markers : (markers,))
+        name isa AbstractString && !isempty(name) && !startswith(name, "__") ||
+            throw(InvalidParamValue(Symbol(_EMPTY_VECTOR_PARAM), name, String,
+                "an empty-collection marker must name a parameter"))
+        haskey(src, name) && throw(InvalidParamValue(Symbol(name), src[name], AbstractVector,
+            "send values or an empty-collection marker in one source, not both"))
+        result[String(name)] = String[]
+    end
+    result
+end
+_binding_queryparams(req) = _binding_params(queryparams(req))
 function _kwargs_source(req, method)
-    method in _queryparams_verbs && return queryparams(req)
-    bodyparams(req)
+    method in _queryparams_verbs && return _binding_queryparams(req)
+    _binding_params(bodyparams(req))
 end
 
 # Sentinel for "no default provided" / "key was absent". Distinguishes required
@@ -11370,8 +11393,8 @@ Low-level parameter lookup shared by `_extract_param` and the route-macro's
 generated `_extract_args` methods. Given a precomputed primary source dict and
 optional fallback dict (e.g. queryparams for POST), look up `name`, apply
 `_convert_submitted(value, T, name)` when present, or return the `_NO_DEFAULT`
-sentinel when the key is absent (or blank for a scalar). An explicit blank
-vector is empty; it overrides the fallback and default.
+sentinel when the key is absent (or blank for a scalar). An explicit empty
+collection overrides the fallback and default.
 """
 function _lookup_param(src, fallback, name, T)
     v = _submitted_raw(src, fallback, name; keep_empty=_vector_param(T))
@@ -11436,6 +11459,9 @@ function _collect_rest_params!(kw, src, fallback, bound)
             _reserved_param_name(key) && continue
             Symbol(key) in bound && continue
             _blank_submitted(source, value) && continue
+            !(source isa _JSONParams) && value isa AbstractVector && isempty(value) &&
+                throw(InvalidParamValue(Symbol(key), value, nothing,
+                    "an empty-collection marker requires a Vector declaration"))
             rest[key] = value
         end
     end
@@ -11512,8 +11538,17 @@ _reads_query_only(::Verb) = false
 # body as it would without the check (snag `undeclared-param-65ddfd9b`: the
 # parse error escaped the check, so a policy that only warns answered 500 before
 # a route that parses its own body could answer it).
+function _wire_param_names(source)
+    names = String[String(k) for k in keys(source)]
+    source isa _JSONParams && return names
+    markers = get(source, _EMPTY_VECTOR_PARAM, String[])
+    for name in (markers isa AbstractVector ? markers : (markers,))
+        name isa AbstractString && push!(names, String(name))
+    end
+    unique!(names)
+end
 function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
-    names = String[String(k) for k in keys(queryparams(req))]
+    names = _wire_param_names(queryparams(req))
     _reads_query_only(verb) && return names, nothing
     ct = lowercase(HTTP.header(req, "Content-Type", ""))
     form = occursin("application/x-www-form-urlencoded", ct) ||
@@ -11525,7 +11560,7 @@ function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
         err isa UnreadableBody || rethrow()
         return names, err
     end
-    for key in keys(fields)
+    for key in _wire_param_names(fields)
         key = String(key)
         key in names || push!(names, key)
     end
@@ -11645,8 +11680,9 @@ end
 # only one value. Resolve its elements against the live domain before returning
 # the declared vector, including options whose objects have no string parser.
 _convert_option_value(domain, val::AbstractString, name, T::Type{<:AbstractVector}) =
-    _convert_option_value(domain, isempty(val) ? String[] : [val], name, T)
+    _convert_option_value(domain, isempty(val) && !(eltype(T) <: AbstractString) ? String[] : [val], name, T)
 function _convert_option_value(domain, vals::AbstractVector, name, ::Type{V}) where {V<:AbstractVector}
+    isempty(vals) && return convert(V, eltype(V)[])
     convert(V, [_convert_option_value(domain, val, name, eltype(V)) for val in vals])
 end
 _convert_option_value(_domain, val, name, T) = _convert_submitted(val, T, name)
@@ -11664,8 +11700,7 @@ function _lookup_option_param(options, src::_JSONParams, fallback, name, T)
     records = _declared_param_records(declared)
     # Option wire strings may represent application objects without a parser,
     # so strings resolve against the domain's wire spellings. One JSON string
-    # for a vector selects as the one-element array would (`""` included, unlike
-    # a form's blank, which selects nothing).
+    # for a vector selects as the one-element array would, including `""`.
     if records !== nothing
         vector = _vector_param(T)
         vector && val isa AbstractString && (val = [val])
@@ -11705,7 +11740,7 @@ Throws `MissingRequiredParam(name)` if no default was supplied.
 function _extract_param(req, name, T, default=_NO_DEFAULT)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     v = _lookup_param(src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
@@ -11713,7 +11748,7 @@ function _extract_option_param(options, req::Union{HTTP.Request,_ParamRequest}, 
         default=_NO_DEFAULT)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     v = _lookup_option_param(options, src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
@@ -11892,6 +11927,9 @@ function _submitted_records(src, fallback, name::Symbol, vector_fields)
             m === nothing && continue
             field = String(m[2])
             repeated = value isa AbstractVector && !(value isa AbstractString)
+            repeated && isempty(value) && !(field in vector_fields) &&
+                throw(InvalidParamValue(Symbol(key), value, nothing,
+                    "an empty-collection marker requires a Vector declaration"))
             raw = repeated && !(field in vector_fields) ? (isempty(value) ? "" : last(value)) : value
             (raw isa AbstractString || (raw isa AbstractVector && all(v -> v isa AbstractString, raw))) || continue
             get!(found, parse(Int, m[1]), Dict{String,Any}())[field] = raw
@@ -11906,7 +11944,7 @@ function _extract_records_param(obj, req, name::Symbol, _T, declared::Records)
     req === nothing && return _default_records(obj, name, declared)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     vector_fields = Set{String}()
     for field in declared.fields
         info = _reflect_local_param(typeof(obj), field)
@@ -12044,13 +12082,14 @@ end
 _request_param_pairs(::Nothing) = Pair{String,String}[]
 function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
     pairs = Pair{String,String}[]
-    form = req.method in _queryparams_verbs ? nothing : bodyparams(req)
-    for source in (queryparams(req), form)
-        source === nothing && continue
-        for (key, value) in source
-            for v in (value isa AbstractVector && !(value isa AbstractString) ? value : (value,))
-                v isa AbstractString && push!(pairs, String(key) => String(v))
-            end
+    source = Dict{String,Any}(_binding_queryparams(req))
+    if !(req.method in _queryparams_verbs)
+        merge!(source, _binding_params(bodyparams(req)))
+    end
+    for (key, value) in source
+        if value isa AbstractString ||
+                (value isa AbstractVector && all(v -> v isa AbstractString, value))
+            append!(pairs, _param_wire_pairs(key, value))
         end
     end
     pairs
@@ -12061,14 +12100,11 @@ end
 function _record_view(obj, values::AbstractDict)
     req = _request_input_of(obj)
     names = Set{String}(string(key) for key in keys(values))
-    pairs = Pair{String,String}[p for p in _request_param_pairs(req) if !(first(p) in names)]
+    pairs = Pair{String,String}[p for p in _request_param_pairs(req)
+        if !((first(p) == _EMPTY_VECTOR_PARAM ? last(p) : first(p)) in names)]
     for (field, value) in values
         value === _NO_DEFAULT && continue
-        wire_values = value isa AbstractVector && !(value isa AbstractString) ?
-            (isempty(value) ? ("",) : value) : (value,)
-        for v in wire_values
-            push!(pairs, string(field) => (v isa AbstractString ? String(v) : _option_wire_string(v)))
-        end
+        append!(pairs, _param_wire_pairs(field, value))
     end
     query = join((HTTP.URIs.escapeuri(k) * "=" * HTTP.URIs.escapeuri(v) for (k, v) in pairs), "&")
     synth = HTTP.Request("GET", "/?" * query)
@@ -16131,7 +16167,7 @@ _operation_context_inputs(descriptor) = descriptor === nothing ? NamedTuple[] :
 function _operation_context_value(obj, req::HTTP.Request, input, fallback_value)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     name = input.name
     T = get(input, :type, nothing)
     submitted = if isdefined(DynamicObjects, :has_option_declaration) &&
@@ -32988,10 +33024,13 @@ include("runtime_panels.jl")
 
 include("routes/runtime_routes.jl")
 
+# One representation for form fields, generated URLs and record values.
+_param_wire_pairs(k, v) = (string(k) => _option_wire_string(v),)
+_param_wire_pairs(k, v::AbstractVector) = isempty(v) ?
+    (_EMPTY_VECTOR_PARAM => string(k),) :
+    (string(k) => _option_wire_string(x) for x in v)
 _hidden_input(k, v) =
-    [h.input(; type="hidden", name=string(k), value=_option_wire_string(v))]
-_hidden_input(k, v::AbstractVector) =
-    [h.input(; type="hidden", name=string(k), value=_option_wire_string(x)) for x in v]
+    [h.input(; type="hidden", name=key, value=value) for (key, value) in _param_wire_pairs(k, v)]
 
 """
     hidden_inputs(; kwargs...) -> Vector{Node}
@@ -33006,7 +33045,8 @@ to pass parameters to `@post` routes via `formdata`:
         h.button(; class="btn", type="submit")("Go"),
     )
 
-Vector values produce repeated inputs (one `<input>` per element).
+Vector values produce repeated inputs (one `<input>` per element). An empty
+vector produces the explicit `__htmxo_empty=<name>` collection marker.
 """
 hidden_inputs(; kwargs...) = mapreduce(((k, v),) -> _hidden_input(k, v), vcat, kwargs; init=[])
 
@@ -33185,7 +33225,8 @@ lazy(url, content...; tag=h.div, swap="outerHTML", kwargs...) =
     query_url(path; kwargs...) -> String
 
 Build a URL with properly escaped query parameters. Parameters with `nothing`
-values are omitted. Vector values produce repeated keys (`a=1&a=2`).
+values are omitted. Vector values produce repeated keys (`a=1&a=2`); empty
+vectors produce `__htmxo_empty=<name>`. An empty string item stays `name=`.
 
 New parameters are always **appended** — existing query parameters in `path`
 are preserved as-is (no deduplication or override).
@@ -33195,10 +33236,11 @@ are preserved as-is (no deduplication or override).
 """
 # Append URL-encoded query-param entries: `Vector` values produce repeated keys,
 # everything else produces one `key=value` pair.
-_push_qparam!(parts, k, v::AbstractVector) =
-    for item in v; push!(parts, HTTP.URIs.escapeuri(string(k)) * "=" * HTTP.URIs.escapeuri(_option_wire_string(item))); end
-_push_qparam!(parts, k, v) =
-    push!(parts, HTTP.URIs.escapeuri(string(k)) * "=" * HTTP.URIs.escapeuri(_option_wire_string(v)))
+function _push_qparam!(parts, k, v)
+    for (key, value) in _param_wire_pairs(k, v)
+        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
+    end
+end
 
 query_url(path; kwargs...) = begin
     filtered = filter(p -> !isnothing(p.second), pairs(kwargs))
@@ -34067,8 +34109,8 @@ With `multiple=true`, `value` is a vector and the options are checkboxes.
 Enter or a click toggles one without closing the popover; Tab and Space also
 operate the native checkboxes. The closed field shows the selected count and
 all selected labels, wrapping them. `required=true` means at least one enabled
-option, not every checkbox. Clearing all choices submits `name=` as an empty
-vector; omitting the parameter still uses its default. Nonempty selections
+option, not every checkbox. Clearing all choices submits `__htmxo_empty=name`
+as an empty vector; omitting the parameter still uses its default. Nonempty selections
 submit repeated values under the same name. Filtering never drops a selection,
 and `?plain` shows every chosen label.
 
@@ -34221,7 +34263,7 @@ function _semantic_request_value(obj, param)
     # and then falls through to the descriptor default.
     req === nothing && return _NO_DEFAULT
     src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     _semantic_lookup_value(src, fallback, param)
 end
 
@@ -34345,13 +34387,13 @@ _computed_default(param) = !param.required && param.default isa Union{Expr,Symbo
     !get(param, :literal_default, false) &&
     param.source !== :path && !(param.type isa Type && param.type <: Records)
 
-# Whether the request names this input. A vector’s explicit blank counts as
+# Whether the request names this input. An explicit empty collection counts as
 # supplied, while a scalar blank takes its default, as `_lookup_param` reads it.
 function _semantic_request_names(obj, name, T)
     req = _req_of(obj)
     req isa HTTP.Request || return false
     src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     _submitted_raw(src, fallback, name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
@@ -34761,9 +34803,9 @@ _choice_loader(url::AbstractString, texts::ErrorTexts) =
 _choice_summary(chosen, texts) = replace(texts.choice_selected, "{count}" => string(length(chosen))) *
     (isempty(chosen) ? "" : ": " * join((string(option.label) for option in chosen), ", "))
 
-# An empty selection must submit an explicit blank; an omitted vector takes
-# its default. The runtime disables this sentinel whenever a box is checked.
-_choice_empty(name, empty) = h.input(; type="hidden", name=string(name), value="",
+# An omitted vector takes its default. The runtime disables this explicit
+# empty-collection marker whenever a box (including an empty string) is checked.
+_choice_empty(name, empty) = h.input(; type="hidden", name=_EMPTY_VECTOR_PARAM, value=string(name),
     data_htmxo_choice_empty="", (empty ? (;) : (; disabled="true"))...)
 
 function _semantic_checkboxes(name, label, domain, selected; required=false)
@@ -35007,6 +35049,8 @@ function _record_scoped(node::Node, name, i, fields, kept=(); error_id=nothing)
         attrs[Symbol("aria-invalid")] = "true"
     end
     rename(v) = string(v) in field_names ? string(name, ".", i, ".", v) : v
+    get(attrs, :name, "") == _EMPTY_VECTOR_PARAM &&
+        (attrs[:value] = rename(attrs[:value]))
     for key in (:name, Symbol("data-htmxo-relevant"))
         haskey(attrs, key) && (attrs[key] = rename(attrs[key]))
     end
@@ -35073,9 +35117,7 @@ function _records_wire_pairs(name, records::Records)
         for field in records.fields
             value = _record_input(getfield(entry, field))
             value === _NO_DEFAULT && continue
-            for v in (value isa AbstractVector ? (isempty(value) ? ("",) : value) : (value,))
-                push!(pairs, prefix * string(field) => _option_wire_string(v))
-            end
+            append!(pairs, _param_wire_pairs(prefix * string(field), value))
         end
     end
     pairs
@@ -35862,8 +35904,7 @@ function _semantic_hidden_values(route, values)
 end
 
 _semantic_hidden_inputs(hidden) =
-    Any[node for (name, value) in hidden for node in
-        _hidden_input(name, value isa AbstractVector && isempty(value) ? "" : value)]
+    Any[node for (name, value) in hidden for node in _hidden_input(name, value)]
 
 function _semantic_context_inputs(route, values)
     params = Dict(param.name => param for param in route.params)
@@ -36150,6 +36191,7 @@ _with_field_attr(node::HtmlOnly, name, key, value) =
 function _with_field_attr(node::Node, name, key, value)
     attrs = copy(HTMX.attrs(node))
     field = string(get(attrs, :name, ""))
+    field == _EMPTY_VECTOR_PARAM && (field = string(get(attrs, :value, "")))
     if Symbol(lowercase(string(HTMX.tag(node)))) in (:input, :select, :textarea) &&
             (field == string(name) || (key === :form && startswith(field, string(name, "."))))
         attrs[key] = value
@@ -36165,7 +36207,7 @@ _semantic_context_refreshable(route, param) =
 function _operation_form_setting(req, name, default=nothing)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     value = _lookup_param(src, fallback, name, String)
     value === _NO_DEFAULT ? default : value
 end
@@ -36181,7 +36223,7 @@ function _operation_refresh_values(req, route, base::Int, n_params::Int)
     path_index = 0
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     for param in route.params
         if param.source === :path
             path_index += 1
@@ -37327,10 +37369,13 @@ function _semantic_follow_url(target, obj, route, current, names)
         param.name in _semantic_follows(current) && continue
         value = get(current, param.name, nothing)
         value === nothing && continue
-        for v in (value isa AbstractVector ? (isempty(value) ? ("",) : value) : (value,))
-            v isa Upload && continue
-            push!(query, HTTP.URIs.escapeuri(string(param.name)) * "=" *
-                         HTTP.URIs.escapeuri(_option_wire_string(v)))
+        value isa Upload && continue
+        if value isa AbstractVector && any(v -> v isa Upload, value)
+            value = filter(v -> !(v isa Upload), value)
+            isempty(value) && continue
+        end
+        for (key, wire) in _param_wire_pairs(param.name, value)
+            push!(query, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(wire))
         end
     end
     isempty(query) ? string(target) : string(target, '?', join(query, '&'))
@@ -37365,16 +37410,20 @@ function _semantic_scoped_target(target::AbstractString, scope::AbstractString)
     unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     prefix = scope * "."
     parts = split(target[nextind(target, at):end], '&'; keepempty=false)
-    names = [unescape(first(split(part, '='; limit=2))) for part in parts]
+    fields = [split(part, '='; limit=2) for part in parts]
+    markers = [unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
+    names = [unescape(marker && length(field) == 2 ? field[2] : first(field))
+             for (field, marker) in zip(fields, markers)]
     own = Set{String}(first(split(name[ncodeunits(prefix)+1:end], '.'; limit=2))
                       for name in names if startswith(name, prefix))
     isempty(own) && return nothing
     query = String[]
-    for (part, key) in zip(parts, names)
+    for (part, key, marker) in zip(parts, names, markers)
         if startswith(key, prefix)
             value = split(part, '='; limit=2)
-            push!(query, HTTP.URIs.escapeuri(key[ncodeunits(prefix)+1:end]) *
-                         (length(value) == 2 ? "=" * value[2] : ""))
+            localkey = HTTP.URIs.escapeuri(key[ncodeunits(prefix)+1:end])
+            push!(query, marker ? _EMPTY_VECTOR_PARAM * "=" * localkey :
+                localkey * (length(value) == 2 ? "=" * value[2] : ""))
         elseif !(first(split(key, '.'; limit=2)) in own)
             push!(query, part)
         end
@@ -37450,7 +37499,7 @@ end
 function _semantic_address_value(obj, param)
     req = _req_of(obj)
     req isa HTTP.Request || return _NO_DEFAULT
-    query = queryparams(req)
+    query = _binding_queryparams(req)
     _submitted_raw(query, nothing, param.name; keep_empty=_vector_param(param.type)) === _NO_DEFAULT &&
         return _NO_DEFAULT
     get(param, :context_source, nothing) isa NamedTuple &&
@@ -37552,7 +37601,7 @@ function _semantic_input_default(obj, param, bare)
 end
 _semantic_address_wire(::Nothing) = String[]
 _semantic_address_wire(value::AbstractVector) =
-    isempty(value) ? [""] : String[_option_wire_string(v) for v in value]
+    String[_option_wire_string(v) for v in value]
 _semantic_address_wire(value) = String[_option_wire_string(value)]
 
 # A form's inputs the page's address keeps, with their defaults
@@ -37566,6 +37615,8 @@ function _semantic_address_attrs(defaults, params; key::Symbol=:data_htmxo_addre
                             for param in params if haskey(defaults, param.name))
     isempty(kept) && return (;)
     attrs = NamedTuple{(key,)}((_schema_json(kept),))
+    vectors = [string(p.name) for p in params if haskey(kept, string(p.name)) && _vector_param(p.type)]
+    isempty(vectors) || (attrs = merge(attrs, (; data_htmxo_vectors=join(vectors, ' '))))
     key === :data_htmxo_address ? merge(attrs, (; data_htmxo_url_scope=scope)) : attrs
 end
 
@@ -38458,6 +38509,8 @@ show_when_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoShowWhen) return;
   window.__htmxoShowWhen = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   // Controls that carry a value only when pressed never count.
   var PRESSED = /^(submit|reset|button|image)$/;
   function scopeOf(el) {
@@ -38470,8 +38523,9 @@ show_when_script() = _dom_membership_script(raw"""
                  : scope.querySelectorAll('input, select, textarea');
     var found = false, values = [];
     Array.prototype.forEach.call(controls, function(c) {
-      if (c.name !== name || c.disabled || typeof c.value !== 'string' || PRESSED.test(c.type)) return;
+      if (fieldName(c) !== name || c.disabled || typeof c.value !== 'string' || PRESSED.test(c.type)) return;
       found = true;
+      if (emptyMarker(c)) return;
       if (c.type === 'radio' || c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
       } else if (c.type === 'select-multiple') {
@@ -40647,6 +40701,8 @@ semantic_refresh_script() = h.script(Raw(raw"""
 (function() {
   if (window.__htmxoSemanticRefresh) return;
   window.__htmxoSemanticRefresh = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   // A region swapped in moments ago gets its trigger listener when htmx
   // settles it; processing it first (idempotent) keeps a change made during
   // that settle from being dropped.
@@ -40670,7 +40726,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // `semantic_follow_script`); a field it returned to its default follows it.
     if (e.htmxoReset || !t || !t.hasAttribute || !t.hasAttribute(FOLLOWS)) return;
     Array.prototype.forEach.call(t.form ? t.form.elements : [t], function(c) {
-      if (c.name === t.name) c.removeAttribute(FOLLOWS);
+      if (fieldName(c) === fieldName(t)) c.removeAttribute(FOLLOWS);
     });
     t.removeAttribute(FOLLOWS);
   }
@@ -40703,8 +40759,10 @@ semantic_refresh_script() = h.script(Raw(raw"""
     Array.prototype.forEach.call(form.elements || form.querySelectorAll('input, select, textarea'), function(c) {
       if (!c.name || c.disabled || /^(submit|reset|button|image|file)$/.test(c.type)) return;
       if (submitted && c.hasAttribute(FOLLOWS)) return;
-      if (!values.has(c.name)) values.set(c.name, []);
-      var v = values.get(c.name);
+      var name = fieldName(c);
+      if (!values.has(name)) values.set(name, []);
+      if (emptyMarker(c)) return;
+      var v = values.get(name);
       if (c.type === 'radio') { if (c.checked) v.push(c.value); }
       else if (c.type === 'checkbox') {
         if (c.checked) v.push(c.value);
@@ -40721,7 +40779,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     function remember(c) {
       if (!c.form || !c.name) return;
       if (!forms.has(c.form)) forms.set(c.form, new Set());
-      forms.get(c.form).add(c.name);
+      forms.get(c.form).add(fieldName(c));
     }
     if (root.matches && root.matches('input, select, textarea')) remember(root);
     root.querySelectorAll('input, select, textarea').forEach(remember);
@@ -40739,15 +40797,15 @@ semantic_refresh_script() = h.script(Raw(raw"""
   document.addEventListener('change', function(e) {
     var t = e.target, form = t && t.form;
     if (!form || !t.name) return;
-    var old = snapshots.get(form), values = inputValues(form), value = values.get(t.name);
+    var old = snapshots.get(form), values = inputValues(form), value = values.get(fieldName(t));
     if (!old) { snapshots.set(form, values); return; }
-    var previous = old.get(t.name);
-    old.set(t.name, value);
+    var previous = old.get(fieldName(t));
+    old.set(fieldName(t), value);
     if (previous === value) return;
     // Clear overrides before htmx's change listener collects any parameters.
     // Includes form-associated placed controls and operation forms that read
     // a shared sidebar; an unrelated form with the same names stays untouched.
-    document.querySelectorAll('[data-htmxo-resets~=' + quoted(t.name) + ']').forEach(function(c) {
+    document.querySelectorAll('[data-htmxo-resets~=' + quoted(fieldName(t)) + ']').forEach(function(c) {
       if (sentForms(c).indexOf(form) >= 0) c.setAttribute(FOLLOWS, '');
     });
   }, true);
@@ -40758,12 +40816,20 @@ semantic_refresh_script() = h.script(Raw(raw"""
     sentForms(elt).forEach(function(root) {
       var fields = root.elements || root.querySelectorAll('input, select, textarea');
       Array.prototype.forEach.call(fields, function(c) {
-        if (c.name) (c.hasAttribute(FOLLOWS) ? follows : set)[c.name] = true;
+        if (c.name) (c.hasAttribute(FOLLOWS) ? follows : set)[fieldName(c)] = true;
       });
     });
     Object.keys(follows).forEach(function(name) {
       if (!set[name]) delete d.parameters[name];
     });
+    var markers = d.parameters.__htmxo_empty;
+    if (markers != null) {
+      markers = (Array.isArray(markers) ? markers : [markers]).filter(function(name) {
+        return !follows[name] || set[name];
+      });
+      if (markers.length) d.parameters.__htmxo_empty = markers;
+      else delete d.parameters.__htmxo_empty;
+    }
   });
   // An edit made while a reset refresh is in flight is newer than its
   // answer. Ask again with that edit before replacing the controls. Compare
@@ -40988,8 +41054,10 @@ url_state=true)`, the default). Each form marked `data-htmxo-address` names
 the inputs it keeps, with what each shows when the address names nothing.
 After the reader changes an input, each kept input whose value differs from
 that is written into the address (`history.replaceState`, no new history
-entry); one back at it, an empty one, one that does not apply (its
-control is hidden) and one that shows its computed default are left out. Other parameters, such as the tab's `?tab=`,
+entry); one back at it, a blank scalar, one that does not apply (its
+control is hidden) and one that shows its computed default are left out.
+An empty collection that differs from its default uses `__htmxo_empty=name`;
+an empty string item stays `name=`. Other parameters, such as the tab's `?tab=`,
 stay. The page shows the values its address names, so a reload or a shared
 link reopens the same inputs and results: the server applies them to a page
 it renders, and the script applies them to the controls when the page loads,
@@ -41022,6 +41090,8 @@ semantic_follow_script() = h.script(Raw(raw"""
 (function() {
   if (window.__htmxoSemanticFollow) return;
   window.__htmxoSemanticFollow = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   var PRESSED = /^(submit|reset|button|image|file)$/;
   var DELAY = 300;
   function regions() {
@@ -41057,6 +41127,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         }
         if (c.type === 'select-multiple') {
           Array.prototype.forEach.call(c.selectedOptions, function(o) { pairs.push([c.name, o.value]); });
+          if (!c.selectedOptions.length) pairs.push(['__htmxo_empty', c.name]);
           return;
         }
         pairs.push([c.name, c.value]);
@@ -41075,9 +41146,14 @@ semantic_follow_script() = h.script(Raw(raw"""
   function keyOf(region, pairs) {
     var reads = region.getAttribute('data-htmxo-reads');
     var wanted = reads === null ? null : reads.split(' ');
-    return JSON.stringify(pairs.filter(function(p) {
-      return wanted === null || readsName(wanted, p[0]);
-    }).sort());
+    var fields = new Map();
+    pairs.forEach(function(p) {
+      var marker = p[0] === '__htmxo_empty', name = marker ? p[1] : p[0];
+      if (wanted !== null && !readsName(wanted, name)) return;
+      if (!fields.has(name)) fields.set(name, []);
+      if (!marker) fields.get(name).push(p[1]);
+    });
+    return JSON.stringify(Array.from(fields).sort(function(a, b) { return a[0].localeCompare(b[0]); }));
   }
   function valid(region) {
     return formsOf(region).every(function(f) { return !f.checkValidity || f.checkValidity(); });
@@ -41198,15 +41274,16 @@ semantic_follow_script() = h.script(Raw(raw"""
   // The page's address keeps the inputs the reader set. Each form marked
   // `data-htmxo-address` names the inputs it keeps and what each shows when
   // the address names nothing. After the reader changes one, every kept input
-  // that differs from that is written into the address; one at it, an empty
-  // one and one that does not apply (hidden) are left out. Other parameters
+  // that differs from that is written into the address; one at it, a blank
+  // scalar and one that does not apply (hidden) are left out. Other parameters
   // (`tab`) stay. The entry is replaced, keeping htmx's history state.
   function valuesOf(form, name) {
     var values = null;
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (c.name !== name || c.disabled || PRESSED.test(c.type) || c.closest('[hidden]')) return;
+      if (fieldName(c) !== name || c.disabled || PRESSED.test(c.type) || c.closest('[hidden]')) return;
       if (c.hasAttribute(FOLLOWS)) return;
       values = values || [];
+      if (emptyMarker(c)) return;
       if (c.type === 'radio') { if (c.checked) values.push(c.value); return; }
       if (c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
@@ -41217,9 +41294,27 @@ semantic_follow_script() = h.script(Raw(raw"""
         Array.prototype.forEach.call(c.selectedOptions, function(o) { values.push(o.value); });
         return;
       }
-      if (c.value !== '' || c.hasAttribute('data-htmxo-choice-empty')) values.push(c.value);
+      if (c.value !== '' || c.type === 'hidden' || listed(form, name)) values.push(c.value);
     });
     return values;
+  }
+  function addressParams(search) {
+    var params = new Map(), empty = [];
+    new URLSearchParams(search).forEach(function(v, k) {
+      if (k === '__htmxo_empty') { empty.push(v); return; }
+      if (!params.has(k)) params.set(k, []);
+      params.get(k).push(v);
+    });
+    empty.forEach(function(k) { if (!params.has(k)) params.set(k, []); });
+    return params;
+  }
+  function addressQuery(params) {
+    var query = new URLSearchParams();
+    params.forEach(function(values, name) {
+      if (!values.length) query.append('__htmxo_empty', name);
+      else values.forEach(function(v) { query.append(name, v); });
+    });
+    return query.toString();
   }
   function numeric(form, name) {
     var c = form.elements.namedItem(name);
@@ -41227,39 +41322,40 @@ semantic_follow_script() = h.script(Raw(raw"""
   }
   function same(a, b, number) {
     if (!b || a.length !== b.length) return false;
-    var x = a.slice().sort(), y = b.slice().sort();
-    return x.every(function(v, i) {
-      return number ? Number(v) === Number(y[i]) : v === y[i];
+    return a.every(function(v, i) {
+      return number ? Number(v) === Number(b[i]) : v === b[i];
     });
   }
   // A list of records is kept as `name.<i>.label`, `name.<i>.on` (only when
   // off) and its fields. A changed preset list is self-contained: an explicit
   // request starts with field defaults, never the preset at the same index.
   // `key` is its name in the address (`addressName`).
-  function dropRecords(url, key) {
-    Array.from(url.searchParams.keys()).forEach(function(k) {
-      if (k.indexOf(key + '.') === 0) url.searchParams.delete(k);
+  function dropRecords(params, key) {
+    Array.from(params.keys()).forEach(function(k) {
+      if (k.indexOf(key + '.') === 0) params.delete(k);
     });
   }
-  function hasRecords(url, key) {
-    return Array.from(url.searchParams.keys()).some(function(k) { return k.indexOf(key + '.') === 0; });
+  function hasRecords(params, key) {
+    return Array.from(params.keys()).some(function(k) { return k.indexOf(key + '.') === 0; });
   }
   function recordDefaults(spec) {
     // Single-card address data from previously generated forms.
     return spec.entries || [{label: spec.label + ' 1', on: true, fields: spec.fields}];
   }
-  function writeRecords(url, form, name, spec, key, pinned) {
+  function writeRecords(params, form, name, spec, key, pinned) {
     var prefix = name + '.';
-    dropRecords(url, key);
+    dropRecords(params, key);
     var records = [];
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (!c.name || c.disabled || c.name.indexOf(prefix) !== 0 || PRESSED.test(c.type)) return;
-      var m = /^(\d+)\.(.+)$/.exec(c.name.slice(prefix.length));
+      var name = fieldName(c);
+      if (!name || c.disabled || name.indexOf(prefix) !== 0 || PRESSED.test(c.type)) return;
+      var m = /^(\d+)\.(.+)$/.exec(name.slice(prefix.length));
       if (!m) return;
       var i = Number(m[1]), key = m[2], rec = records[i] = records[i] || {fields: {}};
       if (key === 'on') { if (c.type === 'checkbox') rec.on = c.checked; return; }
       if (key === 'label') { rec.label = c.value; return; }
       if (c.closest('[hidden]')) return;
+      if (emptyMarker(c)) { rec.fields[key] = []; return; }
       if (c.type === 'radio') { if (c.checked) rec.fields[key] = [c.value]; return; }
       if (c.type === 'checkbox') {
         if (c.closest('[data-htmxo-multiple]')) {
@@ -41269,10 +41365,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       }
       if (c.type === 'select-multiple') {
         rec.fields[key] = Array.from(c.selectedOptions, function(o) { return o.value; });
-        if (!rec.fields[key].length) rec.fields[key].push('');
         return;
       }
-      rec.fields[key] = [c.value];
+      (rec.fields[key] = rec.fields[key] || []).push(c.value);
       rec.numeric = rec.numeric || {};
       if (c.type === 'number') rec.numeric[key] = true;
     });
@@ -41288,11 +41383,11 @@ semantic_follow_script() = h.script(Raw(raw"""
     })) return;
     records.forEach(function(rec, j) {
       var p = key + '.' + (j + 1) + '.';
-      url.searchParams.append(p + 'label', rec.label || '');
-      if (rec.on === false) url.searchParams.append(p + 'on', 'false');
+      params.set(p + 'label', [rec.label || '']);
+      if (rec.on === false) params.set(p + 'on', ['false']);
       Object.keys(rec.fields).forEach(function(k) {
         if (!spec.presets && atDefault(rec, defaults[0], k)) return;
-        rec.fields[k].forEach(function(v) { url.searchParams.append(p + k, v); });
+        params.set(p + k, rec.fields[k]);
       });
     });
   }
@@ -41321,8 +41416,9 @@ semantic_follow_script() = h.script(Raw(raw"""
   // Whether `name` is a list of values (checkboxes, a multiple select), whose
   // empty value is an empty selection.
   function listed(form, name) {
+    if ((form.getAttribute('data-htmxo-vectors') || '').split(' ').indexOf(name) >= 0) return true;
     return Array.prototype.some.call(form.elements, function(c) {
-      return c.name === name && (c.type === 'select-multiple' ||
+      return fieldName(c) === name && (emptyMarker(c) || c.type === 'select-multiple' ||
         (c.type === 'checkbox' && !!c.closest('[data-htmxo-multiple]')));
     });
   }
@@ -41332,7 +41428,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (!forms.length || forms.some(busy)) return;
     // The changed form last, so its value wins a name two forms keep.
     if (last && forms.indexOf(last) >= 0) forms.splice(forms.indexOf(last), 1), forms.push(last);
-    var url = new URL(location.href), apart = several();
+    var url = new URL(location.href), params = addressParams(url.search), apart = several();
     // The spelling of an app's input that the page does not write now goes
     // first: the plain one on a page of several apps (an app without a name
     // that keeps it writes it again below), the app's own on a page of one.
@@ -41341,8 +41437,8 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (!defaults || !scopeOf(form)) return;
       Object.keys(defaults).forEach(function(name) {
         var other = apart ? name : scopeOf(form) + '.' + name;
-        if (defaults[name] && defaults[name].records) dropRecords(url, other);
-        else url.searchParams.delete(other);
+        if (defaults[name] && defaults[name].records) dropRecords(params, other);
+        else params.delete(other);
       });
     });
     forms.forEach(function(form) {
@@ -41351,13 +41447,14 @@ semantic_follow_script() = h.script(Raw(raw"""
       Object.keys(defaults).forEach(function(name) {
         var key = addressName(form, name, apart);
         if (defaults[name] && defaults[name].records) {
-          writeRecords(url, form, name, defaults[name].records, key, false);
+          writeRecords(params, form, name, defaults[name].records, key, false);
           return;
         }
-        url.searchParams.delete(key);
+        params.delete(key);
         var values = valuesOf(form, name);
-        if (!values || !values.length || same(values, defaults[name], numeric(form, name))) return;
-        values.forEach(function(v) { url.searchParams.append(key, v); });
+        if (!values || same(values, defaults[name], numeric(form, name))) return;
+        if (!values.length && !listed(form, name)) return;
+        params.set(key, values);
       });
     });
     // An app's input the address leaves out reads the plain name when the page
@@ -41371,15 +41468,16 @@ semantic_follow_script() = h.script(Raw(raw"""
       Object.keys(defaults).forEach(function(name) {
         var key = addressName(form, name, apart);
         if (defaults[name] && defaults[name].records) {
-          if (hasRecords(url, name) && !hasRecords(url, key))
-            writeRecords(url, form, name, defaults[name].records, key, true);
+          if (hasRecords(params, name) && !hasRecords(params, key))
+            writeRecords(params, form, name, defaults[name].records, key, true);
           return;
         }
-        if (!url.searchParams.has(name) || url.searchParams.has(key)) return;
+        if (!params.has(name) || params.has(key)) return;
         var values = valuesOf(form, name);
-        (values && values.length ? values : ['']).forEach(function(v) { url.searchParams.append(key, v); });
+        params.set(key, values && (values.length || listed(form, name)) ? values : ['']);
       });
     });
+    url.search = addressQuery(params);
     if (url.href === location.href) return;
     history.replaceState(history.state, '', url);
     try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
@@ -41393,9 +41491,9 @@ semantic_follow_script() = h.script(Raw(raw"""
   function setControls(owner, name, wanted, changed) {
     var controls = owner.elements || owner.querySelectorAll('input, select, textarea');
     Array.prototype.forEach.call(controls, function(c) {
-      if (c.name !== name || PRESSED.test(c.type)) return;
-      if (c.hasAttribute('data-htmxo-choice-empty')) {
-        c.disabled = wanted.some(function(v) { return v !== ''; });
+      if (fieldName(c) !== name || PRESSED.test(c.type)) return;
+      if (emptyMarker(c)) {
+        c.disabled = wanted.length > 0;
         return;
       }
       var toggle = c.type === 'radio' || c.type === 'checkbox';
@@ -41406,7 +41504,7 @@ semantic_follow_script() = h.script(Raw(raw"""
           wanted[0] === 'true' : wanted.indexOf(c.value) >= 0;
       else if (c.type === 'select-multiple')
         Array.prototype.forEach.call(c.options, function(o) { o.selected = wanted.indexOf(o.value) >= 0; });
-      else c.value = wanted[0];
+      else c.value = wanted[0] === undefined ? '' : wanted[0];
       if ((toggle ? c.checked : c.value) !== before) changed.push(c);
     });
   }
@@ -41435,9 +41533,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       else if (number !== null && number === choiceNumber(value, kind)) equivalent = value;
     }
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (c.name !== name || PRESSED.test(c.type)) return;
+      if (fieldName(c) !== name || PRESSED.test(c.type)) return;
       if (c.hasAttribute('data-htmxo-choice-empty')) {
-        offered = offered || wanted.every(function(v) { return v === ''; });
+        offered = offered || wanted.length === 0;
         return;
       }
       if (c.type !== 'radio' && c.type !== 'select-one') return;
@@ -41450,7 +41548,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     return equivalent === null ? null : [equivalent];
   }
   function applyAddress() {
-    var params = new URLSearchParams(location.search), changed = [];
+    var params = addressParams(location.search), changed = [];
     document.querySelectorAll('form[data-htmxo-address]').forEach(function(form) {
       var defaults = addressOf(form);
       if (!defaults) return;
@@ -41463,13 +41561,13 @@ semantic_follow_script() = h.script(Raw(raw"""
         var own = scopeOf(form) ? scopeOf(form) + '.' + name : null;
         var key = own && params.has(own) ? own : name;
         var notice = choiceNotice(form, name);
-        var wanted = params.getAll(key);
+        var wanted = params.get(key);
+        if (!wanted) return;
         // The live page already resolved this exact input, including typed
         // wire spellings such as "03" for the integer option 3.
         if (notice && wanted.length === 1 && notice.dataset.htmxoRequested === wanted[0]) return;
         if (notice) notice.hidden = true;
-        if (!wanted.length) return;
-        if (notice && wanted.length === 1 && wanted[0] === '') return;
+        if (notice && !listed(form, name) && wanted.length === 1 && wanted[0] === '') return;
         // Its own name with no value: the app shows its default.
         if (key === own && !listed(form, name) &&
             wanted.every(function(v) { return v === ''; })) return;
@@ -41615,7 +41713,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var found = [];
     formsOf(region).forEach(function(form) {
       Array.prototype.forEach.call(form.elements, function(c) {
-        if (c.name === name && !PRESSED.test(c.type)) found.push(c);
+        if (fieldName(c) === name && !PRESSED.test(c.type)) found.push(c);
       });
     });
     return found;
@@ -41684,7 +41782,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var invalid = [];
     formsOf(region).forEach(function(form) {
       Array.from(form.elements).forEach(function(c) {
-        if (c.hasAttribute('data-htmxo-invalid') && (names === null || readsName(names, c.name)))
+        if (c.hasAttribute('data-htmxo-invalid') && (names === null || readsName(names, fieldName(c))))
           invalid.push(c);
       });
     });
@@ -41706,6 +41804,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         var v = el.getAttribute(a);
         if (v && at.test(v)) el.setAttribute(a, v.replace(at, fresh));
       });
+      if (emptyMarker(el) && at.test(el.value)) el.value = el.value.replace(at, fresh);
       if (el.id && id.test(el.id)) el.id = el.id.replace(id, suffix);
       ['for', 'aria-describedby', 'aria-controls', 'aria-labelledby', 'popovertarget', 'list'].forEach(function(a) {
         var v = el.getAttribute(a);
@@ -41725,7 +41824,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var own = scopeOf(form) + '.' + name + '.', prefix = name + '.';
     if (Array.from(params.keys()).some(function(k) { return k.startsWith(own); })) prefix = own;
     var rows = new Map();
-    params.forEach(function(v, k) {
+    params.forEach(function(values, k) {
       if (!k.startsWith(prefix)) return;
       var match = /^(\d+)\.(.+)$/.exec(k.slice(prefix.length));
       if (!match) return;
@@ -41733,7 +41832,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (!rows.has(i)) rows.set(i, new Map());
       var row = rows.get(i);
       if (!row.has(key)) row.set(key, []);
-      row.get(key).push(v);
+      Array.prototype.push.apply(row.get(key), values);
     });
     if (!rows.size) return;
     rememberPresets(group);
@@ -42027,7 +42126,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     Array.prototype.forEach.call(document.forms, function(form) {
       if (!form.matches('.htmxo-semantic-context, .htmxo-semantic-inputs, [data-htmxo-address]')) return;
       Array.prototype.forEach.call(form.elements, function(c) {
-        if (c.name === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
+        if (fieldName(c) === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
       });
     });
     return found;
@@ -42041,7 +42140,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var group = first.closest('[data-htmxo-multiple]');
     if (group) {
       var boxes = Array.from(group.querySelectorAll('input[type="checkbox"]:not(:disabled)'));
-      var desired = new Set(values.length === 1 && values[0] === '' ? [] : values);
+      var desired = new Set(values);
       var available = new Set(boxes.map(function(c) { return c.value; }));
       if (Array.from(desired).some(function(v) { return !available.has(v); })) return false;
       chosen();
@@ -42053,6 +42152,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (changed) boxes[0].dispatchEvent(new Event('change', {bubbles: true}));
       return true;
     }
+    if (emptyMarker(first)) return false;
     if (first.type === 'radio') {
       var radio = controls.find(function(c) { return c.value === value && !c.matches(':disabled'); });
       if (!radio) return false;
@@ -42069,7 +42169,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     }
     if (first.tagName === 'SELECT') {
       var options = Array.prototype.slice.call(first.options);
-      var selection = first.multiple && values.length === 1 && value === '' ? [] : values;
+      var selection = values;
       if ((!first.multiple && selection.length !== 1) || !selection.every(function(v) {
         return options.some(function(o) { return o.value === v && !o.matches(':disabled'); });
       })) return false;
@@ -42201,7 +42301,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   function redrawn(holder, changed) {
     var reads = (holder.getAttribute('data-htmxo-depends') || '').split(' ');
     return changed.some(function(c) {
-      return (c.name && reads.indexOf(c.name) >= 0) ||
+      return (c.name && reads.indexOf(fieldName(c)) >= 0) ||
         (holder.getAttribute('hx-trigger') === 'change' && holder.contains(c));
     });
   }
@@ -42227,7 +42327,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         if (d && d.records) { resetRecords(form, name, d.records, changed); return; }
         if (follows.indexOf(name) >= 0) {
           var fields = Array.prototype.filter.call(form.elements, function(c) {
-            return c.name === name && !PRESSED.test(c.type) && !c.hasAttribute(FOLLOWS);
+            return fieldName(c) === name && !PRESSED.test(c.type) && !c.hasAttribute(FOLLOWS);
           });
           if (!fields.length) return;
           // Marked before any change is announced, so no request sends it.

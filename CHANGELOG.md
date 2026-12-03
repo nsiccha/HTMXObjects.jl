@@ -13,6 +13,16 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.232
+
+- **Breaking:** query, urlencoded and multipart values bound to string vectors
+  preserve empty items: `x=` now means `[""]`, including `@options` fields.
+  To clear a vector, send `__htmxo_empty=x` with no `x` values in that source.
+  Omission still uses the default. Generated controls, hidden fields, URLs,
+  Records and saved page addresses use this marker automatically. Update old
+  manual clear requests and saved links that used `x=`. JSON and numeric-vector
+  blank conversion retain their existing behavior.
+
 ## 0.1.231
 
 - `code_editor` keeps typed replacements exact when replacing a multiline

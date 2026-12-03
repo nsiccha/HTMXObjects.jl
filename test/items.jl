@@ -6211,7 +6211,7 @@ into a scalar parameter.
     @test cp(v, nothing) === v
     @test cp(v, Vector{String}) === v
     @test cp("only", Vector{String}) == ["only"]
-    @test isempty(cp("", Vector{String}))
+    @test cp("", Vector{String}) == [""]
     # refused: a repeated value cannot collapse into a scalar; an
     # `ArgumentError`, so `_convert_submitted` answers it as a 400 caller fault
     @test_throws ArgumentError cp(["first", "second"], String)
