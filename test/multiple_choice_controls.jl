@@ -134,8 +134,8 @@ end
             state.click();
             await until(() => shown() === ':', 'unchecked true is empty, not false');
             const url = new URL(location.href);
-            check(url.searchParams.has('quantities') && url.searchParams.get('quantities') === '', 'empty address');
-            check(url.searchParams.has('states') && url.searchParams.get('states') === '', 'empty boolean vector address');
+            check(!url.searchParams.has('quantities') && url.searchParams.getAll('__htmxo_empty').includes('quantities'), 'empty address');
+            check(!url.searchParams.has('states') && url.searchParams.getAll('__htmxo_empty').includes('states'), 'empty boolean vector address');
             sessionStorage.setItem('empty', '1'); location.reload();
           } catch (error) {
             await fetch('/complete?status=' + encodeURIComponent(String(error)));
@@ -186,7 +186,7 @@ end
         @test_skip true
     else
         chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        options = [(value="a", label="Alpha"), (value="b", label="Beta", group="Group"),
+        options = [(value="", label="Empty item"), (value="a", label="Alpha"), (value="b", label="Beta", group="Group"),
                    (value="c", label="Unavailable", disabled=true)]
         driver = h.script(Raw(raw"""
         window.addEventListener('load', async function() {
@@ -196,7 +196,7 @@ end
           const wait = () => new Promise(r => setTimeout(r, 50));
           const sent = () => new FormData(form).getAll('choice');
           try {
-            out.empty = String(!form.checkValidity() && sent().length === 1 && sent()[0] === '');
+            out.empty = String(!form.checkValidity() && sent().length === 0 && new FormData(form).getAll('__htmxo_empty').includes('choice'));
             a.click(); await wait();
             out.one = String(form.checkValidity() && sent().join() === 'a' && panel.matches(':popover-open') &&
               document.getElementById('empty').hidden && !document.getElementById('alpha').hidden);
@@ -227,7 +227,10 @@ end
             out.setmany = String(sent().join() === 'a,b' && form.checkValidity() &&
               list.querySelector('.htmxo-choice-current').textContent === '2 selected: Alpha, Beta');
             await setChoices(['']);
-            out.setempty = String(sent().length === 1 && sent()[0] === '' && !form.checkValidity() &&
+            out.setliteral = String(sent().length === 1 && sent()[0] === '' && form.checkValidity() &&
+              !new FormData(form).getAll('__htmxo_empty').includes('choice'));
+            await setChoices([]);
+            out.setempty = String(sent().length === 0 && new FormData(form).getAll('__htmxo_empty').includes('choice') && !form.checkValidity() &&
               list.querySelector('.htmxo-choice-current').textContent === '0 selected');
             await setChoices(['c']);
             out.disabled = String(sent().join() === '' && !list.querySelector('input[value="c"]').checked);
@@ -242,7 +245,7 @@ end
             record.querySelector('input[value="a"]').click();
             record.querySelector('input[value="b"]').click(); await wait();
             const query = new URL(location.href).searchParams;
-            out.recordempty = String(query.has('rows.1.tags') && query.get('rows.1.tags') === '');
+            out.recordempty = String(!query.has('rows.1.tags') && query.getAll('__htmxo_empty').includes('rows.1.tags'));
           } catch (error) { out.error = String(error); }
           out.done = '1';
         });
@@ -265,7 +268,7 @@ end
             dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=3000 --dump-dom --user-data-dir=$(joinpath(directory, "profile")) file://$fixture`)
         end
         @test contains(dom, "data-done=\"1\"") && !contains(dom, "data-error=")
-        for marker in ("empty", "one", "many", "aligned", "reset", "pills", "required", "setmany", "setempty", "disabled", "setlater", "records", "recordempty")
+        for marker in ("empty", "one", "many", "aligned", "reset", "pills", "required", "setmany", "setliteral", "setempty", "disabled", "setlater", "records", "recordempty")
             @test contains(dom, "data-$marker=\"true\"")
         end
     end
@@ -286,10 +289,10 @@ end
     body(url) = String(dispatch(:GET, url; headers=["HX-Request" => "true"]).body)
     @test body("/result?rows.1.tags=a&rows.1.tags=c") == "<p>a,c|default</p>"
     @test body("/result?rows.1.tags=c") == "<p>c|default</p>"
-    @test body("/result?rows.1.tags=") == "<p>|default</p>"
+    @test body("/result?__htmxo_empty=rows.1.tags") == "<p>|default</p>"
     @test body("/result?rows.1.label=A") == "<p>a,b|default</p>"
     @test body("/result?rows.1.tags=c&rows.1.note=first&rows.1.note=last") == "<p>c|last</p>"
-    @test body("/result?rows.1.tags=a&rows.1.tags=c&rows.2.tags=") == "<p>a,c|default;|default</p>"
+    @test body("/result?rows.1.tags=a&rows.1.tags=c&__htmxo_empty=rows.2.tags") == "<p>a,c|default;|default</p>"
     @test record_view(app, (; label="Empty", tags=String[], note="x")).tags == String[]
     @test record_view(app, (; label="Many", tags=["a", "c"], note="x")).tags == ["a", "c"]
     src = Dict("rows.1.tags" => "", "rows.1.on" => ["false", "true"])
