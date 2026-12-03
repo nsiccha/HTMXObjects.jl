@@ -984,7 +984,9 @@ end
             const wait = async (cond, n = 400) => { for (let i = 0; i < n && !cond(); i++) await tick(); return cond(); };
             const aside = document.getElementById('orig');
             const top = el => el.getBoundingClientRect().top;
-            const columns = () => [...document.querySelectorAll('colgroup[data-htmxo-columns] > col')].map(c => c.style.width).join();
+            // A resized table can retain its column percentages. The control
+            // for changed wrapping is the columns' actual rendered widths.
+            const columns = () => [...document.querySelectorAll('colgroup[data-htmxo-columns] > col')].map(c => c.getBoundingClientRect().width).join();
             // `act`, then where `el` is at once and once the table has sized its columns for its new width
             async function kept(name, el, act) {
                 const before = top(el), held = columns();
