@@ -547,6 +547,16 @@ end
         Element.prototype.getBoundingClientRect = function() { counted(); return rect.call(this); };
         const style = window.getComputedStyle;
         window.getComputedStyle = function(...args) { counted(); return style.apply(this, args); };
+        // A cell update also must not rediscover every table on the page.
+        let scans = 0;
+        [Document.prototype, Element.prototype].forEach(proto => {
+          const query = proto.querySelectorAll;
+          proto.querySelectorAll = function(selector) {
+            if ((this === document || this === document.body || this === document.documentElement) &&
+                /htmxo(Columns|Sticky)/.test(new Error().stack)) scans++;
+            return query.call(this, selector);
+          };
+        });
         // A real htmx swap, then time for the observer and the queued tasks.
         const swap = (target, url, how) => new Promise(resolve => {
           document.addEventListener('htmx:afterSettle', () => setTimeout(resolve, 400), {once: true});
@@ -564,13 +574,15 @@ end
           out.measured = held.startsWith('held|') && !held.includes('||') ? 1 : 0;
           try {
             // One cell of the table answered as it was, then a swap outside every table.
-            reads = 0;
+            reads = 0; scans = 0;
             await swap(document.getElementById('act-r7'), '/cell?id=r7', 'outerHTML');
             out.cellReads = reads;
+            out.cellScans = scans;
             out.cellSame = state() === held ? 1 : 0;
-            reads = 0;
+            reads = 0; scans = 0;
             await swap(document.getElementById('panel'), '/panel', 'innerHTML');
             out.panelReads = reads;
+            out.panelScans = scans;
             // A morph to the server's markup drops the colgroup and every measured
             // value during the swap; the swap puts them all back as they were.
             const panel = document.getElementById('panel');
@@ -650,8 +662,10 @@ end
         @info "Geometry reads per swap" got
         @test got["measured"] == 1
         @test got["cellReads"] == 0
+        @test got["cellScans"] == 0
         @test got["cellSame"] == 1
         @test got["panelReads"] == 0
+        @test got["panelScans"] == 0
         @test got["stripped"] == 1
         @test got["restored"] == 1
         @test got["restoreReads"] == 0

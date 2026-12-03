@@ -845,10 +845,13 @@ every panel and reference however it reaches the page (page load, htmx swap,
 a [`live_thread`](@ref) item), and `window.htmxoPdf`. Safe to include more than
 once.
 """
-pdf_panel_script() = h.script(Raw(raw"""
+pdf_panel_script() = _dom_membership_script(raw"""
 (function () {
   if (window.htmxoPdf) return;
   var libraries = {}, files = {};
+  var panels = window.__htmxoDomMembers('[data-htmxo-pdf-viewer]', ['data-htmxo-pdf-viewer']);
+  var references = window.__htmxoDomMembers('[data-htmxo-pdf-ref][data-htmxo-pdf-panel]',
+    ['data-htmxo-pdf-ref', 'data-htmxo-pdf-panel']);
   function pdfjs(base) {
     if (!libraries[base]) {
       libraries[base] = import(base + 'pdf.min.mjs').then(function (lib) {
@@ -877,8 +880,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   }
   function group(aside) { return aside.dataset.htmxoPdfLink || aside.id; }
   function refs(aside) {
-    return Array.prototype.slice.call(document.querySelectorAll(
-      '[data-htmxo-pdf-ref][data-htmxo-pdf-panel="' + CSS.escape(aside.id) + '"]'));
+    return references().filter(function (ref) { return ref.dataset.htmxoPdfPanel === aside.id; });
   }
   // The panel's cell (the panel, or the private wrapper around it), and the
   // wrapper that places it: pdf_beside's, pdf_overlay's, or the carrier a
@@ -924,7 +926,7 @@ pdf_panel_script() = h.script(Raw(raw"""
     var g = String(d.group);
     var keys = Array.isArray(d.keys) ? d.keys.map(String) : d.key == null ? [] : [String(d.key)];
     shown[g] = {keys: keys, source: d.source || null};
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       if (group(aside) !== g) return;
       aside.htmxoPdfLit = keys;
       light(aside);
@@ -2135,7 +2137,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   // mark their passages on the pages drawn (in the HTML document shown), and
   // show them lit or gone to.
   function renew() {
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       var file = aside.htmxoPdfFile;
       if (file && !aside.hidden && file.kind === 'html') placeAll(aside, file);
       else if (file && !aside.hidden) file.boxes.forEach(function (entry, i) {
@@ -2152,7 +2154,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   window.addEventListener('resize', function () {
     clearTimeout(pending);
     pending = setTimeout(function () {
-      document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+      panels().forEach(function (aside) {
         if (!aside.hidden && wrapOf(aside)) { resize(aside, null); room(aside); }
         refresh(aside);
       });
@@ -2160,7 +2162,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   });
   // A narrow screen shows every placement below; a wide one, the reader's.
   if (narrow && typeof narrow.addEventListener === 'function') narrow.addEventListener('change', function () {
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       if (!aside.hidden && wrapOf(aside)) { place(aside, aside.htmxoPdfPlace); refresh(aside); }
     });
   });
@@ -2170,7 +2172,7 @@ pdf_panel_script() = h.script(Raw(raw"""
     place: function (panel, placement) { var aside = element(panel); if (aside && wrapOf(aside)) choose(aside, placement); }
   };
 })();
-"""))
+""")
 
 """
     pdf_panel_assets()
