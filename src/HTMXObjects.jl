@@ -24524,7 +24524,8 @@ function htmxoFilterTable(target) {
     });
     // hiddenBy counts the hidden items per predicate that first rejected
     // them; listeners may push short notes that the count line appends.
-    const hiddenBy = {};
+    // Predicate names are caller-owned keys, including Object.prototype names.
+    const hiddenBy = Object.create(null);
     let shown = 0;
     items.forEach(item => { if (item.shown) shown++; else hiddenBy[item.by] = (hiddenBy[item.by] || 0) + 1; });
     const detail = {shown, total: items.size, query, hiddenBy, notes: []};
