@@ -51,6 +51,7 @@ REPL = "1"
 Revise = "3"
 SHA = "0.7, 1"
 ScopedValues = "1.6"
+SelectiveTests = "0.1.1"
 Sockets = "1"
 julia = "1"
 TestItemRunner = "1"
@@ -59,6 +60,7 @@ TestItemRunner = "1"
 Artifacts = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Revise = "295af30f-e4ad-537b-8983-00126c2a3abe"
+SelectiveTests = "18e2138f-de80-4938-8692-73036667e34d"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
@@ -68,5 +70,9 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 url = "https://github.com/nsiccha/Treebars.jl"
 rev = "e03f2c7be5579fafce38d8759b531a6e22996ba5"
 
+[sources.SelectiveTests]
+url = "https://github.com/nsiccha/SelectiveTests.jl.git"
+rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"
+
 [targets]
-test = ["Artifacts", "Logging", "Revise", "TOML", "Test", "TestItemRunner", "Treebars"]
+test = ["Artifacts", "Logging", "Revise", "SelectiveTests", "TOML", "Test", "TestItemRunner", "Treebars"]
