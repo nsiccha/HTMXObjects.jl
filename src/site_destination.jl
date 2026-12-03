@@ -12,13 +12,31 @@ end
 
 function _site_destination(dir)
     isempty(dir) && throw(ArgumentError("export_site: destination must not be empty"))
-    # Inspect before normalizing: link/../site must not hide a symlink component.
+    # Inspect each component before reducing '..': link/../site must not
+    # silently select a different directory under lexical normalization.
     path = ""
     for part in splitpath(isabspath(dir) ? String(dir) : joinpath(pwd(), dir))
-        path = joinpath(path, part)
-        islink(path) && throw(ArgumentError("export_site: symlink path component $(repr(path))"))
+        part == "." && continue
+        if part == ".."
+            islink(path) && throw(ArgumentError(
+                "export_site: parent traversal through symlink $(repr(path))"))
+            path = dirname(path)
+        else
+            path = joinpath(path, part)
+        end
+        _site_exists(path) && !isdir(path) && throw(ArgumentError(
+            "export_site: path component is not a directory: $(repr(path))"))
     end
-    root = abspath(dir)
+    islink(path) && throw(ArgumentError("export_site: destination is a symlink: $(repr(path))"))
+    # Resolve the existing directory prefix, leaving any not-yet-created
+    # suffix intact. Aliases then share the same lock, stage and destination.
+    existing = path
+    while !ispath(existing)
+        parent = dirname(existing)
+        parent == existing && throw(ArgumentError("export_site: filesystem root does not exist: $(repr(existing))"))
+        existing = parent
+    end
+    root = existing == path ? realpath(existing) : joinpath(realpath(existing), relpath(path, existing))
     for protected in (realpath(homedir()), realpath(pwd()))
         path = protected
         while true
@@ -41,15 +59,25 @@ function _site_destination(dir)
 end
 
 function _with_site_destination(f, dir)
+    # Keep the caller's spelling (including '..') for later alias rechecks.
+    requested = isabspath(dir) ? String(dir) : joinpath(pwd(), dir)
     root = _site_destination(dir)
     mkpath(dirname(root))
+    parents = _site_parent_chain(root)
+    check_path = () -> begin
+        _site_destination(requested) == root && _site_destination(root) == root &&
+            all(p -> isdir(first(p)) && _site_fs_identity(first(p)) == last(p), parents) ||
+            throw(ArgumentError("export_site: destination parent changed during export/adoption"))
+        nothing
+    end
+    check_path()
     # A sibling lock survives renaming the destination. Pidfile's exclusive
     # creation also coordinates different Julia processes. Never steal a lock
     # on an age heuristic: a large export may legitimately take hours.
     lockpath = joinpath(dirname(root), "." * basename(root) * ".htmxo-export.lock")
     Pidfile.mkpidlock(lockpath; wait=false) do
-        _site_destination(root)
-        f(root)
+        check_path()
+        f(root, check_path)
     end
 end
 
@@ -121,10 +149,8 @@ function _site_parent_chain(root)
     end
 end
 
-function _site_recheck(root, previous, parents, owner)
-    _site_destination(root)
-    all(p -> isdir(first(p)) && _site_fs_identity(first(p)) == last(p), parents) ||
-        throw(ArgumentError("export_site: destination parent changed during export"))
+function _site_recheck(root, previous, check_path, owner)
+    check_path()
     if isnothing(previous)
         !_site_exists(root) || throw(ArgumentError("export_site: destination appeared during export"))
     else
@@ -187,7 +213,7 @@ function _site_promote(stage, root; move=_site_rename)
     nothing
 end
 
-function _site_transaction(render, root, owner, replace)
+function _site_transaction(render, root, owner, replace, check_path)
     previous = if isdir(root)
         if isempty(readdir(root))
             (; identity=_site_fs_identity(root), inventory=Dict{String,String}(), marker=nothing)
@@ -198,7 +224,6 @@ function _site_transaction(render, root, owner, replace)
     else
         nothing
     end
-    parents = _site_parent_chain(root)
     permissions = isnothing(previous) ? nothing : filemode(root) & 0o7777
     container = mktempdir(dirname(root); prefix="." * basename(root) * ".htmxo-stage-", cleanup=false)
     identity = _site_fs_identity(container)
@@ -207,10 +232,10 @@ function _site_transaction(render, root, owner, replace)
         # mkdir/umask permissions, or the existing destination's permissions.
         stage = mkdir(joinpath(container, "site"))
         result = render(stage)
-        _site_recheck(root, previous, parents, owner)
+        _site_recheck(root, previous, check_path, owner)
         _site_write_manifest(stage, owner, _site_inventory(stage))
         isnothing(permissions) || chmod(stage, permissions)
-        _site_recheck(root, previous, parents, owner)
+        _site_recheck(root, previous, check_path, owner)
         _site_promote(stage, root)
         result
     finally
@@ -235,23 +260,25 @@ caller's responsibility.
 
 An existing manifest is never overwritten: a matching, unchanged snapshot is
 an idempotent success; a different owner, unsupported manifest or changed
-inventory is refused. Symlinks, special files and protected destinations are
-refused under the same rules as `export_site`. A competing call fails while
+inventory is refused. Existing directory parents are resolved to their physical
+paths, including macOS temporary-directory aliases. The destination itself and
+its contents cannot be symlinks; special files, traversal out of a symlink via
+`..`, and protected destinations are refused under the same rules as
+`export_site`. A competing call fails while
 the destination's sibling lock is held. Do not edit the snapshot between
 adoption and replacement: added, missing or changed files cause refusal.
 """
 function adopt_export_site(dir::AbstractString; owner::AbstractString)
     _site_check_owner(owner)
-    _with_site_destination(dir) do root
+    _with_site_destination(dir) do root, check_path
         isdir(root) || throw(ArgumentError("adopt_export_site: snapshot directory does not exist"))
         if _site_exists(joinpath(root, _SITE_MANIFEST))
             _site_owned_snapshot(root, owner)
         else
-            parents = _site_parent_chain(root)
             identity = _site_fs_identity(root)
             inventory = _site_inventory(root)
-            _site_destination(root)
-            _site_parent_chain(root) == parents && _site_fs_identity(root) == identity &&
+            check_path()
+            _site_fs_identity(root) == identity &&
                 _site_inventory(root) == inventory || throw(ArgumentError("adopt_export_site: snapshot changed during adoption"))
             _site_write_manifest(root, String(owner), inventory)
         end
