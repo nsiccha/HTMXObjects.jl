@@ -72,6 +72,7 @@ export ReflectionRoutes, semantic_graph_view, application_descriptor,
 export Resource, ResourceItem, ResourcePolicy, resource_descriptor
 export Verb
 export ResourceEnvelope, CapabilityPolicy, Executor, ExecutionResult, execute, execution_availability
+export BoundedCommand, command_executor
 export ApplicationWorkload, application_workloads, run_workload
 export OperationContext, RootProvider, RootRetention, retained_roots, OperationPolicy, send_ahead
 export SSEStream, last_event_id, sse_region

@@ -283,6 +283,7 @@ names = [
 [runtime]
 names = [
     "ApplicationWorkload",
+    "BoundedCommand",
     "CallerFault",
     "CapabilityPolicy",
     "ERROR_DIR",
@@ -308,6 +309,7 @@ names = [
     "application_workloads",
     "clear_runtime_history!",
     "collect_and_measure!",
+    "command_executor",
     "configure_job_queue!",
     "configure_runtime!",
     "default_error",

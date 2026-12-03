@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.1.223
+
+- `command_executor(; concurrency=1)` returns an `Executor` that runs a
+  `BoundedCommand(cmd, input; response_bytes, success_codes=(0,))` as a child
+  process. A successful `execute` result holds at most `response_bytes` of
+  raw standard output in `value`, with the child's exit code; standard error
+  is bounded diagnostic text. The other outcomes are `:failed`, `:signaled`,
+  `:output_limit` and `:timeout`. The executor reads both streams while the
+  child runs, enforces the envelope's `wall_seconds`, stops the child at the
+  deadline or when the calling task is interrupted (`SIGTERM`, then
+  `SIGKILL`), and releases its slot on every outcome. It enforces no memory
+  or task limit: an envelope that requests one is `:unavailable`.
+
 - Table-filter events count hidden items correctly for every predicate name,
   including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
 
