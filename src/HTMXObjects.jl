@@ -33,8 +33,8 @@ export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, math_script, math_style
 export MarkdownRenderer, DefaultMarkdownRenderer, markdown_node,
     markdown_children, markdown_text_run, markdown_parser
 export decorated_link
-export Glossary, GlossaryTerm, glossary_section, term, link_terms, glossary_script
-export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts
+export Glossary, GlossaryTerm, glossary_section, glossary_terms, term, link_terms, glossary_script
+export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts, default_error
 export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
@@ -10960,6 +10960,19 @@ function _notify_managed_root_releases(events)
     nothing
 end
 
+# Removing an entry commits its release even if constructing or priming its
+# replacement fails. Deliver those events after unlocking on every exit path.
+function _with_managed_root_releases(f, factory::_ManagedRootFactory)
+    released = Any[]
+    try
+        lock(factory.lock) do
+            f(released)
+        end
+    finally
+        _notify_managed_root_releases(released)
+    end
+end
+
 function _prune_managed_roots!(factory::_ManagedRootFactory, now::Float64,
         scope::Symbol)
     released = Any[]
@@ -11029,8 +11042,7 @@ end
 
 function (factory::_ManagedRootFactory)(RootT, context::OperationContext)
     now = Float64(factory.clock())
-    released = Any[]
-    root = lock(factory.lock) do
+    _with_managed_root_releases(factory) do released
         append!(released, _prune_managed_roots!(factory, now, context.scope))
         store_key = (RootT, context.key)
         if haskey(factory.entries, store_key)
@@ -11056,11 +11068,6 @@ function (factory::_ManagedRootFactory)(RootT, context::OperationContext)
         factory.entries[store_key] = _RetainedRoot(root, now)
         root
     end
-    # Release notifications may hand ownership back to DynamicObjects. Never
-    # invoke framework code while holding the provider lock: an executor may
-    # synchronously inspect or reacquire the same semantic root.
-    _notify_managed_root_releases(released)
-    root
 end
 
 function RootProvider(; scope::Symbol=:request, key=nothing, retention=nothing)
@@ -15267,6 +15274,38 @@ record_error(err, bt, req) = _record_error(err, bt, req; status=nothing)
 
 include("error_recorder.jl")
 
+struct _DefaultError end
+
+"""
+    default_error()
+
+Return this marker from an `__error__` hook to use the framework's standard
+error article for that exception. It preserves the recorded error id, caller-fault
+message, `__error_texts__` and `__show_error_cause__` settings. It does not record
+again or repeat `__on_error__`. Returning `nothing` still means empty content.
+
+For example, handle a known transient server exception on a synchronous route
+and delegate every other error:
+
+```julia
+__error__(err, uid) = unwrap_error(err) isa StoragePressure ?
+    HTTP.Response(503, ["Retry-After" => "30", "Content-Type" => "text/plain"];
+                  body="Storage temporarily unavailable; error id=\$uid") :
+    default_error()
+```
+
+Here `StoragePressure` is an application-defined exception, not a [`CallerFault`](@ref)
+(which requires a 4xx status). A hook's `HTTP.Response` keeps its own status and
+headers, including for htmx requests, and gains `X-HTMXO-Error-Id`. The error log
+is captured before rendering: its `status:` remains the exception's classification
+(500 for this server exception), not the hook's final 503. A response cannot change
+the status after streaming has begun.
+
+The marker is interpreted by the error dispatcher, including [`safely`](@ref);
+it is not itself an article or a route response.
+"""
+default_error() = _DefaultError()
+
 """
     _default_error_render(uid, path, texts=_EN_ERROR_TEXTS)
 
@@ -15383,7 +15422,8 @@ end
 # after the error is recorded but before rendering — the hook point for running
 # an extra command once HTMXObjects' built-in logging has run. A failure inside
 # the hook is logged, never swallowed silently. Then invoke the user's
-# `__error__` render hook if present, else fall back to the default article in
+# `__error__` render hook if present, falling back when it returns
+# `default_error()` or is absent, to the default article in
 # the object's `__error_texts__`. `__error__` is called with the exception, plus
 # the recorded error id when it takes two arguments, so `__error__ = rethrow`
 # works.
@@ -15400,7 +15440,8 @@ function _invoke_error_handler(obj, err, uid, path)
     end
     if obj !== nothing && hasproperty(obj, :__error__)
         hook = getproperty(obj, :__error__)
-        return _error_hook_takes_id(obj, hook, err, uid) ? hook(err, uid) : hook(err)
+        rendered = _error_hook_takes_id(obj, hook, err, uid) ? hook(err, uid) : hook(err)
+        rendered isa _DefaultError || return rendered
     end
     texts = _error_texts(obj)
     inner = unwrap_error(err)
@@ -15553,8 +15594,8 @@ whole page.
         h.article(... expensive rendering ...)
     end
 
-If `obj` defines `__error__`, that hook is used; otherwise the default article
-with the recorded uid is returned.
+If `obj` defines `__error__`, that hook is used. If it returns [`default_error()`](@ref),
+or no hook is defined, the default article with the recorded uid is returned.
 """
 function safely(f; obj=nothing, req=nothing)
     try
@@ -25788,7 +25829,7 @@ function htmxoColumnsApply(table, held) {
         return col;
     }));
     table.style.width = held.fill ? '100%' : held.width + 'px';
-    table.toggleAttribute('data-htmxo-interval-tight', !!held.tight);
+    table.toggleAttribute('data-htmxo-columns-tight', !!held.tight);
     table.dataset.htmxoColumns = 'held';
 }
 // How much an ancestor's transform or zoom (a report tile scaled to fit)
@@ -25820,14 +25861,14 @@ function htmxoColumnsMeasure(table, force) {
     // Size with the table's own width, if the app gave it one.
     const own = held ? held.own : table.style.width;
     table.style.width = own;
-    table.removeAttribute('data-htmxo-interval-tight');
+    table.removeAttribute('data-htmxo-columns-tight');
     table.dataset.htmxoColumns = 'sizing';
     const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
-    const crowded = table.offsetWidth > room + 1 && table.querySelector(selector);
-    const tight = !!(crowded && !table.hasAttribute('data-htmxo-density') &&
+    const crowded = table.offsetWidth > room + 1;
+    const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
         getComputedStyle(table).getPropertyValue('--pico-spacing'));
-    if (tight) table.setAttribute('data-htmxo-interval-tight', '');
-    const wrap = crowded && (!tight || table.offsetWidth > room + 1);
+    if (tight) table.setAttribute('data-htmxo-columns-tight', '');
+    const wrap = crowded && table.querySelector(selector) && (!tight || table.offsetWidth > room + 1);
     if (wrap)
         table.dataset.htmxoColumns = 'sizing-wrap';
     const box = table.getBoundingClientRect().width, scale = htmxoColumnsScale(table, box);
@@ -25904,10 +25945,11 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // span) must not make the table wider than its room. A table wider than its
 // room has every column at its narrowest, its widest word, as `widths` holds.
 // A column whose widest word is longer than 16rem, or 40% of the room if that
-// is less, narrows until the table fits, but never below that bound nor
-// below what its cells need with words broken anywhere (text kept on one
-// line, a control). Every other column keeps its width, so a table that is
-// wide for its number of columns still holds pixels and scrolls in its box.
+// is less, narrows until the table fits. Prefer that bound, but when it
+// would leave overflow, use what its cells need with words broken anywhere
+// (respecting text kept on one line and controls). Every other column keeps
+// its width, so a table wide for its number of columns still holds pixels
+// and scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
 function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -25919,9 +25961,11 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     delete table.dataset.htmxoColumnsBreak;
     table.style.width = '';
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
-    const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
     const target = sum(widths) - excess;
+    if (sum(floor) > target)
+        widths.forEach((w, i) => { if (w > bound) floor[i] = Math.min(w, broken[i]); });
+    const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     let lo = 0, hi = Math.max(...widths);
     if (sum(at(lo)) < target)
         for (let i = 0; i < 40; i++) { const mid = (lo + hi) / 2; if (sum(at(mid)) < target) lo = mid; else hi = mid; }
@@ -25977,7 +26021,7 @@ function htmxoColumnsTrack(elt) {
 function htmxoColumnsRestore(table, cells = htmxoColumnCells(table)) {
     const held = window.htmxoColumnsHeld.get(table);
     if (!held || held.widths.length !== cells.length || cells.length !== cells.filter(Boolean).length) return false;
-    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-interval-tight') !== !!held.tight ||
+    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-columns-tight') !== !!held.tight ||
         !table.querySelector(':scope > colgroup[data-htmxo-columns]')) htmxoColumnsApply(table, held);
     return true;
 }
@@ -28659,14 +28703,16 @@ the columns once, with the browser's own table layout over every row the
 table holds, shown or hidden: the leaves of collapsed groups and branches and
 the rows a search hides count, detail rows do not. It then holds those widths
 (`table-layout: fixed` and a `<colgroup>`), so a row shown later wraps its
-text inside its column, breaking a word too long for it. A word too long for
-the room (an identifier, a URL, a long `code` span) does not make the table
-wider than its room either: when the columns would not fit, a column whose
-widest word is longer than 16rem, or 40% of the room if that is less, narrows
-until the table fits, never below that bound nor below text kept on one line,
-and the word breaks inside it. Every other column keeps the width its words
-give it, so a table that is wide for its number of columns still scrolls in
-its own box. It sizes them again
+text inside its column, breaking a word too long for it. A crowded Pico table
+first halves its horizontal cell padding unless it uses compact density
+or inline table width; author-styled padding keeps its precedence. If the
+columns still do not fit, a column whose widest word exceeds 16rem, or 40%
+of the room if that is less, narrows until the table fits. That threshold is
+a preferred width, not a hard minimum: the column can narrow further when
+needed, but never below its minimum with words breaking anywhere, so controls
+and text kept on one line remain intact. Other columns keep the width their
+words give them. A table whose minimum widths still exceed its room scrolls
+in its own box. It sizes them again
 when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
@@ -36856,8 +36902,7 @@ function _seed_semantic_root!(provider::RootProvider, root)
         ""
     end
     now = Float64(provider.factory.clock())
-    released = Any[]
-    lock(provider.factory.lock) do
+    _with_managed_root_releases(provider.factory) do released
         append!(released, _prune_managed_roots!(
             provider.factory, now, provider.scope))
         store_key = (RootT, prefix)
@@ -36870,7 +36915,6 @@ function _seed_semantic_root!(provider::RootProvider, root)
         rooted = _prime_managed_root!(root)
         provider.factory.entries[store_key] = _RetainedRoot(rooted, now)
     end
-    _notify_managed_root_releases(released)
     nothing
 end
 
@@ -43744,7 +43788,7 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    (`break-word`), so a table inside it keeps the widths its words give it.
    `!important` beats Pico's `[hidden] { display: none !important }`. */
 .htmxo-interval-bounds { display: inline-block; max-inline-size: 100%; }
-:where(table[data-htmxo-interval-tight] > thead > tr, table[data-htmxo-interval-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
+:where(table[data-htmxo-columns-tight] > thead > tr, table[data-htmxo-columns-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
     padding-inline: calc(var(--pico-spacing) / 2);
 }
 table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-interval-bounds { white-space: nowrap; }

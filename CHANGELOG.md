@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## 0.1.222
+
+- `TestRoutes` keeps its test catalog, metadata, current status and summary in
+  Markdown responses (`?plain`, `?markdown` and `Accept: text/markdown`). The
+  shared table omits selection and execution controls from Markdown while
+  retaining them in HTML.
+
+## 0.1.221
+
+- Crowded tables first tighten default Pico cell spacing, then wrap overly
+  wide text columns below their preferred width when needed to fit the
+  container. Compact density, inline table widths, styled padding, controls and
+  nonbreaking content retain their constraints; opening or filtering rows
+  keeps the resulting column widths stable.
+
+## 0.1.220
+
+- `glossary_terms(content, glossary; audience)` returns the used entries with
+  the same matching rules as automatic linking, including headings, code and
+  control labels. It respects private content and nested card boundaries, so
+  apps can render nearby definitions in HTML and standalone text exports.
+- `Glossary(...; link_attrs=(data_kb_modal="",))` adds app attributes to term,
+  tooltip-entry and related-entry links for integrations such as entry dialogs.
+  Framework destinations and accessibility attributes remain protected.
+- Document and test independent per-card glossaries: link the original content,
+  then wrap it with `data_htmxo_no_terms=""` before embedding it in another page.
+
+## 0.1.219
+
+- An `__error__` hook can return `default_error()` to delegate an exception to
+  the standard article, preserving its recorded id, caller-fault message,
+  language and cause-display settings. Error capture and `__on_error__` run
+  once. Returning `nothing` still produces empty content. A hook can thus
+  return a retryable 503 for one exception and keep the standard rendering
+  for all others.
+
 ## 0.1.218
 
 - A response containing `master_detail_table(...; update_rows, update_groups)`
