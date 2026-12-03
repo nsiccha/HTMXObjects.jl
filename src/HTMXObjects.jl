@@ -37370,7 +37370,10 @@ function _semantic_follow_url(target, obj, route, current, names)
         value = get(current, param.name, nothing)
         value === nothing && continue
         value isa Upload && continue
-        value isa AbstractVector && any(v -> v isa Upload, value) && continue
+        if value isa AbstractVector && any(v -> v isa Upload, value)
+            value = filter(v -> !(v isa Upload), value)
+            isempty(value) && continue
+        end
         for (key, wire) in _param_wire_pairs(param.name, value)
             push!(query, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(wire))
         end

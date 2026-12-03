@@ -84,6 +84,7 @@ end
 @testitem "generated links hidden fields and scoped addresses preserve literal vector values" setup=[LiteralVectorFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects, HTTP
     route!(LiteralVectors(); operation_policy=:blocking)
+    route = (; params=[(; name=:x, source=:query, type=Vector{String})])
     for value in (String[], [""], ["", "x", ""], ["α\r\nβ"])
         url = route_url(LiteralVectors(), :items; x=value)
         req = HTTP.Request("GET", url)
@@ -92,7 +93,16 @@ end
         pairs = [string(HTMXObjects.HTMX.attrs(n)[:name]) => string(HTMXObjects.HTMX.attrs(n)[:value]) for n in nodes]
         @test decoded(send_values(pairs))["x"] == value
         @test HTMXObjects._semantic_address_wire(value) == value
+        follow = HTMXObjects._semantic_follow_url("/items", LiteralVectors(), route,
+            Dict(:x => value), [:x])
+        req = HTTP.Request("GET", follow)
+        @test decoded(first(HTTP.Handlers.gethandler(HTMXObjects.ROUTER, req))(req))["x"] == value
     end
+    upload = Upload("x", "a.txt", "text/plain", UInt8[0x61])
+    @test HTMXObjects._semantic_follow_url("/items", LiteralVectors(), route,
+        Dict(:x => Any[upload, ""]), [:x]) == "/items?x="
+    @test HTMXObjects._semantic_follow_url("/items", LiteralVectors(), route,
+        Dict(:x => [upload]), [:x]) == "/items"
     @test query_url("/"; x=String[]) == "/?__htmxo_empty=x"
     @test query_url("/"; x=[""]) == "/?x="
     @test HTMXObjects._semantic_scoped_target("/?x=a&__htmxo_empty=first.x", "first") == "/?__htmxo_empty=x"
