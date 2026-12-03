@@ -20,7 +20,7 @@ export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
 export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, JSONResponse,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
-    export_site, static_file_name, StaticSiteIncomplete,
+    export_site, adopt_export_site, static_file_name, StaticSiteIncomplete,
     private, Private, export_audience, with_audience, PrivateContentEscaped
 export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnavailable, SemanticProse, SemanticTable, SemanticPlot,
@@ -91,6 +91,8 @@ using LazyArtifacts
 import Base64
 import Dates
 import Random
+import SHA
+import FileWatching.Pidfile
 import CommonMark
 import Markdown
 # Nothing here calls REPL by name: loading it is the point. `@doc` looks a
@@ -8907,15 +8909,43 @@ end
 """
     export_site(dir; pages, file_name=static_file_name, controls=:remove,
                 aliases=Dict{String,String}(), parent=nothing, audience=:public,
-                parallel=<threads ≤ CPUs>)
+                parallel=<threads ≤ CPUs>, owner=nothing, replace=false)
         -> (; files, bytes)
 
-Write the mounted app into the new or empty directory `dir` as a static site
-that any static file server shows as it is, from the bundle's root or from a
-subdirectory (`https://<user>.github.io/<repo>/`), with no server-side code.
+Write the mounted app into `dir` as a static site, creating a new snapshot or
+replacing a verified snapshot with `owner` and `replace=true`. Any static file
+server shows it from the bundle's root or from a subdirectory
+(`https://<user>.github.io/<repo>/`), with no server-side code.
 `route!` must have registered the app; no listener is needed, and the export
 can run inside a serving app (it renders in process with
 `dispatch(...; static=StaticExport(...))`, which re-registers nothing).
+
+- **Replacing a snapshot.** Pass a nonempty application label, such as
+  `owner="DBSVergleich"`, to render and check a temporary sibling directory
+  before installing it and recording its ownership. `replace=true` requires
+  `owner` and accepts a nonempty destination only when its ownership label and
+  complete file inventory still match. Added, removed or changed files are
+  refused; obsolete generated files disappear on successful replacement.
+  A new or empty destination is also accepted with `replace=true`.
+  For an older unmarked snapshot, explicitly call [`adopt_export_site`](@ref)
+  once before replacing it. The owner label prevents mistakes, not hostile
+  writes by another process with filesystem access.
+- **Filesystem safety.** Export/adoption calls to one destination are mutually
+  exclusive; a competing call fails immediately. Symlink paths, filesystem,
+  home and working-directory roots (and their ancestors), and directories
+  containing repository/package metadata are refused. Owned snapshots contain
+  only regular files and directories. Rendering or checking failure leaves
+  the old snapshot unchanged; the failed staging directory is removed (also
+  when named by `StaticSiteIncomplete.dir`). A promotion failure restores the
+  old directory when possible; otherwise its error names the retained backup.
+  Directory renames briefly leave the destination absent. This is not a
+  promise of uninterrupted serving or power-loss durability. A killed process
+  may leave its sibling staging/backup directory and lock file for recovery;
+  remove a stale lock only after confirming its recorded process has stopped.
+- **Ordinary exports.** Without `owner`, the existing new/empty-directory
+  behavior remains: files are provisional until the call returns, and a
+  failed crawl can leave partial output. The result counts exported content
+  files and bytes, excluding the ownership manifest and `.nojekyll` marker.
 
 - **What is written.** Starting from `pages` (app addresses), every address
   the written answers reference, until nothing new turns up: links (`href`),
@@ -9079,11 +9109,20 @@ export_site("site"; pages = ["/", "/bericht", "/daten"])
 ```
 """
 function export_site(dir::AbstractString; pages, file_name=static_file_name, controls::Symbol=:remove,
-                     aliases=Dict{String,String}(), parent=nothing, audience=:public, parallel::Bool=_parallel_pays())
-    DynamicObjects.with_compute_scope() do
-        _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel)
+                     aliases=Dict{String,String}(), parent=nothing, audience=:public,
+                     parallel::Bool=_parallel_pays(), owner::Union{Nothing,AbstractString}=nothing,
+                     replace::Bool=false)
+    replace && isnothing(owner) && throw(ArgumentError("export_site: replace=true requires owner"))
+    isnothing(owner) || _site_check_owner(owner)
+    _with_site_destination(dir) do root
+        render = target -> DynamicObjects.with_compute_scope() do
+            _export_site(target, pages, file_name, controls, aliases, parent, audience, parallel)
+        end
+        isnothing(owner) ? render(root) : _site_transaction(render, root, String(owner), replace)
     end
 end
+
+include("site_destination.jl")
 
 function _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel)
     # refuses a `controls` or `audience` it does not know
