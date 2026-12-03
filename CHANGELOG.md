@@ -4,9 +4,19 @@
 
 - Table-filter events count hidden items correctly for every predicate name,
   including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
-
+- Preserve the concrete runtime catalog type across its latest-world build,
+  reducing allocations when pages reuse cached runtime assets.
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
+
+## 0.1.223
+
+- `render_markdown(::Markdown.MD)` retains Julia's Markdown dialect and applies
+  sortable-header and master/detail table policy in HTMXObjects. The string
+  overload continues to use CommonMark. The test catalog adopts the adapter.
+- Report Markdown and `pdf_report` preserve grouped table headers and merged
+  cells with Pandoc grid tables. Ordinary Markdown (`?plain`, `?markdown` and
+  `report=false`) keeps flattened pipe tables; simple tables stay unchanged.
 
 ## 0.1.222
 

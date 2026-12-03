@@ -130,7 +130,8 @@ function _runtime_catalog()
     # the method world. Keying on it also notices assets loaded after a page
     # or vendor route was first constructed. World changes cover source edits.
     _world_memo!(_runtime_catalog_memo, _polling_page_assets_impl[]) do
-        Base.invokelatest(_build_runtime_catalog)
+        # Keep the latest-world build from erasing the cached value's type.
+        Base.invokelatest(_build_runtime_catalog)::_RuntimeCatalog
     end
 end
 

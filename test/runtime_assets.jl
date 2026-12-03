@@ -3,7 +3,7 @@
     import HTMXObjects: _runtime_catalog, _runtime_block, _runtime_text, _runtime_head
     import HTMX
 
-    catalog = _runtime_catalog()
+    catalog = @inferred _runtime_catalog()
     @test _runtime_catalog() === catalog
     for name in catalog.names
         expected = repr("text/html", last(getfield(HTMXObjects._runtime_blocks(), name))())
@@ -12,7 +12,8 @@
         push!(HTMX.children(first), Raw("caller-owned addition"))
         HTMX.attrs(first)[:id] = "caller-owned"
         @test repr("text/html", _runtime_block(name)) == expected
-        asset = catalog.assets[name]
+        asset = @inferred HTMXObjects._runtime_asset(name)
+        @test asset === catalog.assets[name]
         @test _runtime_text(name) === asset.text
         @test contains(repr("text/html", _runtime_head(name, "/vendor")),
             "/vendor/htmxo/$(asset.file)?v=$(asset.version)")

@@ -4213,8 +4213,14 @@ _with_report(f, ::Nothing) = f()
 # `<section>` or `<article>` for a Markdown reader: Pandoc reads it as a
 # horizontal rule, so a `pdf_report` PDF would draw a line the page does not
 # have. Every other Markdown keeps it, `report=false` inside a report included.
+# Reports also keep grouped headers and cell spans as Pandoc grid tables;
+# ordinary Markdown uses the flattened pipe tables that GFM understands.
 _with_report(f, report::Bool) =
-    HTMX.with_markdown_seams(() -> ScopedValues.with(f, _REPORT => report), !report)
+    HTMX.with_markdown_seams(!report) do
+        HTMX.with_markdown_grid_tables(report) do
+            ScopedValues.with(f, _REPORT => report)
+        end
+    end
 
 # `report=` of `dispatch` and `to_markdown_string`: `true`, `false`, or
 # `nothing` to keep the one of the answer it is called in.
@@ -5721,6 +5727,8 @@ function render_markdown(ast::CommonMark.Node; rules=nothing, context=nothing,
     markdown_node(renderer, ast, active, context)
 end
 
+include("julia_markdown.jl")
+
 """
     decorated_link(label, href, entry; class, attrs, base=(;)) -> Node
 
@@ -6574,7 +6582,10 @@ when the answer it is rendered in is one, and an ordinary read's otherwise;
 writes a plain `h.section` or `h.article` without the `---` line HTMX.jl puts
 before it for a Markdown reader (`HTMX.with_markdown_seams`): Pandoc reads
 that line as a horizontal rule, so the PDF would draw a line the page does not
-have. An `h.hr()` keeps its `---`.
+have. An `h.hr()` keeps its `---`. Tables with multiple header rows or cell
+spans use Pandoc grid tables, preserving their grouped headers and spans in
+the PDF. Ordinary Markdown keeps flattened pipe tables; simple tables stay
+pipe tables in both modes.
 
 Library code that assembles a report from values it renders itself passes the
 report's audience and language, also when it runs inside a live request, which
