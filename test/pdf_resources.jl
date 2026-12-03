@@ -36,6 +36,15 @@
             for (let i = 0; i < 400 && !condition(); i++) await tick();
             if (!condition()) throw new Error('render timed out');
           };
+          // A worker promise alone does not hold Chrome's virtual clock.
+          // Keep asking the server until text extraction has really finished.
+          const settle = async promise => {
+            let done = false, value, error;
+            promise.then(v => { value = v; done = true; }, e => { error = e; done = true; });
+            await wait(() => done);
+            if (error) throw error;
+            return value;
+          };
           try {
             for (const id of ['default','auto','same','other','legacy','flat','unknown','disabled','notlegacy','literal']) {
               const aside = document.getElementById(id), configured = !['unknown','disabled'].includes(id);
@@ -51,7 +60,7 @@
                 let ink = 0;
                 for (let i = 0; i < pixels.length; i += 4)
                   if (pixels[i] < 240 || pixels[i + 1] < 240 || pixels[i + 2] < 240) ink++;
-                const words = (await entry.page.getTextContent()).items.map(x => x.str).join(' ');
+                const words = (await settle(entry.page.getTextContent())).items.map(x => x.str).join(' ');
                 if (n === 1) {
                   const center = ctx.getImageData(Math.floor(canvas.width / 3), Math.floor(canvas.height / 2), 1, 1).data;
                   check(id + '-image', configured ? ink > 1000 && center[0] > 200 && center[1] < 60 : ink === 0);
