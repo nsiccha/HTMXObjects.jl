@@ -53,8 +53,10 @@
               pages[id] = aside.htmxoPdfFile.boxes[0].page;
               for (let n = 1; n <= 3; n++) {
                 window.htmxoPdf.show(aside, {url:'/fixture.pdf', page:n});
+                // Opening a different panel can resize its page boxes. Wait
+                // for the current box, not one a resize has already replaced.
+                await wait(() => aside.htmxoPdfFile.boxes[n - 1].box.hasAttribute('data-htmxo-pdf-drawn'));
                 const entry = aside.htmxoPdfFile.boxes[n - 1];
-                await wait(() => entry.box.hasAttribute('data-htmxo-pdf-drawn'));
                 const canvas = entry.box.querySelector('canvas'), ctx = canvas.getContext('2d');
                 const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
                 let ink = 0;
