@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.223
+
+- `render_markdown`, `markdown_parser` and `SemanticProse` generate heading
+  identifiers with CommonMark's `AutoIdentifierRule` by default. Rendering
+  preserves heading IDs from caller-supplied parser rules and parsed trees,
+  so section links reach their targets. Duplicate counters belong to each
+  parsed document; explicit compatibility anchors retain their authored IDs.
+
 ## 0.1.222
 
 - `TestRoutes` keeps its test catalog, metadata, current status and summary in

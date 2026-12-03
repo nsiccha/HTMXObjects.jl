@@ -8953,7 +8953,7 @@ end
         "<p><strong>A:</strong> 1</p>\n"
     cards = md(h.div(SemanticCard("T1", metric("A", "1")), SemanticCard("T2", metric("B", "2"))))
     @test cards == "### T1\n\n**A:** 1\n\n### T2\n\n**B:** 2"
-    @test contains(html(cards), "<h3>T2</h3>")
+    @test contains(html(cards), "<h3 id=\"t2\"><a href=\"#t2\" class=\"anchor\"></a>T2</h3>")
     fields_table = html(md(h.div(SemanticFields(a=1), SemanticTable((x=[1, 2], y=[3, 4])))))
     @test contains(fields_table, "</ul>\n<table>")
 
@@ -8984,7 +8984,7 @@ end
     import CommonMark
     md = HTMXObjects.to_markdown_string
     html(value) = repr("text/html", value)
-    outline(markdown) = [m.captures[1] for m in eachmatch(r"<(h\d)>",
+    outline(markdown) = [m.captures[1] for m in eachmatch(r"<(h\d)\b[^>]*>",
         CommonMark.html(HTMXObjects.markdown_parser()(markdown)))]
 
     # A synthetic nested section: the sub-section is one level below its
@@ -9103,7 +9103,7 @@ end
     # Basic inline/block structure survives the walk.
     rich = repr("text/html",
         render_markdown("# T\n\n**b** and *i* with `c`."; rules=MarkdownRule[]))
-    @test contains(rich, "<h1>T</h1>")
+    @test contains(rich, "<h1 id=\"t\">T</h1>")
     @test contains(rich, "<strong>b</strong>")
     @test contains(rich, "<em>i</em>")
     @test contains(rich, "<code>c</code>")
@@ -9348,7 +9348,7 @@ end
     @test contains(ov, "<span class=\"custom-code\">c3</span>")
     @test contains(ov, "<span class=\"custom-code\">c4</span>")
     @test !contains(ov, "<code>")
-    @test contains(ov, "<h1>T</h1>")
+    @test contains(ov, "<h1 id=\"t\">T</h1>")
     @test contains(ov, "☑ ")
     @test contains(ov, "<thead>")
 end
