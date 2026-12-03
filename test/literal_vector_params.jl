@@ -39,6 +39,46 @@ using TestItemRunner
     end
 end
 
+@testitem "offline computations distinguish literal string items empty collections and defaults" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects, HTTP, JSON
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        binding = Dict("module" => "literal-module", "entry" => "echo", "property" => "echo",
+            "inputs" => [Dict("param" => "x", "type" => "Vector{String}", "default" => ["default"]),
+                         Dict("param" => "n", "type" => "Vector{Int64}", "default" => ["7"])])
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function() {
+          const region = document.getElementById('literal-region'), results = [];
+          region.addEventListener('htmxo:browser-computed', e => results.push(e.detail.results.echo));
+          const cases = [[], [['x','']], [['x',''],['x','a'],['x','']],
+            [['__htmxo_empty','x']], [['__htmxo_empty','x'],['__htmxo_empty','n']],
+            [['x','a'],['n','']], [['x',''],['n','2'],['n','3']]];
+          for (const pairs of cases) await window.__htmxoBrowserCompute(region, pairs);
+          document.body.dataset.results = encodeURIComponent(JSON.stringify(results));
+        });
+        """))
+        page = h.html(h.head(), h.body(
+            h.script(Raw("export function echo(x, n) { return {x, n}; }");
+                id="literal-module", type="application/x-htmxo-module"),
+            h.script(Raw(JSON.json(binding)); id="literal-binding", type="application/json"),
+            h.div(h.div(; class="htmxo-browser-view", data_htmxo_variant="{}");
+                id="literal-region", data_htmxo_browser="literal-binding"),
+            HTMXObjects.semantic_browser_script(), driver))
+        expected = [(; x=["default"], n=[7]), (; x=[""], n=[7]), (; x=["", "a", ""], n=[7]),
+                    (; x=String[], n=[7]), (; x=String[], n=Int[]), (; x=["a"], n=Int[]),
+                    (; x=[""], n=[2, 3])]
+        mktempdir() do directory
+            fixture = joinpath(directory, "offline.html")
+            write(fixture, repr("text/html", page))
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=2000 --dump-dom --user-data-dir=$(joinpath(directory, "profile")) $("file://" * fixture)`)
+            @test contains(dom, "data-results=\"$(HTTP.URIs.escapeuri(JSON.json(expected)))\"")
+            @test !contains(dom, "class=\"htmxo-browser-fault\"")
+        end
+    end
+end
+
 @testitem "literal string vectors distinguish omission empty items and empty collections in every form transport" setup=[LiteralVectorFixtures] tags=[:unit] begin
     using HTMXObjects, HTTP
     route!(LiteralVectors(); operation_policy=:blocking)
