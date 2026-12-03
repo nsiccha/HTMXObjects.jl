@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Browser lifecycle handlers track live fragments and controls incrementally,
+  avoiding repeated page-wide discovery after small updates. Stream dispatch
+  still reaches current replacements, and table swaps retain held widths and
+  sticky geometry.
+
 - Table-filter events count hidden items correctly for every predicate name,
   including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
 

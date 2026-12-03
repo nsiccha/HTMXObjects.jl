@@ -123,6 +123,7 @@ import LibGit2
 import Sockets
 
 include("world_memo.jl")
+include("dom_membership.jl")
 
 """
     ROUTER
@@ -12994,16 +12995,66 @@ live_region_script() = h.script(Raw(raw"""
       .concat(sseNames(el.getAttribute('data-hx-trigger')));
   }
 
-  // Fragments owned by `region`: carrying a key plus an sse trigger, with
-  // `region` as their NEAREST discover region (nested regions keep theirs).
-  // Other `data-key` carriers (thread items carry no hx-trigger) select out.
-  function ownFragments(region) {
-    return Array.prototype.filter.call(
-      region.querySelectorAll(FRAG_SELECTOR),
-      function (el) {
-        return el.getAttribute('data-key') &&
-          el.closest('[' + MARK + ']') === region && triggersOf(el).length > 0;
+  // Keep membership from the changed subtrees. A progress update inside a
+  // fragment changes neither its subscription nor any other fragment's.
+  function remember(state, el) {
+    var before = state.fragments.get(el);
+    var key = el.getAttribute('data-key'), names = Array.from(new Set(triggersOf(el)));
+    if (!key || !names.length || !state.region.contains(el) ||
+        el === state.region || el.closest('[' + MARK + ']') !== state.region) key = null;
+    if (before && key === before.key && JSON.stringify(names) === JSON.stringify(before.names)) return;
+    if (!before && !key) return;
+    if (before) {
+      var count = state.keys.get(before.key) - 1;
+      if (count) state.keys.set(before.key, count); else state.keys.delete(before.key);
+      before.names.forEach(function (name) {
+        var members = state.events.get(name);
+        members.delete(el);
+        if (!members.size) state.events.delete(name);
       });
+      state.fragments.delete(el);
+    }
+    if (key) {
+      state.fragments.set(el, {key: key, names: names});
+      state.keys.set(key, (state.keys.get(key) || 0) + 1);
+      names.forEach(function (name) {
+        if (!state.events.has(name)) state.events.set(name, new Set());
+        state.events.get(name).add(el);
+      });
+    }
+    schedule(state);
+  }
+
+  function collect(state, node, changed) {
+    if (!node || node.nodeType !== 1) return;
+    if (state.fragments.has(node) || node.matches(FRAG_SELECTOR)) changed.add(node);
+    node.querySelectorAll(FRAG_SELECTOR).forEach(function (el) { changed.add(el); });
+  }
+
+  function reconcile(state, records) {
+    var changed = new Set(), roots = new Set();
+    records.forEach(function (r) {
+      if (r.type === 'attributes') changed.add(r.target);
+      else {
+        r.addedNodes.forEach(function (n) { if (n.nodeType === 1) roots.add(n); });
+        r.removedNodes.forEach(function (n) { if (n.nodeType === 1) roots.add(n); });
+      }
+    });
+    roots.forEach(function (root) {
+      for (var parent = root.parentElement; parent; parent = parent.parentElement)
+        if (roots.has(parent)) return;
+      collect(state, root, changed);
+    });
+    changed.forEach(function (el) { remember(state, el); });
+  }
+
+  function refresh(state) {
+    // Explicit resync remains a full reconciliation, including changed
+    // ownership when a caller adds a discover marker to an existing region.
+    var changed = new Set(state.fragments.keys());
+    collect(state, state.region, changed);
+    changed.forEach(function (el) { remember(state, el); });
+    sync(state);
   }
 
   function feedUrl(base, keys) {
@@ -13054,19 +13105,17 @@ live_region_script() = h.script(Raw(raw"""
     });
   }
 
-  // One listener per wire event name on the open stream. It reads the
-  // region's fragments for that name when the event arrives, never a list
-  // taken when the stream opened: a fragment's own outerHTML refresh and a
-  // fragment swapped in later on a key the stream already carries are new
-  // elements, and neither changes the key set that reopens the stream.
+  // One listener per wire name. Flush mutations before dispatch, so an
+  // outerHTML replacement is current even before the observer's callback.
   function listen(state, name) {
     if (state.names.has(name)) return;
     state.names.add(name);
     var region = state.region;
     state.source.addEventListener(name, function (evt) {
       if (!document.contains(region)) return;
-      ownFragments(region).forEach(function (f) {
-        if (triggersOf(f).indexOf(name) < 0) return;
+      reconcile(state, state.mo.takeRecords());
+      Array.from(state.events.get(name) || []).forEach(function (f) {
+        if (!region.contains(f) || f.closest('[' + MARK + ']') !== region) return;
         // The static region shape's exact dispatch: the sse extension
         // turns a wire event into `htmx.trigger(f, 'sse:NAME')`, and htmx
         // core answers through the fragment's `hx-trigger`.
@@ -13086,15 +13135,8 @@ live_region_script() = h.script(Raw(raw"""
   // backoff is pending, the reopen waits for it, whatever the key set.
   function sync(state) {
     if (!document.contains(state.region)) { teardown(state.region); return; }
-    var keys = [];
-    var names = [];
-    ownFragments(state.region).forEach(function (el) {
-      var key = el.getAttribute('data-key');
-      if (keys.indexOf(key) < 0) keys.push(key);
-      triggersOf(el).forEach(function (name) {
-        if (names.indexOf(name) < 0) names.push(name);
-      });
-    });
+    reconcile(state, state.mo.takeRecords());
+    var keys = Array.from(state.keys.keys());
     keys.sort();
     var sig = JSON.stringify(keys);
     if (sig !== state.sig) {
@@ -13103,7 +13145,7 @@ live_region_script() = h.script(Raw(raw"""
     }
     // No fragments: hold no stream until one arrives.
     if (!state.source && keys.length && !state.retry) open(state, keys);
-    if (state.source) names.forEach(function (name) { listen(state, name); });
+    if (state.source) state.events.forEach(function (_, name) { listen(state, name); });
   }
 
   function schedule(state) {
@@ -13117,15 +13159,16 @@ live_region_script() = h.script(Raw(raw"""
     var base = region.getAttribute(BASE);
     if (!base) return null;
     var state = { region: region, base: base, sig: null, source: null, names: new Set(),
-                  timer: null, mo: null, retry: null, retries: 0 };
+                  timer: null, mo: null, retry: null, retries: 0,
+                  fragments: new Map(), keys: new Map(), events: new Map() };
     region.__htmxoLive = state;
     live.push(state);
-    state.mo = new MutationObserver(function () { schedule(state); });
+    state.mo = new MutationObserver(function (records) { reconcile(state, records); });
     state.mo.observe(region, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: ['data-key', 'hx-trigger', 'data-hx-trigger']
     });
-    sync(state);
+    refresh(state);
     return state;
   }
 
@@ -13157,7 +13200,7 @@ live_region_script() = h.script(Raw(raw"""
 
   window.htmxoLiveRegion = {
     init: init,
-    resync: function () { live.slice().forEach(sync); }
+    resync: function () { live.slice().forEach(refresh); }
   };
 
   function boot() {
@@ -13182,7 +13225,7 @@ live_region_script() = h.script(Raw(raw"""
       if (!t || t.nodeType !== 1) return;
       scan(t);
       var r = t.closest('[' + MARK + ']');
-      if (r && r.__htmxoLive) schedule(r.__htmxoLive);
+      if (r && r.__htmxoLive) reconcile(r.__htmxoLive, r.__htmxoLive.mo.takeRecords());
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -25302,8 +25345,9 @@ function htmxoStickyTrack(elt) {
     tracked.forEach(el => { if (!el.isConnected) { ro.unobserve(el); tracked.delete(el); } });
     // No top-level `const`: this file may run more than once per page.
     const sticky = '.htmxo-table-toolbar[data-htmxo-sticky], table[data-htmxo-sticky]';
-    const found = Array.from(elt.querySelectorAll(sticky));
-    if (elt.matches && elt.matches(sticky)) found.push(elt);
+    const found = new Set(elt.querySelectorAll(sticky));
+    for (let parent = elt.closest && elt.closest(sticky); parent;
+         parent = parent.parentElement && parent.parentElement.closest(sticky)) found.add(parent);
     const fresh = [];
     found.forEach(el => {
         if (!el.isConnected || (el.tagName !== 'TABLE' && el.parentElement.closest('td, th'))) return;
@@ -25327,7 +25371,10 @@ if (!window.htmxoStickyBound) {
     window.htmxoStickyBound = true;
     document.addEventListener('htmx:load', e => htmxoStickyTrack(e.target));
     // A morph drops the values at the swap, htmx's settle at the settle.
-    document.addEventListener('htmx:afterSwap', () => htmxoStickyTrack(document.body));
+    document.addEventListener('htmx:afterSwap', e => {
+        htmxoStickyTrack(e.target);
+        htmxoStickyRestoreAll();
+    });
     document.addEventListener('htmx:afterSettle', htmxoStickyRestoreAll);
     document.addEventListener('DOMContentLoaded', () => htmxoStickyTrack(document.body));
 }
@@ -26054,8 +26101,10 @@ function htmxoColumnsTrack(elt) {
         if (ro) ro.unobserve(room);
         watched.delete(t);
     });
-    const found = Array.from(elt.querySelectorAll('table[data-htmxo-columns]'));
-    if (elt.matches && elt.matches('table[data-htmxo-columns]')) found.unshift(elt);
+    const selector = 'table[data-htmxo-columns]';
+    const found = new Set(elt.querySelectorAll(selector));
+    for (let parent = elt.closest && elt.closest(selector); parent;
+         parent = parent.parentElement && parent.parentElement.closest(selector)) found.add(parent);
     found.forEach(t => {
         if (!t.isConnected) return;
         // Rows the swap brought are written for the hidden columns first; a
@@ -26082,7 +26131,12 @@ if (!window.htmxoColumnsBound) {
     window.htmxoColumnsBound = true;
     // `htmx:afterSwap` runs before the browser paints the swap: a new table
     // is sized and a morphed one held again without a frame in between.
-    document.addEventListener('htmx:afterSwap', () => htmxoColumnsTrack(document.body));
+    document.addEventListener('htmx:afterSwap', e => {
+        htmxoColumnsTrack(e.target);
+        // Restore held attributes even when a morph announces another target,
+        // without rediscovering tables throughout the document.
+        window.htmxoColumnsWatched.forEach((room, table) => htmxoColumnsRestore(table));
+    });
     document.addEventListener('htmx:load', e => htmxoColumnsTrack(e.target));
     document.addEventListener('htmxo:regrouped', e => {
         const t = e.target.querySelector('table[data-htmxo-columns]');
@@ -38380,7 +38434,7 @@ listener, so every radio of a group counts, and controls swapped in later need
 no binding), and after every htmx swap settles, since a swap can replace either
 the element or the control it reads.
 """
-show_when_script() = h.script(Raw(raw"""
+show_when_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoShowWhen) return;
   window.__htmxoShowWhen = true;
@@ -38477,23 +38531,25 @@ show_when_script() = h.script(Raw(raw"""
     try { r = holds(JSON.parse(el.dataset.showWhen), el); } catch (e) { return; }
     if (r !== null) el.hidden = !r;
   }
+  var showFields = window.__htmxoDomMembers('[data-show-when-field]', ['data-show-when-field']);
+  var showConditions = window.__htmxoDomMembers('[data-show-when]', ['data-show-when']);
   function evalAll() {
-    document.querySelectorAll('[data-show-when-field]').forEach(evalShowWhen);
-    document.querySelectorAll('[data-show-when]').forEach(evalCondition);
+    showFields().forEach(evalShowWhen);
+    showConditions().forEach(evalCondition);
   }
   document.addEventListener('change', function(e) {
     var name = e.target && e.target.name;
     if (!name) return;
-    document.querySelectorAll('[data-show-when-field]').forEach(function(el) {
+    showFields().forEach(function(el) {
       if (el.dataset.showWhenField === name) evalShowWhen(el);
     });
-    document.querySelectorAll('[data-show-when]').forEach(evalCondition);
+    showConditions().forEach(evalCondition);
   });
   document.addEventListener('htmx:afterSettle', evalAll);
   evalAll();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', evalAll);
 })();
-"""))
+""")
 
 """
     choice_list_script()
@@ -38529,7 +38585,7 @@ it copies the rows in when it first opens, giving them its name, its kind
 them when they arrive. If they cannot load, every list naming the address
 says so in place of the rows, and the next one to open asks again.
 """
-choice_list_script() = h.script(Raw(raw"""
+choice_list_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoChoiceList) return;
   window.__htmxoChoiceList = true;
@@ -38872,9 +38928,11 @@ choice_list_script() = h.script(Raw(raw"""
     if (list) open(partsOf(list));
   }, true);
   // A page restored from the back/forward cache keeps its checked radios.
+  var multipleChoices = window.__htmxoDomMembers('[data-htmxo-multiple]', ['data-htmxo-multiple']);
+  var choiceLists = window.__htmxoDomMembers('.htmxo-choice-list', ['class']);
   function syncAll() {
-    document.querySelectorAll('[data-htmxo-multiple]').forEach(syncMultiple);
-    document.querySelectorAll('.htmxo-choice-list').forEach(sync);
+    multipleChoices().forEach(syncMultiple);
+    choiceLists().forEach(sync);
   }
   window.addEventListener('pageshow', syncAll);
   document.addEventListener('htmx:afterSettle', syncAll);
@@ -38900,7 +38958,7 @@ choice_list_script() = h.script(Raw(raw"""
     chooseRow(t);
   });
 })();
-"""))
+""")
 
 """
     number_control_script()
@@ -39189,7 +39247,7 @@ anyway, such as a 204 or an error status, changes nothing. The same request
 re-fired while it runs — a periodic tick, a repeated event — still waits for
 the running refresh instead of restarting it.
 """
-live_refresh_script() = h.script(Raw(raw"""
+live_refresh_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoLiveRefresh) return;
   window.__htmxoLiveRefresh = true;
@@ -39293,8 +39351,10 @@ live_refresh_script() = h.script(Raw(raw"""
     }
     return false;
   }
+  var liveMarkers = window.__htmxoDomMembers('[' + MARKER + ']', [MARKER]);
   function stampLiveMarkers() {
-    document.querySelectorAll('[' + MARKER + ']:not([' + SETTLED + '])').forEach(function(el) {
+    liveMarkers().forEach(function(el) {
+      if (el.hasAttribute(SETTLED)) return;
       if (!isLive(el) || !holdsSettledContent(el)) return;
       el.setAttribute(SETTLED, '1');
       reporterFor(el);
@@ -39648,7 +39708,7 @@ live_refresh_script() = h.script(Raw(raw"""
     }
   });
 })();
-"""))
+""")
 
 """
     auto_terminal_script()
@@ -40169,7 +40229,7 @@ stream closes itself once every operation it covers has ended.
 Automatic — no consumer wiring. The `htmx()` shell installs it alongside the
 Treebars assets; include it once per page when building a `<head>` by hand.
 """
-operation_stream_script() = h.script(Raw(raw"""
+operation_stream_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoOperationStream) return;
   window.__htmxoOperationStream = true;
@@ -40195,9 +40255,11 @@ operation_stream_script() = h.script(Raw(raw"""
   function pollToken(url) {
     return /[?&]__htmxo_poll=1(&|#|$)/.test(url || '') ? operationToken(url) : null;
   }
+  var operationPollers = window.__htmxoDomMembers(
+    '.treebar-poller-inner[data-htmxo-operation-stream][hx-get]',
+    ['class', 'data-htmxo-operation-stream', 'hx-get']);
   function pollers(token) {
-    return Array.prototype.slice.call(document.querySelectorAll(
-      '.treebar-poller-inner[data-htmxo-operation-stream][hx-get]')).filter(function(el) {
+    return operationPollers().filter(function(el) {
         return token === undefined || pollToken(el.getAttribute('hx-get')) === token;
       });
   }
@@ -40392,7 +40454,7 @@ operation_stream_script() = h.script(Raw(raw"""
     schedule();
   }
 })();
-"""))
+""")
 
 """
     sent_ahead_script()
