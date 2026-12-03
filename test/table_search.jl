@@ -112,6 +112,24 @@ end
             document.removeEventListener('htmxo:table-filtered', note);
             htmxoTableFilter('#flat', 'unassigned', null);
             check('predicate-removed', shown().length === 5 && count() === '5 of 5 rows shown');
+            // Every caller-chosen name counts rejected items, including names
+            // inherited by an ordinary JavaScript object.
+            for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+                const namedNote = e => {
+                    const n = e.detail.hiddenBy[name];
+                    if (n) e.detail.notes.push(n + ' hidden by ' + name);
+                };
+                document.addEventListener('htmxo:table-filtered', namedNote);
+                htmxoTableFilter(root, name, r => r.dataset.tac === 'Unassigned');
+                const detail = events[events.length - 1];
+                check(name + '-count', detail.shown === 2 && detail.total === 5 &&
+                    JSON.stringify(Object.entries(detail.hiddenBy)) === JSON.stringify([[name, 3]]));
+                check(name + '-note', count() === '2 of 5 rows shown · 3 hidden by ' + name);
+                htmxoTableFilter(root, name, null);
+                check(name + '-removed', shown().length === 5 && count() === '5 of 5 rows shown' &&
+                    events[events.length - 1].hiddenBy[name] === undefined);
+                document.removeEventListener('htmxo:table-filtered', namedNote);
+            }
             // Registering 'search' replaces the phrase match, e.g. a regex mode.
             htmxoTableFilter(root, 'search', (r, ctx) => !ctx.input || new RegExp(ctx.input, 'i').test(ctx.text));
             filter('^(zeta|gamma)\\b');
@@ -154,7 +172,7 @@ end
                 for line in split(checks[1], '\n')
                     @test endswith(line, ":true")
                 end
-                @test count(==('\n'), checks[1]) + 1 == 22
+                @test count(==('\n'), checks[1]) + 1 == 34
             end
         finally
             close(server)

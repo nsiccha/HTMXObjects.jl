@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Table-filter events count hidden items correctly for every predicate name,
+  including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
+
 ## 0.1.222
 
 - `TestRoutes` keeps its test catalog, metadata, current status and summary in
