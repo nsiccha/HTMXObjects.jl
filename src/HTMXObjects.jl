@@ -8933,9 +8933,13 @@ can run inside a serving app (it renders in process with
   once before replacing it. The owner label prevents mistakes, not hostile
   writes by another process with filesystem access.
 - **Filesystem safety.** Export/adoption calls to one destination are mutually
-  exclusive; a competing call fails immediately. Symlink paths, filesystem,
-  home and working-directory roots (and their ancestors), and directories
-  containing repository/package metadata are refused. Owned snapshots contain
+  exclusive; a competing call fails immediately, even through different parent
+  aliases. Existing directory parents are resolved to their physical paths on
+  every platform, including macOS temporary-directory aliases. The destination
+  itself cannot be a symlink, and `..` cannot traverse out of a symlink.
+  Filesystem, home and working-directory roots (and their ancestors), and
+  directories containing repository/package metadata are refused after
+  resolution. Changed parents are refused before promotion. Owned snapshots contain
   only regular files and directories. Rendering or checking failure leaves
   the old snapshot unchanged; the failed staging directory is removed (also
   when named by `StaticSiteIncomplete.dir`). A promotion failure restores the
@@ -9116,11 +9120,11 @@ function export_site(dir::AbstractString; pages, file_name=static_file_name, con
                      replace::Bool=false)
     replace && isnothing(owner) && throw(ArgumentError("export_site: replace=true requires owner"))
     isnothing(owner) || _site_check_owner(owner)
-    _with_site_destination(dir) do root
+    _with_site_destination(dir) do root, check_path
         render = target -> DynamicObjects.with_compute_scope() do
             _export_site(target, pages, file_name, controls, aliases, parent, audience, parallel)
         end
-        isnothing(owner) ? render(root) : _site_transaction(render, root, String(owner), replace)
+        isnothing(owner) ? render(root) : _site_transaction(render, root, String(owner), replace, check_path)
     end
 end
 

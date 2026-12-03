@@ -13,6 +13,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.230
+
+- `export_site` and `adopt_export_site` resolve existing directory parents to
+  physical paths on every platform, allowing ordinary macOS temporary paths
+  and aliased workspace parents. Aliases share a destination lock; retargeted
+  aliases and replaced parents are refused before promotion. Destination and
+  snapshot symlinks, traversal out of a symlink with `..`, protected roots,
+  and changed ownership inventories remain refused.
+
 ## 0.1.229
 
 - `pdf_panel` loads PDF.js's image decoders, standard fonts and packed CMaps

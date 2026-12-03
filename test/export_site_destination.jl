@@ -24,7 +24,8 @@ using TestItemRunner
         CONTENT[] = "old"
         DURING_RENDER[] = nothing
         route!(SnapshotApp())
-        joinpath(realpath(mktempdir()), "site")
+        # Keep the platform's spelling: macOS normally returns a /var path.
+        joinpath(mktempdir(), "site")
     end
     tree(dir) = Dict(replace(relpath(joinpath(d, f), dir), '\\' => '/') => read(joinpath(d, f))
                      for (d, _, fs) in walkdir(dir) for f in fs)
@@ -150,7 +151,10 @@ end
     if !Sys.iswindows() # Windows symlink creation requires a separate host privilege.
         alias = joinpath(dirname(dir), "alias")
         symlink(dir, alias)
-        for path in (alias, joinpath(alias, "child"), alias * "/../hidden")
+        # Parent aliases are supported; leaf aliases and traversal out of
+        # an alias remain refused under the export destination contract.
+        for path in (alias, alias * "/.", alias * "/../hidden",
+                     alias * "/./../hidden", alias * "/child/../../hidden")
             @test_throws ArgumentError export_site(path; pages, owner, replace=true)
             @test_throws ArgumentError adopt_export_site(path; owner)
         end
@@ -164,6 +168,105 @@ end
             @test islink(joinpath(dir, name))
             @test read(outside, String) == "never touch"
             rm(joinpath(dir, name))
+        end
+    end
+end
+
+@testitem "export and adoption resolve aliased directory parents" setup=[SiteDestinationFixture] tags=[:unit] begin
+    using HTMXObjects
+    dir = site()
+    # This check runs on Windows too, without needing symlink privileges.
+    @test export_site(dir; pages).files == 2
+    @test adopt_export_site(dir; owner) === nothing
+    CONTENT[] = "new"
+    @test export_site(dir; pages, owner, replace=true).files == 1
+    @test isfile(joinpath(dir, marker))
+    if !Sys.iswindows()
+        base = dirname(dir)
+        physical = mkdir(joinpath(base, "physical"))
+        alias = joinpath(base, "alias")
+        symlink("physical", alias) # relative target
+        second = joinpath(base, "second")
+        symlink(alias, second) # a second spelling of the same parent
+        for spelling in (alias, second)
+            target = joinpath(spelling, "nested", "site")
+            @test HTMXObjects._site_destination(target) == joinpath(realpath(physical), "nested", "site")
+        end
+        target = joinpath(alias, "nested", "site")
+        @test export_site(target; pages).files == 1
+        @test isfile(joinpath(physical, "nested", "site", "snapshot.html"))
+        @test adopt_export_site(target; owner) === nothing
+        @test adopt_export_site(joinpath(second, "nested", "site"); owner) === nothing
+        CONTENT[] = "old"
+        @test export_site(target; pages, owner, replace=true).files == 2
+        @test_throws ArgumentError export_site(target; pages, owner="other", replace=true)
+        @test_throws ArgumentError export_site(target; pages)
+        write(joinpath(target, "user.txt"), "preserve")
+        before = tree(target)
+        @test_throws ArgumentError export_site(target; pages, owner, replace=true)
+        @test_throws ArgumentError adopt_export_site(target; owner)
+        @test tree(target) == before
+        rm(joinpath(target, "user.txt"))
+        # A non-link child/.. spelling is ordinary directory traversal.
+        mkdir(joinpath(alias, "child"))
+        @test HTMXObjects._site_destination(alias * "/child/../fresh") == joinpath(realpath(physical), "fresh")
+        cd(base) do
+            @test export_site(joinpath("alias", "relative"); pages, owner).files == 2
+        end
+        @test isfile(joinpath(physical, "relative", marker))
+        # Protected destinations are checked after resolving the parent.
+        homeparent = joinpath(base, "homeparent")
+        symlink(dirname(homedir()), homeparent)
+        @test_throws ArgumentError adopt_export_site(joinpath(homeparent, basename(homedir())); owner)
+        @test_throws ArgumentError export_site(joinpath(homeparent, basename(homedir())); pages, owner, replace=true)
+        repo = mkdir(joinpath(physical, "repo"))
+        write(joinpath(repo, "Project.toml"), "protected")
+        @test_throws ArgumentError adopt_export_site(joinpath(alias, "repo"); owner)
+        @test_throws ArgumentError export_site(joinpath(alias, "repo"); pages, owner, replace=true)
+        @test readdir(repo) == ["Project.toml"]
+        for (name, destination) in (("dangling", joinpath(base, "absent")), ("file", joinpath(repo, "Project.toml")))
+            link = joinpath(base, name)
+            symlink(destination, link)
+            @test_throws ArgumentError export_site(joinpath(link, "site"); pages, owner)
+            @test_throws ArgumentError adopt_export_site(joinpath(link, "site"); owner)
+        end
+    end
+end
+
+@testitem "owned export refuses retargeted aliases and substituted physical parents" setup=[SiteDestinationFixture] tags=[:unit] begin
+    using HTMXObjects
+    if !Sys.iswindows()
+        for change in (:alias, :physical)
+            dir = site()
+            base = dirname(dir)
+            physical = mkdir(joinpath(base, "physical"))
+            alias = joinpath(base, "alias")
+            symlink(physical, alias)
+            target = joinpath(alias, "site")
+            export_site(target; pages, owner)
+            before = tree(target)
+            other = mkdir(joinpath(base, "other"))
+            write(joinpath(other, "user.txt"), "preserve")
+            CONTENT[] = "new"
+            DURING_RENDER[] = () -> begin
+                if change == :alias
+                    rm(alias)
+                    symlink(other, alias)
+                else
+                    mv(physical, physical * "-moved")
+                    symlink(other, physical)
+                end
+            end
+            @test_throws ArgumentError export_site(target; pages, owner, replace=true)
+            DURING_RENDER[] = nothing
+            retained = change == :alias ? physical : physical * "-moved"
+            @test tree(joinpath(retained, "site")) == before
+            @test !ispath(joinpath(other, "site"))
+            # Retargeting the caller's alias cannot redirect physical writes.
+            # Replacing a physical parent mid-render can leave staging files;
+            # the transaction refuses promotion and does not delete that tree.
+            change == :alias && @test readdir(other) == ["user.txt"]
+            @test read(joinpath(other, "user.txt"), String) == "preserve"
         end
     end
 end
@@ -218,6 +321,13 @@ end
         try
             @test_throws HTMXObjects.Pidfile.PidlockedError export_site(dir; pages, owner, replace=true)
             @test_throws HTMXObjects.Pidfile.PidlockedError adopt_export_site(dir; owner)
+            if !Sys.iswindows()
+                alias = joinpath(mktempdir(), "parent")
+                symlink(dirname(dir), alias)
+                target = joinpath(alias, basename(dir))
+                @test_throws HTMXObjects.Pidfile.PidlockedError export_site(target; pages, owner, replace=true)
+                @test_throws HTMXObjects.Pidfile.PidlockedError adopt_export_site(target; owner)
+            end
             @test tree(dir) == before
         finally
             println(child)
