@@ -172,7 +172,7 @@ mutable struct RuntimeTracker
     history::Vector{RuntimeRequest}
     running::Dict{Int,RuntimeJob}
     finished::Vector{RuntimeJob}
-    by_handle::Dict{Any,Int}
+    by_handle::Dict{Any,RuntimeJob}
     started_at::Float64
     total_requests::Int
     total_jobs::Int
@@ -190,7 +190,7 @@ function RuntimeTracker(; history_limit::Integer=1000,
     trace_limit >= 0 || throw(ArgumentError("trace_limit must be non-negative"))
     RuntimeTracker(ReentrantLock(), enabled, history_limit, job_history_limit,
         record_polls, 0, 0, Dict{Int,RuntimeRequest}(), RuntimeRequest[],
-        Dict{Int,RuntimeJob}(), RuntimeJob[], Dict{Any,Int}(), time(), 0, 0,
+        Dict{Int,RuntimeJob}(), RuntimeJob[], Dict{Any,RuntimeJob}(), time(), 0, 0,
         trace_limit, 0, Dict{Int,RequestTrace}(), RequestTrace[])
 end
 
@@ -712,7 +712,7 @@ function _runtime_job_started!(tracker::RuntimeTracker, entry, label)
     job, fresh = lock(tracker.lock) do
         mine = own isa RuntimeJob && !own.watched &&
                get(tracker.running, own.id, nothing) === own ? own : nothing
-        existing = get(tracker.running, get(tracker.by_handle, key, 0), nothing)
+        existing = get(tracker.by_handle, key, nothing)
         if existing isa RuntimeJob && existing !== mine
             # This execution joined a computation that is already a job.
             existing.requests += 1
@@ -734,7 +734,7 @@ function _runtime_job_started!(tracker::RuntimeTracker, entry, label)
         job.watched = true
         job.last_seen_ns = now_ns
         progress === nothing || (job.progress = progress)
-        tracker.by_handle[key] = job.id
+        tracker.by_handle[key] = job
         _runtime_link_request!(tracker, record, job)
         job, true
     end
@@ -779,7 +779,7 @@ function _runtime_track_job!(tracker::RuntimeTracker, handle, label, progress, r
     scope, session = _runtime_session_of(req)
     now_ns = time_ns()
     job, fresh = lock(tracker.lock) do
-        existing = get(tracker.running, get(tracker.by_handle, key, 0), nothing)
+        existing = get(tracker.by_handle, key, nothing)
         if existing isa RuntimeJob
             existing.polls += 1
             existing.last_seen_ns = now_ns
@@ -792,7 +792,7 @@ function _runtime_track_job!(tracker::RuntimeTracker, handle, label, progress, r
         job = _runtime_new_job!(tracker, something(label, "Job"), record, req;
                                 scope, session, handle, progress, now_ns)
         job.watched = true
-        tracker.by_handle[key] = job.id
+        tracker.by_handle[key] = job
         job, true
     end
     fresh && _runtime_watch_job!(tracker, job, key, handle)
@@ -844,7 +844,7 @@ function _runtime_job_finish!(tracker::RuntimeTracker, job::RuntimeJob, key,
         job.handle = nothing
         job.source = nothing
         delete!(tracker.running, job.id)
-        get(tracker.by_handle, key, 0) == job.id && delete!(tracker.by_handle, key)
+        get(tracker.by_handle, key, nothing) === job && delete!(tracker.by_handle, key)
         if !job.hidden && tracker.job_history_limit > 0
             push!(tracker.finished, job)
             _runtime_trim!(tracker.finished, tracker.job_history_limit)
@@ -869,7 +869,7 @@ function _runtime_count_poll!(req, handle)
     key = _runtime_handle_key(handle)
     record = _runtime_record(req)
     lock(tracker.lock) do
-        job = get(tracker.running, get(tracker.by_handle, key, 0), nothing)
+        job = get(tracker.by_handle, key, nothing)
         job isa RuntimeJob || return nothing
         job.polls += 1
         job.last_seen_ns = time_ns()
@@ -885,7 +885,7 @@ end
 # when none does yet). Used by the job queue's reaper.
 function _runtime_last_seen(tracker::RuntimeTracker, key, default::UInt64)
     lock(tracker.lock) do
-        job = get(tracker.running, get(tracker.by_handle, key, 0), nothing)
+        job = get(tracker.by_handle, key, nothing)
         job isa RuntimeJob ? job.last_seen_ns : default
     end
 end
@@ -1316,9 +1316,9 @@ end
 function _runtime_queued_jobs(tracker::RuntimeTracker, positions)
     isempty(positions) && return nothing
     queued = Dict{Int,Int}()
-    for (key, id) in tracker.by_handle
+    for (key, job) in tracker.by_handle
         position = get(positions, key, 0)
-        position > 0 && (queued[id] = position)
+        position > 0 && (queued[job.id] = position)
     end
     queued
 end
