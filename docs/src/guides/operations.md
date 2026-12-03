@@ -128,12 +128,14 @@ compiler that exits with 1 after reporting diagnostics takes
 `success_codes=(0, 1)`.
 
 Starting with HTMXObjects 0.1.227, applications can strictly validate both streams
-without losing invalid diagnostic bytes. For a successful compiler response:
+without losing invalid diagnostic bytes. Validate the command response above:
 
-```julia
-result.status === :ok || error("compiler did not complete: $(result.status)")
-diagnostics = String(vcat(result.value, result.stderr_raw))
-isvalid(diagnostics) || error("compiler returned invalid UTF-8 diagnostics")
+```@example operations
+counted.status === :ok || error("command did not complete: $(counted.status)")
+diagnostics = String(vcat(counted.value, counted.stderr_raw))
+isvalid(diagnostics) || error("command returned invalid UTF-8 diagnostics")
+@assert diagnostics == "3" # hide
+diagnostics
 ```
 
 The raw vectors own their storage and keep the exact prefix up to each byte
