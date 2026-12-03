@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Vendor and linked-runtime assets reuse their gzip representation after the
+  first eligible request. Encoding negotiation, middleware transformations,
+  versioned URLs and static exports retain their existing behavior.
+
 - Browser lifecycle handlers track live fragments and controls incrementally,
   avoiding repeated page-wide discovery after small updates. Stream dispatch
   still reaches current replacements, and table swaps retain held widths and
