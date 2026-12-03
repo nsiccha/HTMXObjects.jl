@@ -8,6 +8,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.227
+
+- `ExecutionResult.stdout_raw` and `stderr_raw` preserve bounded diagnostic
+  bytes before UTF-8 display repair. Strict command consumers can validate the
+  successful raw response together with stderr; existing display strings,
+  constructors, byte limits and process outcomes retain their behavior.
+
 ## 0.1.226
 
 - Add `code_editor` and `code_editor_assets`: a shared CodeMirror 6 source
