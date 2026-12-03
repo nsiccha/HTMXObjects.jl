@@ -129,6 +129,8 @@ end
         ExecutionResult()
     end
     @test (bytes.stderr, bytes.stderr_truncated) == ("?A", false)
+    @test bytes.stderr_raw == UInt8[0xff, 0x41]
+    @test limit.stdout_raw == UInt8[0xce, 0xb1, 0xce]
     failed = call((args...) -> error("compile failed"); stderr_bytes=7)
     @test (failed.status, failed.stderr) == (:failed, "compile")
     @test failed.stderr_truncated && !failed.stdout_truncated
@@ -141,6 +143,61 @@ end
     end
     @test_throws InterruptException call((args...) -> throw(InterruptException()))
     @test_throws ArgumentError call((args...) -> "invalid adapter result")
+end
+
+@testitem "execution diagnostics preserve owned bytes before display repair" tags=[:unit] begin
+    cap = CapabilityPolicy(Returns(true))
+    call(f; kw...) = execute(Executor(f), nothing; capability=cap, context=nothing,
+        envelope=ResourceEnvelope(; kw...))
+    # Existing keyword and positional constructors retain their raw suffixes.
+    invalid = String(UInt8[0xff])
+    keyword = ExecutionResult(stdout="α", stderr=invalid)
+    positional = ExecutionResult(:ok, nothing, nothing, nothing, (;), "α", invalid, false, false, 0.0)
+    typed = ExecutionResult{Nothing,NamedTuple{(),Tuple{}}}(
+        :ok, nothing, nothing, nothing, (;), "α", invalid, false, false, 0)
+    for reply in (keyword, positional, typed)
+        @test reply.stdout_raw == codeunits("α")
+        @test reply.stderr_raw == UInt8[0xff]
+        result = call((args...) -> reply; stdout_bytes=2, stderr_bytes=1)
+        @test (result.status, result.stdout, result.stderr) == (:ok, "α", "?")
+        @test result.stdout_raw == reply.stdout_raw && result.stdout_raw !== reply.stdout_raw
+        @test result.stderr_raw == reply.stderr_raw && result.stderr_raw !== reply.stderr_raw
+        result.stderr_raw[1] = 0x41
+        @test reply.stderr_raw == UInt8[0xff]
+    end
+
+    # Joining a stream prefix and returned suffix must precede validation.
+    suffix = ExecutionResult(stdout=String(UInt8[0xb1]), stderr="?")
+    joined = call(; stdout_bytes=2, stderr_bytes=2) do input, envelope, out, err
+        write(out, UInt8[0xce])
+        write(err, UInt8[0xff])
+        suffix
+    end
+    @test (joined.status, joined.stdout, joined.stderr) == (:ok, "α", "??")
+    @test joined.stdout_raw == codeunits("α")
+    @test joined.stderr_raw == UInt8[0xff, 0x3f]
+    @test !isvalid(String(copy(joined.stderr_raw)))
+    suffix.stderr_raw[1] = 0x41
+    @test joined.stderr_raw == UInt8[0xff, 0x3f]
+    nested = call((args...) -> joined)
+    @test (nested.stdout, nested.stderr, nested.stderr_raw) == ("α", "??", UInt8[0xff, 0x3f])
+
+    # Exact prefixes remain lossless even when the display drops half a character.
+    for budget in 0:7
+        result = call((args...) -> ExecutionResult(value=:kept, stderr="α🙂"); stderr_bytes=budget)
+        @test result.stderr_raw == collect(codeunits("α🙂"))[1:min(budget, 6)]
+        @test result.stderr_truncated == (budget < 6)
+        @test result.status === (budget < 6 ? :output_limit : :ok)
+        @test result.value === (budget < 6 ? nothing : :kept)
+        @test isvalid(result.stderr) && sizeof(result.stderr) <= budget
+    end
+    failed = call(; stdout_bytes=1, stderr_bytes=0) do input, envelope, out, err
+        write(out, UInt8[0xff, 0x41])
+        ExecutionResult(:timeout; exit_code=7, signal=9, stderr=invalid)
+    end
+    @test (failed.status, failed.exit_code, failed.signal, failed.value) == (:timeout, 7, 9, nothing)
+    @test failed.stdout_raw == UInt8[0xff] && isempty(failed.stderr_raw)
+    @test failed.stdout_truncated && failed.stderr_truncated
 end
 
 @testitem "capacity is shared during execution and released on failure" tags=[:unit] begin
@@ -269,6 +326,7 @@ end
     @test echo.value == sent
     @test input == sent && echo.value !== input
     @test (echo.stdout, echo.stderr, echo.stderr_truncated) == ("", "?A", false)
+    @test isempty(echo.stdout_raw) && echo.stderr_raw == UInt8[0xff, 0x41]
     @test echo.usage == (; stdout_bytes=256, stderr_bytes=2)
 
     report(code; kw...) = run_command(ex,
@@ -276,6 +334,7 @@ end
     failed = report(3)
     @test (failed.status, failed.exit_code, failed.signal, failed.value) == (:failed, 3, nothing, nothing)
     @test (failed.stdout, failed.stderr) == ("report", "detail")
+    @test (failed.stdout_raw, failed.stderr_raw) == (codeunits("report"), codeunits("detail"))
     # A compiler that exits with 1 after reporting diagnostics has answered.
     diagnosed = report(1; success_codes=(0, 1))
     @test (diagnosed.status, diagnosed.exit_code, diagnosed.stderr) == (:ok, 1, "detail")
@@ -297,6 +356,35 @@ end
     @test (absent.status, absent.exit_code, absent.signal) == (:failed, nothing, nothing)
     @test occursin("htmxo-test-no-such-program", absent.stderr)
     @test execute(ex, "not a command"; capability=everyone, context=nothing).status === :failed
+    @test released(ex)
+end
+
+@testitem "bounded command diagnostics distinguish invalid UTF-8 from literal question marks" setup=[CommandFixtures] tags=[:integration, :execution] begin
+    ex = command_executor()
+    emit(bytes; code=0, kw...) = run_command(ex, child(
+        "write(stdout, \"report\"); write(stderr, parse.(UInt8, split(ARGS[1], ','))); exit(parse(Int, ARGS[2]))",
+        join(bytes, ','), string(code)); kw...)
+    invalid = emit(UInt8[0xff]; stderr_bytes=1)
+    literal = emit(UInt8[0x3f]; stderr_bytes=1)
+    valid = emit(collect(codeunits("α🙂")); stderr_bytes=6)
+    @test (invalid.status, literal.status, valid.status) == (:ok, :ok, :ok)
+    @test invalid.stderr == literal.stderr == "?"
+    @test invalid.usage == literal.usage == (; stdout_bytes=6, stderr_bytes=1)
+    @test invalid.stderr_raw == UInt8[0xff] && literal.stderr_raw == UInt8[0x3f]
+    @test !isvalid(String(vcat(invalid.value, invalid.stderr_raw)))
+    @test isvalid(String(vcat(literal.value, literal.stderr_raw)))
+    @test String(vcat(valid.value, valid.stderr_raw)) == "reportα🙂"
+    # The validation above owns its concatenation, leaving both inputs intact.
+    @test invalid.value == codeunits("report") && invalid.stderr_raw == UInt8[0xff]
+    diagnosed = emit(UInt8[0xff]; code=1, success_codes=(0, 1))
+    @test (diagnosed.status, diagnosed.exit_code, diagnosed.stderr_raw) == (:ok, 1, UInt8[0xff])
+    failed = emit(UInt8[0xff]; code=3)
+    @test (failed.status, failed.exit_code, failed.stderr_raw) == (:failed, 3, UInt8[0xff])
+    @test failed.stdout_raw == codeunits("report") && isnothing(failed.value)
+    clipped = emit(collect(codeunits("α🙂")); stderr_bytes=3)
+    @test (clipped.status, clipped.value, clipped.stderr_truncated) == (:output_limit, nothing, true)
+    @test clipped.stderr_raw == UInt8[0xce, 0xb1, 0xf0]
+    @test isvalid(clipped.stderr) && sizeof(clipped.stderr) <= 3
     @test released(ex)
 end
 
@@ -325,6 +413,7 @@ end
     @test (flood.status, flood.value, flood.exit_code) == (:output_limit, nothing, 0)
     @test flood.usage == (; stdout_bytes=megabytes, stderr_bytes=megabytes)
     @test (flood.stdout, flood.stderr) == ("x"^64, "e"^512)
+    @test flood.stdout_raw == fill(0x78, 64) && flood.stderr_raw == fill(0x65, 512)
     @test flood.stdout_truncated && flood.stderr_truncated
 
     silent = emit(0, 0; response_bytes=0, stderr_bytes=0)

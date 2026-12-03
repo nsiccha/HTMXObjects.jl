@@ -56,8 +56,12 @@ const _EXECUTION_HOST_LIMITS = (:wall_seconds, :memory_bytes, :tasks)
 An adapter's outcome. A signal or nonzero exit classifies an otherwise successful
 outcome as `:signaled` or `:failed`. An explicit cause such as `:timeout` takes
 precedence. Only success carries a value. After [`execute`](@ref), `stdout` and
-`stderr` hold bounded text, `stdout_truncated` and `stderr_truncated` identify
-overflow, and `elapsed` is the elapsed time in seconds.
+`stderr` hold bounded, valid display text (invalid characters become `?`).
+`stdout_raw` and `stderr_raw` hold owned byte vectors of the same diagnostics,
+bounded by the envelope before text repair; a byte limit may split a character.
+Validate these bytes when an application requires a particular encoding.
+`stdout_truncated` and `stderr_truncated` identify overflow, and `elapsed` is
+the elapsed time in seconds.
 """
 struct ExecutionResult{T,U}
     status::Symbol
@@ -70,6 +74,24 @@ struct ExecutionResult{T,U}
     stdout_truncated::Bool
     stderr_truncated::Bool
     elapsed::Float64
+    stdout_raw::Vector{UInt8}
+    stderr_raw::Vector{UInt8}
+end
+
+# Preserve the original positional constructors. Adapter text supplies its own
+# raw bytes, including invalid UTF-8; execute combines these with stream output.
+function ExecutionResult(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed)
+    ExecutionResult(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed,
+        Vector{UInt8}(codeunits(stdout)), Vector{UInt8}(codeunits(stderr)))
+end
+
+function ExecutionResult{T,U}(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed) where {T,U}
+    ExecutionResult{T,U}(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed,
+        Vector{UInt8}(codeunits(stdout)), Vector{UInt8}(codeunits(stderr)))
 end
 
 function ExecutionResult(status::Symbol=:ok; value=nothing, exit_code::Union{Int,Nothing}=nothing,
@@ -179,15 +201,18 @@ function _execution_text(buffer, suffix, limit)
         bytes = take!(combined)
     end
     overflow = length(bytes) > limit
-    raw = String(bytes)
-    isvalid(raw) && !overflow && return (raw, false)
+    # Copy the exact bounded prefix before String takes ownership of bytes.
+    # Keep the lookahead byte for the existing complete-character display.
+    raw = bytes[1:min(length(bytes), limit)]
+    text = String(bytes)
+    isvalid(text) && !overflow && return (text, raw, false)
     output = IOBuffer()
-    for char in raw
+    for char in text
         char = isvalid(char) ? char : '?'
         position(output) + ncodeunits(char) <= limit || break
         print(output, char)
     end
-    (String(take!(output)), overflow)
+    (String(take!(output)), raw, overflow)
 end
 
 """
@@ -221,8 +246,8 @@ function execute(executor::Executor, input; capability::CapabilityPolicy, contex
             ExecutionResult(:failed; stderr=String(take!(diagnostic)))
         end
         result isa ExecutionResult || throw(ArgumentError("execution adapter must return ExecutionResult"))
-        stdout, clipped_out = _execution_text(output, result.stdout, envelope.stdout_bytes)
-        stderr, clipped_err = _execution_text(errors, result.stderr, envelope.stderr_bytes)
+        stdout, stdout_raw, clipped_out = _execution_text(output, result.stdout_raw, envelope.stdout_bytes)
+        stderr, stderr_raw, clipped_err = _execution_text(errors, result.stderr_raw, envelope.stderr_bytes)
         elapsed = (time_ns() - start) / 1e9
         status = result.status
         stdout_truncated = result.stdout_truncated || clipped_out
@@ -235,7 +260,8 @@ function execute(executor::Executor, input; capability::CapabilityPolicy, contex
             end
         end
         ExecutionResult(status, status === :ok ? result.value : nothing, result.exit_code,
-            result.signal, result.usage, stdout, stderr, stdout_truncated, stderr_truncated, elapsed)
+            result.signal, result.usage, stdout, stderr, stdout_truncated, stderr_truncated,
+            elapsed, stdout_raw, stderr_raw)
     finally
         lock(executor.lock) do
             executor.running[] -= 1
@@ -409,10 +435,11 @@ process. Mounts that hold the same executor share its `concurrency` slots.
 exit code is one of the command's `success_codes`, with that code in
 `exit_code`. Every other outcome has no value: `:failed` for another exit
 code, `:signaled` with the terminating `signal`, `:output_limit` when the
-response or the standard-error text exceeded its limit, and `:timeout`.
+response or standard error exceeded its byte limit, and `:timeout`.
 Standard error, and the standard output of an unsuccessful child, are bounded
-diagnostic text. `usage` holds `stdout_bytes` and `stderr_bytes`, the bytes
-read from the child.
+diagnostics: `stdout`/`stderr` are display text, `stdout_raw`/`stderr_raw` preserve
+their bytes. Successful standard output lives only in `value`. `usage` holds
+`stdout_bytes` and `stderr_bytes`, the bytes read from the child.
 
 Both streams are read to their end while the child runs, so the child never
 blocks on a full pipe and memory stays within the limits. The envelope's

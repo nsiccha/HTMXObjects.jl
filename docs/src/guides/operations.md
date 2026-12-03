@@ -113,17 +113,33 @@ count_words(text; context) = execute(commands,
 counted = count_words("three short words"; context=:builder)
 @assert counted.status === :ok # hide
 @assert count_words("three short words"; context=:guest).status === :refused # hide
-String(counted.value)
+String(copy(counted.value))
 ```
 
 A successful result holds the response as raw bytes in `value`. The
 application validates and decodes them, because a child that processed
-untrusted input can write anything. Standard error is bounded diagnostic text
-for the application's own records; decide separately what a public response
+untrusted input can write anything. `stderr_raw` preserves bounded diagnostic
+bytes; `stderr` is valid display text with invalid characters replaced by `?`.
+An unsuccessful child's standard output likewise has `stdout_raw` and `stdout`;
+successful stdout lives only in `value`. Decide separately what a public response
 shows. An exit code outside the command's `success_codes` returns `:failed`
 with that code in `exit_code`, and a terminating signal returns `:signaled`. A
 compiler that exits with 1 after reporting diagnostics takes
 `success_codes=(0, 1)`.
+
+Starting with HTMXObjects 0.1.227, applications can strictly validate both streams
+without losing invalid diagnostic bytes. For a successful compiler response:
+
+```julia
+result.status === :ok || error("compiler did not complete: $(result.status)")
+diagnostics = String(vcat(result.value, result.stderr_raw))
+isvalid(diagnostics) || error("compiler returned invalid UTF-8 diagnostics")
+```
+
+The raw vectors own their storage and keep the exact prefix up to each byte
+limit, even if it ends inside a character. The display strings keep complete
+characters within those same limits. Concatenation above copies the bytes;
+use `String(copy(result.stderr_raw))` to decode one vector without consuming it.
 
 Both streams are read while the child runs. A response longer than
 [`BoundedCommand`](@ref)'s `response_bytes`, or standard error longer than the
