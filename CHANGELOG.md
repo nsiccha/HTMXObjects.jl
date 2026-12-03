@@ -5,6 +5,9 @@
 - Table-filter events count hidden items correctly for every predicate name,
   including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
 
+- Runtime job tracking indexes active computations directly by their job,
+  removing an intermediate ID lookup while preserving job and poll lifecycles.
+
 ## 0.1.222
 
 - `TestRoutes` keeps its test catalog, metadata, current status and summary in
