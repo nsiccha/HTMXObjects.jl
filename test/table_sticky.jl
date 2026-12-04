@@ -21,7 +21,7 @@
                 pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
                 hyperscript_version=nothing, preload_version=nothing)))
             profile = joinpath(directory, "profile")
-            process = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --remote-debugging-port=0 --remote-allow-origins=* --user-data-dir=$profile about:blank`;
+            process = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`;
                 stdout=devnull, stderr=devnull); wait=false)
             try
                 active = joinpath(profile, "DevToolsActivePort")
