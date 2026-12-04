@@ -289,7 +289,11 @@ end
             await until(() => getComputedStyle(box(3)).accentColor === 'rgb(85, 119, 51)', 'palette');
             const second = colour(2), third = colour(3);
             edit(sample(2), '?');
-            await until(() => result() === 'runA|runC' && sample(2).hasAttribute('aria-invalid'), 'partial result');
+            // htmx colours the redrawn cards on `htmx:load`, in its settle
+            // phase. The swap before it already shows `aria-invalid`, on
+            // cards that have no colour yet, so wait for the colours too.
+            await until(() => result() === 'runA|runC' && sample(2).hasAttribute('aria-invalid') &&
+              !colour(2) && colour(3) === second, 'partial result');
             const note = cards()[1].querySelector('.htmxo-field-error');
             out.partial = box(2).checked && !colour(2) && colour(3) === second &&
               getComputedStyle(box(3)).accentColor === 'rgb(136, 51, 34)' &&
@@ -355,8 +359,11 @@ end
             await until(() => cards().length === 2 && colour(cards()[1]));
             out.unmarked = !cards().some(c => c.hasAttribute('data-htmxo-record-fault'));
             document.querySelector('[name="catalog"][value="open"]').click();
+            // The redrawn cards are coloured in htmx's settle phase, after
+            // the swap that marks the second card invalid.
             await until(() => result() === 'open/B/7/b/a,b/keep' &&
-              cards()[1].querySelector('[name="cards.2.code"]').getAttribute('aria-invalid') === 'true');
+              cards()[1].querySelector('[name="cards.2.code"]').getAttribute('aria-invalid') === 'true' &&
+              !!colour(cards()[0]) && !colour(cards()[1]));
             out.corrected = !!colour(cards()[0]) && !colour(cards()[1]) &&
               document.querySelector('[name="cards.1.note"]').value === 'keep';
             document.querySelector('[data-htmxo-reset]').click();
