@@ -68,7 +68,7 @@ Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
 [sources.Treebars]
 url = "https://github.com/nsiccha/Treebars.jl"
-rev = "e03f2c7be5579fafce38d8759b531a6e22996ba5"
+rev = "1e52b7845eb8033697e6a3884210ceba47ddc5c2"
 
 [sources.SelectiveTests]
 url = "https://github.com/nsiccha/SelectiveTests.jl.git"
