@@ -8686,7 +8686,7 @@ end
     @test SemanticAction(:run, "/run").label == "run"
 end
 
-@testitem "a semantic group lays out as a wrapping row, and only in HTML" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+@testitem "a semantic group lays out as an even grid, and only in HTML" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     # The reporting measurement, inverted. `.htmxo-semantic-group` used to have
     # NO rule at all, so a group was an unstyled block and its children stacked
     # — the one element in the vocabulary whose HTML peer rendered as nothing,
@@ -8694,9 +8694,14 @@ end
     css = repr("text/html", HTMXObjects.htmxo_utility_styles())
     @test contains(css, ".htmxo-semantic-group {")
     @test contains(css, ".htmxo-semantic-group > * {")
-    # A row that WRAPS, not a fixed column count: a narrow viewport stacks with
-    # no media query and nothing passed at the call site.
-    @test contains(css, "flex-wrap: wrap")
+    # As many equal columns as fit, not a fixed column count: a narrow viewport
+    # stacks with no media query and nothing passed at the call site, and a
+    # short last row keeps the column width (snag semanticgroup-la-391da51c;
+    # the browser measurement is in test/semantic_group.jl).
+    @test contains(css, "grid-template-columns: repeat(auto-fit, minmax(min(var(--htmxo-semantic-group-min, 20rem), 100%), 1fr));")
+    @test contains(css, "align-items: stretch;")
+    @test contains(css, ".htmxo-semantic-group > details { align-self: start; }")
+    @test !contains(css, "flex: 1 1 var(--htmxo-semantic-group-min")
     # Both knobs are CSS variables with defaults, so an app retunes the run in
     # its own scoped stylesheet instead of inline (`htmxo-semantic-styling` §1).
     @test contains(css, "var(--htmxo-semantic-group-gap, 1rem)")
