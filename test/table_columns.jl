@@ -604,7 +604,7 @@ end
             toolbar.style.paddingBottom = '40px';
             await pause(500);
             const grown = toolbar.parentElement.style.getPropertyValue('--htmxo-table-toolbar-h');
-            out.regrown = grown === toolbar.offsetHeight + 'px' && grown !== held.split('|')[5] ? 1 : 0;
+            out.regrown = grown === toolbar.getBoundingClientRect().height + 'px' && grown !== held.split('|')[5] ? 1 : 0;
             out.growReads = reads;
           } catch (e) { return report('error ' + e.message); }
           report(Object.entries(out).map(([k, v]) => k + ' ' + v).join('\n'));
