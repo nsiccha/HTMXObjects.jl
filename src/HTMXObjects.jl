@@ -4933,6 +4933,12 @@ _semantic_section_level(level) =
 
 An untitled run of siblings — the container to reach for when children belong
 together but the grouping itself carries no label.
+
+In HTML it is an even grid ([`htmxo_utility_styles`](@ref)): as many equal
+columns as fit at `--htmxo-semantic-group-min` (default `20rem`), a short last
+row keeping the column width, a run that fits on one row filling it, and the
+items in one row sharing its height (a disclosure keeps its own). The Markdown
+and plain-text versions are the children in order.
 """
 struct SemanticGroup <: SemanticNode
     children::Vector{Any}
@@ -43217,32 +43223,39 @@ htmxo_utility_styles() = h.style(Raw("""
    `a` would read as one more link, and its download-button look is in
    `pico_bridge()`, because only an unlayered rule restyles Pico's links). A group
    falls to a bare `div`, so without this rule it renders as nothing at all and
-   its children merely stack. Laid out as a row that WRAPS: siblings share the
-   width and each keeps a minimum before the row breaks, so a pair of figures
-   sits side by side on a wide viewport and stacks on a narrow one with no
-   consumer input — which is what a "run" reads like. `min-width: 0` lets a wide
-   child (a table, a `pre`) scroll inside its own box instead of blowing the row
-   out. Each sibling is also a size container, so what it holds can lay out by
-   its width: a definition list in a narrow card stacks (the `@container` rule
-   below the `dl` rules). Its width comes from the row, not its content, so the
-   container changes nothing in an ordinary layout; in a parent that sizes to
-   its content (an inline-block, an auto-width table cell) a container's
-   content would count as zero width, so it counts as one basis instead. Apps
-   that want a different run width set the variables in their own scoped
-   stylesheet — never inline:
+   its children merely stack. Laid out as an even GRID: as many equal columns
+   as fit at the minimum width, so a row of cards wraps onto as many rows as
+   it needs and a short last row keeps the column width of the rows above
+   (a flex row let a lone last card stretch across the whole row; user pick on
+   decision 0isvs55). `auto-fit` drops the columns no item fills, so a run that
+   fits on one row still fills it: a pair of figures sits side by side on a
+   wide viewport and stacks on a narrow one, with no consumer input.
+   `min(…, 100%)` makes one column of a container narrower than the minimum.
+   Items in one row share its height, so cards in a row end on one line; a
+   disclosure keeps its own, since it is drawn as a bordered box and a closed
+   one beside an open one would show a tall empty frame. `min-width: 0` lets a
+   wide child (a table, a `pre`) scroll inside its own box instead of blowing
+   the row out. Each sibling is also a size container, so what it holds can lay
+   out by its width: a definition list in a narrow card stacks (the
+   `@container` rule below the `dl` rules). Its width comes from the column,
+   not its content, so the container changes nothing in an ordinary layout; in
+   a parent that sizes to its content (an inline-block, an auto-width table
+   cell) the group is one column, and a container's content would count as
+   zero width, so it counts as one minimum instead. Apps that want a different
+   run width set the variables in their own scoped stylesheet — never inline:
        .my-app-wide-run { --htmxo-semantic-group-min: 30rem; } */
 .htmxo-semantic-group {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: start;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(var(--htmxo-semantic-group-min, 20rem), 100%), 1fr));
+    align-items: stretch;
     gap: var(--htmxo-semantic-group-gap, 1rem);
 }
 .htmxo-semantic-group > * {
-    flex: 1 1 var(--htmxo-semantic-group-min, 20rem);
     min-width: 0;
     container-type: inline-size;
     contain-intrinsic-inline-size: var(--htmxo-semantic-group-min, 20rem);
 }
+.htmxo-semantic-group > details { align-self: start; }
 
 /* `SemanticMetric` is the OTHER element with no HTML counterpart (see the group
    comment above): a label/value pair lowers to a `span` next to a `strong`, and
