@@ -25348,7 +25348,8 @@ window.htmxoStickyHeld = window.htmxoStickyHeld || new WeakMap();
 function htmxoStickyMeasure(el) {
     if (!el.isConnected) return;
     if (el.classList.contains('htmxo-table-toolbar')) {
-        const height = el.offsetHeight + 'px';
+        // Keep subpixel heights: rounding up leaves a seam above the stuck header.
+        const height = el.getBoundingClientRect().height + 'px';
         window.htmxoStickyHeld.set(el, height);
         el.parentElement.style.setProperty('--htmxo-table-toolbar-h', height);
         return;
@@ -25357,7 +25358,7 @@ function htmxoStickyMeasure(el) {
     if (!table) return;
     const held = {};
     if (!table.parentElement.closest('td, th')) {
-        held.head = (table.tHead ? table.tHead.offsetHeight : 0) + 'px';
+        held.head = (table.tHead ? table.tHead.getBoundingClientRect().height : 0) + 'px';
         table.style.setProperty('--htmxo-table-head-h', held.head);
     }
     const wrap = table.parentElement;
