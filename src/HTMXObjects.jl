@@ -423,21 +423,39 @@ poll the page then sends is answered with the answer the stream rendered, so
 nothing is computed twice.
 
 `parallel` chooses where each request is handled:
-- `false` (default) — on HTTP.jl's own connection task. HTTP.jl 2 spawns that
-  task on the `:interactive` threadpool (Julia uses `:default` when there are no
+- `false` (default) — on the `:interactive` threadpool with HTTP.jl 2, which runs
+  each connection's task there (Julia uses `:default` when there are no
   interactive threads), so requests on different connections already run
   concurrently across a sized interactive pool. HTTP.jl 1.x handles every request
   on one thread; `serve` warns when that leaves several interactive threads unused.
 - `true` — spawned on the `:default` threadpool.
 - `:interactive` — spawned on the `:interactive` threadpool, leaving `:default`
-  free for heavy computation. With HTTP.jl 2 this is the default's placement plus
-  one extra spawn per request; with HTTP.jl 1.x it is what puts requests on the
-  interactive pool. Launch julia with e.g. `julia -t 8,4` for 8 computation
-  threads and 4 request-handling threads.
+  free for heavy computation. With HTTP.jl 2 this is the default's placement;
+  with HTTP.jl 1.x it is what puts requests on the interactive pool. Launch
+  julia with e.g. `julia -t 8,4` for 8 computation threads and 4
+  request-handling threads.
 
-With exactly one interactive thread, `false` (on HTTP.jl 2) and `:interactive`
-both handle requests one at a time; with none, `:interactive` requests run on
-`:default`. `serve` warns about both `:interactive` cases.
+**Requests stay off thread 1.** Thread 1 runs Julia's I/O loop, which delivers
+every task's timers (`sleep`, `Timer`), subprocess pipes and exits, and
+file-system completions. A request that blocked there in a file call (an
+`open`, `read` or `stat` behind a saturated disk) would hold all of those back
+for every other request until the call returned. Julia puts thread 1 in the
+`:interactive` pool whenever that pool has threads, so with two or more
+interactive threads, `false` (on HTTP.jl 2) and `:interactive` run each request
+on a task pinned to the least busy interactive thread other than thread 1. A
+route's background operation that starts on `:interactive` is placed the same
+way. A pinned task does not move to another thread later, so one slow request
+holds its thread, and thread 1 handles no requests: give requests enough
+interactive threads. `:default` (`true`, or a process without interactive
+threads) is left to Julia's scheduler, because requests there share threads
+with computations that need not yield, and a pinned request would wait behind
+one while other threads stood idle.
+
+With exactly one interactive thread, which is thread 1, `false` (on HTTP.jl 2)
+and `:interactive` both handle requests one at a time on it; with none,
+`:interactive` requests run on `:default`. `serve` warns about both
+`:interactive` cases. Julia 1.12 and later start one interactive thread by
+default, so `julia -t 8` is such a process.
 
 A route's background operation (see [`OperationPolicy`](@ref)) starts on the pool
 that handles its request, so with requests on `:interactive` pages keep answering
@@ -775,16 +793,19 @@ end
 
 # `serve(; parallel)`: the threadpool each request is spawned on (`nothing`: it
 # runs on HTTP.jl's own connection task) and the startup warning for a setting
-# that leaves threads unused (`nothing`: none), given the `interactive` and
-# `default` threadpool sizes and HTTP.jl's version `http`. HTTP.jl 2 spawns each
-# connection's task on `:interactive` (Julia falls back to `:default` when that
-# pool is empty); HTTP.jl 1.x serves every connection on the listener's thread.
+# that leaves threads unused or handles requests on thread 1 (`nothing`: none),
+# given the `interactive` and `default` threadpool sizes and HTTP.jl's version
+# `http`. HTTP.jl 2 spawns each connection's task on `:interactive` (Julia falls
+# back to `:default` when that pool is empty), which includes thread 1; with a
+# second interactive thread, `false` spawns each request too, so that
+# `_spawn_placed` keeps it off thread 1. HTTP.jl 1.x serves every connection on
+# the listener's thread.
 function _request_threadpool(parallel, interactive::Integer, default::Integer, http::VersionNumber)
     if parallel === :interactive
         interactive == 0 && return :interactive,
             "`parallel=:interactive` without interactive threads: requests run on the :default threadpool. Launch julia with e.g. \"julia -t 8,4\" to add interactive threads for request handling."
         interactive == 1 && return :interactive,
-            "Only 1 interactive thread available, so requests are handled one at a time. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
+            "Only 1 interactive thread available, so requests are handled one at a time, on thread 1, which also runs Julia's I/O loop: a request that blocks in a file call there delays every other request's timers and subprocesses. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
         return :interactive, nothing
     elseif parallel === true
         return :default, default <= 1 ?
@@ -793,11 +814,83 @@ function _request_threadpool(parallel, interactive::Integer, default::Integer, h
     end
     http < v"2" && interactive > 1 && return nothing,
         "HTTP.jl $http handles every request on one thread with `parallel=false`, leaving $interactive interactive threads unused. Pass `parallel=:interactive`, or use HTTP.jl 2, which runs connections across the interactive threadpool."
+    http >= v"2" && interactive > 1 && return :interactive, nothing
     return nothing, nothing
 end
 
-# `parallel=true`/`:interactive`: handle each request on a task spawned on `pool`.
-# `wait` reports the task's failure as a `TaskFailedException`; HTTP.jl gets the
+# --- Request placement off thread 1, which runs Julia's I/O loop -------------
+#
+# Only thread 1 runs libuv's event loop, which delivers every task's timers
+# (`sleep`, `Timer`), subprocess pipes and exits, and `uv_fs_*` completions. A
+# request handler that runs there and blocks in a plain syscall (an `open`,
+# `read` or `stat` behind a saturated disk) holds all of those back for every
+# other request until the call returns. Requests that only use their socket
+# keep answering: HTTP.jl 2 polls sockets on its own thread.
+#
+# Julia 1.10 to 1.13 put thread 1 in the `:interactive` pool whenever that pool
+# has threads, and run a pool's tasks on any of its threads; nothing keeps them
+# off one. So a request handler or route operation bound for `:interactive` is
+# pinned (a sticky task) to the other interactive thread with the fewest placed
+# tasks still running. The cost: a pinned task never moves to an idle thread.
+# `:default` is left to Julia's scheduler. Requests there share threads with
+# computations that need not yield, so a pinned request could wait behind one
+# while other threads idle.
+
+# The `:interactive` threads other than thread 1 that requests are pinned to
+# (none: spawn as usual), and the placed tasks still running on each thread,
+# by thread id. `_init_request_threads!` sets both when the package loads.
+const _REQUEST_THREADS = Int[]
+const _REQUEST_THREAD_LOAD = Threads.Atomic{Int}[]
+const _REQUEST_THREAD_TURN = Threads.Atomic{Int}(0)
+
+function _init_request_threads!()
+    empty!(_REQUEST_THREADS)
+    empty!(_REQUEST_THREAD_LOAD)
+    Threads.threadpool(1) === :interactive || return nothing
+    pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
+    append!(_REQUEST_THREADS,
+        (tid for tid in 2:pools if Threads.threadpool(tid) === :interactive))
+    isempty(_REQUEST_THREADS) && return nothing
+    append!(_REQUEST_THREAD_LOAD,
+        (Threads.Atomic{Int}(0) for _ in 1:maximum(_REQUEST_THREADS)))
+    return nothing
+end
+
+# The thread of `tids` with the fewest placed tasks in `load`. Ties go round
+# from `turn`, so requests that arrive together spread over idle threads.
+function _least_loaded_thread(tids, load, turn::Integer)
+    n = length(tids)
+    best, fewest = 0, typemax(Int)
+    for i in 0:n-1
+        tid = tids[mod(turn + i, n) + 1]
+        placed = load[tid][]
+        placed < fewest && ((best, fewest) = (tid, placed))
+    end
+    return best
+end
+
+# Start `f()` on `pool`, as `Threads.@spawn pool f()` does, but off thread 1:
+# see above. Literal pool symbols, since `@spawn` only takes a computed pool on
+# newer Julia.
+_spawn_placed(f, pool::Symbol) = _spawn_placed(f, Val(pool))
+_spawn_placed(f, ::Val{:default}) = Threads.@spawn :default f()
+function _spawn_placed(f, ::Val{:interactive})
+    tids = _REQUEST_THREADS
+    isempty(tids) && return Threads.@spawn :interactive f()
+    tid = _least_loaded_thread(tids, _REQUEST_THREAD_LOAD,
+                               Threads.atomic_add!(_REQUEST_THREAD_TURN, 1))
+    load = _REQUEST_THREAD_LOAD[tid]
+    Threads.atomic_add!(load, 1)
+    task = Task(() -> try f() finally Threads.atomic_sub!(load, 1) end)
+    task.sticky = true
+    Threads._spawn_set_thrpool(task, :interactive)
+    ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid - 1) == 1 ||
+        error("Julia refused to place a request task on thread $tid")
+    return schedule(task)
+end
+
+# Handle each request on a task spawned on `pool` (`_spawn_placed`), unless
+# `pool` is `nothing`. `wait` reports the task's failure as a `TaskFailedException`; HTTP.jl gets the
 # task's own error instead, as it does without the task, because that error is
 # how it tells a client that hung up (logged at Debug) from a server fault.
 # Thrown inside the `catch`, it keeps the wrapper, and with it the task's
@@ -813,7 +906,7 @@ function (handler::_PoolStreamHandler)(stream)
     pool = handler.pool
     pool === nothing && return handler.handle(stream)
     try
-        wait(Threads.@spawn pool handler.handle(stream))
+        wait(_spawn_placed(() -> handler.handle(stream), pool))
     catch err
         err isa TaskFailedException && throw(err.task.exception)
         rethrow()
@@ -17014,10 +17107,8 @@ end
 # `_PoolExecutor`), a fresh invocation, and a preload. The task inherits the
 # request contexts of the answer that starts it, so what a route body renders
 # there is for the same reader (`private`) in the same language (`page_lang`).
-# Literal pool symbols: `@spawn` only accepts a computed pool on newer Julia.
-_spawn_operation(f, pool::Symbol) = _spawn_operation(_traced_operation(f), Val(pool))
-_spawn_operation(f, ::Val{:default}) = Threads.@spawn :default f()
-_spawn_operation(f, ::Val{:interactive}) = Threads.@spawn :interactive f()
+# On `:interactive` it stays off thread 1, as requests do (`_spawn_placed`).
+_spawn_operation(f, pool::Symbol) = _spawn_placed(_traced_operation(f), pool)
 
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
@@ -47607,6 +47698,8 @@ include("routes/service_topology_view.jl")
 function __init__()
     # Per-process error log dir for caught route exceptions.
     ERROR_DIR[] = get(ENV, "HTMXO_ERROR_DIR", joinpath(tempdir(), "htmxo_errors"))
+    # The interactive threads requests run on, away from thread 1.
+    _init_request_threads!()
     _clear_operation_polls!()
     _RUNTIME_SESSION_SALT[] = rand(Random.RandomDevice(), UInt)
     isassigned(_managed_root_release_handler) ||

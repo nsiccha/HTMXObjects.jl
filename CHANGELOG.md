@@ -17,6 +17,20 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.234
+
+- `serve` keeps request handlers off thread 1, which runs Julia's I/O loop.
+  With two or more interactive threads, `parallel=false` (on HTTP.jl 2) and
+  `parallel=:interactive` run each request on a task pinned to the least busy
+  interactive thread other than thread 1, and a route operation that starts on
+  `:interactive` is placed the same way. A request that blocks in a file call
+  no longer holds back every other request's timers, subprocesses and
+  file-system completions. A pinned task does not move to an idle thread later,
+  and thread 1 handles no requests. Requests on `:default` (`parallel=true`, or
+  no interactive threads) are placed as before. With one interactive thread
+  requests still run on thread 1, and the `parallel=:interactive` warning now
+  says so.
+
 ## 0.1.233
 
 - A route docstring's `# Arguments` entries reach `reflect`, OpenAPI and

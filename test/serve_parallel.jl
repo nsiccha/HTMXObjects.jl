@@ -5,8 +5,11 @@ using TestItemRunner
         HTMXObjects._request_threadpool(parallel, interactive, default, VersionNumber(http))
 
     # HTTP.jl 2 already runs each connection on `:interactive`: the default uses a
-    # sized interactive pool, so it must not warn that the pool is unused.
-    @test pool(false, 32, 32, "2.8.0") == (nothing, nothing)
+    # sized interactive pool, so it must not warn that the pool is unused. With a
+    # second interactive thread it spawns each request too, which keeps the
+    # request off thread 1; with one or none there is nowhere else to go.
+    @test pool(false, 32, 32, "2.8.0") == (:interactive, nothing)
+    @test pool(false, 2, 8, "2.8.0") == (:interactive, nothing)
     @test pool(false, 1, 8, "2.8.0") == (nothing, nothing)
     @test pool(false, 0, 8, "2.8.0") == (nothing, nothing)
 
@@ -20,13 +23,157 @@ using TestItemRunner
     @test pool(:interactive, 4, 4, "2.8.0") == (:interactive, nothing)
     @test pool(:interactive, 4, 4, "1.11.0") == (:interactive, nothing)
     p, w = pool(:interactive, 1, 8, "2.8.0")
-    @test p === :interactive && occursin("one at a time", w)
+    @test p === :interactive && occursin("one at a time", w) && occursin("thread 1", w)
     p, w = pool(:interactive, 0, 8, "2.8.0")
     @test p === :interactive && occursin("run on the :default threadpool", w)
 
     @test pool(true, 4, 8, "2.8.0") == (:default, nothing)
     p, w = pool(true, 4, 1, "2.8.0")
     @test p === :default && occursin("only 1 thread", w)
+end
+
+@testitem "a placed request goes to the interactive thread with the fewest placed tasks" tags=[:unit] begin
+    pick(load, turn) = HTMXObjects._least_loaded_thread([2, 3, 4],
+        [Threads.Atomic{Int}(n) for n in load], turn)
+    @test pick([0, 5, 1, 2], 0) == 3
+    @test pick([0, 2, 2, 0], 0) == 4
+    # Ties go round, so requests that arrive together spread out.
+    @test [pick([0, 1, 1, 1], turn) for turn in 0:5] == [2, 3, 4, 2, 3, 4]
+    @test pick([0, 3, 1, 1], 1) == 3 && pick([0, 3, 1, 1], 2) == 4
+end
+
+"""
+Requests and the operations they start stay off thread 1, which runs Julia's
+I/O loop, so a request blocked in a syscall cannot hold back every other
+task's timers. It needs a process with several interactive threads, so it
+starts one (`-t 3,4`: threads 1 to 4 are interactive). The timer probe runs on
+`:default`. Its positive controls: a task pinned to thread 1 that blocks
+delays the probe, and so do the same blocking requests under the handler
+shape `serve(; parallel=:interactive)` installed before, which puts one of
+them on thread 1.
+"""
+@testitem "serve keeps requests and their operations off thread 1, the I/O loop's thread" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects, HTTP
+
+    report(key, values) = (println("RESULT ", key, " ", join(values, ' ')); flush(stdout))
+
+    @htmx struct PlacementApp
+        @get where_am_i() = HTTP.Response(200, string(Threads.threadid()))
+        @get blocked_answer(; seconds::Float64=1.5) =
+            (Libc.systemsleep(seconds); HTTP.Response(200, string(Threads.threadid())))
+    end
+    route!(PlacementApp(); operation_policy=:blocking)
+
+    function get_all(port, path, n; concurrency=16)
+        fetch(Threads.@spawn :default begin
+            results = Vector{String}(undef, n)
+            sem = Base.Semaphore(concurrency)
+            @sync for i in 1:n
+                Threads.@spawn :default Base.acquire(sem) do
+                    results[i] = String(HTTP.get("http://127.0.0.1:$port$path"; retry=false).body)
+                end
+            end
+            results
+        end)
+    end
+    serve_on(parallel) = serve(; host="127.0.0.1", port=0, listenany=true, async=true,
+                               revise=nothing, access_log=nothing, parallel)
+
+    for parallel in (:interactive, false)
+        server = serve_on(parallel)
+        tids = parse.(Int, get_all(HTTP.port(server), "/where_am_i", 400))
+        report("handlers_$(parallel)", sort(unique(tids)))
+        terminate()
+    end
+
+    # Operations that hold their thread a little, started from `:default`, so
+    # an idle thread 1 would take some of them if it could.
+    ops = fetch(Threads.@spawn :default [HTMXObjects._spawn_operation(:interactive) do
+        Libc.systemsleep(0.02); Threads.threadid()
+    end for _ in 1:64])
+    report("operations", sort(unique(fetch.(ops))))
+
+    # The latest a `sleep(0.02)` on `:default` woke while `scenario()` ran. GC is
+    # off meanwhile: a thread blocked in a syscall would otherwise also hold up
+    # a collection, and with it every thread.
+    function worst_timer_delay(scenario)
+        GC.enable(false)
+        stop = Threads.Atomic{Bool}(false)
+        probe = Threads.@spawn :default begin
+            worst = 0.0
+            while !stop[]
+                t0 = time()
+                sleep(0.02)
+                worst = max(worst, time() - t0 - 0.02)
+            end
+            worst
+        end
+        sleep(0.3)
+        try
+            scenario()
+        finally
+            sleep(0.3)
+            stop[] = true
+        end
+        worst = fetch(probe)
+        GC.enable(true)
+        worst
+    end
+
+    report("thread1_block", [worst_timer_delay() do
+        task = Task(() -> Libc.systemsleep(1.5))
+        task.sticky = true
+        ccall(:jl_set_task_tid, Cint, (Any, Cint), task, 0)
+        wait(schedule(task))
+    end])
+
+    # As many blocking requests at once as there are interactive threads.
+    blockers(port) = get_all(port, "/blocked_answer?seconds=1.5",
+        Threads.nthreads(:interactive); concurrency=Threads.nthreads(:interactive))
+    answered = Ref{Vector{String}}()
+    function blocked(port)
+        get_all(port, "/blocked_answer?seconds=0.01", 8)   # compiled beforehand
+        delay = worst_timer_delay(() -> (answered[] = blockers(port)))
+        delay, sort(parse.(Int, answered[]))
+    end
+
+    server = serve_on(:interactive)
+    delay, tids = blocked(HTTP.port(server))
+    report("placed_delay", [delay]); report("placed_threads", tids)
+    terminate()
+
+    inner = HTMXObjects._stream_handler(HTMXObjects._request_pipeline([], nothing, nothing))
+    server = HTTP.listen!(stream -> wait(Threads.@spawn :interactive inner(stream)),
+                          "127.0.0.1", 0; listenany=true)
+    delay, tids = blocked(HTTP.port(server))
+    report("unpinned_delay", [delay]); report("unpinned_threads", tids)
+    close(server)
+    report("request_threads", HTMXObjects._REQUEST_THREADS)
+    """
+    mktempdir() do dir
+        out, err = joinpath(dir, "child.out"), joinpath(dir, "child.err")
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t 3,4 --project=$(Base.active_project()) -e $code`
+        process = run(pipeline(cmd; stdout=out, stderr=err); wait=false)
+        finished = timedwait(() -> process_exited(process), 900; pollint=0.5) === :ok
+        finished || (kill(process, Base.SIGKILL); wait(process))
+        output = read(out, String)
+        @test finished && success(process)
+        results = Dict(String(m[1]) => parse.(Float64, split(m[2]))
+                       for m in eachmatch(r"^RESULT (\S+) ?(.*)$"m, output))
+        finished && success(process) ||
+            @info "Placement child output" stdout=Text(output) stderr=Text(read(err, String))
+
+        @test results["request_threads"] == [2, 3, 4]
+        @test results["handlers_interactive"] == [2, 3, 4]
+        @test results["handlers_false"] == [2, 3, 4]
+        @test !isempty(results["operations"]) && issubset(results["operations"], [2, 3, 4])
+        @test results["thread1_block"][1] >= 1.0
+        @test results["placed_delay"][1] < 0.5
+        @test length(results["placed_threads"]) == 4 && 1 ∉ results["placed_threads"]
+        @test results["unpinned_delay"][1] >= 1.0
+        @test 1 in results["unpinned_threads"]
+    end
 end
 
 @testitem "a request task's failure reaches HTTP.jl as the task's own error" tags=[:unit] begin
