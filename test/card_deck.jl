@@ -368,3 +368,77 @@ end
         end
     end
 end
+
+@testitem "card_deck browser: a card shown in the task that reveals its deck lands below the bar" setup=[DeckFixtures, ChromeDump] tags=[:unit, :browser] begin
+    # Snag `glossary-hash-lo-d7277b42`: a page opened at a glossary entry opens
+    # the collapsed glossary, shows the entry (`htmxoDeck.show`) and scrolls to
+    # it in one task, before the deck's ResizeObserver has reported its bar, so
+    # the card's scroll margin left the bar out and the bar covered the card.
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const box = document.getElementById('kasten');
+            const deck = document.getElementById('karten');
+            const bar = deck.querySelector('.htmxo-deck-bar');
+            const card = id => document.getElementById(id);
+            const place = id => ({top: card(id).getBoundingClientRect().top, bar: bar.getBoundingClientRect().bottom,
+                                  margin: getComputedStyle(card(id)).scrollMarginTop, scroll: scrollY});
+            const below = id => { const p = place(id); return p.bar > 20 && p.top >= p.bar - 1 && p.top < innerHeight; };
+            // Opens the box, shows the card and scrolls to it in one task, as the glossary does.
+            const reveal = id => { box.open = true; window.htmxoDeck.show(deck, id); card(id).scrollIntoView({block: 'start'}); };
+            try {
+                await tick(100);
+                check('closed', !box.open && bar.getClientRects().length === 0, [box.open]);
+                reveal('b2');
+                check('shown-below-bar', below('b2'), place('b2'));
+                await tick(300);
+                check('stays-below-bar', below('b2'), place('b2'));
+                // Closed again (the observer has reported no bar), then another card.
+                box.open = false;
+                scrollTo(0, 0);
+                await tick(100);
+                reveal('a2');
+                check('again-below-bar', below('a2'), place('a2'));
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        page = repr("text/html", htmx(h.main(; class="container")(h.h1("Karten"), h.div(; style="height: 1400px"),
+                h.details(; id="kasten")(h.summary("Karten"), card_deck(CARDS; id="karten")), h.div(; style="height: 1400px")), driver;
+            pico_version="2", hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            HTTP.URI(req.target).path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) : HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --virtual-time-budget=10000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                for line in split(checks[1], '\n')
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("card_deck reveal: ", line)
+                end
+                @test count(==('\n'), checks[1]) + 1 == 4
+            end
+        finally
+            close(server)
+        end
+    end
+end
