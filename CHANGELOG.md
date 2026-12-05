@@ -17,6 +17,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.233
+
+- A route docstring's `# Arguments` entries reach `reflect`, OpenAPI and
+  generated form labels whole. An entry continued on further lines keeps
+  them, joined with spaces (before, only its first line was read).
+  ``- `a`, `b`: text`` documents each name, and the Julia manual's
+  ``- `n::Integer=1`: text`` documents `n` (before, both read as
+  undocumented). A paragraph indented under an entry after a blank line is
+  its next paragraph: a generated control's help text, as in a `@param`
+  docstring. A line of the section that is no entry, such as prose after the
+  list, now stays in the OpenAPI operation `description` under its heading
+  instead of being dropped.
+
 ## 0.1.232
 
 - **Breaking:** query, urlencoded and multipart values bound to string vectors
