@@ -118,6 +118,83 @@ using TestItemRunner
     end
 end
 
+# Snag zaehlstellenbaye-ad399819: ZaehlstellenBayes' nine-column station table
+# in a 487 px pane (its overview at a 980 px window) is too wide for its room
+# even with every column at its narrowest. One name ("Schweigbach/Halbergmoos")
+# is wider than 40% of the room, which makes Name a long column. From 0.1.221
+# that column then fell to what it needs with words broken anywhere, its
+# header's width: every name broke inside its words while the table still
+# scrolled. A long column goes below its preferred width only when that lets
+# the table fit; the fitting case is the "styled" table of the item above.
+@testitem "a table too wide either way keeps its long column at its preferred width" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        names = ["Weiden i.d. Opf.", "Fladungen", "Schneizlreuth-Baumgarten", "Waltenhofen-Herzmanns",
+                 "Untermeitingen-Lagerle.", "Schweigbach/Halbergmoos", "Unterwössen-Oberwössen", "Eggenfelden (n)"]
+        rows = [(; nr=string(9100 + i), name, road="B $(10 + i)", basis=isodd(i) ? "BASt" : "BASt, nur Rohdaten",
+                  values=("1$i.804", "1.0$(i)9", "0,9$i", "0,5$i", "1,0$i")) for (i, name) in enumerate(names)]
+        headers = ["Nr.", "Name", "Straße", ColumnSpec("Daten"; help="Datenbasis"),
+            (ColumnSpec(l; help="Wert laut Anlage 5") for l in ("DTV 2024", "DTV SV", "fer", "bSo", "bFr"))...]
+        table = master_detail_table(headers, rows; key=r -> "dz-" * r.nr,
+            master=r -> (h.td(r.nr), h.td(r.name), h.td(r.road), h.td(r.basis), (h.td(v) for v in r.values)...),
+            detail=r -> h.p(r.name), searchable=true, id="dz")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          try {
+            await new Promise(r => setTimeout(r, 300));
+            const t = document.getElementById('dz').closest('table');
+            const room = t.parentElement.clientWidth;
+            const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+            const lines = td => { const r = document.createRange(); r.selectNodeContents(td);
+              return new Set(Array.from(r.getClientRects()).map(b => Math.round(b.top))).size; };
+            out.room = room;
+            out.bound = Math.min(16 * rem, 0.4 * room);
+            out.over = t.getBoundingClientRect().width - room;
+            out.held = t.dataset.htmxoColumns;
+            out.widths = Array.from(t.querySelectorAll(':scope > colgroup > col')).map(c => parseFloat(c.style.width));
+            out.lines = Object.fromEntries(Array.from(t.querySelectorAll(':scope > tbody > tr[id^="row-"] > td:nth-child(2)'))
+              .map(td => [td.textContent.trim(), lines(td)]));
+          } catch (error) { out.error = String(error); }
+          const pre = document.createElement('pre'); pre.id = 'out';
+          pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
+        }, {once:true});
+        """))
+        dom = mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
+            page = htmx(h.main(h.div(table; class="pane"), driver); assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+                htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)
+            # Monospace keeps the word widths the same on every host: the
+            # over-long name is 23 characters, 221 px, beside a 195 px bound.
+            css = "<style>.pane{width:487px}.pane table{font:16px monospace}</style>"
+            path = joinpath(dir, "page.html")
+            write(path, replace(repr("text/html", page), "</head>" => css * "</head>"))
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=980,2400 --virtual-time-budget=8000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$path`)
+        end
+        m = match(r"<pre id=\"out\">([^<]*)</pre>", dom)
+        @test !isnothing(m)
+        out = HTMXObjects.JSON.parse(replace(m[1], "&quot;" => "\"", "&amp;" => "&"))
+        @info "A table too wide either way" out
+        @test !haskey(out, "error")
+        @test out["held"] == "held" && length(out["widths"]) == 9
+        # Too wide either way: it scrolls in its own box, Name at its bound.
+        @test out["over"] > 1
+        @test out["widths"][2] >= out["bound"] - 0.5
+        # Names break between their words, not inside them.
+        @test out["lines"]["Fladungen"] == 1
+        @test out["lines"]["Weiden i.d. Opf."] == 1
+        @test out["lines"]["Schneizlreuth-Baumgarten"] <= 2
+        # Positive control: Name is a long column, so the narrowing ran and
+        # only the name wider than the bound breaks inside its word.
+        @test out["lines"]["Schweigbach/Halbergmoos"] == 2
+        @test out["widths"][2] < 221
+    end
+end
+
 # Snag master-detail-ta-244b9573: a table's columns jumped to new widths when
 # a row's detail opened, a lazy detail loaded, a group or branch expanded,
 # lazy group rows arrived or a search hid rows. Each scenario runs twice: on

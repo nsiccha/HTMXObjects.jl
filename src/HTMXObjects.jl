@@ -26297,11 +26297,12 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // span) must not make the table wider than its room. A table wider than its
 // room has every column at its narrowest, its widest word, as `widths` holds.
 // A column whose widest word is longer than 16rem, or 40% of the room if that
-// is less, narrows until the table fits. Prefer that bound, but when it
-// would leave overflow, use what its cells need with words broken anywhere
-// (respecting text kept on one line and controls). Every other column keeps
-// its width, so a table wide for its number of columns still holds pixels
-// and scrolls in its box.
+// is less, narrows until the table fits. Prefer that bound. Below it, down to
+// what its cells need with words broken anywhere (respecting text kept on one
+// line and controls), it goes only when that lets the table fit: a table too
+// wide either way keeps the bound and scrolls, its words whole. Every other
+// column keeps its width, so a table wide for its number of columns still
+// holds pixels and scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
 function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -26315,8 +26316,10 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
     const target = sum(widths) - excess;
-    if (sum(floor) > target)
-        widths.forEach((w, i) => { if (w > bound) floor[i] = Math.min(w, broken[i]); });
+    if (sum(floor) > target) {
+        const loose = widths.map((w, i) => w > bound ? Math.min(w, broken[i]) : floor[i]);
+        if (sum(loose) <= target + 1) loose.forEach((f, i) => { floor[i] = f; });
+    }
     const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     let lo = 0, hi = Math.max(...widths);
     if (sum(at(lo)) < target)
@@ -29067,11 +29070,12 @@ first halves its horizontal cell padding unless it uses compact density
 or inline table width; author-styled padding keeps its precedence. If the
 columns still do not fit, a column whose widest word exceeds 16rem, or 40%
 of the room if that is less, narrows until the table fits. That threshold is
-a preferred width, not a hard minimum: the column can narrow further when
-needed, but never below its minimum with words breaking anywhere, so controls
-and text kept on one line remain intact. Other columns keep the width their
-words give them. A table whose minimum widths still exceed its room scrolls
-in its own box. It sizes them again
+a preferred width, not a hard minimum: the column narrows further only when
+that lets the table fit, and never below its minimum with words breaking
+anywhere, so controls and text kept on one line remain intact. Other columns
+keep the width their words give them. A table that does not fit either way
+keeps its long columns at that threshold and scrolls in its own box. It sizes
+them again
 when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
