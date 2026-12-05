@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A crowded table narrows a long text column below its preferred width
+  (16rem, or 40% of the room) only when that lets the table fit. A table too
+  wide either way keeps such a column at that width and scrolls in its own
+  box, its words whole, as before 0.1.221; since 0.1.221 the column fell to a
+  few letters per line while the table still scrolled.
+
 - Vendor and linked-runtime assets reuse their gzip representation after the
   first eligible request. Encoding negotiation, middleware transformations,
   versioned URLs and static exports retain their existing behavior.
