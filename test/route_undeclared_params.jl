@@ -174,6 +174,23 @@ using TestItemRunner
     @test r.status == 200
     @test body(r) == "elaboration of 7"
 
+    # Raw content labelled urlencoded (curl's `--data-binary @file` default) is
+    # not a form, so its text is never reported as unknown names: both actions
+    # say once that they read no names, and the route answers as it would
+    # without a declaration (snag `error-log-body-p-d870da7d`). A lenient
+    # client's raw space in a value is still a form, and checked.
+    upload = "# Notes\n\nCollect & measure: a=b, then report.\n"
+    for mount in ("strict", "warn")
+        local r
+        r = @test_logs (:warn, "Unreadable request body: not valid application/x-www-form-urlencoded (its $(sizeof(upload)) bytes are not name=value pairs); its parameter names were not checked") match_mode=:any dispatch(
+            :POST, "/$mount/rows/stalecheck?plain=1"; headers=form, body=upload)
+        @test r.status == 200
+        @test body(r) == "checked"
+    end
+    r = dispatch(:POST, "/strict/rows/mark/7?plain=1"; headers=form, body="to=moot&reason=a dup")
+    @test r.status == 400
+    @test occursin("Unknown parameter: reason;", body(r))
+
     # A declaration it cannot read is the route's error, naming the struct.
     @test dispatch(:GET, "/bad/rows/row/7?plain=1&raw=1").status == 500
     bad(value) = try
