@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Error logs no longer print a request body's content as `body_params:`. A
+  body that is not a form, such as a file uploaded with curl's
+  `--data-binary @file` (labelled `application/x-www-form-urlencoded` by
+  default), reads `(raw body, <n> bytes, <Content-Type>)`; a body that does not
+  parse reads `(unreadable <format> body, <n> bytes)`, because a JSON parse
+  error quotes the bytes at its fault. Field names are escaped onto one line.
+  `__undeclared_params__` likewise reads no names from such an upload, and its
+  one warning says they were not checked, instead of reporting the upload's
+  text as unknown parameters.
+
 - A crowded table narrows a long text column below its preferred width
   (16rem, or 40% of the room) only when that lets the table fit. A table too
   wide either way keeps such a column at that width and scrolls in its own

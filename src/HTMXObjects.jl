@@ -1408,6 +1408,45 @@ function formparams(req::HTTP.Request)
     _parse_form_encoded(String(_request_body_bytes(req)))
 end
 
+# Whether a body read as urlencoded is a form at all. The label cannot say:
+# `curl --data-binary @file` labels every file `application/x-www-form-urlencoded`,
+# so a Markdown, CSV or binary upload arrives looking like one, and split on `&`
+# and `=` its text becomes "field names". A form encoder writes `name=value`
+# pairs joined by `&`, percent-encodes control characters (line breaks
+# included) and writes a space in a name as `+` or `%20`. So a body with a
+# control byte, a part without `=`, or a raw space in a name is not a form.
+# Readers that print or check field NAMES ask this (`_submits_named_fields`);
+# binding still reads every such body as `formparams` does
+# (snag `error-log-body-p-d870da7d`).
+function _form_encoded_shape(bytes::AbstractVector{UInt8})
+    named = false      # this part has passed its `=`
+    started = false    # this part has a byte
+    for c in bytes
+        (c < 0x20 || c == 0x7f) && return false
+        if c == UInt8('&')
+            started && !named && return false
+            named = started = false
+        else
+            started = true
+            named && continue
+            c == UInt8('=') && (named = true; continue)
+            c == UInt8(' ') && return false
+        end
+    end
+    !started || named
+end
+
+_urlencoded_label(ct) = isempty(ct) || occursin("application/x-www-form-urlencoded", ct)
+
+# Whether `req`'s body submits named fields: a JSON or multipart body, or a
+# urlencoded (or unlabelled) one shaped like a form (`_form_encoded_shape`).
+# Any other body is raw content: an upload, an image, text.
+function _submits_named_fields(req::HTTP.Request)
+    ct = lowercase(HTTP.header(req, "Content-Type", ""))
+    (_json_content_type(ct) || occursin("multipart/form-data", ct)) && return true
+    _urlencoded_label(ct) && _form_encoded_shape(_request_body_bytes(req))
+end
+
 # A multipart body's text parts in `formparams`' value shape: once is a
 # `String`, repeated is a `Vector{String}` in the order sent. Before this,
 # `formparams` returned an empty dict for every multipart body, so a route body
@@ -11663,6 +11702,12 @@ function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
     form = occursin("application/x-www-form-urlencoded", ct) ||
         occursin("multipart/form-data", ct) || _json_content_type(ct) || (isempty(ct) && reads_form)
     form || return names, nothing
+    # A raw upload labelled urlencoded (curl's default) has no field names to
+    # check; its text, split on `&` and `=`, must not be reported as unknown
+    # parameters (snag `error-log-body-p-d870da7d`).
+    _urlencoded_label(ct) && !_submits_named_fields(req) &&
+        return names, UnreadableBody("application/x-www-form-urlencoded",
+            string("its ", length(_request_body_bytes(req)), " bytes are not name=value pairs"))
     fields = try
         bodyparams(req)
     catch err
@@ -11692,7 +11737,10 @@ with what the route takes: its keywords, the `@param`s of every struct in
 inputs, the policy's `allow`, and the framework's own names
 (`_framework_param_name`). Any other name is undeclared: `:warn` logs it,
 `:refuse` throws `UndeclaredParams`. A body that does not parse submits no
-names under either action: one warning says its names were not checked, and the
+names under either action, and neither does raw content labelled urlencoded
+(`_submits_named_fields`; curl's default for `--data-binary @file`), whose text
+would otherwise be reported as unknown names. One warning says its names were
+not checked, and the
 route answers it as it would without a declaration (its own reply, or the
 `UnreadableBody` 400 when it binds a field from it). A mutation's result poll
 and a semantic form refresh never get here (`_run_operation` answers them
@@ -15431,15 +15479,36 @@ function _print_req_meta(io, req::HTTP.Request)
 end
 _print_req_meta(args...) = nothing
 
-# The submitted field names, sorted; `(none)` for an empty body. A body that
-# fails to parse is named as such, so the original error is still recorded.
+# The submitted field names, sorted; `(none)` for an empty body. Never body
+# content (snag `error-log-body-p-d870da7d`): a body that submits no named
+# fields (`_submits_named_fields`: a file, an image, text, even labelled
+# urlencoded) is named by its size and type, since split on `&` and `=` its
+# content would read as field names. A body that fails to parse is named by
+# its format and size, without the parser's reason, which can quote it
+# (JSON.jl shows the bytes around the fault); the log still records the
+# original error. Each name is escaped, so a decoded line break cannot end the
+# header early.
 function _body_param_names(req::HTTP.Request)
+    _submits_named_fields(req) || return _raw_body_summary(req)
     names = try
         sort!(collect(keys(bodyparams(req))))
     catch err
-        return string("(unreadable: ", sprint(showerror, err; context=:limit => true), ")")
+        format = err isa UnreadableBody ? err.format : string(typeof(err))
+        return string("(unreadable ", format, " body, ", _body_size_text(req), ")")
     end
-    isempty(names) ? "(none)" : join(names, ", ")
+    isempty(names) ? "(none)" : join(escape_string.(names), ", ")
+end
+
+function _raw_body_summary(req::HTTP.Request)
+    isempty(_request_body_bytes(req)) && return "(none)"
+    ct = HTTP.header(req, "Content-Type", "")
+    string("(raw body, ", _body_size_text(req), ", ",
+           isempty(ct) ? "no Content-Type" : escape_string(ct), ")")
+end
+
+function _body_size_text(req::HTTP.Request)
+    n = length(_request_body_bytes(req))
+    string(n, n == 1 ? " byte" : " bytes")
 end
 
 # PropertyComputationError's 2-arg showerror prints its own filtered backtrace;

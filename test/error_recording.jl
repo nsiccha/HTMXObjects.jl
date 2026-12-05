@@ -69,6 +69,43 @@ using TestItemRunner
             @test allunique(uids)
             @test sort(readdir(dir)) == sort(uids .* ".log")
             @test hooked == uids
+
+            # A raw upload is named by its size and type, never printed, also
+            # when labelled urlencoded (curl's `--data-binary @file` default):
+            # split on `&` and `=` its text would read as field names, and its
+            # blank lines would end the header (snag `error-log-body-p-d870da7d`).
+            upload = "# Notes\n\nCollect & measure: a=b, then report.\n"
+            for (headers, label) in ((form, "application/x-www-form-urlencoded"),
+                    (Pair{String,String}[], "no Content-Type"),
+                    (["Content-Type" => "text/markdown"], "text/markdown"))
+                local raw = dispatch(:POST, "/fault_pin"; body=upload, headers)
+                @test raw.status == 400
+                @test endswith(header_of(raw), "\nbody_params: (raw body, $(sizeof(upload)) bytes, $label)")
+                @test !contains(log_of(raw), "Collect") && !contains(log_of(raw), "measure")
+            end
+            @test endswith(header_of(dispatch(:POST, "/fault_pin"; body=UInt8[0x89, 0x50],
+                headers=["Content-Type" => "image/png"])), "\nbody_params: (raw body, 2 bytes, image/png)")
+            # A form stays a form: a lenient client's raw space in a value, an
+            # empty value. A decoded line break in a name stays on its line.
+            lenient = dispatch(:POST, "/fault_pin"; body="pinness=3&note=a dup&x=", headers=form)
+            @test endswith(header_of(lenient), "\nbody_params: note, pinness, x")
+            broken = dispatch(:POST, "/fault_pin"; body="a%0Ab=1", headers=form)
+            @test endswith(header_of(broken), "\nbody_params: a\\nb")
+            # A body that does not parse is named by its format and size: the
+            # parser's reason can quote it (JSON.jl shows the bytes at the fault).
+            json = "{\"note\": \"private words\", oops}"
+            bad_json = dispatch(:POST, "/fault_pin"; body=json,
+                headers=["Content-Type" => "application/json"])
+            @test endswith(header_of(bad_json), "\nbody_params: (unreadable application/json body, $(sizeof(json)) bytes)")
+            @test !contains(header_of(bad_json), "private")
+            bad_multipart = dispatch(:POST, "/fault_pin"; body="private words",
+                headers=["Content-Type" => "multipart/form-data; boundary=b"])
+            @test endswith(header_of(bad_multipart), "\nbody_params: (unreadable multipart/form-data body, 13 bytes)")
+            shape(s) = HTMXObjects._form_encoded_shape(codeunits(s))
+            @test all(shape, ("", "a=1", "a=1&b=", "&a=1&&b=2&", "first+name=x&note=a dup",
+                              "a=b=c", "q=50%", "name=M%C3%BCller", "name=Müller"))
+            @test !any(shape, ("Collect & measure", "a=1\nb=2", "a=1\r\n", "flag", "a=1&flag",
+                               "first name=x", "a=1\tb", "\x7f=1"))
         finally
             HTMXObjects.ERROR_DIR[] = old_dir
         end
