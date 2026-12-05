@@ -33,6 +33,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.237
+
+- `window.htmxoDeck.show(deck, id)` measures the deck's bar, so a script that
+  has just opened a `<details>` around the deck can scroll to the card at once
+  and land below the bar (`card_deck_script`). A page opened at a glossary
+  entry (`#term-<id>`) now shows the entry below the glossary's sticky search
+  bar on every load. On a fast load it could stop under the bar, because the
+  scroll used the bar's height before the deck had measured it.
+
 ## 0.1.236
 
 - A link to a collapsed glossary opens it, as a link to one of its entries

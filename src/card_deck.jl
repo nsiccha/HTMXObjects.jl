@@ -230,7 +230,9 @@ card are kept in the page address, so a link opens the deck at a card.
   warning. Inside `.htmxo-embed` the deck neither reads nor writes the address.
 
 Script hooks: `window.htmxoDeck.show(deck, id)` makes card `id` the current
-card, `window.htmxoDeck.view(deck, view)` switches the view (`deck` an element
+card and measures the bar, so a script that has just revealed the deck (opened
+a `<details>` around it) can scroll to the card at once and land below the
+bar; `window.htmxoDeck.view(deck, view)` switches the view (`deck` an element
 or its id). The deck dispatches `htmxo:deck-change` (detail `{view, card}`,
 the card's id) when the reader changes either.
 
@@ -533,6 +535,14 @@ card_deck_script() = h.script(Raw(raw"""
     announce(deck);
   }
 
+  // The bar's height, which the cards' scroll margin adds (`--htmxo-deck-bar-h`).
+  // A ResizeObserver keeps it, but reports only at the next frame: a bar that
+  // has just appeared (a collapsed glossary opened in this task) is measured
+  // here, so a scroll to a card that follows clears it.
+  function measure(deck) {
+    var b = bar(deck);
+    if (b) deck.style.setProperty('--htmxo-deck-bar-h', b.offsetHeight + 'px');
+  }
   // Sets a deck up from its attributes and the address; again on every call.
   function init(deck) {
     deck = element(deck);
@@ -557,7 +567,7 @@ card_deck_script() = h.script(Raw(raw"""
     var b = bar(deck);
     if (b && window.ResizeObserver && !deck.htmxoDeckObserved) {
       deck.htmxoDeckObserved = true;
-      new ResizeObserver(function () { deck.style.setProperty('--htmxo-deck-bar-h', b.offsetHeight + 'px'); }).observe(b);
+      new ResizeObserver(function () { measure(deck); }).observe(b);
     }
   }
   window.htmxoDeck = init;
@@ -571,6 +581,7 @@ card_deck_script() = h.script(Raw(raw"""
       if (all) all.checked = true;
       filter(deck);
     }
+    measure(deck);
     go(deck, card);
     return true;
   };
