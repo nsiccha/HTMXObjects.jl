@@ -392,16 +392,18 @@ end
             const place = id => ({top: card(id).getBoundingClientRect().top, bar: bar.getBoundingClientRect().bottom,
                                   margin: getComputedStyle(card(id)).scrollMarginTop, scroll: scrollY});
             const below = id => { const p = place(id); return p.bar > 20 && p.top >= p.bar - 1 && p.top < innerHeight; };
+            const margin = id => parseFloat(getComputedStyle(card(id)).scrollMarginTop);
             // Opens the box, shows the card and scrolls to it in one task, as the glossary does.
             const reveal = id => { box.open = true; window.htmxoDeck.show(deck, id); card(id).scrollIntoView({block: 'start'}); };
             try {
                 await tick(100);
-                check('closed', !box.open && bar.getClientRects().length === 0, [box.open]);
+                // Closed, the deck has not measured its bar yet: a card's margin leaves the bar out.
+                check('closed-unmeasured', !box.open && margin('b2') < 20, [box.open, margin('b2')]);
                 reveal('b2');
                 check('shown-below-bar', below('b2'), place('b2'));
                 await tick(300);
                 check('stays-below-bar', below('b2'), place('b2'));
-                // Closed again (the observer has reported no bar), then another card.
+                // Closed again and back at the top, then another card.
                 box.open = false;
                 scrollTo(0, 0);
                 await tick(100);
