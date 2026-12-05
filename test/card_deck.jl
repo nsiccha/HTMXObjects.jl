@@ -120,6 +120,39 @@ end
     @test_throws ArgumentError card_deck(CARDS; id="d", card_param="")
 end
 
+@testitem "card_deck: a grid without the switch, counted group pills past eight, a card's search words" setup=[DeckFixtures] tags=[:unit] begin
+    # For `glossary_section`'s browse form (snag `glossary-browse-c6f89f4a`).
+    using HTMXObjects
+    import HTMXObjects: h, to_markdown_string
+    deck(cards=CARDS; kw...) = html(card_deck(cards; id="d", assets=false, kw...))
+    # `views=false`: no switch; a grid then has no carousel buttons, a carousel keeps them
+    grid = deck(; views=false)
+    @test !occursin("htmxo-deck-views", grid) && !occursin("htmxo-deck-nav", grid) && occursin("data-htmxo-deck-view=\"grid\"", grid)
+    carousel = deck(; views=false, view=:carousel)
+    @test !occursin("htmxo-deck-views", carousel) && occursin("htmxo-deck-nav", carousel)
+    @test occursin("htmxo-deck-views", deck()) && occursin("htmxo-deck-nav", deck())
+    # `group_counts`: each pill ends with its group's number of cards, "All" with every card's
+    counted = deck(; group_counts=true)
+    @test occursin("value=\"\" checked=\"true\">All<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"\">6</span></label>", counted)
+    @test occursin(">B · Lagerung<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"B · Lagerung\">3</span></label>", counted)
+    @test count("htmxo-deck-count\"", counted) == 4 && !occursin("htmxo-deck-count", deck())
+    # `radio_max`: pills up to that many choices ("All" included), the searchable list past it
+    many = [("k$i", "Group $i", "card $i") for i in 1:11]
+    @test occursin("htmxo-choice-list", deck(many))
+    pills = deck(many; radio_max=12, group_counts=true)
+    @test !occursin("htmxo-choice-list", pills) && count("<label><input type=\"radio\" name=\"htmxo-deck-group-d\"", pills) == 12 &&
+          occursin("data-htmxo-deck-count=\"\">11</span>", pills)
+    @test occursin("htmxo-choice-list", deck(many; radio_max=11, group_counts=true))   # past it: the list, without counts
+    @test !occursin("htmxo-deck-count", deck(many; radio_max=11, group_counts=true))
+    # a card's `search`: words the search finds it by, which it does not show
+    words = deck([(; id="a", group="G", content=h.p("A"), search=["Alpha", " Aleph  α "]), (; id="b", content=h.p("B"), search="")])
+    @test occursin("<article id=\"a\" class=\"htmxo-deck-card\" data-htmxo-deck-group=\"G\" data-htmxo-deck-search=\"Alpha Aleph α\"", words)
+    @test !occursin("<article id=\"b\" class=\"htmxo-deck-card\" data-htmxo-deck-search", words)
+    @test !occursin("Alpha", to_markdown_string(card_deck([(; id="a", content=h.p("A"), search="Alpha")]; id="d")))
+    @test_throws ArgumentError card_deck([(; id="a", content="x", search=42)]; id="d")
+    @test_throws ArgumentError card_deck(CARDS; id="d", radio_max=0)
+end
+
 @testitem "card_deck in a static export keeps its controls and its cards' links" setup=[DeckFixtures] tags=[:unit] begin
     using HTMXObjects
     import HTMXObjects: h

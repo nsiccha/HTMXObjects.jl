@@ -43805,6 +43805,23 @@ div.htmxo-private::before { display: table; margin-block-end: .35rem; }
 .htmxo-term > a:hover,
 .htmxo-term > a:focus-visible { text-decoration-style: solid; }
 
+/* A glossary in its browse form (`glossary_section`). Collapsed, its bar holds
+   its heading, in the line of the chevron, and its size after a dot. Its
+   entries are cards: the term first, in bold; the one a link opens is
+   highlighted as the list's entry is. Unlayered, because Pico's headings and
+   the deck's cards are. */
+.htmxo-glossary-disclosure > summary > :is(h1, h2, h3, h4, h5, h6) { display: inline; margin: 0; }
+.htmxo-glossary-size { color: var(--htmxo-muted, GrayText); font-size: .875rem; font-weight: normal; white-space: nowrap; }
+.htmxo-glossary-size::before { content: "·" / ""; margin-inline: .5em; }
+.htmxo-glossary-deck .htmxo-glossary-term { margin-bottom: .25rem; font-weight: bold; }
+.htmxo-glossary-deck .htmxo-glossary-term > dfn { font-style: normal; }
+.htmxo-glossary-deck .htmxo-deck-card p:not(:last-child) { margin-bottom: .5rem; }
+.htmxo-glossary-deck .htmxo-deck-card small { display: block; }
+.htmxo-glossary-deck .htmxo-deck-card:target {
+    background: var(--pico-mark-background-color, Mark);
+    border-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+
 /* While its request is in flight, htmx itself adds `htmx-request` to the
    triggering element (core `requestClass` — no HTMXObjects JS needed), so
    this rule fires on every page carrying this block, including hand-built

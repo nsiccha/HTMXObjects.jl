@@ -17,6 +17,24 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.235
+
+- `glossary_section` shows a glossary as a searchable deck of cards by
+  default (`browse=true`): one card per entry, a search box that also finds an
+  entry by its other spellings (`forms`), and the topics as pills with their
+  number of entries, which follow the search while one is typed. Where the
+  glossary sits among other content (no `level=1`) it starts collapsed behind
+  one bar in the shared disclosure style, holding its heading and its size
+  (`Glossary · 100 terms in 11 topics`); `collapsed=true/false` overrides. A
+  link to an entry (`#term-<id>`), or a page opened at one, opens the glossary,
+  clears a search or topic that hides the entry, scrolls to it and highlights
+  it (`glossary_script`). `browse=false` keeps the definition list. Markdown,
+  `?plain`, PDF reports and HXML are unchanged.
+- `card_deck` takes `views=false` (no grid/carousel switch), `radio_max`
+  (pills up to that many group choices; default 8), `group_counts=true`
+  (each pill ends with its number of cards, following the search), and a
+  card's `search` words, which its search finds it by without showing them.
+
 ## 0.1.234
 
 - `serve` keeps request handlers off thread 1, which runs Julia's I/O loop.
