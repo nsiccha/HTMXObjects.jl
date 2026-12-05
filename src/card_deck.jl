@@ -98,21 +98,26 @@ _deck_texts(texts) = throw(ArgumentError("card_deck: `texts` takes a CardDeckTex
 
 const _DECK_VIEWS = (:grid, :carousel)
 
-# A card as the deck keeps it: its id, its group (`nothing` for none) and its
-# content. A card is `(id, group, content)`, `(id, content)`, `id => content`
-# or a NamedTuple with `id`, `content` and optionally `group`.
+# A card as the deck keeps it: its id, its group (`nothing` for none), its
+# content and the words its search matches beyond the ones it shows (`""` for
+# none). A card is `(id, group, content)`, `(id, content)`, `id => content` or
+# a NamedTuple with `id`, `content` and optionally `group` and `search`.
 _deck_group(::Nothing) = nothing
 _deck_group(group) = let g = string(group); isempty(g) ? nothing : g end
-_deck_card(c::Tuple{Any,Any,Any}) = (string(c[1]), _deck_group(c[2]), c[3])
-_deck_card(c::Tuple{Any,Any}) = (string(c[1]), nothing, c[2])
-_deck_card(c::Pair) = (string(first(c)), nothing, last(c))
+_deck_card(c::Tuple{Any,Any,Any}) = (string(c[1]), _deck_group(c[2]), c[3], "")
+_deck_card(c::Tuple{Any,Any}) = (string(c[1]), nothing, c[2], "")
+_deck_card(c::Pair) = (string(first(c)), nothing, last(c), "")
 function _deck_card(c::NamedTuple)
     (haskey(c, :id) && haskey(c, :content)) || throw(ArgumentError(
-        "card_deck: a card NamedTuple needs `id` and `content` (and may have `group`), got $(repr(keys(c)))"))
-    (string(c.id), _deck_group(get(c, :group, nothing)), c.content)
+        "card_deck: a card NamedTuple has `id` and `content` (and may have `group` and `search`), got $(repr(keys(c)))"))
+    (string(c.id), _deck_group(get(c, :group, nothing)), c.content, _deck_search(get(c, :search, "")))
 end
 _deck_card(c) = throw(ArgumentError(
-    "card_deck: a card is (id, group, content), (id, content), id => content or (; id, group, content), got $(repr(c))"))
+    "card_deck: a card is (id, group, content), (id, content), id => content or (; id, group, content, search), got $(repr(c))"))
+_deck_search(words::AbstractString) = String(strip(replace(words, r"\s+" => " ")))
+_deck_search(words::AbstractVector) = _deck_search(join(words, " "))
+_deck_search(words) = throw(ArgumentError(
+    "card_deck: a card's `search` is a text or a vector of texts, got $(repr(words))"))
 
 _deck_param(::Nothing, what) = (;)
 function _deck_param(name::AbstractString, what)
@@ -125,21 +130,42 @@ end
 _deck_choice_name(id, what) = string("htmxo-deck-", what, "-", id)
 
 # The group filter: "All" and one choice per group, as pills while they are
-# few and as a searchable list past `_RADIO_MAX` (the rule of generated forms
-# and of `pdf_panel`'s chooser).
-function _deck_group_filter(id, groups, t::CardDeckTexts)
+# at most `radio_max` (by default `_RADIO_MAX`, the rule of generated forms and
+# of `pdf_panel`'s chooser) and as a searchable list past it. With `counts`
+# (group => number of cards), each pill ends with its number of cards, which
+# the runtime turns into the number the search leaves while one is typed.
+function _deck_group_filter(id, groups, t::CardDeckTexts, radio_max::Int, counts)
     name = _deck_choice_name(id, "group")
     options = [(; value="", label=t.all); [(; value=g, label=g) for g in groups]]
-    control = length(options) <= _RADIO_MAX ?
-        radio_group(name, [o.value => o.label for o in options]; label=t.groups, value="") :
+    length(options) <= radio_max || return h.div(; class="htmxo-deck-groups")(
         _choice_list(name, t.groups, options, "";
-                     texts=error_texts(:en; choice_search=t.group_search, choice_no_match=t.group_no_match))
-    h.div(; class="htmxo-deck-groups")(control)
+                     texts=error_texts(:en; choice_search=t.group_search, choice_no_match=t.group_no_match)))
+    pills = radio_group(name, [o.value => o.label for o in options]; label=t.groups, value="")
+    isnothing(counts) || (pills = _deck_counted_pills(pills, counts))
+    h.div(; class="htmxo-deck-groups")(pills)
+end
+
+# Each pill's label ends with the count of its group ("" is All, every card).
+function _deck_counted_pills(fieldset::Node, counts)
+    total = sum(values(counts); init=0)
+    Node(HTMX.tag(fieldset), copy(HTMX.attrs(fieldset)), Any[
+        _deck_counted_pill(child, counts, total) for child in HTMX.children(fieldset)])
+end
+_deck_counted_pill(child, counts, total) = child
+function _deck_counted_pill(label::Node, counts, total)
+    HTMX.tag(label) === :label || return label
+    input = findfirst(c -> c isa Node && HTMX.tag(c) === :input, HTMX.children(label))
+    isnothing(input) && return label
+    group = string(HTMX.attrs(HTMX.children(label)[input])[:value])
+    count = isempty(group) ? total : get(counts, group, 0)
+    Node(:label, copy(HTMX.attrs(label)), Any[HTMX.children(label)...,
+        h.span(string(count); class="htmxo-deck-count", data_htmxo_deck_count=group)])
 end
 
 """
-    card_deck(cards; id, view=:grid, search=true, group_filter=true,
-              view_param="view", card_param="card", texts=nothing, class="", assets=true)
+    card_deck(cards; id, view=:grid, views=true, search=true, group_filter=true,
+              group_counts=false, radio_max=8, view_param="view", card_param="card",
+              texts=nothing, class="", assets=true)
 
 A deck of cards that the reader sees either as a grid or as a carousel (one
 card at a time, with previous and next), and switches between the two. A
@@ -148,16 +174,23 @@ and the carousel pages over the cards they leave. The view and the current
 card are kept in the page address, so a link opens the deck at a card.
 
 - `cards`: each card is `(id, group, content)`, `(id, content)`,
-  `id => content` or `(; id, group, content)`. The deck puts each card's
+  `id => content` or `(; id, group, content, search)`. The deck puts each card's
   `content` in an `<article>` whose element `id` is the card's id, so the ids
   must be unique on the page. A card's `group` (a text; `nothing` for none)
   puts it under that group's heading; the groups appear in the order their
-  first cards come, each card under its group.
+  first cards come, each card under its group. Its `search` (a text or texts)
+  are words the search also finds it by, which it does not show (another
+  spelling, a plural).
 - `id`: the deck's element id.
 - `view`: the view it opens in, `:grid` or `:carousel`.
+- `views=false` leaves out the switch between the two: the deck stays in `view`.
 - `search`: whether it has the search box.
 - `group_filter`: whether it has the group filter, shown when the cards have
-  two groups or more.
+  two groups or more: pills ("All" and one per group) while they are at most
+  `radio_max`, a searchable list past it.
+- `group_counts=true` ends each pill with its group's number of cards ("All"
+  with every card's); while a search is typed, with the number of its cards
+  the search leaves, and a pill whose group has none left is faded.
 - `view_param`, `card_param`: the address's parameters for the view
   (`?view=carousel`) and the current card (`?card=<id>`). `nothing` keeps
   that one out of the address. Two decks on one page need different names.
@@ -208,15 +241,17 @@ cards remain, every card in the order of the grid.
 @get karten() = card_deck([(c.id, c.gruppe, karte(c)) for c in KARTEN]; id="karten")
 ```
 """
-function card_deck(cards; id::AbstractString, view::Symbol=:grid, search::Bool=true, group_filter::Bool=true,
+function card_deck(cards; id::AbstractString, view::Symbol=:grid, views::Bool=true, search::Bool=true,
+                   group_filter::Bool=true, group_counts::Bool=false, radio_max::Integer=_RADIO_MAX,
                    view_param::Union{Nothing,AbstractString}="view", card_param::Union{Nothing,AbstractString}="card",
                    texts=nothing, class::AbstractString="", assets::Bool=true)
     isempty(id) && throw(ArgumentError("card_deck: `id` must not be empty"))
     view in _DECK_VIEWS || throw(ArgumentError(
         "card_deck: `view` is :grid or :carousel, got $(repr(view))"))
+    radio_max >= 1 || throw(ArgumentError("card_deck: `radio_max` must be at least 1, got $radio_max"))
     t = _deck_texts(texts)
     deck = [_deck_card(c) for c in cards]
-    for (i, (cid, _, _)) in enumerate(deck)
+    for (i, (cid, _, _, _)) in enumerate(deck)
         isempty(cid) && throw(ArgumentError("card_deck: card $i has an empty id"))
         cid == id && throw(ArgumentError("card_deck: card $i has the deck's own id \"$id\""))
         j = findfirst(c -> first(c) == cid, deck)
@@ -224,18 +259,20 @@ function card_deck(cards; id::AbstractString, view::Symbol=:grid, search::Bool=t
     end
     order = Union{Nothing,String}[]
     members = Dict{Union{Nothing,String},Vector{Int}}()
-    for (i, (_, group, _)) in enumerate(deck)
+    for (i, (_, group, _, _)) in enumerate(deck)
         haskey(members, group) || (push!(order, group); members[group] = Int[])
         push!(members[group], i)
     end
     named = filter(!isnothing, order)
     level = _semantic_heading_level()
     first_card = isempty(deck) ? 0 : first(members[first(order)])
-    card_node(i) = let (cid, group, content) = deck[i]
+    card_node(i) = let (cid, group, content, words) = deck[i]
         h.article(content; id=cid, class="htmxo-deck-card",
                   (isnothing(group) ? (;) : (; data_htmxo_deck_group=group))...,
+                  (isempty(words) ? (;) : (; data_htmxo_deck_search=words))...,
                   (i == first_card ? (; data_htmxo_deck_current="") : (;))...)
     end
+    counts = group_counts ? Dict(g => length(members[g]) for g in named) : nothing
     sections = map(order) do group
         h.section(; class="htmxo-deck-group", (isnothing(group) ? (;) : (; data_htmxo_deck_group=group))...)(
             (isnothing(group) ? () :
@@ -243,14 +280,15 @@ function card_deck(cards; id::AbstractString, view::Symbol=:grid, search::Bool=t
             (card_node(i) for i in members[group])...)
     end
     bar = h.div(; class="htmxo-deck-bar")(
-        h.div(; class="htmxo-deck-views")(
+        (views ? (h.div(; class="htmxo-deck-views")(
             radio_group(_deck_choice_name(id, "view"), [String(v) => getfield(t, v) for v in _DECK_VIEWS];
-                        label=t.view, value=String(view))),
+                        label=t.view, value=String(view))),) : ())...,
         (search ? (h.input(; type="search", class="htmxo-deck-search", placeholder=t.search, aria_label=t.search,
                            autocomplete="off", aria_controls=id * "-cards"),) : ())...,
         h.span(; class="htmxo-deck-status", data_htmxo_deck_status="", role="status")(),
-        (group_filter && length(named) >= 2 ? (_deck_group_filter(id, named, t),) : ())...,
-        h.div(; class="htmxo-deck-nav")(
+        (group_filter && length(named) >= 2 ? (_deck_group_filter(id, named, t, Int(radio_max), counts),) : ())...,
+        # A grid that cannot become a carousel has no carousel buttons.
+        (views || view === :carousel ? (h.div(; class="htmxo-deck-nav")(
             h.button(; type="button", data_htmxo_deck_step="-1", aria_label=t.previous, title=t.previous,
                      disabled=true)("‹"),
             h.span(; class="htmxo-deck-position", data_htmxo_deck_position="", aria_live="polite")(
@@ -258,7 +296,7 @@ function card_deck(cards; id::AbstractString, view::Symbol=:grid, search::Bool=t
             h.span(; class="htmxo-deck-current-group", data_htmxo_deck_current_group="")(
                 first_card == 0 ? "" : something(deck[first_card][2], "")),
             h.button(; type="button", data_htmxo_deck_step="1", aria_label=t.next, title=t.next,
-                     (length(deck) <= 1 ? (; disabled=true) : (;))...)("›")))
+                     (length(deck) <= 1 ? (; disabled=true) : (;))...)("›")),) : ())...)
     h.div(; id, class=isempty(class) ? "htmxo-deck" : "htmxo-deck " * class, role="region", aria_label=t.label,
           data_htmxo_deck="", data_htmxo_deck_view=String(view),
           _deck_param(view_param, :view)..., _deck_param(card_param, :card)...,
@@ -314,6 +352,9 @@ card_deck_styles() = h.style(Raw(raw"""
     max-width: 100%; margin: .1rem .3rem .1rem 0; padding: .1em .7em; line-height: 1.4;
 }
 .htmxo-deck-bar .htmxo-choice-field { padding: .15rem .55rem; line-height: 1.4; }
+/* A pill's count of cards, and a pill whose group the search leaves none of. */
+.htmxo-deck-count { margin-inline-start: .4em; font-size: .8em; font-variant-numeric: tabular-nums; opacity: .7; }
+.htmxo-deck-bar .htmxo-deck-groups label[data-htmxo-deck-none]:not(:has(> input:checked)) { opacity: .5; }
 .htmxo-deck-nav button { width: auto; margin: 0; padding: .15rem .7rem; font-size: inherit; line-height: 1.4; }
 .htmxo-deck-card {
     box-sizing: border-box; min-width: 0; margin: 0; padding: var(--pico-block-spacing-vertical, 1rem) var(--pico-block-spacing-horizontal, 1rem);
@@ -420,14 +461,25 @@ card_deck_script() = h.script(Raw(raw"""
     return radio ? radio.value : '';
   }
   // Marks the cards the search and the group filter leave out, and the groups
-  // with none left; the count and the note follow.
+  // with none left; the count, the note and the pills' counts follow. A pill
+  // counts the cards of its group the search leaves, whichever group is chosen.
   function filter(deck) {
     var words = fold(query(deck)).split(/\s+/).filter(Boolean), g = group(deck), all = cards(deck), n = 0;
+    var found = {}, total = 0;
     all.forEach(function (card) {
-      var mine = card.dataset.htmxoDeckGroup || '', haystack = words.length ? fold(card.textContent + ' ' + mine) : '';
-      var out = (g !== '' && mine !== g) || !words.every(function (w) { return haystack.indexOf(w) >= 0; });
+      var mine = card.dataset.htmxoDeckGroup || '';
+      var haystack = words.length ? fold(card.textContent + ' ' + mine + ' ' + (card.dataset.htmxoDeckSearch || '')) : '';
+      var hit = words.every(function (w) { return haystack.indexOf(w) >= 0; });
+      if (hit) { found[mine] = (found[mine] || 0) + 1; total++; }
+      var out = (g !== '' && mine !== g) || !hit;
       card.toggleAttribute('data-htmxo-deck-out', out);
       if (!out) n++;
+    });
+    deck.querySelectorAll(':scope > .htmxo-deck-bar .htmxo-deck-groups [data-htmxo-deck-count]').forEach(function (count) {
+      var key = count.dataset.htmxoDeckCount, k = key === '' ? total : found[key] || 0;
+      count.textContent = String(k);
+      var pill = count.closest('label');
+      if (pill) pill.toggleAttribute('data-htmxo-deck-none', k === 0);
     });
     deck.querySelectorAll(':scope > .htmxo-deck-cards > .htmxo-deck-group').forEach(function (section) {
       section.toggleAttribute('data-htmxo-deck-empty', !section.querySelector(':scope > .htmxo-deck-card:not([data-htmxo-deck-out])'));

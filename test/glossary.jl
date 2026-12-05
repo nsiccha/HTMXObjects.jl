@@ -329,7 +329,7 @@ end
     using HTMXObjects, Test
     import HTMXObjects: to_markdown_string
     (; G, html, links) = GlossaryFixture
-    section = glossary_section(G)
+    section = glossary_section(G; browse=false, collapsed=false)   # the definition list
     out = html(section)
     @test contains(out, "<h2>Glossar</h2>")
     @test contains(out, "<dt id=\"term-registerzelle\"><dfn>Registerzelle</dfn></dt><dd>Ein Bezirk × Abschnitt")
@@ -365,6 +365,8 @@ end
     as(audience, f; lang="de") = HTMXObjects._with_page_lang(() -> with_audience(f, audience), lang)
     links(s) = count("class=\"htmxo-term\"", s)
     at(s, needle) = findfirst(needle, s).start
+    # A heading `<tag>` reading `text`, with or without attributes (a deck's topic heading has a class).
+    heading(s, tag, text) = occursin(Regex("<$tag(?: [^>]*)?>" * text * "</$tag>"), s)
 end
 
 @testitem "a glossary by topic keeps its order, its other names and its related entries" setup=[TopicGlossaryFixture] tags=[:unit] begin
@@ -398,7 +400,7 @@ end
     using HTMXObjects, Test
     import HTMXObjects: to_markdown_string
     (; GT, html, as, at) = TopicGlossaryFixture
-    section = glossary_section(GT)
+    section = glossary_section(GT; browse=false, collapsed=false)   # the definition list
 
     inside = as(:private, () -> html(section))
     @test contains(inside, "<h2>Glossar</h2>")
@@ -441,6 +443,90 @@ end
     @test contains(plain, "Teilverkehrszelle — Die Einheit der Schätzung.\nAuch: Verkehrsbezirk (so in der Leistungsbeschreibung), TVZ\n" *
                           "Siehe auch: KBA-Gebiet, Bezirk")
     @test !contains(plain, "R̂") && !contains(plain, "{#term-")
+end
+
+@testitem "glossary_section's browse form: a deck of cards by topic, behind a bar that names its size" setup=[TopicGlossaryFixture] tags=[:unit] begin
+    # Snag `glossary-browse-c6f89f4a` (Portfolio), decision `1qy5toq`: the
+    # browse form for every app, collapsed where the glossary sits among other content.
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    (; GT, html, as, at, links, heading) = TopicGlossaryFixture
+    section = glossary_section(GT)
+    list = glossary_section(GT; browse=false, collapsed=false)
+
+    inside = as(:private, () -> html(section))
+    # Collapsed below a page's title: one bar holding the heading and the size.
+    @test contains(inside, "<details class=\"htmxo-glossary-disclosure\"><summary><h2>Glossar</h2>" *
+                           "<span class=\"htmxo-glossary-size\">7 Begriffe in 3 Themen</span></summary>")
+    @test !contains(inside, "<details class=\"htmxo-glossary-disclosure\" open")
+    # A deck without the grid/carousel switch, its buttons or an address parameter.
+    @test contains(inside, "class=\"htmxo-deck htmxo-glossary-deck\"") && contains(inside, "aria-label=\"Glossar\"")
+    # (The deck's own style and script name these classes, so look for the elements.)
+    for gone in ("<div class=\"htmxo-deck-views\"", "<div class=\"htmxo-deck-nav\"", "data-htmxo-deck-view-param",
+                 "data-htmxo-deck-card-param", "<dl")
+        @test !contains(inside, gone)
+    end
+    @test contains(inside, "placeholder=\"Glossar durchsuchen…\"") && contains(inside, "<legend>Thema</legend>")
+    @test contains(inside, "Kein Eintrag passt zur Suche.")
+    # Topics as pills with their counts, in the order written; the topics' headings below the bar's.
+    @test contains(inside, "value=\"\" checked=\"true\">Alle<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"\">7</span>")
+    for (topic, n) in ("Raum" => 3, "Sampler" => 2, "Ergebnisse" => 2)
+        @test contains(inside, "value=\"$topic\">$topic<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"$topic\">$n</span>")
+        @test heading(inside, "h3", topic)
+    end
+    # One card per entry at its address, under its topic, in the order written;
+    # its other spellings are search words, its other names and related entries shown.
+    @test at(inside, "id=\"term-teilverkehrszelle\"") < at(inside, "id=\"term-kba-gebiet\"") <
+          at(inside, "id=\"term-bezirk\"") < at(inside, "id=\"term-rhat\"") < at(inside, "id=\"term-schaetzwert\"")
+    @test contains(inside, "<article id=\"term-teilverkehrszelle\" class=\"htmxo-deck-card\" data-htmxo-deck-group=\"Raum\" " *
+                           "data-htmxo-deck-search=\"Teilverkehrszellen TVZ\"")
+    @test contains(inside, "<p class=\"htmxo-glossary-term\"><dfn>Teilverkehrszelle</dfn></p><p>Die Einheit der Schätzung.</p>" *
+                           "<small>Auch: Verkehrsbezirk (so in der Leistungsbeschreibung), TVZ</small>" *
+                           "<small>Siehe auch: <a href=\"/glossar#term-kba-gebiet\">KBA-Gebiet</a>, " *
+                           "<a href=\"/glossar#term-bezirk\">Bezirk</a></small>")
+    @test count(r"<article id=\"term-[a-z-]+\" class=\"htmxo-deck-card\"", inside) == 7
+    @test count(r"<div class=\"htmxo-private\"", inside) == 3                    # R̂, ESS, Divergenz
+    @test contains(inside, "<a href=\"/glossar#term-rhat\">R̂</a>")
+    @test links(inside) == 0 && links(as(:private, () -> html(link_terms(section, GT)))) == 0
+
+    # A public reader: neither the private entries nor their topic, and the size counts what remains.
+    public = as(:public, () -> html(section))
+    @test contains(public, "<span class=\"htmxo-glossary-size\">4 Begriffe in 2 Themen</span>")
+    for gone in ("term-rhat", "term-ess", "term-divergenz", "Sampler", "R̂", "htmxo-private")
+        @test !contains(public, gone)
+    end
+    @test contains(public, "data-htmxo-deck-count=\"\">4</span>") && contains(public, "data-htmxo-deck-count=\"Ergebnisse\">1</span>")
+    @test contains(as(:private, () -> html(section); lang=nothing), ">7 terms in 3 topics<")
+    @test contains(as(:public, () -> html(glossary_section(Glossary(["A" => [GlossaryTerm("X", "x.")]]))); lang=nothing),
+                   ">1 term in 1 topic<")
+    @test contains(html(glossary_section(Glossary(["X" => "x.", "Y" => "y."]))), "<h2>Glossary</h2><span class=\"htmxo-glossary-size\">2 terms</span>")
+
+    # A page that is the glossary alone is open; `collapsed` overrides either way.
+    page = as(:private, () -> html(glossary_section(GT; level=1)))
+    @test !contains(page, "<details") && contains(page, "<h1>Glossar</h1>") && heading(page, "h2", "Raum")
+    @test !contains(as(:private, () -> html(glossary_section(GT; collapsed=false))), "<details")
+    @test contains(as(:private, () -> html(glossary_section(GT; level=1, collapsed=true))), "<summary><h1>Glossar</h1>")
+    # The list form collapses too, its topics still below the bar's heading.
+    collapsed_list = as(:private, () -> html(glossary_section(GT; browse=false)))
+    @test contains(collapsed_list, "<summary><h2>Glossar</h2>") && contains(collapsed_list, "<h3>Raum</h3>") &&
+          contains(collapsed_list, "<dl class=\"htmxo-glossary\"") && !contains(collapsed_list, "htmxo-deck")
+
+    # Every other format is the list form's, for each reader and language.
+    forms = [section => list, glossary_section(GT; browse=false) => list,
+             glossary_section(GT; level=1) => glossary_section(GT; level=1, browse=false, collapsed=false)]
+    for audience in (:private, :public), lang in ("de", nothing), (form, as_list) in forms
+        @test as(audience, () -> to_markdown_string(form); lang) == as(audience, () -> to_markdown_string(as_list); lang)
+        @test as(audience, () -> repr("text/plain", form); lang) == as(audience, () -> repr("text/plain", as_list); lang)
+    end
+    @test glossary_terms(section, GT; audience=:private) == []
+
+    # In a numbered document the bar's heading carries the section's number, as the Markdown's does.
+    doc = numbered(SemanticSection("Ergebnis", h.p("Text")), section)
+    numbered_html = as(:private, () -> html(doc))
+    numbered_md = as(:private, () -> to_markdown_string(doc))
+    @test contains(numbered_html, "<section class=\"htmxo-semantic-section htmxo-glossary-section\" id=\"section-2\">" *
+                                  "<details class=\"htmxo-glossary-disclosure\"><summary><h2><span class=\"htmxo-section-number\">2</span> Glossar</h2>")
+    @test contains(numbered_md, "## 2 Glossar {#section-2}\n\n### 2.1 Raum {#section-2-1}")
 end
 
 @testitem "a private term links for a private reader only" setup=[TopicGlossaryFixture] tags=[:unit] begin
@@ -497,6 +583,9 @@ end
     @test !contains(body("/glossary_topic_glossar"; audience=:public), "term-rhat")
     exported = body("/glossary_topic_glossar"; static=StaticExport(; record_base="/base"))
     @test !contains(exported, "term-rhat") && !contains(exported, "Sampler") && contains(exported, "id=\"term-schaetzwert\"")
+    # The bar names the glossary's size as each reader sees it; the export's topics sit below its heading.
+    @test contains(live, ">7 Begriffe in 3 Themen<") && contains(exported, ">4 Begriffe in 2 Themen<")
+    @test TopicGlossaryFixture.heading(exported, "h3", "Ergebnisse")
     text = body("/glossary_topic_text"; static=StaticExport(; record_base="/base"))
     @test links(text) == 1 && !contains(text, "term-rhat")
 end
@@ -506,16 +595,16 @@ end
     # rendered `<h2>Glossar` and `<h3>` topics, with no `<h1>` on the page.
     using HTMXObjects, Test
     import HTMXObjects: h, to_markdown_string
-    (; GT, html, as, links) = TopicGlossaryFixture
+    (; GT, html, as, links, heading) = TopicGlossaryFixture
     page = as(:private, () -> html(glossary_section(GT; level=1)))
     @test count("<h1>", page) == 1 && contains(page, "<h1>Glossar</h1>")
-    @test contains(page, "<h2>Raum</h2>") && contains(page, "<h2>Sampler</h2>") && !contains(page, "<h3>")
+    @test heading(page, "h2", "Raum") && heading(page, "h2", "Sampler") && !contains(page, "<h3")
     @test contains(page, "id=\"term-teilverkehrszelle\"")
     md = as(:private, () -> to_markdown_string(glossary_section(GT; level=1)))
     @test startswith(md, "# Glossar\n\n## Raum\n\n")
     # Embedded in a larger page, the glossary opens where the nesting places it.
     @test contains(as(:private, () -> html(glossary_section(GT))), "<h2>Glossar</h2>")
-    @test contains(as(:private, () -> html(glossary_section(GT))), "<h3>Raum</h3>")
+    @test heading(as(:private, () -> html(glossary_section(GT))), "h3", "Raum")
 
     @htmx struct GlossaryPageApp
         __glossary__ = TopicGlossaryFixture.GT
@@ -527,11 +616,11 @@ end
     body(target; headers=[], kw...) =
         String(HTMXObjects._message_body_bytes(dispatch(:GET, target; headers, kw...)))
     full = body("/glossary_page_glossar"; audience=:public)
-    @test count("<h1>", full) == 1 && contains(full, "<h1>Glossar</h1>") && contains(full, "<h2>Raum</h2>")
+    @test count("<h1>", full) == 1 && contains(full, "<h1>Glossar</h1>") && heading(full, "h2", "Raum")
     plain = body("/glossary_page_glossar"; headers=["Accept" => "text/markdown"])
     @test occursin(r"(^|\n)# Glossar\n\n## Raum\n", plain) && !occursin(r"(^|\n)## Glossar", plain)
     exported = body("/glossary_page_glossar"; static=StaticExport(; record_base="/base"))
-    @test contains(exported, "<h1>Glossar</h1>") && contains(exported, "<h2>Ergebnisse</h2>")
+    @test contains(exported, "<h1>Glossar</h1>") && heading(exported, "h2", "Ergebnisse")
     # The public answer still leaves out the topic whose terms are all private.
     @test !contains(full, "Sampler")
     @test links(body("/glossary_page_text")) == 1
@@ -1022,5 +1111,141 @@ end
             "Observed reports,\"9.5 [1.5, 110]\"",
             "Prior: individual reports,\"13 [0.024, 4300]\"",
             "Prior: network median,\"13 [0.30, 360]\""], "\n")
+    end
+end
+
+@testitem "a glossary's browse form: the bar, the search, the topics, and links that reveal an entry" setup=[ChromeDump] tags=[:unit, :browser] begin
+    # Snag `glossary-browse-c6f89f4a`: a link to an entry opens the collapsed
+    # glossary and clears a search or topic that hides the entry.
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h, Raw
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        g = Glossary([
+            "Raum" => [GlossaryTerm("Teilverkehrszelle", "Die Einheit der Schätzung."; forms=["Zellenverbund"]),
+                       GlossaryTerm("KBA-Gebiet", "Eine Ebene darüber."; see=["Teilverkehrszelle"]),
+                       "Bezirk" => "Einer der Berliner Bezirke."],
+            "Ergebnisse" => ["Schätzwert" => "Der Mittelwert der Ziehungen.", "Intervall" => "Die Spanne der Ziehungen."]];
+            title="Glossar")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push(ok ? name + ':true' : name + ' ' + JSON.stringify(seen) + ':false');
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const box = document.querySelector('details.htmxo-glossary-disclosure');
+            const deck = document.querySelector('.htmxo-glossary-deck');
+            const bar = deck.querySelector('.htmxo-deck-bar');
+            const search = deck.querySelector('.htmxo-deck-search');
+            const card = id => document.getElementById('term-' + id);
+            const visible = el => el.getClientRects().length > 0;
+            const shown = () => [...deck.querySelectorAll('.htmxo-deck-card')].filter(visible).map(c => c.id.slice(5)).join(',');
+            const type = words => { search.value = words; search.dispatchEvent(new Event('input', {bubbles: true})); };
+            const pill = value => deck.querySelector('.htmxo-deck-groups input[value="' + value + '"]');
+            const count = value => deck.querySelector('[data-htmxo-deck-count="' + value + '"]').textContent;
+            const none = value => pill(value).closest('label').hasAttribute('data-htmxo-deck-none');
+            const status = () => deck.querySelector('[data-htmxo-deck-status]').textContent;
+            const inView = el => { const r = el.getBoundingClientRect(); return r.top >= bar.getBoundingClientRect().bottom - 1 && r.top < innerHeight; };
+            const seen = id => ({open: box.open, shown: shown(), search: search.value, all: pill('').checked, hash: location.hash,
+                                 target: card(id).matches(':target'), top: card(id).getBoundingClientRect().top,
+                                 bar: bar.getBoundingClientRect().bottom, scroll: scrollY});
+            const revealed = id => box.open && visible(card(id)) && card(id).matches(':target') && inView(card(id)) &&
+                                   search.value === '' && pill('').checked;
+            const prose = id => document.querySelector('.htmxo-term > a[href="#term-' + id + '"]');
+            try {
+                if (location.hash) {
+                    await tick(300);
+                    check('opened-at-entry', revealed('bezirk') && shown() === 'teilverkehrszelle,kba-gebiet,bezirk,schaetzwert,intervall', seen('bezirk'));
+                } else {
+                    // Closed, the box is its bar alone (its content keeps boxes `getClientRects` measures).
+                    const summary = box.querySelector('summary').getBoundingClientRect().height;
+                    check('collapsed', !box.open && box.getBoundingClientRect().height < summary + 4 && box.contains(card('bezirk')) &&
+                          box.querySelector('summary h2').textContent === 'Glossar' &&
+                          box.querySelector('.htmxo-glossary-size').textContent === '5 Begriffe in 2 Themen',
+                          [box.getBoundingClientRect().height, summary]);
+                    box.querySelector('summary').click();
+                    await tick(50);
+                    check('opens', box.open && box.getBoundingClientRect().height > summary + 200 && shown() === 'teilverkehrszelle,kba-gebiet,bezirk,schaetzwert,intervall' &&
+                          count('') === '5' && count('Raum') === '3' && count('Ergebnisse') === '2', seen('bezirk'));
+                    // The search finds an entry by a spelling it does not show; the pills count what it leaves.
+                    type('zellenverbund');
+                    check('search-form', shown() === 'teilverkehrszelle' && status() === 'Treffer: 1 von 5' &&
+                          count('') === '1' && count('Raum') === '1' && count('Ergebnisse') === '0' && none('Ergebnisse') && !none('Raum'),
+                          [shown(), status(), count(''), count('Raum'), count('Ergebnisse')]);
+                    type('ziehungen');
+                    check('search-definition', shown() === 'schaetzwert,intervall' && count('Raum') === '0' && none('Raum'), shown());
+                    type('');
+                    check('search-cleared', shown().split(',').length === 5 && count('Raum') === '3' && !none('Raum') && status() === '', shown());
+                    pill('Ergebnisse').click();
+                    check('topic', shown() === 'schaetzwert,intervall' && status() === 'Treffer: 2 von 5', shown());
+                    // A link to an entry the topic hides, while the glossary is closed: it opens, clears the topic, scrolls, highlights.
+                    box.open = false;
+                    scrollTo(0, 0);
+                    prose('teilverkehrszelle').click();
+                    await tick(300);
+                    check('link-reveals', revealed('teilverkehrszelle'), seen('teilverkehrszelle'));
+                    // The same link again, after the reader closed the glossary and scrolled away: no hashchange, still revealed.
+                    box.open = false;
+                    scrollTo(0, 0);
+                    await tick(50);
+                    prose('teilverkehrszelle').click();
+                    await tick(300);
+                    check('same-link-again', revealed('teilverkehrszelle'), seen('teilverkehrszelle'));
+                    // A related entry's link inside the deck, while the search hides its target.
+                    type('kba');
+                    check('search-kba', shown() === 'kba-gebiet', shown());
+                    card('kba-gebiet').querySelector('a[href="#term-teilverkehrszelle"]').click();
+                    await tick(300);
+                    check('related-link-reveals', revealed('teilverkehrszelle') && shown().split(',').length === 5, seen('teilverkehrszelle'));
+                    // A modified click (a new tab) is the browser's: the deck stays as it is.
+                    type('kba');
+                    prose('bezirk').dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, ctrlKey: true}));
+                    await tick(50);
+                    check('modified-click', search.value === 'kba' && shown() === 'kba-gebiet', seen('bezirk'));
+                    // The highlight differs from a card's own background.
+                    const bg = el => getComputedStyle(el).backgroundColor;
+                    type('');
+                    check('highlight', bg(card('teilverkehrszelle')) !== bg(card('bezirk')), [bg(card('teilverkehrszelle')), bg(card('bezirk'))]);
+                }
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        content = h.main(; class="container")(h.h1("Seite"),
+            link_terms(h.div(h.p("Die Teilverkehrszelle, das KBA-Gebiet, der Bezirk und der Schätzwert."),
+                             h.div(; style="height: 1400px")), g),
+            glossary_section(g))
+        page = HTMXObjects._with_page_lang("de") do
+            repr("text/html", htmx(content, driver; pico_version="2", hyperscript_version=nothing,
+                                   feedback=false, compose=false, overlay=false))
+        end
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            HTTP.URI(req.target).path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) : HTTP.Response(404)
+        end
+        checks(target) = mktempdir() do profile
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --virtual-time-budget=20000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port$target`; timeout=120)
+            m = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            isnothing(m) ? String[] : split(m[1], '\n')
+        end
+        try
+            for (target, n) in ("/" => 12, "/#term-bezirk" => 1)
+                lines = checks(target)
+                @test length(lines) == n
+                for line in lines
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("glossary browse ($target): ", line)
+                end
+            end
+        finally
+            close(server)
+        end
     end
 end
