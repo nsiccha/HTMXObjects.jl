@@ -23,6 +23,17 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.236
+
+- A link to a collapsed glossary opens it, as a link to one of its entries
+  (`#term-<id>`) does since 0.1.235, and so does a page opened at it. That is a
+  link to the glossary's section, its bar or anything inside it, or to an
+  element that begins with the glossary, such as an app's own
+  `<section id="glossary">` around `glossary_section(g)` that a nav links to.
+  It comes into view as any link's target does. A link to an element that only
+  holds the glossary further down, such as a page's `<main>`, leaves it closed
+  (`glossary_script`).
+
 ## 0.1.235
 
 - `glossary_section` shows a glossary as a searchable deck of cards by

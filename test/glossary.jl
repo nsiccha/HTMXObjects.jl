@@ -1116,7 +1116,9 @@ end
 
 @testitem "a glossary's browse form: the bar, the search, the topics, and links that reveal an entry" setup=[ChromeDump] tags=[:unit, :browser] begin
     # Snag `glossary-browse-c6f89f4a`: a link to an entry opens the collapsed
-    # glossary and clears a search or topic that hides the entry.
+    # glossary and clears a search or topic that hides the entry. Snag
+    # `glossary-nav-lin-22df7dc0`: so does a link to the glossary itself, here
+    # to an app's own section around it, as Portfolio's nav links its glossary.
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h, Raw
     if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
@@ -1153,10 +1155,23 @@ end
             const revealed = id => box.open && visible(card(id)) && card(id).matches(':target') && inView(card(id)) &&
                                    search.value === '' && pill('').checked;
             const prose = id => document.querySelector('.htmxo-term > a[href="#term-' + id + '"]');
+            const wrapper = document.getElementById('glossar');
+            const nav = id => document.querySelector('nav a[href="#' + id + '"]');
+            // The glossary's own section, brought to the top of the window, or as near as
+            // the page's end allows: the page is then scrolled to its end, the section in view.
+            const atTop = () => {
+                const top = wrapper.getBoundingClientRect().top, end = document.documentElement.scrollHeight - innerHeight;
+                return Math.abs(top) < 2 || (top > 0 && top < innerHeight / 2 && Math.abs(scrollY - end) < 2);
+            };
+            const where = () => ({open: box.open, hash: location.hash, top: wrapper.getBoundingClientRect().top, scroll: scrollY,
+                                  end: document.documentElement.scrollHeight - innerHeight});
             try {
-                if (location.hash) {
+                if (location.hash === '#term-bezirk') {
                     await tick(300);
                     check('opened-at-entry', revealed('bezirk') && shown() === 'teilverkehrszelle,kba-gebiet,bezirk,schaetzwert,intervall', seen('bezirk'));
+                } else if (location.hash === '#glossar') {
+                    await tick(300);
+                    check('opened-at-glossary', box.open && atTop() && wrapper.matches(':target'), where());
                 } else {
                     // Closed, the box is its bar alone (its content keeps boxes `getClientRects` measures).
                     const summary = box.querySelector('summary').getBoundingClientRect().height;
@@ -1207,6 +1222,30 @@ end
                     const bg = el => getComputedStyle(el).backgroundColor;
                     type('');
                     check('highlight', bg(card('teilverkehrszelle')) !== bg(card('bezirk')), [bg(card('teilverkehrszelle')), bg(card('bezirk'))]);
+                    // A nav's link to the app's section around the glossary opens it; the browser scrolls there.
+                    box.open = false;
+                    scrollTo(0, 0);
+                    await tick(50);
+                    nav('glossar').click();
+                    await tick(300);
+                    check('nav-link-opens', box.open && atTop() && location.hash === '#glossar', where());
+                    // The same link again, after the reader closed it and scrolled away: no hashchange, still opened.
+                    box.open = false;
+                    scrollTo(0, 0);
+                    await tick(50);
+                    nav('glossar').click();
+                    await tick(300);
+                    check('nav-link-again', box.open && atTop(), where());
+                    // A link to the page's main, which holds the glossary further down, leaves it closed.
+                    box.open = false;
+                    nav('inhalt').click();
+                    await tick(300);
+                    check('main-link-leaves-closed', !box.open && location.hash === '#inhalt', where());
+                    // The address changed by a script (no click) opens it and brings it into view.
+                    scrollTo(0, 0);
+                    location.hash = '#glossar';
+                    await tick(300);
+                    check('hashchange-opens', box.open && atTop(), where());
                 }
             } catch (error) {
                 check('error ' + error.message, false);
@@ -1217,10 +1256,12 @@ end
             document.body.appendChild(result);
         });
         """))
-        content = h.main(; class="container")(h.h1("Seite"),
+        content = h.main(; id="inhalt", class="container")(
+            h.nav(h.ul(h.li(h.a("Inhalt"; href="#inhalt")), h.li(h.a("Glossar"; href="#glossar")))),
+            h.h1("Seite"),
             link_terms(h.div(h.p("Die Teilverkehrszelle, das KBA-Gebiet, der Bezirk und der Schätzwert."),
                              h.div(; style="height: 1400px")), g),
-            glossary_section(g))
+            h.section(; id="glossar")(glossary_section(g)))
         page = HTMXObjects._with_page_lang("de") do
             repr("text/html", htmx(content, driver; pico_version="2", hyperscript_version=nothing,
                                    feedback=false, compose=false, overlay=false))
@@ -1236,7 +1277,7 @@ end
             isnothing(m) ? String[] : split(m[1], '\n')
         end
         try
-            for (target, n) in ("/" => 12, "/#term-bezirk" => 1)
+            for (target, n) in ("/" => 16, "/#term-bezirk" => 1, "/#glossar" => 1)
                 lines = checks(target)
                 @test length(lines) == n
                 for line in lines

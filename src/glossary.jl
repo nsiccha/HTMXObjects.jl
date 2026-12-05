@@ -314,7 +314,11 @@ style ([`pico_bridge`](@ref)), that holds its heading and its size
 (`Glossary · 100 terms in 11 topics`; `Glossar · 100 Begriffe in 11 Themen`
 under `__lang__ = "de"`). That is the default where the glossary sits among
 other content (no `level=1`), such as below a CV or at the end of an article;
-a page that is the glossary alone (`level=1`) shows it open.
+a page that is the glossary alone (`level=1`) shows it open. A link to the
+glossary opens the bar as one to an entry does: to its section (in a
+`numbered` document, `#section-<n>`), or to an element of the page that begins
+with it, such as an app's `<section id="glossary">` around it that a nav links
+to.
 
 In Markdown, `?plain` and a [`pdf_report`](@ref) the glossary is the same in
 every form: each topic a section, each entry a paragraph opening with the term
@@ -969,7 +973,12 @@ sorts the column, a tap on its label still does.
 A link to an entry of a [`glossary_section`](@ref) in its browse form, and a
 page opened at one (`#term-<id>`), open the glossary when it is collapsed,
 clear a search or topic that hides the entry, and bring the entry into view,
-highlighted.
+highlighted. A link to the collapsed glossary itself, and a page opened at it,
+open it as well and bring it into view as any link's target: an address naming
+the glossary's section or anything inside it, or an element that begins with
+the glossary, such as an app's own `<section id="glossary">` around it that a
+nav links to. An element that only holds the glossary further down,
+such as a page's `<main>`, leaves it closed.
 
 Without the runtime, the stylesheet ([`htmxo_utility_styles`](@ref)) still
 opens the box below the term while it is hovered or focused, and a tap follows
@@ -1069,36 +1078,53 @@ glossary_script() = h.script(Raw(raw"""
   document.addEventListener('scroll', follow, true);
   window.addEventListener('resize', follow);
 
-  // An entry of a glossary in its browse form opened by a link or the address
-  // (`#term-<id>`): its collapsed glossary opens, a search or topic that hides
-  // it is cleared (`htmxoDeck.show`), and it is brought into view, where
-  // `:target` highlights it. A link on the page reveals it before the browser
-  // follows it, so the browser scrolls to it as to any target.
-  function entryOf(hash) {
-    if (!/^#term-/.test(hash)) return null;
+  // A link on the page or the address that asks for a glossary opens it when
+  // it is collapsed. It asks for it when its target is the glossary's section,
+  // its bar or anything inside it, such as an entry (`#term-<id>`), or an
+  // element that begins with the glossary, such as an app's own
+  // `<section id="glossary">` around it that a nav links to. A target that
+  // only holds the glossary further down (a page's `<main>`) leaves it closed.
+  // An entry of a glossary in its browse form is also shown: a search or topic
+  // that hides it is cleared (`htmxoDeck.show`), and it is brought into view,
+  // where `:target` highlights it. A link on the page opens the glossary before
+  // the browser follows it, so the browser scrolls to the target as to any.
+  function targetOf(hash) {
     var id;
     try { id = decodeURIComponent(hash.slice(1)); } catch (_) { return null; }
-    var entry = document.getElementById(id);
-    return entry && entry.closest('.htmxo-glossary-deck') ? entry : null;
+    return id ? document.getElementById(id) : null;
   }
-  function reveal(entry) {
-    var box = entry.closest('details.htmxo-glossary-disclosure');
-    if (box && !box.open) box.open = true;
-    var deck = entry.closest('[data-htmxo-deck]');
-    if (deck && window.htmxoDeck && window.htmxoDeck.show) window.htmxoDeck.show(deck, entry.id);
+  function glossaryOf(target) {
+    var box = target.closest('details.htmxo-glossary-disclosure');
+    if (box) return box;
+    for (var el = target; el; el = el.firstElementChild) {
+      if (el.matches('.htmxo-glossary-section')) return el.querySelector(':scope > details.htmxo-glossary-disclosure');
+    }
+    return null;
+  }
+  // True when it opened the glossary or showed an entry: what the browser
+  // scrolled to before then has moved or was hidden, so an address brings its
+  // target into view again, as the browser does after a link's click.
+  function reveal(target) {
+    var box = glossaryOf(target), changed = false;
+    if (box && !box.open) { box.open = true; changed = true; }
+    var deck = /^term-/.test(target.id) && target.closest('.htmxo-glossary-deck') ? target.closest('[data-htmxo-deck]') : null;
+    if (deck) {
+      if (window.htmxoDeck && window.htmxoDeck.show) window.htmxoDeck.show(deck, target.id);
+      changed = true;
+    }
+    return changed;
   }
   function revealHash() {
-    var entry = entryOf(location.hash);
-    if (!entry) return;
-    reveal(entry);
-    entry.scrollIntoView({block: 'start'});
+    var target = targetOf(location.hash);
+    if (target && reveal(target)) target.scrollIntoView({block: 'start'});
   }
   document.addEventListener('click', function (e) {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var link = e.target instanceof Element ? e.target.closest('a[href*="#term-"]') : null;
-    if (!link || link.origin !== location.origin || link.pathname !== location.pathname || link.search !== location.search) return;
-    var entry = entryOf(link.hash);
-    if (entry) reveal(entry);
+    var link = e.target instanceof Element ? e.target.closest('a[href*="#"]') : null;
+    if (!(link instanceof HTMLAnchorElement) || link.origin !== location.origin ||
+        link.pathname !== location.pathname || link.search !== location.search) return;
+    var target = targetOf(link.hash);
+    if (target) reveal(target);
   });
   window.addEventListener('hashchange', revealHash);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', revealHash);
