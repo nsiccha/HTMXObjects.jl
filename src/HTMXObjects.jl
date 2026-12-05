@@ -19952,28 +19952,113 @@ _normalize_doc(d) = nothing  # Expr (:string with interpolation) — skip initia
 # added the `doc` field yet (degrades to doc=nothing until DO's change lands).
 _decl_doc(info) = _normalize_doc(get(info, :doc, nothing))
 
-# Parse a Julia `# Arguments` section from a docstring into a name→description
-# map. Lines matching `- \`name\`: description` under a `# Arguments` header
-# are collected; the section ends at the next `#`-header. Names not in the
-# route sig are ignored; sig args absent from the section get doc=nothing.
-function _parse_arguments_section(doc::AbstractString)
-    result = Dict{Symbol,String}()
-    in_args = false
+# A docstring's `# Arguments` section, read once for both of its uses: `docs`
+# maps each documented name to its entry's text (`reflect`'s param `doc`, so
+# also OpenAPI's param `description` and a generated control's label), and
+# `rest` is the docstring without those entries (OpenAPI's operation
+# `description`). The section runs from a `# Arguments` heading to the next
+# `#` heading. An entry is a list item that opens with code-spanned names
+# and a colon: ``- `name`: text``, ``- `a`, `b`: text`` (every name gets the
+# text) or the Julia manual's ``- `n::Integer=1`: text``. Its text runs on
+# over the lines below it, indented or not, up to a blank line, the next list
+# item or a heading, and is joined with spaces. A paragraph indented under it
+# after a blank line is its next paragraph, kept after a blank line as in a
+# `@param` docstring (a generated control's label, then its help text). Any
+# other line of the section stays in `rest` under the heading; the heading is
+# dropped only when entries are all the section holds. Names the route does
+# not take are ignored; its arguments without an entry get doc=nothing.
+const _ARGUMENTS_ITEM = r"^([ \t]*)[-*+][ \t]+(.*)$"
+const _ARGUMENTS_HEAD = r"^((?:`[^`]+`[ \t]*,[ \t]*)*`[^`]+`)[ \t]*:(?:[ \t]+(.*))?$"
+const _ARGUMENTS_NAME = r"^(\w+)(?:[ \t]*::[^=]+(?:=.*)?)?$"
+
+# The names a list item's content documents, with the text on its first line,
+# or `nothing` when the item is no entry.
+function _arguments_entry_head(content::AbstractString)
+    m = match(_ARGUMENTS_HEAD, content)
+    m === nothing && return nothing
+    names = Symbol[]
+    for span in eachmatch(r"`([^`]+)`", m.captures[1])
+        name = match(_ARGUMENTS_NAME, strip(span.captures[1]))
+        name === nothing && return nothing
+        push!(names, Symbol(name.captures[1]))
+    end
+    (names, something(m.captures[2], ""))
+end
+
+_indent_width(line::AbstractString) = length(line) - length(lstrip(line))
+
+# Record a finished entry: every name it documents gets its text, paragraphs
+# joined by a blank line. An entry with no text documents nothing.
+function _record_argument_entry!(docs, names, paragraphs)
+    text = join((join(p, ' ') for p in paragraphs if !isempty(p)), "\n\n")
+    isempty(text) || foreach(name -> docs[name] = text, names)
+    docs
+end
+
+function _arguments_section(doc::AbstractString)
+    docs = Dict{Symbol,String}()
+    rest = String[]
+    in_section = false
+    heading = 0          # length(rest) before the open section's heading
+    kept = false         # the open section keeps a line that is no entry's
+    names = Symbol[]     # the open entry's names; empty when none is open
+    paragraphs = Vector{String}[]
+    indent = 0           # the open entry's list-marker indentation
+    blanks = 0           # blank lines since the section's last non-blank line
     for line in split(doc, '\n')
         stripped = strip(line)
-        if stripped == "# Arguments"
-            in_args = true
+        if in_section && startswith(stripped, "#")
+            _record_argument_entry!(docs, names, paragraphs)
+            empty!(names)
+            empty!(paragraphs)
+            # A section of entries alone leaves no trace in `rest`.
+            kept ? append!(rest, fill("", blanks)) : resize!(rest, heading)
+            in_section = false
+        end
+        if !in_section
+            if stripped == "# Arguments"
+                in_section, heading, kept, blanks = true, length(rest), false, 0
+            end
+            push!(rest, line)
             continue
         end
-        if in_args
-            !isempty(stripped) && startswith(stripped, "#") && break
-            m = match(r"^-\s+`(\w+)`:\s+(.+)$", stripped)
-            m === nothing && continue
-            result[Symbol(m.captures[1])] = String(strip(m.captures[2]))
+        if isempty(stripped)
+            blanks += 1
+            continue
         end
+        item = match(_ARGUMENTS_ITEM, line)
+        width = _indent_width(line)
+        if !isempty(names) && (width > indent || (blanks == 0 && item === nothing))
+            # The open entry's own text: a continuation line, a nested list
+            # item, or (after a blank line) its next paragraph.
+            blanks == 0 || push!(paragraphs, String[])
+            push!(last(paragraphs), String(stripped))
+        else
+            _record_argument_entry!(docs, names, paragraphs)
+            empty!(names)
+            empty!(paragraphs)
+            head = item === nothing ? nothing : _arguments_entry_head(item.captures[2])
+            if head === nothing
+                # Not an entry: it stays in the description, under the heading.
+                append!(rest, fill("", blanks))
+                push!(rest, line)
+                kept = true
+            else
+                append!(names, head[1])
+                indent = width
+                push!(paragraphs, isempty(head[2]) ? String[] : [String(strip(head[2]))])
+            end
+        end
+        blanks = 0
     end
-    result
+    if in_section
+        _record_argument_entry!(docs, names, paragraphs)
+        kept || resize!(rest, heading)
+    end
+    (docs=docs, rest=rest)
 end
+
+_parse_arguments_section(doc::AbstractString) = _arguments_section(doc).docs
 
 _reflect_resolve_type(_mod, ::Nothing) = nothing
 function _reflect_resolve_type(mod, ty)
@@ -20169,7 +20254,10 @@ end
 Reflect the route tree of an `@htmx` app type `T` into plain data — one
 descriptor per route, with `verb`, mount-resolved `path`, `name`, `doc`, and
 `params`. Each param carries `name`, `source` (`:path`/`:query`/`:body`),
-resolved `type`, `required`, `default`, `doc`, and `inherited`. The single
+resolved `type`, `required`, `default`, `doc`, and `inherited`. A route
+argument's `doc` is its whole entry under the route docstring's
+`# Arguments` heading: ``- `name`: text`` with any continuation lines,
+``- `a`, `b`: text`` for each name, or ``- `n::Integer=1`: text``. The single
 ergonomic entry point for schema-autogen
 (the KB-MCP), docs, and tooling; mirrors the registration walk so paths/verbs
 match what `route!` registers.

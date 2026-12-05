@@ -99,28 +99,12 @@ function _openapi_summary(doc::AbstractString)
     line === nothing ? nothing : String(line)
 end
 
-# A route docstring minus its `# Arguments` section (those lines already
-# became per-parameter `description`s). Mirrors `_parse_arguments_section`'s
-# section bounds so the two never disagree about where the section ends.
+# A route docstring minus its `# Arguments` entries (those already became
+# per-parameter `description`s). `_arguments_section` reads the section for
+# both, so each line lands in exactly one of them; a line of the section that
+# is no entry stays here, under the heading.
 function _openapi_description_body(doc::AbstractString)
-    kept = String[]
-    in_args = false
-    for line in split(doc, '\n')
-        stripped = strip(line)
-        if stripped == "# Arguments"
-            in_args = true
-            continue
-        end
-        if in_args
-            if !isempty(stripped) && startswith(stripped, "#")
-                in_args = false
-            else
-                continue
-            end
-        end
-        push!(kept, line)
-    end
-    body = strip(join(kept, '\n'))
+    body = strip(join(_arguments_section(doc).rest, '\n'))
     isempty(body) ? nothing : String(body)
 end
 
@@ -373,8 +357,10 @@ doc = openapi(MyApp; title="My API", version="2.0.0")
 - `paths` maps each mount-resolved route path to its HTTP-method operations.
   Path params keep `reflect`'s `{name}` spelling, which is already OpenAPI's.
 - A route docstring's first non-empty line becomes the operation `summary`;
-  the remainder (minus any `# Arguments` section, which already became
-  per-parameter descriptions) becomes `description`.
+  the remainder becomes `description`, minus the `# Arguments` entries, which
+  already became per-parameter descriptions (an entry's continuation lines
+  included, and the same text for each name of ``- `a`, `b`: text``). A line
+  of that section that is no entry stays in `description` under its heading.
 - `:path` params and GET/DELETE query params become `parameters` entries;
   POST/PUT/PATCH body params become a `requestBody` with both
   `application/x-www-form-urlencoded` and `application/json` content.
