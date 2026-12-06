@@ -24008,14 +24008,18 @@ end
 # the HTML-only ⓘ after the label. The ⓘ is a target of its own: hovering it,
 # or a click or tap on it, opens the explanation in the box of a term's use
 # (`glossary_script`), and it never sorts the column. A finger cannot hover,
-# and touch browsers never show a `title`.
+# and touch browsers never show a `title`. The mark's text is " ⓘ", so a
+# narrow heading can break after the space; the glyph has a span of its own,
+# a box that never splits, which carries a touch screen's 44 px target
+# (`htmxo_utility_styles`).
 _header_content(hdr::AbstractString) = (String(hdr),)
 _header_content(col::ColumnSpec) = (col.label,)
 _header_help_attrs(::AbstractString) = (;)
 _header_help_attrs(col::ColumnSpec) = isnothing(col.help) ? (;) : (; title=col.help)
 _column_help(::AbstractString) = ()
 _column_help(col::ColumnSpec) = isnothing(col.help) ? () : (html_only(h.span(
-    h.span(" ⓘ"; class="htmxo-column-help-mark"), h.span(col.help; class="htmxo-term-def");
+    h.span(" ", h.span("ⓘ"; class="htmxo-column-help-glyph"); class="htmxo-column-help-mark"),
+    h.span(col.help; class="htmxo-term-def");
     class="htmxo-term htmxo-column-help", aria_hidden="true", onclick="event.stopPropagation()")),)
 # The content of a `<th>` that does not sort: the label carries the title, so
 # the ⓘ beside it shows its box alone.
@@ -43245,8 +43249,10 @@ a horizontal menu.
 On a touch screen (`pointer: coarse`, a phone's desktop view included) the
 small controls are at least 44 px tall: a pinned term box's link to the
 glossary, a table's "Columns" button with its rows and Reset, the contents
-links, and a column's ⓘ, a 44 px box of its own. A mouse leaves them as they
-are. [`caption_style`](@ref) does the same for a caption's buttons.
+links. A column's ⓘ keeps its size and place in the heading, and a 44 × 44 px
+target is laid over it, so a heading is as high and as wide as with a mouse. A
+mouse leaves them as they are. [`caption_style`](@ref) does the same for a
+caption's buttons.
 
 Class prefixes:
 - `u-`            general utilities (display, layout, typography, spacing)
@@ -44404,17 +44410,21 @@ nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
 /* On a touch screen (a phone, a tablet, a phone's desktop view) the small
    controls are targets a finger can hit: at least 44 px tall, by padding, not
    larger text (Apple's guideline; WCAG 2.5.5). A pinned term box's link to the
-   glossary, a table's column menu button, its rows and Reset, the contents
-   links, and a column's ⓘ, which becomes one 44 px box instead of a glyph
-   whose box can split across two lines under a narrow heading. A mouse
-   leaves them as above. UNLAYERED, beside the rules it enlarges. */
+   glossary, a table's column menu button, its rows and Reset, and the contents
+   links. A column's ⓘ keeps its size and place, so a heading is as high and
+   as wide as with a mouse: a 44 px square centred on its glyph, which takes
+   no room, is the target. The glyph's own span carries it, because the mark
+   can break after its leading space and a split box would anchor it at the
+   space. A mouse leaves them as above. UNLAYERED, beside the rules it
+   enlarges. */
 @media (pointer: coarse) {
   .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
   .htmxo-column-menu-holder > .htmxo-column-menu-toggle,
   .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
   .htmxo-column-menu label { min-height: 44px; margin: 0; }
   nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
-  .htmxo-column-help-mark { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; vertical-align: middle; }
+  .htmxo-column-help-glyph { position: relative; }
+  .htmxo-column-help-glyph::after { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
 }
 """))
 

@@ -33,6 +33,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.240
+
+- On a touch screen a column's ⓘ help mark keeps the size and place it has
+  with a mouse, and its 44 px target is a square centred on the glyph that
+  takes no room in the heading (`htmxo_utility_styles`). Since 0.1.239 the
+  mark was a 44 px inline box: every heading with one grew about 20 px, a
+  marked column about 20 px wider, and a table with many marked columns could
+  overflow its frame. A tap within 22 px of the glyph's centre still opens the
+  help without sorting the column. The glyph now sits in a span of its own,
+  `<span class="htmxo-column-help-glyph">`, inside the mark, so the target
+  stays on the glyph when a narrow heading breaks after the mark's leading
+  space. Snag `help-mark-44px-g-e892bc1c` (reporter Portfolio).
+
 ## 0.1.239
 
 - On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop

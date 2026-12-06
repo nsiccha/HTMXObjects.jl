@@ -353,9 +353,11 @@ end
     @test contains(th, "data-sort-dir=\"asc\"") && contains(th, "aria-sort=\"ascending\"")
     @test contains(th, "title=\"$help\"")
     # The ⓘ is a tap target of its own beside the button: its box shows the
-    # help, and a click on it stops before the <th>'s sort.
+    # help, and a click on it stops before the <th>'s sort. The glyph has a
+    # span of its own, which a line break after the space cannot split.
     @test contains(th, ">Primal</button><span class=\"htmxo-term htmxo-column-help\" aria-hidden=\"true\" " *
-        "onclick=\"event.stopPropagation()\"><span class=\"htmxo-column-help-mark\"> ⓘ</span>" *
+        "onclick=\"event.stopPropagation()\"><span class=\"htmxo-column-help-mark\"> " *
+        "<span class=\"htmxo-column-help-glyph\">ⓘ</span></span>" *
         "<span class=\"htmxo-term-def\">$help</span></span>")
     # Markdown keeps the column name only.
     md = HTMXObjects.to_markdown_string(table)
