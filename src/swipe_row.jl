@@ -35,6 +35,8 @@ const _SWIPE_ROW_SCRIPT = """
   var ROW = matchMedia('$(_SWIPE_ROW_MEDIA)');
   var ROWS = '[data-htmxo-swipe-row]', CUT = 'data-htmxo-swipe-cut';
   // 40 px: the fade's width, so an item scrolled into view is never under it.
+  // An item too wide for that on both sides (a long topic on a narrow phone)
+  // is centred instead, and one wider than the row shows its left end.
   var PAD = 40;
   function fit(row) {
     var at = Math.abs(row.scrollLeft), rest = row.scrollWidth - row.clientWidth - at;
@@ -52,8 +54,9 @@ const _SWIPE_ROW_SCRIPT = """
     if (!item) { var named = row.getAttribute('data-htmxo-swipe-row'); item = named ? itemOf(row, row.querySelector(named)) : null; }
     if (!item || row.scrollWidth <= row.clientWidth) return;
     var r = item.getBoundingClientRect(), u = row.getBoundingClientRect();
-    if (r.left < u.left + PAD) row.scrollLeft -= u.left + PAD - r.left;
-    else if (r.right > u.right - PAD) row.scrollLeft += r.right - u.right + PAD;
+    var pad = Math.max(0, Math.min(PAD, (u.width - r.width) / 2));
+    if (r.left < u.left + pad) row.scrollLeft -= u.left + pad - r.left;
+    else if (r.right > u.right - pad) row.scrollLeft += Math.min(r.right - u.right + pad, r.left - u.left);
   }
   // row -> what to scroll into view first: an item, `true` (its current
   // item) or `false` (nothing, the edge alone).
