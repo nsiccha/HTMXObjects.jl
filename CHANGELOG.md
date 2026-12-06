@@ -33,6 +33,30 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.239
+
+- On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop
+  view) the small controls are at least 44 px tall, by padding, not larger
+  text: a pinned term box's link to the glossary (`.htmxo-term-more`), a
+  table's "Columns" button with its rows and Reset, a numbered document's
+  contents links, and a column's ⓘ help mark, which becomes one 44 px box
+  instead of a glyph whose box could split across two lines under a narrow
+  heading (`htmxo_utility_styles`). So are a caption's buttons
+  (`.caption-action`: a table's CSV button, and AlgebraOfVega's Export,
+  Share and interval switches, which were 23 px) and the toggle of a long
+  caption text (`caption_style`). A mouse keeps them as they were.
+- On a phone (a touch screen narrower than 576 px) a `tabset` bar too wide for
+  the screen stays one row that the finger swipes sideways, as a gallery's
+  chips and a deck's pills do since 0.1.238, instead of wrapping onto rows
+  that push the panel down (six tabs took four rows, 181 px, on a 390 px
+  phone; `tabset_styles`). `tabset_script` now carries the same swipe-row
+  runtime (`window.htmxoSwipeRow`) and hands it each tab bar: the open tab is
+  scrolled into view, sideways only, when it opens, when a page is opened at
+  it and when a tab bar in a panel shows, and the edge with more tabs beyond
+  it fades (`data-htmxo-swipe-cut` on the row). A phone's desktop view, a
+  tablet and a mouse keep the wrapping bar. Snag `used-htmxobjects-1608a157`
+  (reporter Portfolio), user design pick `1d0jya5`.
+
 ## 0.1.238
 
 - On a phone (a touch screen narrower than 576 px) a gallery's and a card
