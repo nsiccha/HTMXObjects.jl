@@ -27,15 +27,15 @@
     for selector in (".htmxo-term[data-htmxo-term-pinned] .htmxo-term-more",
                      ".htmxo-column-menu-holder > .htmxo-column-menu-toggle",
                      ".htmxo-column-menu > .htmxo-column-reset", ".htmxo-column-menu label",
-                     "nav.htmxo-contents li > a", ".htmxo-column-help-glyph::after")
+                     "nav.htmxo-contents li > a", ".htmxo-column-help-glyph::before")
         @test occursin(selector, block)
     end
     @test count("min-height: 44px", block) == 4
-    # The ⓘ's target: a 44 px square on its glyph, out of the line's flow. The
-    # mark itself keeps its mouse size.
-    @test occursin(r"\.htmxo-column-help-glyph \{ position: relative; \}", block)
-    @test occursin(r"\.htmxo-column-help-glyph::after \{[^}]*position: absolute;[^}]*width: 44px; height: 44px; margin: -22px 0 0 -22px;"s, block)
-    @test !occursin(".htmxo-column-help-mark", block)
+    # The ⓘ's target: a 44 px square on its glyph, out of the line's flow, at
+    # the glyph's start and on its line. The mark itself keeps its mouse size.
+    @test occursin(r"\.htmxo-column-help-glyph \{ position: relative; white-space: nowrap; \}", block)
+    @test occursin(r"\.htmxo-column-help-glyph::before \{[^}]*position: absolute;[^}]*width: 44px; height: 44px; margin: -22px 0 0 -22px;"s, block)
+    @test !occursin(".htmxo-column-help-mark", block) && !occursin("::after", block)
     # Padding, not larger text.
     @test !occursin("font-size", block)
 
@@ -162,6 +162,11 @@ end
         # points 20 px above, below, left and right of the ⓘ's centre a tap
         # sends to the ⓘ (`hits`), of those inside the frame (`inside`), and a
         # point 20 px beside it on its line (`tap`), where its open box never lies.
+        # `sweep`: a copy of the explained heading cell, alone in a fixed-layout
+        # copy of its table, at every half pixel from 70 px narrower to 40 px
+        # wider: the cell's height, where the glyph lies in it, and how many
+        # boxes the glyph and the mark have. A heading of any width breaks
+        # where a mouse's does only if these are the same.
         HEAD = raw"""
         (() => {
             const table = document.querySelector('#diag').closest('table'), mark = table.querySelector('.htmxo-column-help-mark');
@@ -179,9 +184,20 @@ end
                 const e = document.elementFromPoint(x, y);
                 if (e && e.closest('.htmxo-column-help-mark') === mark) hits += d;
             }
-            return ['head=' + [table, ...table.tHead.rows[0].cells].map(size).join(','),
-                'frame=' + frame.scrollWidth + '/' + frame.clientWidth, 'hits=' + (hits || '-'), 'inside=' + (inside || '-'),
-                'tap=' + Math.round(inside.includes('l') ? cx - 20 : cx + 20) + ',' + Math.round(cy)].join(' ');
+            const head = [table, ...table.tHead.rows[0].cells].map(size).join(','), fw = frame.scrollWidth + '/' + frame.clientWidth;
+            const th = mark.closest('th'), t = table.cloneNode(false), tr = document.createElement('tr'), c = th.cloneNode(true);
+            t.removeAttribute('id'); t.style.cssText = 'position: absolute; left: 0; top: 0; table-layout: fixed';
+            tr.appendChild(c); t.appendChild(document.createElement('thead')).appendChild(tr); table.parentElement.appendChild(t);
+            const w0 = Math.round(th.getBoundingClientRect().width), sweep = [];
+            for (let w = w0 - 70; w <= w0 + 40; w += 0.5) {
+                t.style.width = w + 'px';
+                const r = c.getBoundingClientRect(), gs = c.querySelector('.htmxo-column-help-glyph').getClientRects(), q = gs[gs.length - 1];
+                sweep.push([w, r.height.toFixed(1), (q.left - r.left).toFixed(1), (q.top - r.top).toFixed(1), gs.length,
+                    c.querySelector('.htmxo-column-help-mark').getClientRects().length].join(':'));
+            }
+            t.remove();
+            return ['head=' + head, 'frame=' + fw, 'hits=' + (hits || '-'), 'inside=' + (inside || '-'),
+                'tap=' + Math.round(inside.includes('l') ? cx - 20 : cx + 20) + ',' + Math.round(cy), 'sweep=' + sweep.join(';')].join(' ');
         })()
         """
         facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE) * " " * evaluate(b, HEAD)), '='))
@@ -299,11 +315,16 @@ end
                     end
                     # The ⓘ's target takes no room: its mark, the table, every
                     # heading cell and the frame's scroll width are as without
-                    # the touch rules, where nothing 20 px away reaches it.
-                    for k in ("mark", "head", "frame")
+                    # the touch rules, where nothing 20 px away reaches it, and
+                    # the heading breaks its lines as there at every width.
+                    for k in ("mark", "head", "frame", "sweep")
                         @test f[k] == c[k]
                     end
                     @test c["hits"] == "-"
+                    # The sweep is a real one: over its widths the glyph moves
+                    # between lines and the heading changes height.
+                    @test length(unique(split(r, ':')[4] for r in split(c["sweep"], ';'))) > 1
+                    @test length(unique(split(r, ':')[2] for r in split(c["sweep"], ';'))) > 1
                     # Taller, not wider: the Export button keeps its label's spaces.
                     @test f["exportw"] == c["exportw"]
 
@@ -330,7 +351,7 @@ end
                         @test m["hits"] == "-"
                         # The phone's desktop view lays the table out as a mouse does.
                         if width == 980
-                            for k in ("mark", "head", "frame")
+                            for k in ("mark", "head", "frame", "sweep")
                                 @test d[k] == m[k]
                             end
                         end

@@ -44415,16 +44415,20 @@ nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
    as wide as with a mouse: a 44 px square centred on its glyph, which takes
    no room, is the target. The glyph's own span carries it, because the mark
    can break after its leading space and a split box would anchor it at the
-   space. A mouse leaves them as above. UNLAYERED, beside the rules it
-   enlarges. */
+   space. The square is the glyph's `::before`, kept on the glyph's line by
+   `nowrap`: Chromium may break a line at an out-of-flow box, and at the
+   glyph's start that is just after the space, where a line may break anyway.
+   As an `::after` it let the mark's right padding wrap alone, so the glyph
+   stayed on a line a mouse wraps it from. A mouse leaves them as above.
+   UNLAYERED, beside the rules it enlarges. */
 @media (pointer: coarse) {
   .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
   .htmxo-column-menu-holder > .htmxo-column-menu-toggle,
   .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
   .htmxo-column-menu label { min-height: 44px; margin: 0; }
   nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
-  .htmxo-column-help-glyph { position: relative; }
-  .htmxo-column-help-glyph::after { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+  .htmxo-column-help-glyph { position: relative; white-space: nowrap; }
+  .htmxo-column-help-glyph::before { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
 }
 """))
 

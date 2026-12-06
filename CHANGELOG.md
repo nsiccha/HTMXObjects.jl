@@ -36,8 +36,9 @@
 ## 0.1.240
 
 - On a touch screen a column's ⓘ help mark keeps the size and place it has
-  with a mouse, and its 44 px target is a square centred on the glyph that
-  takes no room in the heading (`htmxo_utility_styles`). Since 0.1.239 the
+  with a mouse, and a heading of any width breaks its lines where it does with
+  a mouse; the 44 px target is a square centred on the glyph that takes no
+  room in the heading (`htmxo_utility_styles`). Since 0.1.239 the
   mark was a 44 px inline box: every heading with one grew about 20 px, a
   marked column about 20 px wider, and a table with many marked columns could
   overflow its frame. A tap within 22 px of the glyph's centre still opens the
