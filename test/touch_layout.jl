@@ -5,7 +5,11 @@
 # view, instead of wrapping onto rows that push the panel down: the swipe-row
 # runtime of a gallery's chips and a deck's pills (`swipe_row.jl`) serves it. A
 # mouse keeps both as they were, and so does a phone's desktop view for the tab
-# bar.
+# bar. A column's ⓘ keeps its size and place, and a 44 px target laid over its
+# glyph takes no room, so a table's heading is the same with a finger as with
+# a mouse (snag help-mark-44px-g-e892bc1c, reporter Portfolio:mobile: a 44 px
+# inline box made headings 20 px higher and pushed a 13-column table out of
+# its frame).
 
 @testitem "touch targets and the swiping tab row are rules for touch screens only" tags=[:unit] begin
     using HTMXObjects
@@ -23,11 +27,15 @@
     for selector in (".htmxo-term[data-htmxo-term-pinned] .htmxo-term-more",
                      ".htmxo-column-menu-holder > .htmxo-column-menu-toggle",
                      ".htmxo-column-menu > .htmxo-column-reset", ".htmxo-column-menu label",
-                     "nav.htmxo-contents li > a", ".htmxo-column-help-mark")
+                     "nav.htmxo-contents li > a", ".htmxo-column-help-glyph::before")
         @test occursin(selector, block)
     end
-    @test count("min-height: 44px", block) == 5
-    @test occursin(r"\.htmxo-column-help-mark \{[^}]*display: inline-flex;[^}]*min-width: 44px;"s, block)
+    @test count("min-height: 44px", block) == 4
+    # The ⓘ's target: a 44 px square on its glyph, out of the line's flow, at
+    # the glyph's start and on its line. The mark itself keeps its mouse size.
+    @test occursin(r"\.htmxo-column-help-glyph \{ position: relative; white-space: nowrap; \}", block)
+    @test occursin(r"\.htmxo-column-help-glyph::before \{[^}]*position: absolute;[^}]*width: 44px; height: 44px; margin: -22px 0 0 -22px;"s, block)
+    @test !occursin(".htmxo-column-help-mark", block) && !occursin("::after", block)
     # Padding, not larger text.
     @test !occursin("font-size", block)
 
@@ -149,7 +157,52 @@ end
                 'mark=' + box(mark) + '/' + mark.getClientRects().length].join(' ');
         })()
         """
-        facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE)), '='))
+        # The explained column's table (`id` names its body) as it is laid out: its size and each
+        # heading cell's, how wide its scrolling frame scrolls, and which of the
+        # points 20 px above, below, left and right of the ⓘ's centre a tap
+        # sends to the ⓘ (`hits`), of those inside the frame (`inside`), and a
+        # point 20 px beside it on its line (`tap`), where its open box never lies.
+        # `sweep`: a copy of the explained heading cell, alone in a fixed-layout
+        # copy of its table, at every half pixel from 70 px narrower to 40 px
+        # wider: the cell's height, where the glyph lies in it, and how many
+        # boxes the glyph and the mark have. A heading of any width breaks
+        # where a mouse's does only if these are the same.
+        HEAD = raw"""
+        (() => {
+            const table = document.querySelector('#diag').closest('table'), mark = table.querySelector('.htmxo-column-help-mark');
+            const glyph = mark.querySelector('.htmxo-column-help-glyph');
+            let frame = table.parentElement;
+            while (frame !== document.body && getComputedStyle(frame).overflowX === 'visible') frame = frame.parentElement;
+            const size = e => { const r = e.getBoundingClientRect(); return r.width.toFixed(1) + 'x' + r.height.toFixed(1); };
+            glyph.scrollIntoView({block: 'center', inline: 'nearest'});
+            const g = glyph.getBoundingClientRect(), f = frame.getBoundingClientRect();
+            const cx = g.left + g.width / 2, cy = g.top + g.height / 2;
+            let hits = '', inside = '';
+            for (const [d, dx, dy] of [['u', 0, -20], ['d', 0, 20], ['l', -20, 0], ['r', 20, 0]]) {
+                const x = cx + dx, y = cy + dy;
+                if (x > f.left && x < f.right && y > f.top && y < f.bottom) inside += d;
+                const e = document.elementFromPoint(x, y);
+                if (e && e.closest('.htmxo-column-help-mark') === mark) hits += d;
+            }
+            const head = [table, ...table.tHead.rows[0].cells].map(size).join(','), fw = frame.scrollWidth + '/' + frame.clientWidth;
+            const th = mark.closest('th'), t = table.cloneNode(false), tr = document.createElement('tr'), c = th.cloneNode(true);
+            t.removeAttribute('id'); t.style.cssText = 'position: absolute; left: 0; top: 0; table-layout: fixed';
+            tr.appendChild(c); t.appendChild(document.createElement('thead')).appendChild(tr); table.parentElement.appendChild(t);
+            const w0 = Math.round(th.getBoundingClientRect().width), sweep = [];
+            for (let w = w0 - 70; w <= w0 + 40; w += 0.5) {
+                t.style.width = w + 'px';
+                const r = c.getBoundingClientRect(), gs = c.querySelector('.htmxo-column-help-glyph').getClientRects(), q = gs[gs.length - 1];
+                sweep.push([w, r.height.toFixed(1), (q.left - r.left).toFixed(1), (q.top - r.top).toFixed(1), gs.length,
+                    c.querySelector('.htmxo-column-help-mark').getClientRects().length].join(':'));
+            }
+            t.remove();
+            return ['head=' + head, 'frame=' + fw, 'hits=' + (hits || '-'), 'inside=' + (inside || '-'),
+                'tap=' + Math.round(inside.includes('l') ? cx - 20 : cx + 20) + ',' + Math.round(cy), 'sweep=' + sweep.join(';')].join(' ');
+        })()
+        """
+        facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE) * " " * evaluate(b, HEAD)), '='))
+        helpopen(b) = evaluate(b, "String(document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').hasAttribute('data-htmxo-term-open'))")
+        sorted(b) = evaluate(b, "String(document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').closest('th').hasAttribute('aria-sort'))")
         num(f, k) = parse(Int, f[k])
         # Whether `#<id>`'s open tab lies inside its row.
         INVIEW = raw"""
@@ -201,7 +254,19 @@ end
                     for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test num(f, k) >= 44
                     end
-                    @test f["mark"] == "44x44/1"
+                    # A finger 20 px from the ⓘ, in every direction inside the
+                    # table's frame, reaches it. A tap 20 px beside the glyph
+                    # opens its help and does not sort the column; a second
+                    # one there closes it.
+                    @test f["hits"] == f["inside"] && length(f["inside"]) >= 3
+                    xy = parse.(Int, split(f["tap"], ','))
+                    @test helpopen(b) == "false"
+                    tap(b, xy[1], xy[2])
+                    @test wait_for(b, "document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').hasAttribute('data-htmxo-term-open')")
+                    @test sorted(b) == "false"
+                    tap(b, xy[1], xy[2])
+                    @test wait_for(b, "!document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').hasAttribute('data-htmxo-term-open')")
+                    @test sorted(b) == "false"
                     # Each caption control's label stays in its middle.
                     @test f["mid"] == "true"
 
@@ -248,7 +313,18 @@ end
                     for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test 0 < num(c, k) < 44
                     end
-                    @test c["mark"] != "44x44/1"
+                    # The ⓘ's target takes no room: its mark, the table, every
+                    # heading cell and the frame's scroll width are as without
+                    # the touch rules, where nothing 20 px away reaches it, and
+                    # the heading breaks its lines as there at every width.
+                    for k in ("mark", "head", "frame", "sweep")
+                        @test f[k] == c[k]
+                    end
+                    @test c["hits"] == "-"
+                    # The sweep is a real one: over its widths the glyph moves
+                    # between lines and the heading changes height.
+                    @test length(unique(split(r, ':')[4] for r in split(c["sweep"], ';'))) > 1
+                    @test length(unique(split(r, ':')[2] for r in split(c["sweep"], ';'))) > 1
                     # Taller, not wider: the Export button keeps its label's spaces.
                     @test f["exportw"] == c["exportw"]
 
@@ -261,6 +337,7 @@ end
                     for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test num(d, k) >= 44
                     end
+                    @test d["hits"] == d["inside"] && length(d["inside"]) >= 3
 
                     # A mouse, at 1400 and 980 px: nothing of the above.
                     for width in (1400, 980)
@@ -271,7 +348,13 @@ end
                         for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                             @test 0 < num(m, k) < 44
                         end
-                        @test m["mark"] != "44x44/1"
+                        @test m["hits"] == "-"
+                        # The phone's desktop view lays the table out as a mouse does.
+                        if width == 980
+                            for k in ("mark", "head", "frame", "sweep")
+                                @test d[k] == m[k]
+                            end
+                        end
                     end
                 end
             finally
