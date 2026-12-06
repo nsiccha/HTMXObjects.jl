@@ -225,6 +225,48 @@
     outline-offset: 1px;
 }
 
+/* On a phone (a touch screen narrower than 576 px: `_SWIPE_ROW_MEDIA` in
+   src/swipe_row.jl, which test/gallery.jl holds this text to) the toolbar
+   keeps its place at the top but is slimmer, a 44 px search box with less
+   space around it, and a section's tag chips are one row the finger swipes
+   sideways, each chip a 44 px target, instead of rows that push the first
+   card off the screen. The controller hands the row to `htmxoSwipeRow`,
+   which scrolls a pressed chip into view and names the edge the row is cut
+   at (`data-htmxo-swipe-cut`), faded here. A phone's desktop view, a tablet
+   and a mouse keep the layout above. The search text stays 16 px, so a
+   phone does not zoom in on it. */
+@media (max-width: 575.98px) and (pointer: coarse) {
+    .htmxo-gallery-toolbar { padding: 0.25rem 0; }
+    .htmxo-gallery-toolbar > input[type="search"] { height: 44px; margin: 0; }
+    .htmxo-gallery section > [data-role="tag-filters"] {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-width: none;
+        /* Room for a chip's focus ring, which the scrolling row would clip. */
+        padding-block: 3px;
+    }
+    .htmxo-gallery section > [data-role="tag-filters"]::-webkit-scrollbar { display: none; }
+    .htmxo-gallery section > [data-role="tag-filters"] > button {
+        flex: none;
+        min-height: 44px;
+        padding-inline: 0.85rem;
+        white-space: nowrap;
+    }
+    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="right"] {
+        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    }
+    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="left"] {
+        -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+    }
+    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="both"] {
+        -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+    }
+}
+
 .htmxo-gallery-empty {
     padding: 1rem 0;
     color: var(--htmxo-muted, currentColor);

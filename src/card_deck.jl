@@ -222,7 +222,11 @@ card are kept in the page address, so a link opens the deck at a card.
   nowhere on a page with one carousel; Home and End, in the deck, go to the
   first and last.
 - The bar holding the controls stays at the top of the window while the deck
-  scrolls by (below `--htmxo-sticky-top`).
+  scrolls by (below `--htmxo-sticky-top`). On a phone (a touch screen narrower
+  than 576 px) the group pills in it are one row that the finger swipes
+  sideways, each pill a 44 px target, with the chosen pill kept in view and
+  the edge where more pills lie faded, so the bar stays about as tall as the
+  search box and one pill; a long list of groups keeps its searchable list.
 - A choice of view or card replaces the page's history entry (no entry per
   card) and keeps htmx's history state, as [`tabset`](@ref) does with its tab.
   A page opened at `?card=<id>`, or at `#<id>` without that parameter, opens
@@ -321,6 +325,14 @@ const _DECK_INIT = "(window.htmxoDeck || (d => console.warn('card_deck: card_dec
 CSS for [`card_deck`](@ref). Layout sits inside `@layer htmxo`; the cards,
 the bar's controls and the rules that hide cards are unlayered, because Pico
 styles `article`, inputs and buttons unlayered.
+
+On a phone (a touch screen narrower than 576 px, `_SWIPE_ROW_MEDIA`) the bar
+keeps its place at the top but holds the search box and one row of group pills
+that the finger swipes sideways, each pill a 44 px target, instead of rows of
+pills that cover the screen. [`card_deck_script`](@ref) keeps the chosen pill
+in view and fades the edge the row is cut at. A long list of groups (past
+`radio_max`) keeps its searchable list; a phone's desktop view, a tablet and a
+mouse keep the wrapping pills.
 """
 card_deck_styles() = h.style(Raw(raw"""
 @layer htmxo {
@@ -343,6 +355,9 @@ card_deck_styles() = h.style(Raw(raw"""
     grid-template-columns: repeat(auto-fill, minmax(min(var(--htmxo-deck-card-width, 18rem), 100%), 1fr));
 }
 .htmxo-deck-group-heading { grid-column: 1 / -1; margin: .25rem 0 0; }
+""" * "@media $(_SWIPE_ROW_MEDIA) {" * raw"""
+.htmxo-deck-bar { padding: .25rem 0; }
+}
 }
 .htmxo-deck-bar .htmxo-deck-search { flex: 1 1 14rem; width: auto; min-width: 0; margin: 0; }
 .htmxo-deck-bar fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
@@ -375,6 +390,32 @@ card_deck_styles() = h.style(Raw(raw"""
 .htmxo-deck[data-htmxo-deck-view="carousel"] > .htmxo-deck-cards > .htmxo-deck-group > .htmxo-deck-card {
     max-width: var(--htmxo-deck-carousel-width, 46rem); margin-inline: auto;
 }
+/* On a phone: a 44 px search box, and the group pills one row that swipes
+   sideways (`htmxoSwipeRow` names the edge it is cut at, faded here). A
+   long list of groups is a `.htmxo-choice-list` and keeps its own look. */
+""" * "@media $(_SWIPE_ROW_MEDIA) {" * raw"""
+.htmxo-deck-bar .htmxo-deck-search { height: 44px; }
+.htmxo-deck-groups > fieldset:not([role], .htmxo-choice-list) {
+    display: flex; flex-wrap: nowrap; gap: .35rem; overflow-x: auto; overscroll-behavior-x: contain;
+    scrollbar-width: none; padding-block: 4px; /* room for a pill's focus ring, which the row would clip */
+}
+.htmxo-deck-groups > fieldset:not([role], .htmxo-choice-list)::-webkit-scrollbar { display: none; }
+.htmxo-deck-groups > fieldset:not([role]) > label:has(> input[type="radio"]) {
+    flex: none; max-width: none; min-height: 44px; margin: 0; white-space: nowrap;
+}
+.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="right"] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+}
+.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="left"] {
+    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+    mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+}
+.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="both"] {
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+}
+}
 """))
 
 """
@@ -382,9 +423,11 @@ card_deck_styles() = h.style(Raw(raw"""
 
 Client runtime for [`card_deck`](@ref): delegated listeners that serve every
 deck however it reaches the page (page load, htmx swap), and
-`window.htmxoDeck`. Safe to include more than once.
+`window.htmxoDeck`. Safe to include more than once. It carries the swipe-row
+runtime (`window.htmxoSwipeRow`), which on a phone keeps the one-row group
+pills scrolled to the chosen pill.
 """
-card_deck_script() = h.script(Raw(raw"""
+card_deck_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * raw"""
 (function () {
   if (window.htmxoDeck) return;
   var VIEWS = ['grid', 'carousel'];
@@ -402,6 +445,9 @@ card_deck_script() = h.script(Raw(raw"""
   }
   function part(deck, selector) { return deck.querySelector(':scope > .htmxo-deck-bar ' + selector); }
   function bar(deck) { return deck.querySelector(':scope > .htmxo-deck-bar'); }
+  // The group pills, which on a phone are one row that swipes sideways
+  // (`card_deck_styles`); a long list of groups has none.
+  function pills(deck) { return part(deck, '.htmxo-deck-groups > fieldset:not([role]):not(.htmxo-choice-list)'); }
   function text(deck, name) { return deck.dataset['text' + name] || ''; }
   function fill(words, values) {
     return words.replace(/\{(\w+)\}/g, function (m, k) { return k in values ? String(values[k]) : m; });
@@ -483,6 +529,8 @@ card_deck_script() = h.script(Raw(raw"""
       var pill = count.closest('label');
       if (pill) pill.toggleAttribute('data-htmxo-deck-none', k === 0);
     });
+    // The counts change the pills' widths, and with them where the row is cut.
+    if (pills(deck)) window.htmxoSwipeRow.fit(pills(deck));
     deck.querySelectorAll(':scope > .htmxo-deck-cards > .htmxo-deck-group').forEach(function (section) {
       section.toggleAttribute('data-htmxo-deck-empty', !section.querySelector(':scope > .htmxo-deck-card:not([data-htmxo-deck-out])'));
     });
@@ -563,6 +611,8 @@ card_deck_script() = h.script(Raw(raw"""
       }
     }
     if (!current(deck)) mark(deck, cards(deck)[0] || null);
+    // The chosen pill is kept in view where the pills swipe.
+    if (pills(deck)) window.htmxoSwipeRow(pills(deck), 'input:checked');
     filter(deck);
     var b = bar(deck);
     if (b && window.ResizeObserver && !deck.htmxoDeckObserved) {
@@ -580,6 +630,7 @@ card_deck_script() = h.script(Raw(raw"""
       if (input) input.value = '';
       if (all) all.checked = true;
       filter(deck);
+      if (all && pills(deck)) window.htmxoSwipeRow(pills(deck));
     }
     measure(deck);
     go(deck, card);

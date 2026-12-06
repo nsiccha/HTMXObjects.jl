@@ -45851,6 +45851,7 @@ end
 include("live_thread.jl")
 include("pdf_text_layer.jl")
 include("pdf_panel.jl")
+include("swipe_row.jl")
 include("card_deck.jl")
 include("code_editor.jl")
 
@@ -47047,6 +47048,13 @@ chip narrows, and a chip that would leave no card is disabled; with
 box (a card must pass both), and a section with no card left is hidden,
 as with search. A section without tags gets no chips.
 
+On a phone (a touch screen narrower than 576 px) the toolbar keeps its place
+at the top but is slimmer, about 52 px, and a section's chips are one row
+that the finger swipes sideways, each chip a 44 px target, instead of rows
+that push the first card off the screen. The controller keeps a pressed chip
+in view and fades the edge where more chips lie beyond. A phone's desktop
+view, a tablet and a mouse keep the layout as it is.
+
 Each section carries `id` = its section key (`<section id="2-software"
 data-section="2-software">`), as each card carries its card id, so a page's
 nav links reach it with `href="#2-software"`. A section key equal to a card
@@ -47204,9 +47212,11 @@ The inline JS that wires up the gallery toolbar. Returned as a string
 so it can be embedded as `h.script(gallery_controls_script())`. Idempotent:
 running it multiple times against the same root is harmless (each run
 re-binds listeners on the same elements; classes are re-derived from
-the current input/select state).
+the current input/select state). It carries the swipe-row runtime
+(`window.htmxoSwipeRow`), which on a phone keeps a section's one-row tag
+chips scrolled to a pressed chip.
 """
-gallery_controls_script() = """
+gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
 (() => {
     // Initialize every uninitialized `.htmxo-gallery-root` on the page,
     // not just the closest one to the current script. htmx may execute
@@ -47243,6 +47253,9 @@ gallery_controls_script() = """
             chipsOf(group).forEach(b => b.setAttribute('aria-pressed',
                 String(wanted.includes(b.dataset.tag))));
         });
+        // On a phone a section's chips are one row that swipes sideways
+        // (the sheet); its first pressed chip is kept in view.
+        chipGroups().forEach(group => window.htmxoSwipeRow(group, '[aria-pressed="true"]'));
 
         const haystack = c => (c.dataset.searchText
             || (c.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim());

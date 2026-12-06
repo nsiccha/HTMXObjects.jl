@@ -33,6 +33,26 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.238
+
+- On a phone (a touch screen narrower than 576 px) a gallery's and a card
+  deck's own bars leave the screen to the cards. `gallery_grid`'s toolbar
+  keeps its place at the top but is slimmer (53 px instead of 83 px: a 44 px
+  search box with less space around it), and a section's tag chips are one row
+  the finger swipes sideways, each chip a 44 px target, instead of rows that
+  pushed the first card down (45 chips took 13 rows, 367 px, on a 390 px
+  phone). A `card_deck`'s bar, such as an opened glossary's, holds the search
+  box and one swiping row of group pills, each 44 px tall (110 px instead of
+  348 px for twelve topics). The pressed chip or chosen pill is scrolled into
+  view, sideways only, when the row appears, when the page is opened with it
+  and when it is tapped, and the edge with more chips or pills beyond it fades
+  (`data-htmxo-swipe-cut` on the row). One runtime, `window.htmxoSwipeRow`,
+  carried by `gallery_controls_script` and `card_deck_script`, serves both. A
+  phone's desktop view, a tablet and a mouse keep the layout as it was, and a
+  deck's long list of groups keeps its searchable list. Snag
+  `gallery-and-deck-4a9edd54` (reporter Portfolio), the user's pick on
+  Portfolio's decision `05kr94b`.
+
 ## 0.1.237
 
 - `window.htmxoDeck.show(deck, id)` measures the deck's bar, so a script that
