@@ -31,6 +31,21 @@
     # Padding, not larger text.
     @test !occursin("font-size", block)
 
+    # The caption's buttons and its long text's toggle: the same, in
+    # `caption_style`, unlayered after the rules they enlarge (snag
+    # used-the-control-4dbb92a0's co-report: AlgebraOfVega's caption buttons
+    # are `.caption-action`s too).
+    captions = css(caption_style())
+    at = findfirst("@media (pointer: coarse) {", captions)
+    @test !isnothing(at) && depth(captions, first(at)) == 0
+    @test first(at) > first(findfirst(".caption-actions > .caption-action { padding", captions))
+    cblock = match(r"@media \(pointer: coarse\) \{(.*?)\n\}"s, captions)[1]
+    @test occursin(r"\.caption-actions > \.caption-action,\s*figcaption\.caption > details\.caption-long > summary \{ min-height: 44px; \}", cblock)
+    # A button stays a button: as a flex box its label's pieces lose their
+    # spaces. Only a link and the toggle are made flex boxes.
+    @test occursin(r"\.caption-actions > a\.caption-action,\s*figcaption\.caption > details\.caption-long > summary \{ display: inline-flex; align-items: center; \}", cblock)
+    @test count("display", cblock) == 1 && !occursin("font-size", cblock)
+
     # The tab bar swipes where a gallery's chips and a deck's pills do, under
     # their media text, and fades the edge the swipe-row runtime names.
     tabs = css(tabset_styles())
@@ -66,6 +81,13 @@ end
         body = h.main(; class="container")(
             link_terms(h.p("A biomarker responds to a dose."; id="prose"), G),
             numbered(contents(), SemanticSection("Purpose", h.p("p")), SemanticSection("Results", h.p("r"))),
+            render_table((Dose=[1, 2], Response=[3, 4]); id="doses",
+                caption=CaptionSpec(; title="Doses", short="per arm", long="Each arm received two doses.")),
+            # AlgebraOfVega's caption actions: its Export button, a label in
+            # pieces, and its download link.
+            with_caption(CaptionSpec(; title="Response"), h.p("chart");
+                actions=(h.button("⬇ ", h.span("Export"), " ▾"; type="button", class="outline caption-action"),
+                         h.a("Data"; href="#", role="button", class="outline caption-action")), id="fig-response"),
             sortable_table(["Run", "Max R-hat", "Min bulk ESS", "Min tail ESS",
                             ColumnSpec("Divergences"; help="A move of the sampler that failed numerically.")], rows; id="diag"),
             h.div(; style="height: 1200px"),
@@ -77,10 +99,10 @@ end
             feedback=false, compose=false, thread=false, treebars_assets=false, preload_version=nothing))
         # The control: the same page without the two new rule blocks (the
         # touch targets, and the tab bar's own swipe rules, not a deck's).
-        coarse = match(r"\n@media \(pointer: coarse\) \{.*?\n\}"s, page).match
+        coarse = r"\n@media \(pointer: coarse\) \{.*?\n\}"s
         swipe = match(Regex("\\n@media \\Q$(HTMXObjects._SWIPE_ROW_MEDIA)\\E \\{\\n    \\.tabset > nav > ul \\{.*?\\n\\}", "s"), page).match
         control = replace(page, coarse => "", swipe => "")
-        @test count("@media (pointer: coarse) {", page) == 1 && count(".tabset > nav > ul[data-htmxo-swipe-cut", page) == 3
+        @test count("@media (pointer: coarse) {", page) == 2 && count(".tabset > nav > ul[data-htmxo-swipe-cut", page) == 3
         @test !occursin("@media (pointer: coarse) {", control) && !occursin(".tabset > nav > ul[data-htmxo-swipe-cut", control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
@@ -103,6 +125,8 @@ end
         (() => {
             const box = e => e ? Math.round(e.getBoundingClientRect().width) + 'x' + Math.round(e.getBoundingClientRect().height) : 'none';
             const tall = s => { const e = document.querySelector(s); return e ? Math.round(e.getBoundingClientRect().height) : -1; };
+            const middle = s => { const e = document.querySelector(s), r = document.createRange(); r.selectNodeContents(e);
+                const t = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return Math.abs(t.top + t.bottom - b.top - b.bottom) <= 4; };
             const ul = document.querySelector('#designs > nav > ul');
             const lines = new Set(Array.from(ul.children).map(li => Math.round(li.getBoundingClientRect().top))).size;
             const term = document.querySelector('#prose .htmxo-term');
@@ -117,7 +141,12 @@ end
             return ['coarse=' + matchMedia('(pointer: coarse)').matches, 'lines=' + lines,
                 'swipes=' + (ul.scrollWidth > ul.clientWidth + 1), 'cut=' + (ul.getAttribute('data-htmxo-swipe-cut') || 'none'),
                 'more=' + more, 'toggle=' + tall('.htmxo-column-menu-toggle'), 'row=' + row, 'reset=' + reset,
-                'contents=' + tall('nav.htmxo-contents li > a'), 'mark=' + box(mark) + '/' + mark.getClientRects().length].join(' ');
+                'contents=' + tall('nav.htmxo-contents li > a'), 'csv=' + tall('#tbl-doses .caption-actions > .caption-action'),
+                'long=' + tall('#tbl-doses figcaption.caption > details.caption-long > summary'),
+                'export=' + tall('#fig-response button.caption-action'), 'link=' + tall('#fig-response a.caption-action'),
+                'exportw=' + document.querySelector('#fig-response button.caption-action').getBoundingClientRect().width.toFixed(1),
+                'mid=' + ['#fig-response button.caption-action', '#fig-response a.caption-action', '#tbl-doses details.caption-long > summary'].every(middle),
+                'mark=' + box(mark) + '/' + mark.getClientRects().length].join(' ');
         })()
         """
         facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE)), '='))
@@ -169,10 +198,12 @@ end
                     f = facts(b)
                     @test f["coarse"] == "true"
                     @test f["lines"] == "1" && f["swipes"] == "true" && f["cut"] == "right"
-                    for k in ("more", "toggle", "row", "reset", "contents")
+                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test num(f, k) >= 44
                     end
                     @test f["mark"] == "44x44/1"
+                    # Each caption control's label stays in its middle.
+                    @test f["mid"] == "true"
 
                     # A tap on the half-shown second tab opens it, brings it into
                     # the row, and leaves the page where it was. Its panel's own
@@ -214,10 +245,12 @@ end
                     @test open_page(b, "$base/control"; ready)
                     c = facts(b)
                     @test parse(Int, c["lines"]) > 1 && c["swipes"] == "false" && c["cut"] == "none"
-                    for k in ("more", "toggle", "row", "reset", "contents")
+                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test 0 < num(c, k) < 44
                     end
                     @test c["mark"] != "44x44/1"
+                    # Taller, not wider: the Export button keeps its label's spaces.
+                    @test f["exportw"] == c["exportw"]
 
                     # A phone's desktop view (980 px, touch): the bar wraps as on
                     # a desktop, and the controls are 44 px for the finger.
@@ -225,7 +258,7 @@ end
                     @test open_page(b, "$base/"; ready)
                     d = facts(b)
                     @test d["coarse"] == "true" && d["swipes"] == "false" && d["cut"] == "none"
-                    for k in ("more", "toggle", "row", "reset", "contents")
+                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                         @test num(d, k) >= 44
                     end
 
@@ -235,7 +268,7 @@ end
                         @test open_page(b, "$base/"; ready)
                         m = facts(b)
                         @test m["coarse"] == "false" && m["swipes"] == "false" && m["cut"] == "none"
-                        for k in ("more", "toggle", "row", "reset", "contents")
+                        for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
                             @test 0 < num(m, k) < 44
                         end
                         @test m["mark"] != "44x44/1"

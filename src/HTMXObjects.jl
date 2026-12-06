@@ -23450,6 +23450,12 @@ beside them, they move below it, wrapping only if the row itself is wider than
 the column. The `.caption-action` button sizing is deliberately **outside any
 `@layer`**: Pico styles buttons unlayered, and an unlayered rule beats any
 `@layer`-ed rule regardless of specificity, so a layered size never applied.
+
+On a touch screen (`pointer: coarse`, a phone's desktop view included) the
+caption's buttons (a table's CSV button, AlgebraOfVega's downloads and
+switches) and the toggle of a long text are at least 44 px tall, by padding,
+not larger text, as the small controls of [`htmxo_utility_styles`](@ref) are.
+A mouse keeps them compact.
 """
 caption_style() = h.style(Raw("""
 @layer htmxo {
@@ -23507,6 +23513,20 @@ figcaption.caption > details.caption-long[open]::details-content {
     border-radius: var(--pico-border-radius, 0.25rem);
 }
 figcaption.caption > details.caption-long > :last-child > :last-child { margin-bottom: 0; }
+/* On a touch screen the caption's buttons and the toggle are targets a finger
+   can hit: at least 44 px tall, not larger text, as `htmxo_utility_styles`'
+   touch block makes the other small controls. A button centres its own label,
+   so it gets only the height: as a flex box it would drop the spaces between
+   its label's pieces ("⬇ Export ▾" read "⬇ Export▾"). A link (AlgebraOfVega's
+   download link: one text run) and the toggle (its chevron, then one text run)
+   become flex boxes to centre theirs. A mouse keeps them as above. UNLAYERED,
+   after the rules it enlarges. */
+@media (pointer: coarse) {
+  .caption-actions > .caption-action,
+  figcaption.caption > details.caption-long > summary { min-height: 44px; }
+  .caption-actions > a.caption-action,
+  figcaption.caption > details.caption-long > summary { display: inline-flex; align-items: center; }
+}
 """))
 
 _wrap_long(s::AbstractString) = h.div(s)
@@ -43226,7 +43246,7 @@ On a touch screen (`pointer: coarse`, a phone's desktop view included) the
 small controls are at least 44 px tall: a pinned term box's link to the
 glossary, a table's "Columns" button with its rows and Reset, the contents
 links, and a column's ⓘ, a 44 px box of its own. A mouse leaves them as they
-are.
+are. [`caption_style`](@ref) does the same for a caption's buttons.
 
 Class prefixes:
 - `u-`            general utilities (display, layout, typography, spacing)

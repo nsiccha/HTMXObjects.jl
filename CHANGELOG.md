@@ -41,7 +41,10 @@
   table's "Columns" button with its rows and Reset, a numbered document's
   contents links, and a column's ⓘ help mark, which becomes one 44 px box
   instead of a glyph whose box could split across two lines under a narrow
-  heading (`htmxo_utility_styles`). A mouse keeps them as they were.
+  heading (`htmxo_utility_styles`). So are a caption's buttons
+  (`.caption-action`: a table's CSV button, and AlgebraOfVega's Export,
+  Share and interval switches, which were 23 px) and the toggle of a long
+  caption text (`caption_style`). A mouse keeps them as they were.
 - On a phone (a touch screen narrower than 576 px) a `tabset` bar too wide for
   the screen stays one row that the finger swipes sideways, as a gallery's
   chips and a deck's pills do since 0.1.238, instead of wrapping onto rows
