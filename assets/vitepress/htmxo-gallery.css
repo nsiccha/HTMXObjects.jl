@@ -231,8 +231,9 @@
    space around it, and a section's tag chips are one row the finger swipes
    sideways, each chip a 44 px target, instead of rows that push the first
    card off the screen. The controller hands the row to `htmxoSwipeRow`,
-   which scrolls a pressed chip into view and names the edge the row is cut
-   at (`data-htmxo-swipe-cut`), faded here. A phone's desktop view, a tablet
+   which scrolls a pressed chip into view and fades the edge the row is cut
+   at, with a button there that scrolls the row (its own style,
+   `_SWIPE_ROW_STYLE` in src/swipe_row.jl). A phone's desktop view, a tablet
    and a mouse keep the layout above. The search text stays 16 px, so a
    phone does not zoom in on it. */
 @media (max-width: 575.98px) and (pointer: coarse) {
@@ -252,18 +253,6 @@
         min-height: 44px;
         padding-inline: 0.85rem;
         white-space: nowrap;
-    }
-    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="right"] {
-        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-    }
-    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="left"] {
-        -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-    }
-    .htmxo-gallery section > [data-role="tag-filters"][data-htmxo-swipe-cut="both"] {
-        -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
     }
 }
 

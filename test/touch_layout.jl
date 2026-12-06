@@ -47,14 +47,15 @@
     @test count("display", cblock) == 1 && !occursin("font-size", cblock)
 
     # The tab bar swipes where a gallery's chips and a deck's pills do, under
-    # their media text, and fades the edge the swipe-row runtime names.
+    # their media text; the edge the swipe-row runtime names fades and shows
+    # its button by the runtime's own style (`_SWIPE_ROW_STYLE`).
     tabs = css(tabset_styles())
     media = HTMXObjects._SWIPE_ROW_MEDIA
     row = match(Regex("@media \\Q$media\\E \\{(.*)\\n\\}", "s"), tabs)
     @test !isnothing(row)
     @test occursin(r"\.tabset > nav > ul \{[^}]*flex-wrap: nowrap;[^}]*overflow-x: auto;"s, row[1])
     @test occursin(r"\.tabset > nav > ul > li > a \{[^}]*white-space: nowrap;"s, row[1])
-    @test all(occursin(".tabset > nav > ul[data-htmxo-swipe-cut=\"$side\"]", row[1]) for side in ("left", "right", "both"))
+    @test !occursin("data-htmxo-swipe-cut", row[1])
     # Elsewhere the bar wraps, as before.
     @test occursin(r"\.tabset > nav > ul \{[^}]*flex-wrap: wrap;"s, tabs[1:first(findfirst("@media", tabs))])
     # The script carries the one runtime, which installs once, and hands it
@@ -102,8 +103,8 @@ end
         coarse = r"\n@media \(pointer: coarse\) \{.*?\n\}"s
         swipe = match(Regex("\\n@media \\Q$(HTMXObjects._SWIPE_ROW_MEDIA)\\E \\{\\n    \\.tabset > nav > ul \\{.*?\\n\\}", "s"), page).match
         control = replace(page, coarse => "", swipe => "")
-        @test count("@media (pointer: coarse) {", page) == 2 && count(".tabset > nav > ul[data-htmxo-swipe-cut", page) == 3
-        @test !occursin("@media (pointer: coarse) {", control) && !occursin(".tabset > nav > ul[data-htmxo-swipe-cut", control)
+        @test count("@media (pointer: coarse) {", page) == 2 && occursin(swipe, page)
+        @test !occursin("@media (pointer: coarse) {", control) && !occursin(swipe, control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
         socket = listen(Sockets.localhost, 0)
@@ -204,13 +205,28 @@ end
                     @test f["mark"] == "44x44/1"
                     # Each caption control's label stays in its middle.
                     @test f["mid"] == "true"
+                    # The bar's cut edge shows its 44 px › (snag
+                    # swipe-row-cut-sh-0acbadf0); a tap on it scrolls the bar,
+                    # opens no tab and leaves the page where it was.
+                    CUE = "document.querySelector('#designs > nav > .htmxo-swipe-cue[data-htmxo-swipe-cue=right]')"
+                    @test evaluate(b, "(() => { const c = $CUE.getBoundingClientRect(), u = document.querySelector('#designs > nav > ul').getBoundingClientRect(); return String(Math.round(c.width) === 44 && Math.abs(c.right - u.right) <= 1 && Math.abs(c.height - u.height) <= 1); })()") == "true"
+                    yc = evaluate(b, "(document.querySelector('#designs').scrollIntoView({block: 'center', behavior: 'instant'}), String(scrollY))")
+                    sleep(0.3)
+                    xy = split(evaluate(b, "(() => { const c = $CUE.getBoundingClientRect(); return Math.round(c.left + c.width / 2) + ' ' + Math.round(c.top + c.height / 2); })()"))
+                    tap(b, parse(Int, xy[1]), parse(Int, xy[2]))
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').scrollLeft > 50")
+                    @test evaluate(b, "document.querySelector('#designs [aria-selected=true]').id") == "designs-tablink-1"
+                    @test evaluate(b, "String(scrollY)") == yc
+                    @test evaluate(b, "location.search") == ""
+                    evaluate(b, "(document.querySelector('#designs > nav > ul').scrollLeft = 0, '')")
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').getAttribute('data-htmxo-swipe-cut') === 'right'")
 
                     # A tap on the half-shown second tab opens it, brings it into
                     # the row, and leaves the page where it was. Its panel's own
                     # tab bar, hidden until now, is fitted as it shows.
                     @test cut(b, "inner") == "none"
                     y0 = evaluate(b, "(document.querySelector('#designs').scrollIntoView({block: 'center', behavior: 'instant'}), String(scrollY))")
-                    at = split(evaluate(b, raw"(() => { const r = document.querySelector('#designs-tablink-2').getBoundingClientRect(), u = document.querySelector('#designs > nav > ul').getBoundingClientRect(); return Math.round(Math.min(r.left + 20, u.right - 10)) + ' ' + Math.round(r.top + r.height / 2); })()"))
+                    at = split(evaluate(b, raw"(() => { const r = document.querySelector('#designs-tablink-2').getBoundingClientRect(), u = document.querySelector('#designs > nav > ul').getBoundingClientRect(); return Math.round(Math.min(r.left + 20, u.right - 54)) + ' ' + Math.round(r.top + r.height / 2); })()"))
                     @test inview(b, "designs") == "Four spots + references:true"
                     @test startswith(evaluate(b, "document.querySelector('#designs-tablink-2').getBoundingClientRect().right > document.querySelector('#designs > nav > ul').getBoundingClientRect().right ? 'cut' : 'whole'"), "cut")
                     tap(b, parse(Int, at[1]), parse(Int, at[2]))

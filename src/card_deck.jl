@@ -225,7 +225,8 @@ card are kept in the page address, so a link opens the deck at a card.
   scrolls by (below `--htmxo-sticky-top`). On a phone (a touch screen narrower
   than 576 px) the group pills in it are one row that the finger swipes
   sideways, each pill a 44 px target, with the chosen pill kept in view and
-  the edge where more pills lie faded, so the bar stays about as tall as the
+  the edge where more pills lie faded and marked by a 44 px › or ‹ button
+  that scrolls the row, so the bar stays about as tall as the
   search box and one pill; a long list of groups keeps its searchable list.
 - A choice of view or card replaces the page's history entry (no entry per
   card) and keeps htmx's history state, as [`tabset`](@ref) does with its tab.
@@ -330,7 +331,8 @@ On a phone (a touch screen narrower than 576 px, `_SWIPE_ROW_MEDIA`) the bar
 keeps its place at the top but holds the search box and one row of group pills
 that the finger swipes sideways, each pill a 44 px target, instead of rows of
 pills that cover the screen. [`card_deck_script`](@ref) keeps the chosen pill
-in view and fades the edge the row is cut at. A long list of groups (past
+in view and fades the edge the row is cut at, with a 44 px › or ‹ button
+there that scrolls the row. A long list of groups (past
 `radio_max`) keeps its searchable list; a phone's desktop view, a tablet and a
 mouse keep the wrapping pills.
 """
@@ -391,7 +393,8 @@ card_deck_styles() = h.style(Raw(raw"""
     max-width: var(--htmxo-deck-carousel-width, 46rem); margin-inline: auto;
 }
 /* On a phone: a 44 px search box, and the group pills one row that swipes
-   sideways (`htmxoSwipeRow` names the edge it is cut at, faded here). A
+   sideways (`htmxoSwipeRow` fades the edge it is cut at and puts a button
+   there, `_SWIPE_ROW_STYLE`). A
    long list of groups is a `.htmxo-choice-list` and keeps its own look. */
 """ * "@media $(_SWIPE_ROW_MEDIA) {" * raw"""
 .htmxo-deck-bar .htmxo-deck-search { height: 44px; }
@@ -402,18 +405,6 @@ card_deck_styles() = h.style(Raw(raw"""
 .htmxo-deck-groups > fieldset:not([role], .htmxo-choice-list)::-webkit-scrollbar { display: none; }
 .htmxo-deck-groups > fieldset:not([role]) > label:has(> input[type="radio"]) {
     flex: none; max-width: none; min-height: 44px; margin: 0; white-space: nowrap;
-}
-.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="right"] {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-}
-.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="left"] {
-    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-    mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-}
-.htmxo-deck-groups > fieldset[data-htmxo-swipe-cut="both"] {
-    -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
-    mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
 }
 }
 """))
