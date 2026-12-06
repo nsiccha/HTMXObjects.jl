@@ -43222,6 +43222,12 @@ line the section's number in a column of its own and its title as a link,
 deeper levels indented, no list markers, although Pico lays out every `nav` as
 a horizontal menu.
 
+On a touch screen (`pointer: coarse`, a phone's desktop view included) the
+small controls are at least 44 px tall: a pinned term box's link to the
+glossary, a table's "Columns" button with its rows and Reset, the contents
+links, and a column's ⓘ, a 44 px box of its own. A mouse leaves them as they
+are.
+
 Class prefixes:
 - `u-`            general utilities (display, layout, typography, spacing)
 - `u-text-*`      semantic text colors mapped to `--htmxo-*` tokens
@@ -44374,6 +44380,22 @@ nav.htmxo-contents li > a:hover > span:last-child { text-decoration: underline; 
 nav.htmxo-contents .htmxo-section-number { flex: 0 0 2.25em; font-variant-numeric: tabular-nums; }
 nav.htmxo-contents ol ol .htmxo-section-number { flex-basis: 2.75em; }
 nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
+
+/* On a touch screen (a phone, a tablet, a phone's desktop view) the small
+   controls are targets a finger can hit: at least 44 px tall, by padding, not
+   larger text (Apple's guideline; WCAG 2.5.5). A pinned term box's link to the
+   glossary, a table's column menu button, its rows and Reset, the contents
+   links, and a column's ⓘ, which becomes one 44 px box instead of a glyph
+   whose box can split across two lines under a narrow heading. A mouse
+   leaves them as above. UNLAYERED, beside the rules it enlarges. */
+@media (pointer: coarse) {
+  .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
+  .htmxo-column-menu-holder > .htmxo-column-menu-toggle,
+  .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
+  .htmxo-column-menu label { min-height: 44px; margin: 0; }
+  nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
+  .htmxo-column-help-mark { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; vertical-align: middle; }
+}
 """))
 
 # --- Request feedback ---
@@ -45893,6 +45915,13 @@ spaces `nav li` and `nav a` unlayered, and an unlayered declaration beats
 every `@layer htmxo` one regardless of specificity, so layered rules left the
 open tab floating above its rule. Auto-included by `htmx()`; inject manually
 via `extra_head` if you're building your own `<head>`.
+
+On a phone (a touch screen narrower than 576 px, `_SWIPE_ROW_MEDIA`) a tab bar
+too wide for the screen stays one row that the finger swipes sideways, as a
+gallery's tag chips do, instead of wrapping onto rows that push the panel down.
+With [`tabset_script`](@ref) the open tab is scrolled into view and the edge
+with more tabs beyond it fades (`data-htmxo-swipe-cut`). A phone's desktop
+view, a tablet and a mouse keep the wrapping bar.
 """
 tabset_styles() = h.style(Raw("""
 .tabset > nav {
@@ -45940,6 +45969,29 @@ tabset_styles() = h.style(Raw("""
 .tabset > .tab-panel {
     padding: 1rem 0 0;
 }
+@media $(_SWIPE_ROW_MEDIA) {
+    .tabset > nav > ul {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-width: none;
+    }
+    .tabset > nav > ul::-webkit-scrollbar { display: none; }
+    .tabset > nav > ul > li { flex: none; }
+    .tabset > nav > ul > li > a { white-space: nowrap; }
+    .tabset > nav > ul[data-htmxo-swipe-cut="right"] {
+        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    }
+    .tabset > nav > ul[data-htmxo-swipe-cut="left"] {
+        -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
+    }
+    .tabset > nav > ul[data-htmxo-swipe-cut="both"] {
+        -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+        mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
+    }
+}
 """))
 
 # How a tab opens, in the browser: tab `a` of the tabset `ts` reads as the open
@@ -45965,12 +46017,16 @@ operates the tabs from the keyboard. A tab click shows the tab's panel and
 replaces the tabset's URL parameter with the tab's name, and a page opened with
 that parameter — reloaded, reached with Back, or a shared link — shows the
 named tab. The arrow keys, Home and End move the focus along the tabs, and
-Enter or Space opens the focused one. It needs no other library: a page that
+Enter or Space opens the focused one. On a phone, where a too-wide tab bar is
+one row that swipes sideways ([`tabset_styles`](@ref)), it keeps the open tab
+in view and fades the edge with more tabs beyond it: it carries the swipe-row
+runtime (`window.htmxoSwipeRow`) that a gallery's chips and a deck's pills use,
+and hands it each tab bar. It needs no other library: a page that
 loads neither htmx nor hyperscript opens its tabs too, and htmx only fetches a
 lazy tab. Auto-included by `htmx()`; inject manually via `extra_head` (next to
 [`tabset_styles`](@ref)) if you're building your own `<head>`.
 """
-tabset_script() = h.script(Raw("""
+tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
 (() => {
     if (window.htmxoTabset) return;
     const links = ts => Array.from(ts.querySelectorAll(':scope > nav a[data-tab-name]'));
@@ -45979,10 +46035,19 @@ tabset_script() = h.script(Raw("""
     const panelOf = (ts, a) => ts.querySelector(':scope > .tab-panel[data-panel="' + a.dataset.panel + '"]');
     const recording = ts => Boolean(ts.dataset.tabParam) && !ts.closest('.htmxo-embed');
     const show = $(_TABSET_SHOW);
+
+    // On a phone a too-wide tab bar is one row that swipes sideways
+    // (`tabset_styles`): the swipe-row runtime keeps the open tab in view,
+    // sideways only, so the page never moves, and fades the edge the row is
+    // cut at. It watches the row's size, so a tab bar in a panel that opens
+    // is fitted as it shows.
+    const swipe = ts => window.htmxoSwipeRow(ts.querySelector(':scope > nav > ul'), '[role=tab][aria-selected="true"]');
+
     // Opens tab `a` and makes it the tabset's one stop in the page's Tab order.
     const select = (ts, a) => {
         show(ts, a);
         tabs(ts).forEach(t => t.setAttribute('tabindex', t === a ? '0' : '-1'));
+        swipe(ts);
     };
     const stop = e => e.stopPropagation();
     // A tabset of an app (`url_scope`, its address name) keeps its tab under
@@ -46056,6 +46121,7 @@ tabset_script() = h.script(Raw("""
     // htmx's settle-time processing. The URL's tab shows from the start.
     const warned = new Set();
     window.htmxoTabset = ts => {
+        swipe(ts);
         const aside = ts.querySelector(':scope > aside[data-htmxo-fold-below]');
         if (aside) {
             placeSidebar(aside);

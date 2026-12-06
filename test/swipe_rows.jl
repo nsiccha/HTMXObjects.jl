@@ -126,7 +126,9 @@ end
             join(push!(parts, s[i:end]))
         end
         control = unphoned(page)
-        @test count("@media $media {", page) == 3 && !occursin("@media $media {", control)
+        # The gallery's block, the deck's two, and the tab bar's, which every
+        # `htmx()` page carries in `tabset_styles` (snag used-htmxobjects-1608a157).
+        @test count("@media $media {", page) == 4 && !occursin("@media $media {", control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
         socket = listen(Sockets.localhost, 0)

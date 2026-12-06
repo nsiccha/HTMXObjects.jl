@@ -1,0 +1,251 @@
+# Phones and touch screens (snag used-htmxobjects-1608a157, reporter
+# Portfolio:mobile; user design pick 1d0jya5). On a touch screen the small
+# controls are targets at least 44 px tall, and on a phone a tab bar too wide
+# for the screen is one row that swipes sideways, its open tab scrolled into
+# view, instead of wrapping onto rows that push the panel down: the swipe-row
+# runtime of a gallery's chips and a deck's pills (`swipe_row.jl`) serves it. A
+# mouse keeps both as they were, and so does a phone's desktop view for the tab
+# bar.
+
+@testitem "touch targets and the swiping tab row are rules for touch screens only" tags=[:unit] begin
+    using HTMXObjects
+    css(x) = replace(repr("text/html", x), r"/\*.*?\*/"s => "")
+    # How deep in `{ }` the text at `i` sits.
+    depth(s, i) = count(==('{'), s[1:prevind(s, i)]) - count(==('}'), s[1:prevind(s, i)])
+
+    utility = css(htmxo_utility_styles())
+    at = findfirst("@media (pointer: coarse) {", utility)
+    @test !isnothing(at)
+    # Unlayered, as the column menu and contents rules it enlarges are, and as
+    # Pico's `button`, `label` and `nav` rules are.
+    @test depth(utility, first(at)) == 0
+    block = match(r"@media \(pointer: coarse\) \{(.*?)\n\}"s, utility)[1]
+    for selector in (".htmxo-term[data-htmxo-term-pinned] .htmxo-term-more",
+                     ".htmxo-column-menu-holder > .htmxo-column-menu-toggle",
+                     ".htmxo-column-menu > .htmxo-column-reset", ".htmxo-column-menu label",
+                     "nav.htmxo-contents li > a", ".htmxo-column-help-mark")
+        @test occursin(selector, block)
+    end
+    @test count("min-height: 44px", block) == 5
+    @test occursin(r"\.htmxo-column-help-mark \{[^}]*display: inline-flex;[^}]*min-width: 44px;"s, block)
+    # Padding, not larger text.
+    @test !occursin("font-size", block)
+
+    # The tab bar swipes where a gallery's chips and a deck's pills do, under
+    # their media text, and fades the edge the swipe-row runtime names.
+    tabs = css(tabset_styles())
+    media = HTMXObjects._SWIPE_ROW_MEDIA
+    row = match(Regex("@media \\Q$media\\E \\{(.*)\\n\\}", "s"), tabs)
+    @test !isnothing(row)
+    @test occursin(r"\.tabset > nav > ul \{[^}]*flex-wrap: nowrap;[^}]*overflow-x: auto;"s, row[1])
+    @test occursin(r"\.tabset > nav > ul > li > a \{[^}]*white-space: nowrap;"s, row[1])
+    @test all(occursin(".tabset > nav > ul[data-htmxo-swipe-cut=\"$side\"]", row[1]) for side in ("left", "right", "both"))
+    # Elsewhere the bar wraps, as before.
+    @test occursin(r"\.tabset > nav > ul \{[^}]*flex-wrap: wrap;"s, tabs[1:first(findfirst("@media", tabs))])
+    # The script carries the one runtime, which installs once, and hands it
+    # each tab bar with its open tab; neither moves the page (`scrollIntoView`).
+    script = repr("text/html", tabset_script())
+    @test count(HTMXObjects._SWIPE_ROW_SCRIPT, script) == 1
+    @test occursin("window.htmxoSwipeRow(ts.querySelector(':scope > nav > ul'), '[role=tab][aria-selected=\"true\"]')", script)
+    @test !occursin("scrollIntoView", script)
+end
+
+@testitem "on a phone the tab bar swipes in one row and the small controls are 44 px; a mouse keeps both" setup=[HTMXOTestImports, TabsetBrowser] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        using Sockets
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        cdp = parentmodule(Browser).call
+
+        G = Glossary([GlossaryTerm("biomarker", "A measured quantity that follows the effect of a drug.")])
+        rows = [h.tr(h.td("Historical population PK/PD"), h.td("1.008"), h.td("480"), h.td("945"), h.td("0"))]
+        inner = tabset("Calibrated lot" => h.p("c"), "New lot with standards" => h.p("n"),
+                       "New lot without standards" => h.p("w"); id="inner", url_param=nothing)
+        body = h.main(; class="container")(
+            link_terms(h.p("A biomarker responds to a dose."; id="prose"), G),
+            numbered(contents(), SemanticSection("Purpose", h.p("p")), SemanticSection("Results", h.p("r"))),
+            sortable_table(["Run", "Max R-hat", "Min bulk ESS", "Min tail ESS",
+                            ColumnSpec("Divergences"; help="A move of the sampler that failed numerically.")], rows; id="diag"),
+            h.div(; style="height: 1200px"),
+            tabset("Four spots + references" => h.p("one"), "One assay spot and references" => inner,
+                   "Four assay spots" => h.p("three"), "Asymmetric response" => h.p("four"),
+                   "Decreasing response" => h.p("five"), "Wider concentration prior" => h.p("six"); id="designs"),
+            h.div(; style="height: 2000px"))
+        page = repr("text/html", htmx(body; assets=:vendor, pico_version=HTMXObjects._PICO_VERSION,
+            feedback=false, compose=false, thread=false, treebars_assets=false, preload_version=nothing))
+        # The control: the same page without the two new rule blocks (the
+        # touch targets, and the tab bar's own swipe rules, not a deck's).
+        coarse = match(r"\n@media \(pointer: coarse\) \{.*?\n\}"s, page).match
+        swipe = match(Regex("\\n@media \\Q$(HTMXObjects._SWIPE_ROW_MEDIA)\\E \\{\\n    \\.tabset > nav > ul \\{.*?\\n\\}", "s"), page).match
+        control = replace(page, coarse => "", swipe => "")
+        @test count("@media (pointer: coarse) {", page) == 1 && count(".tabset > nav > ul[data-htmxo-swipe-cut", page) == 3
+        @test !occursin("@media (pointer: coarse) {", control) && !occursin(".tabset > nav > ul[data-htmxo-swipe-cut", control)
+        vendorfiles()
+        pages = Dict("/" => page, "/control" => control)
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2])
+        close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.URI(req.target).path
+            haskey(pages, path) && return HTTP.Response(200, ["Content-Type" => "text/html"], pages[path])
+            path == "/favicon.ico" && return HTTP.Response(204)
+            startswith(path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
+            HTTP.Response(404)
+        end
+        base = "http://127.0.0.1:$port"
+
+        # One line of `name=value` facts about the page as it is shown. The column
+        # menu is opened as a reader opens it: its button fills in one row per
+        # column. (`evaluate` joins the lines: no `//` comments in the script.)
+        PROBE = raw"""
+        (() => {
+            const box = e => e ? Math.round(e.getBoundingClientRect().width) + 'x' + Math.round(e.getBoundingClientRect().height) : 'none';
+            const tall = s => { const e = document.querySelector(s); return e ? Math.round(e.getBoundingClientRect().height) : -1; };
+            const ul = document.querySelector('#designs > nav > ul');
+            const lines = new Set(Array.from(ul.children).map(li => Math.round(li.getBoundingClientRect().top))).size;
+            const term = document.querySelector('#prose .htmxo-term');
+            term.setAttribute('data-htmxo-term-pinned', ''); term.setAttribute('data-htmxo-term-open', '');
+            const more = tall('#prose .htmxo-term-more');
+            term.removeAttribute('data-htmxo-term-pinned'); term.removeAttribute('data-htmxo-term-open');
+            const toggle = document.querySelector('.htmxo-column-menu-toggle');
+            htmxoColumnMenu(toggle);
+            const row = tall('.htmxo-column-menu label'), reset = tall('.htmxo-column-menu > .htmxo-column-reset');
+            htmxoColumnMenu(toggle);
+            const mark = document.querySelector('.htmxo-column-help-mark');
+            return ['coarse=' + matchMedia('(pointer: coarse)').matches, 'lines=' + lines,
+                'swipes=' + (ul.scrollWidth > ul.clientWidth + 1), 'cut=' + (ul.getAttribute('data-htmxo-swipe-cut') || 'none'),
+                'more=' + more, 'toggle=' + tall('.htmxo-column-menu-toggle'), 'row=' + row, 'reset=' + reset,
+                'contents=' + tall('nav.htmxo-contents li > a'), 'mark=' + box(mark) + '/' + mark.getClientRects().length].join(' ');
+        })()
+        """
+        facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE)), '='))
+        num(f, k) = parse(Int, f[k])
+        # Whether `#<id>`'s open tab lies inside its row.
+        INVIEW = raw"""
+        (id => { const ul = document.querySelector('#' + id + ' > nav > ul'), a = ul.querySelector('[aria-selected=true]');
+            const r = a.getBoundingClientRect(), u = ul.getBoundingClientRect();
+            return a.textContent + ':' + (r.left >= u.left - 1 && r.right <= u.right + 1); })
+        """
+        inview(b, id) = evaluate(b, "$INVIEW('$id')")
+        cut(b, id) = evaluate(b, "document.querySelector('#$id > nav > ul').getAttribute('data-htmxo-swipe-cut') || 'none'")
+        touch(b, type, x, y) = cdp(b, "Input.dispatchTouchEvent",
+            type == "touchEnd" ? "{\"type\":\"touchEnd\",\"touchPoints\":[]}" :
+            "{\"type\":\"$type\",\"touchPoints\":[{\"x\":$x,\"y\":$y}]}")
+        tap(b, x, y) = (touch(b, "touchStart", x, y); touch(b, "touchEnd", 0, 0); nothing)
+        function drag(b, x, y, dx)
+            touch(b, "touchStart", x, y)
+            for k in 1:12
+                touch(b, "touchMove", x + dx * k / 12, y)
+            end
+            touch(b, "touchEnd", 0, 0)
+            nothing
+        end
+        function emulate(b; width, height, mobile, touch)
+            cdp(b, "Emulation.setDeviceMetricsOverride",
+                "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":$(mobile ? 2 : 1),\"mobile\":$mobile}")
+            cdp(b, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$touch,\"maxTouchPoints\":$(touch ? 5 : 1)}")
+        end
+        ready = "window.htmxoTabset && window.htmxoGlossary"
+
+        mktempdir() do profile
+            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
+            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
+            try
+                active = joinpath(profile, "DevToolsActivePort")
+                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
+                debug_port = strip(first(readlines(active)))
+                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
+                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
+                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
+                    b = Browser(ws, Ref(0))
+
+                    # A phone (390 px, touch): one swiping row, cut on the right
+                    # where more tabs lie, and every small control 44 px.
+                    emulate(b; width=390, height=844, mobile=true, touch=true)
+                    @test open_page(b, "$base/"; ready)
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').hasAttribute('data-htmxo-swipe-cut')")
+                    f = facts(b)
+                    @test f["coarse"] == "true"
+                    @test f["lines"] == "1" && f["swipes"] == "true" && f["cut"] == "right"
+                    for k in ("more", "toggle", "row", "reset", "contents")
+                        @test num(f, k) >= 44
+                    end
+                    @test f["mark"] == "44x44/1"
+
+                    # A tap on the half-shown second tab opens it, brings it into
+                    # the row, and leaves the page where it was. Its panel's own
+                    # tab bar, hidden until now, is fitted as it shows.
+                    @test cut(b, "inner") == "none"
+                    y0 = evaluate(b, "(document.querySelector('#designs').scrollIntoView({block: 'center', behavior: 'instant'}), String(scrollY))")
+                    at = split(evaluate(b, raw"(() => { const r = document.querySelector('#designs-tablink-2').getBoundingClientRect(), u = document.querySelector('#designs > nav > ul').getBoundingClientRect(); return Math.round(Math.min(r.left + 20, u.right - 10)) + ' ' + Math.round(r.top + r.height / 2); })()"))
+                    @test inview(b, "designs") == "Four spots + references:true"
+                    @test startswith(evaluate(b, "document.querySelector('#designs-tablink-2').getBoundingClientRect().right > document.querySelector('#designs > nav > ul').getBoundingClientRect().right ? 'cut' : 'whole'"), "cut")
+                    tap(b, parse(Int, at[1]), parse(Int, at[2]))
+                    @test wait_for(b, "document.querySelector('#designs-tablink-2').getAttribute('aria-selected') === 'true'")
+                    @test wait_for(b, "$INVIEW('designs').endsWith(':true')")
+                    @test evaluate(b, "String(scrollY)") == y0
+                    @test evaluate(b, "location.search") == "?tab=one-assay-spot-and-references"
+                    @test wait_for(b, "document.querySelector('#inner > nav > ul').getAttribute('data-htmxo-swipe-cut') === 'right'")
+                    @test cut(b, "designs") == "both"
+
+                    # A finger swipe moves the row, not the page, and the cut
+                    # follows: swiped to its end, the row is cut on the left only.
+                    left0 = evaluate(b, "String(document.querySelector('#designs > nav > ul').scrollLeft)")
+                    yx = split(evaluate(b, raw"(() => { const u = document.querySelector('#designs > nav > ul').getBoundingClientRect(); return Math.round(u.left + u.width * .8) + ' ' + Math.round(u.top + u.height / 2); })()"))
+                    drag(b, parse(Int, yx[1]), parse(Int, yx[2]), -250)
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').scrollLeft > $left0 + 50")
+                    for _ in 1:6
+                        drag(b, parse(Int, yx[1]), parse(Int, yx[2]), -250)
+                        sleep(0.2)
+                    end
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').getAttribute('data-htmxo-swipe-cut') === 'left'")
+                    @test evaluate(b, "String(scrollY) + ',' + String(scrollX)") == "$y0,0"
+
+                    # A page opened on a far tab shows it in the row, cut on both sides.
+                    @test open_page(b, "$base/?tab=decreasing-response"; ready)
+                    @test wait_for(b, "$INVIEW('designs') === 'Decreasing response:true'")
+                    @test wait_for(b, "document.querySelector('#designs > nav > ul').getAttribute('data-htmxo-swipe-cut') === 'both'")
+                    @test evaluate(b, "String(scrollY)") == "0"
+
+                    # The control, without the new rules: the bar wraps and the
+                    # controls keep their small sizes, so the checks above are theirs.
+                    @test open_page(b, "$base/control"; ready)
+                    c = facts(b)
+                    @test parse(Int, c["lines"]) > 1 && c["swipes"] == "false" && c["cut"] == "none"
+                    for k in ("more", "toggle", "row", "reset", "contents")
+                        @test 0 < num(c, k) < 44
+                    end
+                    @test c["mark"] != "44x44/1"
+
+                    # A phone's desktop view (980 px, touch): the bar wraps as on
+                    # a desktop, and the controls are 44 px for the finger.
+                    emulate(b; width=980, height=1800, mobile=false, touch=true)
+                    @test open_page(b, "$base/"; ready)
+                    d = facts(b)
+                    @test d["coarse"] == "true" && d["swipes"] == "false" && d["cut"] == "none"
+                    for k in ("more", "toggle", "row", "reset", "contents")
+                        @test num(d, k) >= 44
+                    end
+
+                    # A mouse, at 1400 and 980 px: nothing of the above.
+                    for width in (1400, 980)
+                        emulate(b; width, height=900, mobile=false, touch=false)
+                        @test open_page(b, "$base/"; ready)
+                        m = facts(b)
+                        @test m["coarse"] == "false" && m["swipes"] == "false" && m["cut"] == "none"
+                        for k in ("more", "toggle", "row", "reset", "contents")
+                            @test 0 < num(m, k) < 44
+                        end
+                        @test m["mark"] != "44x44/1"
+                    end
+                end
+            finally
+                kill(process)
+                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+            end
+        end
+        close(server)
+    end
+end

@@ -9,8 +9,9 @@
 # view, a tablet and a mouse keep the wrapping row.
 #
 # The components hand their rows over as they set up: `gallery_grid`'s tag
-# chips (`gallery_controls_script`) and `card_deck`'s group pills
-# (`card_deck_script`). Each carries the runtime, which installs once.
+# chips (`gallery_controls_script`), `card_deck`'s group pills
+# (`card_deck_script`) and a `tabset`'s tab bar (`tabset_script`, snag
+# `used-htmxobjects-1608a157`). Each carries the runtime, which installs once.
 
 # Where a row swipes instead of wrapping: a touch screen narrower than 576 px
 # (Pico's first width step), which is a phone in its mobile view. The
