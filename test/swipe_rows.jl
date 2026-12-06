@@ -147,8 +147,12 @@ end
         end
         control = unphoned(page)
         # The gallery's block, the deck's two, and the tab bar's, which every
-        # `htmx()` page carries in `tabset_styles` (snag used-htmxobjects-1608a157).
-        @test count("@media $media {", page) == 4 && !occursin("@media $media {", control)
+        # `htmx()` page carries in `tabset_styles` (snag used-htmxobjects-1608a157);
+        # and the rows' own style, once in each copy of the runtime the page
+        # carries (it installs once).
+        runtimes = count(HTMXObjects._SWIPE_ROW_SCRIPT, page)
+        @test runtimes >= 1
+        @test count("@media $media {", page) == 4 + runtimes && !occursin("@media $media {", control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
         socket = listen(Sockets.localhost, 0)
@@ -210,15 +214,28 @@ end
         """
         # The button on `row`'s `side` edge: its width, whether it lies over
         # that edge, whether it is hidden from a screen reader, its place in
-        # the Tab order and its chevron; `none` where it does not show.
+        # the Tab order and its chevron; `none` where it does not show. The
+        # chevron comes as its code point, as `evaluate` reads plain ASCII.
         CUE = raw"""
         ((row, side) => { const c = row.parentElement.querySelector(':scope > .htmxo-swipe-cue[data-htmxo-swipe-cue=' + side + ']');
             if (!c || !c.checkVisibility()) return 'none';
             const r = c.getBoundingClientRect(), u = row.getBoundingClientRect();
             const over = Math.abs(side === 'right' ? r.right - u.right : r.left - u.left) <= 1 && Math.abs(r.top - u.top) <= 1 && Math.abs(r.height - u.height) <= 1;
-            return [Math.round(r.width), over, c.getAttribute('aria-hidden'), c.tabIndex, c.textContent].join(' '); })
+            const chevron = Array.from(c.textContent).map(ch => 'U+' + ch.codePointAt(0).toString(16).toUpperCase()).join(',');
+            return [Math.round(r.width), over, c.getAttribute('aria-hidden'), c.tabIndex, chevron].join(' '); })
         """
         cue(b, row, side) = evaluate(b, "$CUE($row, '$side')")
+        # A 44 px button over its edge, hidden from a screen reader and out of
+        # the Tab order, with a › (U+203A) on the right and a ‹ (U+2039) on
+        # the left.
+        RIGHT, LEFT = "44 true true -1 U+203A", "44 true true -1 U+2039"
+        # Waits until `row` has stopped scrolling: a tap on a button scrolls
+        # it smoothly.
+        SETTLE = raw"""
+        (row => new Promise(done => { let last = NaN, still = 0;
+            (function tick() { if (row.scrollLeft === last) { if (++still >= 10) return done('still'); } else { last = row.scrollLeft; still = 0; } requestAnimationFrame(tick); })(); }))
+        """
+        settle(b, row) = evaluate(b, "$SETTLE($row)") == "still"
         touch(b, type, x, y) = cdp(b, "Input.dispatchTouchEvent",
             type == "touchEnd" ? "{\"type\":\"touchEnd\",\"touchPoints\":[]}" :
             "{\"type\":\"$type\",\"touchPoints\":[{\"x\":$x,\"y\":$y}]}")
@@ -291,9 +308,9 @@ end
                     # The cut edge shows a 44 px › over it, whatever lies under
                     # the cut, hidden from a screen reader and out of the Tab
                     # order; the other edge shows none.
-                    @test cue(b, CHIPS, "right") == "44 true true -1 ›"
+                    @test cue(b, CHIPS, "right") == RIGHT
                     @test cue(b, CHIPS, "left") == "none"
-                    @test cue(b, PILLS, "right") == "44 true true -1 ›"
+                    @test cue(b, PILLS, "right") == RIGHT
                     # A tap on it scrolls the row towards the chips beyond,
                     # presses none, and leaves the page where it was; the row
                     # is then cut on both sides, each with its button.
@@ -301,15 +318,17 @@ end
                     pressed0 = evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)")
                     y0 = tap_cue(b, CHIPS, "right")
                     @test wait_for(b, "$CHIPS.scrollLeft > $left0 + 50")
+                    @test settle(b, CHIPS)
                     @test wait_for(b, "$(cut(CHIPS)) === 'both'")
-                    @test cue(b, CHIPS, "left") == "44 true true -1 ‹"
-                    @test cue(b, CHIPS, "right") == "44 true true -1 ›"
+                    @test cue(b, CHIPS, "left") == LEFT
+                    @test cue(b, CHIPS, "right") == RIGHT
                     @test evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)") == pressed0
                     @test evaluate(b, "String(scrollY)") == y0
                     # The left one scrolls it back.
                     left1 = evaluate(b, "String($CHIPS.scrollLeft)")
                     tap_cue(b, CHIPS, "left")
                     @test wait_for(b, "$CHIPS.scrollLeft < $left1 - 50")
+                    @test settle(b, CHIPS)
 
                     # A tap on a chip the row's edge cuts presses it, brings it
                     # into the row whole, and leaves the page where it was.
@@ -329,7 +348,7 @@ end
                         sleep(0.2)
                     end
                     @test wait_for(b, "$(cut(CHIPS)) === 'left'")
-                    @test cue(b, CHIPS, "right") == "none" && cue(b, CHIPS, "left") == "44 true true -1 ‹"
+                    @test cue(b, CHIPS, "right") == "none" && cue(b, CHIPS, "left") == LEFT
                     @test evaluate(b, "String(scrollY) + ',' + String(scrollX)") == "$y1,0"
 
                     # A page opened with the last chip pressed shows it in the row.

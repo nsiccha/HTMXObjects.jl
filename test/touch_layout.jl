@@ -215,6 +215,10 @@ end
                     xy = split(evaluate(b, "(() => { const c = $CUE.getBoundingClientRect(); return Math.round(c.left + c.width / 2) + ' ' + Math.round(c.top + c.height / 2); })()"))
                     tap(b, parse(Int, xy[1]), parse(Int, xy[2]))
                     @test wait_for(b, "document.querySelector('#designs > nav > ul').scrollLeft > 50")
+                    # The bar is put back only once that smooth scroll has
+                    # ended: Chrome lands a bar set while it runs part way along.
+                    @test evaluate(b, raw"""(row => new Promise(done => { let last = NaN, still = 0;
+                        (function tick() { if (row.scrollLeft === last) { if (++still >= 10) return done('still'); } else { last = row.scrollLeft; still = 0; } requestAnimationFrame(tick); })(); }))(document.querySelector('#designs > nav > ul'))""") == "still"
                     @test evaluate(b, "document.querySelector('#designs [aria-selected=true]').id") == "designs-tablink-1"
                     @test evaluate(b, "String(scrollY)") == yc
                     @test evaluate(b, "location.search") == ""
