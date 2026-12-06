@@ -2,7 +2,8 @@
 # pick on Portfolio:mobile's decision 05kr94b). On a touch screen narrower than
 # 576 px a gallery's tag chips and a card deck's group pills are one row that
 # swipes sideways, each item a 44 px target, the row's current item kept in
-# view and the edge it is cut at faded; the gallery's toolbar is slimmer, and
+# view and the edge it is cut at faded and marked by a 44 px button that
+# scrolls the row (snag swipe-row-cut-sh-0acbadf0); the gallery's toolbar is slimmer, and
 # the deck's bar holds the search box and that one row. A phone's desktop
 # view, a tablet and a mouse keep the layout as it was.
 
@@ -42,7 +43,8 @@
     row = ".htmxo-gallery section > [data-role=\"tag-filters\"]"
     @test occursin(Regex("\\Q$row\\E \\{[^}]*flex-wrap: nowrap;[^}]*overflow-x: auto;"), g)
     @test occursin(Regex("\\Q$row > button\\E \\{[^}]*flex: none;[^}]*min-height: 44px;[^}]*white-space: nowrap;"), g)
-    @test cuts(g, row)
+    # The cut edge's fade and button are the runtime's own style, below.
+    @test !occursin("data-htmxo-swipe-cut", g)
     @test !occursin("font-size", g)
     @test occursin(Regex("\\Q$row\\E \\{[^}]*flex-wrap: wrap;"), gallery[1:first(findfirst("@media $media", gallery))])
 
@@ -59,14 +61,32 @@
     pills = ".htmxo-deck-groups > fieldset:not([role], .htmxo-choice-list)"
     @test occursin(Regex("\\Q$pills\\E \\{[^}]*display: flex; flex-wrap: nowrap;[^}]*overflow-x: auto;"), d)
     @test occursin(Regex("\\Q.htmxo-deck-groups > fieldset:not([role]) > label:has(> input[type=\"radio\"])\\E \\{[^}]*min-height: 44px;[^}]*white-space: nowrap;"), d)
-    @test cuts(d, ".htmxo-deck-groups > fieldset")
+    @test !occursin("data-htmxo-swipe-cut", d)
     @test !occursin("font-size", d)
+
+    # The rows' own style, one for every component: under the same media text
+    # each cut edge fades, clear of the 44 px button's chevron (transparent
+    # from 28 px in, opaque from 68 px), and the button sits over that edge,
+    # in the row's parent made a containing block. Elsewhere no button shows.
+    style = HTMXObjects._SWIPE_ROW_STYLE
+    sb = blocks(style)
+    @test length(sb) == 1 && sb[1][2] == 0
+    s = sb[1][1]
+    @test cuts(s, "[data-htmxo-swipe-row]")
+    @test occursin("#000 calc(100% - 68px), transparent calc(100% - 28px)", s)
+    @test occursin("[data-htmxo-swipe-host] { position: relative; }", s)
+    @test occursin(r"\.htmxo-swipe-cue:not\(\[hidden\]\) \{[^}]*position: absolute;[^}]*width: 44px;", s)
+    @test occursin(".htmxo-swipe-cue { display: none; }", style[1:first(findfirst("@media", style))])
 
     # One runtime, carried by both scripts, installs once, measures under the
     # same media text, and moves a row sideways only: `scrollIntoView` would
     # move the page.
     runtime = HTMXObjects._SWIPE_ROW_SCRIPT
     @test occursin("matchMedia('$media')", runtime) && occursin("if (window.htmxoSwipeRow) return;", runtime)
+    # It installs the rows' style, and keeps an item it scrolls into view
+    # clear of a cut edge's fade and button.
+    @test occursin("style.textContent = $(HTMXObjects.JSON.json(style));", runtime)
+    @test occursin("var EDGE = 68;", runtime)
     @test !occursin("scrollIntoView", runtime)
     gs, ds = gallery_controls_script(), repr("text/html", card_deck_script())
     @test count(runtime, gs) == 1 && count(runtime, ds) == 1
@@ -127,8 +147,12 @@ end
         end
         control = unphoned(page)
         # The gallery's block, the deck's two, and the tab bar's, which every
-        # `htmx()` page carries in `tabset_styles` (snag used-htmxobjects-1608a157).
-        @test count("@media $media {", page) == 4 && !occursin("@media $media {", control)
+        # `htmx()` page carries in `tabset_styles` (snag used-htmxobjects-1608a157);
+        # and the rows' own style, once in each copy of the runtime the page
+        # carries (it installs once).
+        runtimes = count(HTMXObjects._SWIPE_ROW_SCRIPT, page)
+        @test runtimes >= 1
+        @test count("@media $media {", page) == 4 + runtimes && !occursin("@media $media {", control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
         socket = listen(Sockets.localhost, 0)
@@ -164,7 +188,8 @@ end
                 'bar=' + tall(bar), 'barsticky=' + getComputedStyle(bar).position,
                 'pilllines=' + lines(pills), 'pill=' + Math.min(...pills.map(tall)),
                 'pillswipes=' + (pillRow.scrollWidth > pillRow.clientWidth + 1),
-                'pillcut=' + (pillRow.getAttribute('data-htmxo-swipe-cut') || 'none')].join(' ');
+                'pillcut=' + (pillRow.getAttribute('data-htmxo-swipe-cut') || 'none'),
+                'cues=' + Array.from(document.querySelectorAll('.htmxo-swipe-cue')).filter(c => c.checkVisibility()).length].join(' ');
         })()
         """
         facts(b) = Dict(String(p[1]) => String(p[2]) for p in split.(split(evaluate(b, PROBE)), '='))
@@ -177,14 +202,40 @@ end
             return String(r.left >= u.left - 1 && r.right <= u.right + 1); })
         """
         cut(row) = "($row.getAttribute('data-htmxo-swipe-cut') || 'none')"
-        # Where to tap the first item of `row` that the row's right edge cuts.
+        # Brings the first wide item of `row` beyond its right edge to 100 px
+        # inside it, so the edge cuts it and a finger can reach it left of the
+        # edge's button; answers its id.
         CUTITEM = raw"""
         ((row, sel) => { const u = row.getBoundingClientRect();
-            const item = Array.from(row.querySelectorAll(sel)).find(e => e.getBoundingClientRect().right > u.right + 1);
+            const item = Array.from(row.querySelectorAll(sel)).find(e => { const r = e.getBoundingClientRect(); return r.right > u.right + 1 && r.width > 110; });
             item.id = item.id || 'cut-item';
-            const r = item.getBoundingClientRect();
-            return item.id + ' ' + Math.round(Math.min(r.left + 16, u.right - 8)) + ' ' + Math.round(r.top + r.height / 2); })
+            row.scrollLeft += item.getBoundingClientRect().left - (u.right - 100);
+            return item.id; })
         """
+        # The button on `row`'s `side` edge: its width, whether it lies over
+        # that edge, whether it is hidden from a screen reader, its place in
+        # the Tab order and its chevron; `none` where it does not show. The
+        # chevron comes as its code point, as `evaluate` reads plain ASCII.
+        CUE = raw"""
+        ((row, side) => { const c = row.parentElement.querySelector(':scope > .htmxo-swipe-cue[data-htmxo-swipe-cue=' + side + ']');
+            if (!c || !c.checkVisibility()) return 'none';
+            const r = c.getBoundingClientRect(), u = row.getBoundingClientRect();
+            const over = Math.abs(side === 'right' ? r.right - u.right : r.left - u.left) <= 1 && Math.abs(r.top - u.top) <= 1 && Math.abs(r.height - u.height) <= 1;
+            const chevron = Array.from(c.textContent).map(ch => 'U+' + ch.codePointAt(0).toString(16).toUpperCase()).join(',');
+            return [Math.round(r.width), over, c.getAttribute('aria-hidden'), c.tabIndex, chevron].join(' '); })
+        """
+        cue(b, row, side) = evaluate(b, "$CUE($row, '$side')")
+        # A 44 px button over its edge, hidden from a screen reader and out of
+        # the Tab order, with a › (U+203A) on the right and a ‹ (U+2039) on
+        # the left.
+        RIGHT, LEFT = "44 true true -1 U+203A", "44 true true -1 U+2039"
+        # Waits until `row` has stopped scrolling: a tap on a button scrolls
+        # it smoothly.
+        SETTLE = raw"""
+        (row => new Promise(done => { let last = NaN, still = 0;
+            (function tick() { if (row.scrollLeft === last) { if (++still >= 10) return done('still'); } else { last = row.scrollLeft; still = 0; } requestAnimationFrame(tick); })(); }))
+        """
+        settle(b, row) = evaluate(b, "$SETTLE($row)") == "still"
         touch(b, type, x, y) = cdp(b, "Input.dispatchTouchEvent",
             type == "touchEnd" ? "{\"type\":\"touchEnd\",\"touchPoints\":[]}" :
             "{\"type\":\"$type\",\"touchPoints\":[{\"x\":$x,\"y\":$y}]}")
@@ -203,15 +254,27 @@ end
             cdp(b, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$touch,\"maxTouchPoints\":$(touch ? 5 : 1)}")
         end
         ready = "window.htmxoSwipeRow && window.htmxoDeck && window.htmxoGlossary"
-        # Brings `row` to the middle of the window and taps the first item its
-        # right edge cuts; answers that item's id and the page's scroll.
+        # Brings `row` to the middle of the window and taps an item its right
+        # edge cuts (`CUTITEM`); answers that item's id and the page's scroll.
         function tap_cut(b, row, sel)
             evaluate(b, "($row.scrollIntoView({block: 'center', behavior: 'instant'}), '')")
             sleep(0.3)
-            id, x, y = split(evaluate(b, "$CUTITEM($row, '$sel')"))
+            id = evaluate(b, "$CUTITEM($row, '$sel')")
+            sleep(0.3)
+            x, y, hit = split(evaluate(b, "(() => { const e = document.getElementById('$id'), r = e.getBoundingClientRect(), x = Math.round(r.left + 16), y = Math.round(r.top + r.height / 2); return x + ' ' + y + ' ' + e.contains(document.elementFromPoint(x, y)); })()"))
+            @test hit == "true"
             y0 = evaluate(b, "String(scrollY)")
             tap(b, parse(Int, x), parse(Int, y))
             id, y0
+        end
+        # Taps `row`'s button on its `side` edge; answers the page's scroll.
+        function tap_cue(b, row, side)
+            evaluate(b, "($row.scrollIntoView({block: 'center', behavior: 'instant'}), '')")
+            sleep(0.3)
+            x, y = split(evaluate(b, "(() => { const r = $row.parentElement.querySelector(':scope > .htmxo-swipe-cue[data-htmxo-swipe-cue=$side]').getBoundingClientRect(); return Math.round(r.left + r.width / 2) + ' ' + Math.round(r.top + r.height / 2); })()"))
+            y0 = evaluate(b, "String(scrollY)")
+            tap(b, parse(Int, x), parse(Int, y))
+            y0
         end
 
         mktempdir() do profile
@@ -242,6 +305,31 @@ end
                     @test num(f, "bar") <= 116 && f["barsticky"] == "sticky"
                     @test f["pilllines"] == "1" && f["pillswipes"] == "true" && num(f, "pill") >= 44
 
+                    # The cut edge shows a 44 px › over it, whatever lies under
+                    # the cut, hidden from a screen reader and out of the Tab
+                    # order; the other edge shows none.
+                    @test cue(b, CHIPS, "right") == RIGHT
+                    @test cue(b, CHIPS, "left") == "none"
+                    @test cue(b, PILLS, "right") == RIGHT
+                    # A tap on it scrolls the row towards the chips beyond,
+                    # presses none, and leaves the page where it was; the row
+                    # is then cut on both sides, each with its button.
+                    left0 = evaluate(b, "String($CHIPS.scrollLeft)")
+                    pressed0 = evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)")
+                    y0 = tap_cue(b, CHIPS, "right")
+                    @test wait_for(b, "$CHIPS.scrollLeft > $left0 + 50")
+                    @test settle(b, CHIPS)
+                    @test wait_for(b, "$(cut(CHIPS)) === 'both'")
+                    @test cue(b, CHIPS, "left") == LEFT
+                    @test cue(b, CHIPS, "right") == RIGHT
+                    @test evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)") == pressed0
+                    @test evaluate(b, "String(scrollY)") == y0
+                    # The left one scrolls it back.
+                    left1 = evaluate(b, "String($CHIPS.scrollLeft)")
+                    tap_cue(b, CHIPS, "left")
+                    @test wait_for(b, "$CHIPS.scrollLeft < $left1 - 50")
+                    @test settle(b, CHIPS)
+
                     # A tap on a chip the row's edge cuts presses it, brings it
                     # into the row whole, and leaves the page where it was.
                     id, y0 = tap_cut(b, CHIPS, ":scope > button")
@@ -260,6 +348,7 @@ end
                         sleep(0.2)
                     end
                     @test wait_for(b, "$(cut(CHIPS)) === 'left'")
+                    @test cue(b, CHIPS, "right") == "none" && cue(b, CHIPS, "left") == LEFT
                     @test evaluate(b, "String(scrollY) + ',' + String(scrollX)") == "$y1,0"
 
                     # A page opened with the last chip pressed shows it in the row.
@@ -278,6 +367,13 @@ end
                     @test wait_for(b, "$INVIEW(document.getElementById('$id')) === 'true'")
                     @test wait_for(b, "$(cut(PILLS)) !== 'right'")
 
+                    # Turned into a phone's desktop view, the page drops its
+                    # buttons with the cut.
+                    @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length > 0")
+                    emulate(b; width=980, height=900, mobile=false, touch=true)
+                    @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length === 0")
+                    @test wait_for(b, "$(cut(PILLS)) === 'none'")
+
                     # A phone's desktop view (980 px, touch) and a mouse at 980
                     # and 1400 px: every measured size as on the page without
                     # the phone rules, and no row is cut.
@@ -291,7 +387,7 @@ end
                         got = facts(b)
                         @test got["coarse"] == string(touch_on)
                         @test got == want
-                        @test got["chipcut"] == "none" && got["pillcut"] == "none"
+                        @test got["chipcut"] == "none" && got["pillcut"] == "none" && got["cues"] == "0"
                         # The rows wrap there, as they did.
                         @test num(got, "chiplines") >= 2 && got["chipswipes"] == "false"
                     end

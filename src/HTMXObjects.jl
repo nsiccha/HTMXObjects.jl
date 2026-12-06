@@ -45953,9 +45953,10 @@ via `extra_head` if you're building your own `<head>`.
 On a phone (a touch screen narrower than 576 px, `_SWIPE_ROW_MEDIA`) a tab bar
 too wide for the screen stays one row that the finger swipes sideways, as a
 gallery's tag chips do, instead of wrapping onto rows that push the panel down.
-With [`tabset_script`](@ref) the open tab is scrolled into view and the edge
-with more tabs beyond it fades (`data-htmxo-swipe-cut`). A phone's desktop
-view, a tablet and a mouse keep the wrapping bar.
+With [`tabset_script`](@ref) the open tab is scrolled into view, and the edge
+with more tabs beyond it fades and shows a 44 px › or ‹ button that scrolls
+the bar (`data-htmxo-swipe-cut`, the swipe-row runtime's own style). A
+phone's desktop view, a tablet and a mouse keep the wrapping bar.
 """
 tabset_styles() = h.style(Raw("""
 .tabset > nav {
@@ -46013,18 +46014,6 @@ tabset_styles() = h.style(Raw("""
     .tabset > nav > ul::-webkit-scrollbar { display: none; }
     .tabset > nav > ul > li { flex: none; }
     .tabset > nav > ul > li > a { white-space: nowrap; }
-    .tabset > nav > ul[data-htmxo-swipe-cut="right"] {
-        -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-    }
-    .tabset > nav > ul[data-htmxo-swipe-cut="left"] {
-        -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to left, #000 calc(100% - 2.5rem), transparent);
-    }
-    .tabset > nav > ul[data-htmxo-swipe-cut="both"] {
-        -webkit-mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
-        mask-image: linear-gradient(to right, transparent, #000 2.5rem, #000 calc(100% - 2.5rem), transparent);
-    }
 }
 """))
 
@@ -46053,7 +46042,8 @@ that parameter — reloaded, reached with Back, or a shared link — shows the
 named tab. The arrow keys, Home and End move the focus along the tabs, and
 Enter or Space opens the focused one. On a phone, where a too-wide tab bar is
 one row that swipes sideways ([`tabset_styles`](@ref)), it keeps the open tab
-in view and fades the edge with more tabs beyond it: it carries the swipe-row
+in view and fades the edge with more tabs beyond it, with a button there that
+scrolls the bar: it carries the swipe-row
 runtime (`window.htmxoSwipeRow`) that a gallery's chips and a deck's pills use,
 and hands it each tab bar. It needs no other library: a page that
 loads neither htmx nor hyperscript opens its tabs too, and htmx only fetches a
@@ -46073,7 +46063,7 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     // On a phone a too-wide tab bar is one row that swipes sideways
     // (`tabset_styles`): the swipe-row runtime keeps the open tab in view,
     // sideways only, so the page never moves, and fades the edge the row is
-    // cut at. It watches the row's size, so a tab bar in a panel that opens
+    // cut at, with a button there. It watches the row's size, so a tab bar in a panel that opens
     // is fitted as it shows.
     const swipe = ts => window.htmxoSwipeRow(ts.querySelector(':scope > nav > ul'), '[role=tab][aria-selected="true"]');
 
@@ -47152,7 +47142,8 @@ On a phone (a touch screen narrower than 576 px) the toolbar keeps its place
 at the top but is slimmer, about 52 px, and a section's chips are one row
 that the finger swipes sideways, each chip a 44 px target, instead of rows
 that push the first card off the screen. The controller keeps a pressed chip
-in view and fades the edge where more chips lie beyond. A phone's desktop
+in view and fades the edge where more chips lie beyond, with a 44 px › or ‹
+button there that scrolls the row. A phone's desktop
 view, a tablet and a mouse keep the layout as it is.
 
 Each section carries `id` = its section key (`<section id="2-software"

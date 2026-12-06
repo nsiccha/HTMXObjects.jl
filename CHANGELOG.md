@@ -33,6 +33,28 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.241
+
+- On a phone (a touch screen narrower than 576 px) a swiping row's cut edge
+  shows a 44 px › or ‹ button over it, in the row's text colour: a gallery's
+  tag chips, a card deck's (a glossary's) group pills and a `tabset` bar. A
+  tap on it scrolls the row so the first item reaching into that edge comes
+  whole to the other edge. The fade alone showed nothing where the cut fell
+  in the gap between two items, and the row then looked complete: 4 of 105
+  rows on Portfolio's phone pages, among them 40 hidden chips of 45 and four
+  of six tabs. The button is for the finger only (hidden from a screen reader,
+  out of the Tab order: every item stays reachable both ways), and a tap on it
+  never lands on the half-shown item under it. The fade now ends 28 px short
+  of the edge, where the chevron sits, and an item scrolled into view keeps
+  68 px clear of a cut edge. The swipe-row runtime (`window.htmxoSwipeRow`)
+  makes the buttons (`.htmxo-swipe-cue`, `data-htmxo-swipe-cue` = its side)
+  beside the row in its parent, which it makes a containing block where it
+  is not one (`data-htmxo-swipe-host`), and installs the rows' fade and
+  buttons as its own style for every component, in place of each
+  component's copy of the fade. A phone's desktop view, a tablet and a mouse
+  keep the wrapping rows, with no button. Snag `swipe-row-cut-sh-0acbadf0`
+  (reporter Portfolio), the user's pick on decision `0ifa6ah`.
+
 ## 0.1.240
 
 - On a touch screen a column's ⓘ help mark keeps the size and place it has
