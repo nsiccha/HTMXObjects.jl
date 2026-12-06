@@ -92,7 +92,8 @@ end
                 "sensing", "astronomy", "software", "sampling", "evaluation", "monitoring"]
         mkpath(joinpath(dir, "examples"))
         for (k, t) in enumerate(tags)
-            write(joinpath(dir, "examples", "e$k.jl"), "# title: Example $k\n# tags: $t\n\n$k\n")
+            # Zero-padded, so the files, and with them the chips, come in this order.
+            write(joinpath(dir, "examples", "e$(lpad(k, 2, '0')).jl"), "# title: Example $k\n# tags: $t\n\n$k\n")
         end
         topics = ["Soil carbon", "Statistics and Bayesian modelling", "Sampling and computation",
                   "Drugs and clinical trials", "Monitoring and environment", "Electricity markets",
@@ -101,7 +102,8 @@ end
                      title="Glossary")
         body = h.main(; class="container")(
             h.h1("Examples"),
-            gallery_grid(Gallery(dir).items; tag_filters=true),
+            # As on the reporter's page: a search box alone in the toolbar.
+            gallery_grid(Gallery(dir).items; tag_filters=true, pagination=false),
             h.div(; style="height: 1500px"),
             glossary_section(G),
             h.div(; style="height: 2500px"))
