@@ -226,7 +226,7 @@
 }
 
 /* On a phone (a touch screen narrower than 576 px: `_SWIPE_ROW_MEDIA` in
-   src/swipe_row.jl, which test/gallery.jl holds this text to) the toolbar
+   src/swipe_row.jl, which test/swipe_rows.jl holds this text to) the toolbar
    keeps its place at the top but is slimmer, a 44 px search box with less
    space around it, and a section's tag chips are one row the finger swipes
    sideways, each chip a 44 px target, instead of rows that push the first
