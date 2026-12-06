@@ -302,7 +302,9 @@ search box finds entries by their term, other spellings (`forms`), other names
 and definition, with a count of the entries left and a note when none is; the
 topics are pills, `All (100) · Raum (12) · …`, each with its number of entries
 (while a search is typed, of the entries it leaves), on as many lines as they
-need. A link to an entry (`#term-<id>`), from the page or from another page,
+need; on a phone (a touch screen narrower than 576 px) they are one row that
+the finger swipes sideways, so the bar that stays at the top while the entries
+scroll is the search box and that row. A link to an entry (`#term-<id>`), from the page or from another page,
 opens the glossary, clears a search or topic that hides the entry, brings it
 into view and highlights it ([`glossary_script`](@ref)). The deck writes nothing
 into the address, and works as well in a static export. `browse=false` writes
