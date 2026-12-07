@@ -40,7 +40,8 @@
   no-break space before the unit). The unit is chosen again after rounding
   (999,700 is `1.0M`). It is used from 10,000 up and below 10¹⁵, where a power
   of ten takes over as before. Only the decimal point moves: the digits a
-  number would keep in full are the digits it keeps in its unit.
+  number would keep in full are the digits it keeps in its unit, so an
+  interval's `digits = 0` writes 9,800 (7,400–12,800) as `9.800k (7.400–12.800k)`.
   - **Intervals are compact by default, in every language:**
     `format_interval`, `interval_cell` and an `IntervalEstimate` in
     `render_table` or `master_detail_table`. `22,430 (21,510–23,320)` is now
@@ -58,7 +59,8 @@
     `ColumnSpec(label; compact = true)`, `ColumnSummary(…; compact = true)` and
     `bound(x; compact = true)`. Without `digits` or `sigdigits` it keeps two
     significant digits and never cuts whole units (`76k`, `263k`, `1.7M`).
-    With them, `digits` counts the decimals in the unit (`76.2k`). A group
+    With `digits` or `sigdigits` it keeps their digits, as an interval does
+    (`sigdigits = 3`: `1.68M`). A group
     sum's range takes one unit, written once (`60–103 Tsd.`), and the browser
     writes a regrouped sum and a `bound` value the same as the server.
   - Downloads and sorting stay exact: the ⬇ CSV, `data-htmxo-number` and

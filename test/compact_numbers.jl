@@ -14,8 +14,10 @@
     @test f(-76_200; texts=de) == "−76\u00a0Tsd." && f(-1_682_946.0) == "-1.7M"
     # The unit is picked again after rounding: 999,700 is 1.0M, not 1,000k.
     @test f(999_700) == "1.0M" && f(9_996) == "10k" && f(99_970) == "100k"
-    # `digits` counts the decimals in the unit; `sigdigits` the significant digits.
-    @test f(76_200; digits=1) == "76.2k" && f(76_200; digits=0) == "76k" && f(1_682_946; digits=2) == "1.68M"
+    # `digits` and `sigdigits` keep the digits they keep in full; the unit moves the point.
+    # (`76,200` keeps its ones: `76.200k`, as the width rule keeps `3.20`.)
+    @test f(76_200; digits=0) == "76.200k" && f(76_200; digits=1) == "76.2000k" && f(1_682_946; digits=0) == "1.682946M"
+    @test f(1_682_946; sigdigits=3) == "1.68M" && f(22_430.0; digits=0, texts=de) == "22,430\u00a0Tsd."
     @test f(263_412; sigdigits=2) == "260k" && f(1_682_946; sigdigits=3, texts=de) == "1,68\u00a0Mio."
     # Below 10,000 and from 10¹⁵ up (a power of ten), as without compact.
     for x in (0, 7, -42, 0.5, 4_200, 9_870, 1234.5, -9_949.0, 2.2e16, NaN, Inf, -Inf), texts in (table_texts(), de)
@@ -80,7 +82,8 @@ end
     @test f(76_200, missing, missing; texts=de) == "76\u00a0Tsd." && f(1_682_946.0, nothing, nothing) == "1.7M"
     # The other rounding rules keep their digits; only the decimal point moves.
     @test f(52_000, 31_000, 78_000; width_digits=1) == "50k (30–80k)"
-    @test f(22_430, 21_510, 23_320; digits=1) == "22.4k (21.5–23.3k)"
+    @test f(22_430, 21_510, 23_320; digits=0) == "22.430k (21.510–23.320k)"
+    @test f(9_800, 7_400, 12_800; digits=0, texts=de) == "9,800\u00a0Tsd. (7,400–12,800\u00a0Tsd.)"
     @test f(22_430, 21_510, 23_320; sigdigits=3) == "22.4k (21.5–23.3k)"
     @test f(500_000, 20_000, 3_100_000; log=true) == "0.5M (0.02–3M)"
     # Full: `compact = false` on the call or on the value.
@@ -113,10 +116,14 @@ end
     # Below 10,000, whole as without compact.
     @test text(4_212.4) == "4.212" && key(4_212.4) == "4212"
     @test text(-29_210.0) == "−29\u00a0Tsd." && key(-29_210.0) == "-29000"
-    # `digits` counts the decimals in the unit.
+    # `sigdigits` and `digits` keep their digits; the unit moves the point.
+    three = ColumnSummary(:sum, r -> r.n; compact=true, sigdigits=3)
+    @test HTMXObjects._format_finite(29_210.0, de, three.rounding) == "29,2\u00a0Tsd." &&
+        HTMXObjects._summary_key(29_210.0, three.rounding, de) == "29200"
+    @test HTMXObjects._format_finite(4_212.44, de, three.rounding) == "4.210"
     one = ColumnSummary(:sum, r -> r.n; compact=true, digits=1)
-    @test HTMXObjects._format_finite(29_210.0, de, one.rounding) == "29,2\u00a0Tsd." &&
-        HTMXObjects._summary_key(29_210.0, one.rounding, de) == "29200"
+    @test HTMXObjects._format_finite(29_210.04, de, one.rounding) == "29,2100\u00a0Tsd." &&
+        HTMXObjects._summary_key(29_210.04, one.rounding, de) == "29210"
     @test HTMXObjects._format_finite(4_212.44, de, one.rounding) == "4.212,4"
     # A range in the unit of its larger end, written once.
     (texts, keys) = HTMXObjects._summary_range_texts(60_400.0, 103_200.0, s.rounding, de)
@@ -126,8 +133,7 @@ end
     # The browser's rounding fields.
     @test HTMXObjects._summary_rounding_fields(s.rounding) == (; compact=true, below=0)
     @test HTMXObjects._summary_rounding_fields(one.rounding) == (; compact=true, digits=1)
-    @test HTMXObjects._summary_rounding_fields(ColumnSummary(:sum, r -> r.n; compact=true, sigdigits=2).rounding) ==
-        (; compact=true, sigdigits=2)
+    @test HTMXObjects._summary_rounding_fields(three.rounding) == (; compact=true, sigdigits=3)
     # A grouped table writes the group's sum compactly and exports it in full.
     rows = [(; zone="Nord", n=18_400), (; zone="Nord", n=10_810), (; zone="Süd", n=3_100)]
     html = repr("text/html", master_detail_table(["Zone", "Einwohner"], rows;
@@ -201,6 +207,7 @@ end
         end
         driver = h.script(Raw(string("const NUMBERS = [", join(numbers, ","), "];\nconst SUMMARIES = [", join(summaries, ","),
             "];\nconst RANGES = [", join(ranges, ","), "];\nconst T = ", tjs, ";\n", raw"""
+            window.addEventListener('error', e => { document.body.dataset.error = String(e.error && e.error.stack || e.message); });
             window.addEventListener('load', function() {
                 const wrong = [];
                 for (const [x, f, integer, want] of NUMBERS) {
@@ -241,5 +248,7 @@ end
         m = match(r"<pre id=\"wrong\">(.*?)</pre>"s, dom)
         @test !isnothing(m) && endswith(m[1], "|0")
         isnothing(m) || endswith(m[1], "|0") || @info "browser and server differ" m[1]
+        e = match(r"data-error=\"([^\"]*)\"", dom)
+        isnothing(e) || @info "the page threw" e[1]
     end
 end

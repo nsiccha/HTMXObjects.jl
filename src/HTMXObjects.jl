@@ -23802,8 +23802,8 @@ render_table(rows; columns = ["share" => ColumnSpec("Share passing"; digits = 3)
 
 `compact = true` writes a column's large numbers in the unit of their size,
 as [`format_number`](@ref)`(x; compact = true)` does: `76k`, `1.7M` (`76 Tsd.`,
-`1,7 Mio.` with `texts = table_texts(:de)`), with `digits` or `sigdigits` if
-given. An [`IntervalEstimate`](@ref) column is compact by default (its values
+`1,7 Mio.` with `texts = table_texts(:de)`); with `digits` or `sigdigits` it
+keeps their digits and moves the decimal point only. An [`IntervalEstimate`](@ref) column is compact by default (its values
 say so); `compact = false` writes it in full. A column of exact counts the
 reader compares stays in full unless it says `compact = true`.
 
@@ -30358,12 +30358,13 @@ function htmxoPlaceText(negative, ds, point, p, decimal, thousands, minus) {
 }
 // `_compact_power`: the unit (3, 6, 9 or 12) of ±0.d × 10^point; 0 below 1,000.
 function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.floor((point - 1) / 3), 12); }
-// `_compact_round`: v rounded for the unit 10^u as `f` says (`sigdigits`;
-// `digits`, counted in the unit; else two significant digits that never cut
-// a whole unit), as [negative, digits, point, place] (place null: as they are).
+// `_compact_round`: v rounded for the unit 10^u as `f` says (`sigdigits` or
+// `digits`, keeping the digits they keep in full; else two significant digits
+// that never cut a whole unit), as [negative, digits, point, place] (place
+// null: as they are).
 function htmxoCompactRound(v, f, u) {
     if (f.sigdigits) return htmxoSigDigits(v, f.sigdigits).concat([null]);
-    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(v, u - f.digits).concat([u - f.digits]);
+    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(v, -f.digits).concat([-f.digits]);
     if (v === 0) return [false, '', 0, u];
     const e = htmxoDecade(Math.abs(v));
     let p = Math.min(e - 1, u);
@@ -30403,9 +30404,13 @@ function htmxoCompactText(r, u, t, unit) {
 }
 // `_compact_key`: a rounded number written out for the ⬇ CSV (`29000`).
 function htmxoCompactKey(r) { return htmxoDigitsText(r[0], r[1], r[2], '.', '', false); }
-// `_compact_plain`: how a compact number below `compact_from` is rounded.
+// `_compact_plain`: how a compact number below `compact_from` is rounded, as a
+// format without `compact` (its default: `below` decimals, or every digit).
 function htmxoCompactPlain(f) {
-    return f.sigdigits || (f.digits !== undefined && f.digits !== null) ? f : Object.assign({}, f, {digits: f.below});
+    const plain = Object.assign({}, f);
+    delete plain.compact;
+    if (!f.sigdigits && (f.digits === undefined || f.digits === null)) plain.digits = f.below;
+    return plain;
 }
 // `_shortest_digits`: the digits of the number's shortest round-trip form,
 // which the browser's `toExponential()` writes as Julia's `string` does.
@@ -31768,8 +31773,8 @@ struct _CompactDigits
 end
 
 # A rounding written in compact units: `nothing` (every digit), `_FixedDigits`
-# (decimals counted in the unit: `digits = 1` writes "76,2 Tsd."), `_SigDigits`,
-# or `_CompactDigits`. `_format_finite` writes a number with it.
+# or `_SigDigits` (the digits they keep in full: `digits = 0` writes 22.430 as
+# "22,430 Tsd."), or `_CompactDigits`. `_format_finite` writes a number with it.
 struct _Compact{R}
     rounding::R
 end
@@ -31866,9 +31871,9 @@ written with the table's `decimal` and `thousands` texts
 - `compact=true` writes a large sum in the unit of its size, as
   [`format_number`](@ref)`(x; compact=true)` does: `29k` (`29 Tsd.` in
   German) for 29 210, with two significant digits that never lose a whole
-  unit unless `digits` or `sigdigits` says otherwise (`digits` then counts
-  the decimals in the unit). Below the texts' `compact_from` (10,000) a sum is
-  written as without it, whole by default. A range takes the unit of its
+  unit. With `digits` or `sigdigits` it keeps the digits they keep and moves
+  the decimal point only (`sigdigits=3`: `29.2k`). Below the texts'
+  `compact_from` (10,000) a sum is written as without it, whole by default. A range takes the unit of its
   larger end once, `60–103k`. The ⬇ CSV gets the rounded number (`29000`).
 
 Give `digits` or `sigdigits`, not both.
@@ -32225,9 +32230,10 @@ writes `0,156`, `1.234.567` and `3,81·10⁻⁵`; the default English texts writ
   at 1.000), counted once rounded; below it, `compact` changes nothing. Without `digits` or
   `sigdigits` the number keeps two significant digits and never loses a whole
   unit: `76_200` writes `76k`, `263_456` writes `263k`, `1_682_946` writes
-  `1.7M`, and `999_700` writes `1.0M`. `sigdigits=k` keeps `k` significant
-  digits (`260k` for 263,456 with `sigdigits=2`), and `digits=k` writes `k`
-  decimals in the unit (`76.2k` with `digits=1`). The exact value is still
+  `1.7M`, and `999_700` writes `1.0M`. With `digits` or `sigdigits`, the
+  number keeps the digits it keeps without `compact`, and the unit only moves
+  the decimal point: `sigdigits=3` writes 263,456 as `263k` and 1,682,946 as
+  `1.68M`, and `digits=0` writes 76,200 as `76.200k`. The exact value is still
   the sort key and the ⬇ CSV's of a [`number_cell`](@ref). A percent takes no
   unit: `compact` with `percent` throws. Estimates with an interval are
   compact by default (see [`format_interval`](@ref)); a single number may be
@@ -32833,7 +32839,7 @@ _compact_power(point::Int) = point <= 3 ? 0 : min(3 * fld(point - 1, 3), 12)
 _compact_round(v, ::Nothing, u) = (_shortest_digits(v)..., nothing)
 _compact_round(v, r::_SigDigits, u) = (_round_sig(Float64(v), r.k)..., nothing)
 _compact_round(v, r::_PlaceDigits, u) = (_round_place(Float64(v), r.p)..., r.p)
-_compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), u - r.k)..., u - r.k)
+_compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), -r.k)..., -r.k)
 function _compact_round(v, ::_CompactDigits, u)
     iszero(v) && return (false, "", 0, u)
     e = _decade(abs(Float64(v)))

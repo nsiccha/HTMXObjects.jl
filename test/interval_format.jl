@@ -294,13 +294,14 @@ end
                  Median=[IntervalEstimate(22.3, 13.1, 34.2; max_sigdigits=1), IntervalEstimate(3.2, 2.95, 3.48),
                          IntervalEstimate(40.0, 39.0, 41.0), IntervalEstimate(missing, 1.0, 2.0), missing, nothing])
         t = render_table(table; texts=de, id="iv", download=false)
-        cells = [interval_cell(9_800, 7_400, 12_800; digits=0) for _ in 1:3]
+        # Long text on purpose: written in full, not in thousands.
+        cells = [interval_cell(9_800, 7_400, 12_800; digits=0, compact=false) for _ in 1:3]
         layout = h.div(sortable_table(["A", "B", "C"], [h.tr(cells...)]; sortable=false, column_menu=false);
                        id="layout")
         # One unusually wide range competes with fourteen ordinary ranges
         # and a multi-word label. Count actual text lines in the held table.
         ordinary = first(cells)
-        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0)
+        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0, compact=false)
         rows = [h.tr(h.td("Minimum over the last measurement of this quantity"),
                      ordinary, ordinary, i == 1 ? wide : ordinary) for i in 1:5]
         crowded = h.div(sortable_table(["Quantity", "A", "B", "C"], rows; sortable=false, column_menu=false);
