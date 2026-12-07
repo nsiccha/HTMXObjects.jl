@@ -8,7 +8,7 @@
     # month names each get their own ("⟨months 10⟩").
     marker(n) = fieldtype(TableTexts, n) <: AbstractString ? string("⟨", n,
         join((" {$p}" for p in get(HTMXObjects._TABLE_TEXT_PLACEHOLDERS, n, ())), ""), "⟩") :
-        ntuple(i -> string("⟨", n, " ", i, "⟩"), 12)
+        fieldtype(TableTexts, n) === Int ? 12_345 : ntuple(i -> string("⟨", n, " ", i, "⟩"), 12)
     marked() = table_texts(:en; (n => marker(n) for n in fieldnames(TableTexts))...)
 
     # Fragments of the English texts that no fixture's own content contains.

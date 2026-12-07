@@ -1451,7 +1451,7 @@ end
     @test_throws ArgumentError b(1.0; digits = 1.5)
     @test_throws ArgumentError b(1.0; digits = 1, sigdigits = 2)
     e = try; HTMXObjects._bound((:x,), (; a = [1.0]); columns = (:a,), digits = 1); nothing; catch err; err; end
-    @test e isa ArgumentError && occursin("ColumnSpec(label; digits, sigdigits, percent)", e.msg)
+    @test e isa ArgumentError && occursin("ColumnSpec(label; digits, sigdigits, percent, compact)", e.msg)
 end
 
 @testitem "render_table of browser outputs describes its rows for the page, and a static page keeps it" setup=[BrowserFixtures] tags=[:unit, :semantic] begin

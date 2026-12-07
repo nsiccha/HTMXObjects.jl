@@ -107,7 +107,7 @@ browser_module(; source::AbstractString, entry) = BrowserModule(source, entry)
     bound(x)
     bound(x.field)
     bound(x.field[i])
-    bound(x; digits=nothing, sigdigits=nothing, percent=false, texts=table_texts(), unit=nothing)
+    bound(x; digits=nothing, sigdigits=nothing, percent=false, compact=false, texts=table_texts(), unit=nothing)
     bound(x; date=:long, texts=table_texts())
     bound(x; labels=[value => text, …])
     bound(x; columns=(:a, :b, …))
@@ -121,7 +121,9 @@ A number is written as [`format_number`](@ref) writes it, with the same
 keywords, in the language of `texts` (a [`TableTexts`](@ref)): `digits=3`
 writes exactly three decimals (`0.120`), `digits=0` a whole number (`45`),
 `sigdigits=k` `k` significant digits, `percent=true` the share 0.45 as `45%`
-(`45 %` with `table_texts(:de)`, which also writes `0,120`). Without them a
+(`45 %` with `table_texts(:de)`, which also writes `0,120`), `compact=true` a
+large number in the unit of its size (`76k`, `1.7M`; `76 Tsd.`, `1,7 Mio.`
+with `table_texts(:de)`). Without them a
 float keeps every digit, `2.0` writes `2` and `3.81e-5` writes `3.81·10⁻⁵`, and
 an integer takes the thousands separator (`1,234`). The value in the graph is
 never rounded. A `Bool` writes `true` or `false`, and text is shown as it is.
@@ -187,7 +189,7 @@ names (`format_date`'s style), or with `labels` the text its table names.
 struct BoundValue{T}
     path::Vector{Any}
     value::T
-    rounding::Union{Nothing,_FixedDigits,_SigDigits}
+    rounding::Union{Nothing,_FixedDigits,_SigDigits,_Compact}
     percent::Bool
     texts::TableTexts
     date::Union{Nothing,Symbol}
@@ -213,13 +215,13 @@ struct BoundColumns{T}
     columns::Vector{Symbol}
 end
 
-function _bound(path::Tuple, value; digits=nothing, sigdigits=nothing, percent::Bool=false,
+function _bound(path::Tuple, value; digits=nothing, sigdigits=nothing, percent::Bool=false, compact::Bool=false,
                 texts::TableTexts=_EN_TABLE_TEXTS, columns=nothing, date=nothing, labels=nothing,
                 unit::Union{Nothing,AbstractString}=nothing)
     if columns !== nothing
-        digits === sigdigits === date === labels === unit === nothing && !percent && texts === _EN_TABLE_TEXTS || throw(ArgumentError(string(
+        digits === sigdigits === date === labels === unit === nothing && !percent && !compact && texts === _EN_TABLE_TEXTS || throw(ArgumentError(string(
             "bound(…; columns) is a table; say how a column's numbers, days or labels are written in the ",
-            "`ColumnSpec` of `render_table`'s `columns` (`ColumnSpec(label; digits, sigdigits, percent)`, ",
+            "`ColumnSpec` of `render_table`'s `columns` (`ColumnSpec(label; digits, sigdigits, percent, compact)`, ",
             "`ColumnSpec(label; date)`, `ColumnSpec(label; labels)`) and its language with `render_table(…; texts)`")))
         return _bound_columns(Any[path...], value, columns)
     end
@@ -229,8 +231,10 @@ function _bound(path::Tuple, value; digits=nothing, sigdigits=nothing, percent::
     date === nothing || date isa Symbol || throw(ArgumentError(
         "bound: `date` is :long, :short or :month (the styles of format_date); got $(repr(date))"))
     _date_style(date, "bound", digits, sigdigits, percent)
-    table = _labels_format(labels, string("bound(", _bound_label(path), "; labels)"), digits, sigdigits, percent, date)
-    b = BoundValue(Any[path...], value, _number_rounding(digits, sigdigits, "bound"), percent, texts, date, table,
+    isnothing(date) || !compact || throw(ArgumentError("bound: `date` writes a day, so it takes no `compact`"))
+    table = _labels_format(labels, string("bound(", _bound_label(path), "; labels)"), digits, sigdigits, percent, date,
+        compact ? true : nothing)
+    b = BoundValue(Any[path...], value, _number_format_rounding(digits, sigdigits, percent, compact, "bound"), percent, texts, date, table,
         isnothing(unit) ? nothing : String(unit))
     # A value that is no day, or that its labels do not name, is refused here, not in the page.
     isnothing(date) && isnothing(table) || _bound_text(b)
@@ -347,6 +351,8 @@ function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_align
             isnothing(format.digits) || (column["digits"] = format.digits)
             isnothing(format.sigdigits) || (column["sigdigits"] = format.sigdigits)
             format.percent && (column["percent"] = true)
+            # `false` too: a column that names it writes its integers as number cells.
+            isnothing(format.compact) || (column["compact"] = format.compact)
         end
         align = _header_align(headers[j])
         isnothing(align) || (column["align"] = String(align))
@@ -392,7 +398,8 @@ function _bound_format(b::BoundValue)
     b.percent && (fields["percent"] = true)
     isnothing(b.unit) || (fields["unit"] = b.unit)
     b.texts === _EN_TABLE_TEXTS || b.texts == _EN_TABLE_TEXTS ||
-        (fields["texts"] = Dict(string(n) => getfield(b.texts, n) for n in (:decimal, :thousands, :minus, :percent)))
+        (fields["texts"] = Dict(string(n) => getfield(b.texts, n) for n in
+            (:decimal, :thousands, :minus, :percent, (b.rounding isa _Compact ? _COMPACT_TEXTS : ())...)))
     isempty(fields) ? (;) : (; data_htmxo_format=JSON.json(fields))
 end
 
@@ -1193,7 +1200,7 @@ semantic_browser_script() = h.script(Raw(raw"""
   function boundCell(v, c, texts) {
     var td = document.createElement(c.row_header ? 'th' : 'td'), integer = c.kind === 'int';
     if (c.row_header) td.setAttribute('scope', 'row');
-    var formatted = c.digits !== undefined || c.sigdigits !== undefined || c.percent;
+    var formatted = c.digits !== undefined || c.sigdigits !== undefined || c.percent || c.compact !== undefined;
     var label = c.labels && v !== undefined ? labelText(v, c.kind, c.labels) : null;
     if (label !== null && label !== undefined) {
       td.setAttribute('data-sort-value', c.kind === 'bool' ? (v === true || v === 'true' ? '1' : '0') :
@@ -1216,7 +1223,7 @@ semantic_browser_script() = h.script(Raw(raw"""
       var key = numberKey(v, integer);
       td.setAttribute('data-sort-value', key);
       td.setAttribute('data-htmxo-number', key);
-      td.textContent = htmxoNumberText(v, {digits: c.digits, sigdigits: c.sigdigits, percent: c.percent, texts: texts}, integer);
+      td.textContent = htmxoNumberText(v, {digits: c.digits, sigdigits: c.sigdigits, percent: c.percent, compact: c.compact, texts: texts}, integer);
     } else td.textContent = String(v);
     if (c.align && !td.hasAttribute('data-htmxo-align')) td.setAttribute('data-htmxo-align', c.align);
     return td;

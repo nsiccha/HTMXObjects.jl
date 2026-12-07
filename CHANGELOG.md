@@ -33,6 +33,47 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.243
+
+- Large numbers in the unit of their size: `76k`, `1.7M`, `2.3B`, `1.2T` in
+  English and `76 Tsd.`, `1,7 Mio.`, `2,3 Mrd.`, `1,2 Bio.` in German (a
+  no-break space before the unit). The unit is chosen again after rounding
+  (999,700 is `1.0M`). It is used from 10,000 up and below 10¹⁵, where a power
+  of ten takes over as before. Only the decimal point moves: the digits a
+  number would keep in full are the digits it keeps in its unit.
+  - **Intervals are compact by default, in every language:**
+    `format_interval`, `interval_cell` and an `IntervalEstimate` in
+    `render_table` or `master_detail_table`. `22,430 (21,510–23,320)` is now
+    written `22.4k (21.5–23.3k)`, or `22,4 Tsd. (21,5–23,3 Tsd.)` in German,
+    where 0.1.241 wrote `22,400 (21,500–23,300)`. All three numbers take the
+    unit of the largest, written on the estimate and on the interval. The
+    digits rule of `format_interval` is unchanged.
+    `format_interval(…; compact = false)`, `interval_cell(…; compact = false)`,
+    `IntervalEstimate(…; compact = false)` and a column's
+    `ColumnSpec(…; compact = false)` write the interval in full. **Breaking**
+    for an app whose tests compare interval text from 10,000 up: update the
+    expected text, or pass `compact = false`.
+  - **A single number is compact on request**, since it may be an exact count:
+    `format_number(x; compact = true)`, `number_cell(x; compact = true)`,
+    `ColumnSpec(label; compact = true)`, `ColumnSummary(…; compact = true)` and
+    `bound(x; compact = true)`. Without `digits` or `sigdigits` it keeps two
+    significant digits and never cuts whole units (`76k`, `263k`, `1.7M`).
+    With them, `digits` counts the decimals in the unit (`76.2k`). A group
+    sum's range takes one unit, written once (`60–103 Tsd.`), and the browser
+    writes a regrouped sum and a `bound` value the same as the server.
+  - Downloads and sorting stay exact: the ⬇ CSV, `data-htmxo-number` and
+    `data-sort-value` hold the unrounded number (a group sum: its rounded
+    number written out, `29000`, as before).
+  - The units and the threshold are `TableTexts` texts: `compact_thousand`,
+    `compact_million`, `compact_billion`, `compact_trillion` (each with
+    `{number}`) and `compact_from` (a whole number from 1,000 up), so
+    `table_texts(:de; compact_from = 1000)` changes them.
+  - `compact = true` with `percent = true` or with a `date` is refused.
+
+  Todo `0d6os6z` (from UebernachtungsPrognose's decision `1urq7jz`), the
+  user's answers on decision `028wwxo`, following the principle
+  `german-compact-numbers`.
+
 ## 0.1.242
 
 - `code_editor(...; language=:flatppl)` highlights FlatPPL models. `#` and

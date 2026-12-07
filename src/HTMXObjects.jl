@@ -15081,6 +15081,13 @@ _locale_text_value(::AbstractString, v) = string(v)
 _locale_text_value(table::_StatusTexts, v) =
     _status_texts(merge!(Dict{Int,String}(table), Dict{Int,String}(Int(k) => string(x) for (k, x) in v)))
 _locale_text_value(stored, v, fname, name) = _locale_text_value(stored, v)
+# A size given by keyword (`TableTexts.compact_from`): a whole number from
+# 1.000 up, the smallest that has a unit.
+function _locale_text_value(::Int, v, fname, name)
+    v isa Integer && !(v isa Bool) && v >= 1000 || throw(ArgumentError(string(fname, ": ", name,
+        " is a whole number from 1000 up, the size from which a number is written in thousands; got ", repr(v))))
+    Int(v)
+end
 # Twelve names given by keyword (`TableTexts.months`), in any collection,
 # replace the locale's twelve, January first.
 function _locale_text_value(::NTuple{12,String}, v, fname, name)
@@ -23690,15 +23697,15 @@ _label_wire_key(k) = k
 _label_wire_key(k::Real) = isinf(k) ? Dict("infinite" => (k > 0 ? 1 : -1)) : k
 
 # Labels alone are exhaustive; beside a number format they name exceptions.
-function _labels_format(labels, what, digits, sigdigits, percent, date)
+function _labels_format(labels, what, digits, sigdigits, percent, date, compact=nothing)
     isnothing(labels) && return nothing
     isnothing(date) || throw(ArgumentError(string(what, ": `labels` takes no `date`")))
-    format = digits === sigdigits === nothing && !percent ? nothing : (; digits, sigdigits, percent)
+    format = digits === sigdigits === compact === nothing && !percent ? nothing : (; digits, sigdigits, percent, compact)
     _labels(labels, what, format)
 end
 
 """
-    ColumnSpec(label; help=nothing, sort_keys=(), align=nothing, digits=nothing, sigdigits=nothing, percent=false, date=nothing, labels=nothing)
+    ColumnSpec(label; help=nothing, sort_keys=(), align=nothing, digits=nothing, sigdigits=nothing, percent=false, compact=nothing, date=nothing, labels=nothing)
 
 A table column header that carries an explanation, several sort orders, an
 alignment, how its numbers or days are written or the texts its values stand
@@ -23793,6 +23800,13 @@ render_table(rows; columns = ["share" => ColumnSpec("Share passing"; digits = 3)
                               "water" => ColumnSpec("Snow water (mm)"; digits = 0)])
 ```
 
+`compact = true` writes a column's large numbers in the unit of their size,
+as [`format_number`](@ref)`(x; compact = true)` does: `76k`, `1.7M` (`76 Tsd.`,
+`1,7 Mio.` with `texts = table_texts(:de)`), with `digits` or `sigdigits` if
+given. An [`IntervalEstimate`](@ref) column is compact by default (its values
+say so); `compact = false` writes it in full. A column of exact counts the
+reader compares stays in full unless it says `compact = true`.
+
 # Days: `date`
 
 `date = :long`, `:short` or `:month` writes each value of the column as a
@@ -23856,6 +23870,9 @@ struct ColumnSpec
     digits::Union{Nothing,Int}
     sigdigits::Union{Nothing,Int}
     percent::Bool
+    # `true`: its numbers in the unit of their size (`format_number(x; compact)`);
+    # `false`: an interval column in full too; `nothing`: each value's default.
+    compact::Union{Nothing,Bool}
     # `:long`, `:short` or `:month`: `render_table` writes the column's values
     # as days (`format_date`); `nothing` for none.
     date::Union{Nothing,Symbol}
@@ -23864,17 +23881,19 @@ struct ColumnSpec
     labels::Union{Nothing,_Labels}
 end
 ColumnSpec(label, help, sort_keys) = ColumnSpec(label, help, sort_keys, nothing)
-ColumnSpec(label, help, sort_keys, align) = ColumnSpec(label, help, sort_keys, align, nothing, nothing, false, nothing, nothing)
+ColumnSpec(label, help, sort_keys, align) = ColumnSpec(label, help, sort_keys, align, nothing, nothing, false, nothing, nothing, nothing)
 function ColumnSpec(label::AbstractString; help::Union{Nothing,AbstractString}=nothing, sort_keys=(), align=nothing,
                     digits::Union{Nothing,Integer}=nothing, sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false,
-                    date::Union{Nothing,Symbol}=nothing, labels=nothing)
+                    compact::Union{Nothing,Bool}=nothing, date::Union{Nothing,Symbol}=nothing, labels=nothing)
     what = string("ColumnSpec(", repr(label), ")")
-    _number_rounding(digits, sigdigits, what)
+    _number_format_rounding(digits, sigdigits, percent, something(compact, false), what)
     _date_style(date, what, digits, sigdigits, percent)
-    table = _labels_format(labels, string("ColumnSpec(", repr(label), "; labels)"), digits, sigdigits, percent, date)
+    isnothing(date) || isnothing(compact) || throw(ArgumentError(string(what, ": `date = ", repr(date),
+        "` writes days, so it takes no `compact`")))
+    table = _labels_format(labels, string("ColumnSpec(", repr(label), "; labels)"), digits, sigdigits, percent, date, compact)
     ColumnSpec(String(label), isnothing(help) || isempty(strip(help)) ? nothing : String(help),
         _column_sort_keys(label, sort_keys), _column_align(label, align),
-        isnothing(digits) ? nothing : Int(digits), isnothing(sigdigits) ? nothing : Int(sigdigits), percent, date, table)
+        isnothing(digits) ? nothing : Int(digits), isnothing(sigdigits) ? nothing : Int(sigdigits), percent, compact, date, table)
 end
 
 # How a column's or a bound value's days are written: one of `format_date`'s
@@ -23898,8 +23917,8 @@ end
 # its `ColumnSpec` gives, a `_DateColumn` for days, its `_Labels`, or
 # `nothing` when it gives none.
 _column_number_format(col::ColumnSpec) = !isnothing(col.labels) ? col.labels : !isnothing(col.date) ? _DateColumn(col.date) :
-    isnothing(col.digits) && isnothing(col.sigdigits) && !col.percent ? nothing :
-    (; digits=col.digits, sigdigits=col.sigdigits, percent=col.percent)
+    isnothing(col.digits) && isnothing(col.sigdigits) && !col.percent && isnothing(col.compact) ? nothing :
+    (; digits=col.digits, sigdigits=col.sigdigits, percent=col.percent, compact=col.compact)
 _column_number_format(_) = nothing
 # The header without what `render_table` reads to write the cells (computed
 # sort keys keep their names, the cells carry the values), as `sortable_table`
@@ -26960,8 +26979,8 @@ function htmxoSummaryValue(reduce, inputs) {
 // joined by the `range` text (`range_signed` with a negative end), sorting by
 // its low end, or as one number when both ends round alike.
 function htmxoSummaryFill(cell, target, x, s, table) {
-    const decimal = htmxoText(table, 'decimal'), thousands = htmxoText(table, 'thousands'), minus = htmxoText(table, 'minus');
-    const text = v => htmxoSummaryText(v, s, decimal, thousands, false, minus), key = v => htmxoSummaryText(v, s, '.', '', true);
+    const t = htmxoTexts(table), decimal = t.decimal, thousands = t.thousands, minus = t.minus;
+    const text = v => htmxoSummaryText(v, s, decimal, thousands, false, minus, t), key = v => htmxoSummaryText(v, s, '.', '', true, '-', t);
     delete cell.dataset.sortValue;
     if (x === null) {
         target.textContent = '';
@@ -26969,12 +26988,19 @@ function htmxoSummaryFill(cell, target, x, s, table) {
         return;
     }
     if (typeof x === 'object') {
-        const lower = text(x.lo), upper = text(x.hi);
+        // `_summary_range_texts`: compact, both ends in the larger's unit, written once.
+        const c = s.compact ? htmxoCompactValues([x.lo, x.hi], s, t.compact_from) : null;
+        const plain = c ? null : htmxoCompactPlain(s);
+        const lower = c ? htmxoCompactText(c[0][0], c[1], t, false) : htmxoSummaryText(x.lo, plain, decimal, thousands, false, minus);
+        const upper = !c ? htmxoSummaryText(x.hi, plain, decimal, thousands, false, minus) :
+            htmxoCompactText(c[0][1], c[1], t, false) === lower ? lower : htmxoCompactText(c[0][1], c[1], t, true);
         if (lower !== upper) {
+            const low = c ? htmxoCompactKey(c[0][0]) : htmxoSummaryText(x.lo, plain, '.', '', true);
+            const high = c ? htmxoCompactKey(c[0][1]) : htmxoSummaryText(x.hi, plain, '.', '', true);
             const signed = minus !== '' && (lower.startsWith(minus) || upper.startsWith(minus));
             target.textContent = htmxoText(table, signed ? 'range_signed' : 'range', {lower, upper});
-            cell.dataset.sortValue = key(x.lo);
-            cell.dataset.htmxoNumber = key(x.lo) + '–' + key(x.hi);
+            cell.dataset.sortValue = low;
+            cell.dataset.htmxoNumber = low + '–' + high;
             return;
         }
         x = x.lo;
@@ -26983,9 +27009,16 @@ function htmxoSummaryFill(cell, target, x, s, table) {
     cell.dataset.htmxoNumber = key(x);
 }
 // `_md_summary_cell`: a summary `s` as the table writes it, or as the ⬇ CSV
-// does (`csv`: no power of ten, and `-` whatever `minus` is).
-function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-') {
+// does (`csv`: no power of ten, and `-` whatever `minus` is); a compact one
+// (`s.compact`) with the unit texts of `t`.
+function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-', t = null) {
     if (csv) minus = '-';
+    if (s.compact) {
+        const c = htmxoCompactValues([x], s, t.compact_from);
+        if (c) return csv ? htmxoCompactKey(c[0][0]) :
+            htmxoCompactText(c[0][0], c[1], Object.assign({}, t, {decimal, thousands, minus}), true);
+        s = htmxoCompactPlain(s);
+    }
     if (!s.sigdigits) return htmxoFixed(x, s.digits, decimal, thousands, minus);
     const [negative, ds, point] = htmxoSigDigits(x, s.sigdigits);
     return htmxoDigitsText(negative, ds, point, decimal, thousands, !csv && (point <= -4 || point >= 16), minus);
@@ -26995,7 +27028,7 @@ function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-') {
 // after them, grey), named for the screen reader as the Markdown writes it.
 // The bar takes its length from the scale of the column's rows of `level`
 // (`htmxoTallyScale`).
-function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-') {
+function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-', t = null) {
     const value = cell.querySelector('[data-htmxo-tally]');
     let total = 0;
     if (counts) counts.forEach(n => { total += n; });
@@ -27008,7 +27041,7 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
         cell.removeAttribute('data-htmxo-number');
         return;
     }
-    const num = x => htmxoSummaryText(x, s, decimal, thousands, false, minus);
+    const num = x => htmxoSummaryText(x, s, decimal, thousands, false, minus, t);
     const known = new Set(s.categories.map(c => c.key));
     const shown = [...s.categories, ...Array.from(counts.keys()).filter(k => !known.has(k))
         .map(k => ({key: k, label: k, color: 'var(--htmxo-category-other)'}))]
@@ -27027,7 +27060,7 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
     value.append(sum, track);
     value.setAttribute('role', 'img');
     value.setAttribute('aria-label', text);
-    cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true);
+    cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true, '-', t);
 }
 // The scale :tally bars share: the table sets, for each column and level
 // (`data-htmxo-level`), the longest total among its rows, hidden ones included (so
@@ -27259,7 +27292,7 @@ function htmxoRegroup(wrapper, levels) {
             const cell = row.querySelector('[data-htmxo-group-summary="' + i + '"]');
             const x = htmxoSummaryValue(s.reduce, list.map(m => m.values[i]));
             const target = cell.querySelector('[data-htmxo-summary-value]') || cell;
-            if (s.reduce === 'tally') htmxoTallyFill(cell, x, s, htmxoText(table, 'decimal'), htmxoText(table, 'thousands'), level, htmxoText(table, 'minus'));
+            if (s.reduce === 'tally') htmxoTallyFill(cell, x, s, htmxoText(table, 'decimal'), htmxoText(table, 'thousands'), level, htmxoText(table, 'minus'), htmxoTexts(table));
             else htmxoSummaryFill(cell, target, x, s, table);
         });
         fresh.add(row);
@@ -28033,6 +28066,11 @@ struct TableTexts
     range::String               # a group summary's range (`ColumnSummary` over a leaf's bounds)
     range_signed::String        #   the same with a negative end
     percent::String             # a share written as a percent (`format_number(x; percent=true)`)
+    compact_thousand::String    # a number written in thousands (`compact = true`): 76 Tsd., 76k
+    compact_million::String     #   in millions: 1,7 Mio., 1.7M
+    compact_billion::String     #   in billions: 2,3 Mrd., 2.3B
+    compact_trillion::String    #   in trillions: 1,2 Bio., 1.2T
+    compact_from::Int           #   the size from which a number is written in one of them
     months::NTuple{12,String}       # the month names `format_date` writes, January first
     months_short::NTuple{12,String} #   and their abbreviations
     date_long::String           # `format_date(d; style=:long)`: 1 October 2015
@@ -28071,6 +28109,8 @@ const _TABLE_TEXT_PLACEHOLDERS = (
     interval = (:estimate, :lower, :upper), interval_signed = (:estimate, :lower, :upper),
     range = (:lower, :upper), range_signed = (:lower, :upper),
     percent = (:number,),
+    compact_thousand = (:number,), compact_million = (:number,), compact_billion = (:number,),
+    compact_trillion = (:number,),
     date_long = _DATE_PLACEHOLDERS, date_short = _DATE_PLACEHOLDERS, date_month = _DATE_PLACEHOLDERS,
 )
 
@@ -28127,6 +28167,11 @@ const _TABLE_TEXT_LOCALES = (
         range = "{lower}–{upper}",
         range_signed = "{lower} to {upper}",
         percent = "{number}%",
+        compact_thousand = "{number}k",
+        compact_million = "{number}M",
+        compact_billion = "{number}B",
+        compact_trillion = "{number}T",
+        compact_from = 10_000,
         months = ("January", "February", "March", "April", "May", "June", "July",
                   "August", "September", "October", "November", "December"),
         months_short = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
@@ -28187,6 +28232,13 @@ const _TABLE_TEXT_LOCALES = (
         range_signed = "{lower} bis {upper}",
         # German writes a space before the sign (DIN 5008), one that never breaks the line.
         percent = "{number}\u00a0%",
+        # Duden's abbreviations, never SI prefixes (user principle
+        # `german-compact-numbers`), after a space that never breaks the line.
+        compact_thousand = "{number}\u00a0Tsd.",
+        compact_million = "{number}\u00a0Mio.",
+        compact_billion = "{number}\u00a0Mrd.",
+        compact_trillion = "{number}\u00a0Bio.",
+        compact_from = 10_000,
         months = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
                   "August", "September", "Oktober", "November", "Dezember"),
         months_short = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."),
@@ -28529,7 +28581,11 @@ _render_table_cell(::Nothing, value, c, ri, texts, empty_align, format) = h.td(s
 _render_table_cell(cell, value, c, ri, texts, empty_align, format) = h.td(cell(value, c, ri))
 _render_number_cell(value::Bool, texts, format) = h.td(string(value))
 _render_number_cell(value::Real, texts, format) = value isa AbstractFloat || !isnothing(format) ?
-    number_cell(value; texts, something(format, (;))...) : h.td(string(value))
+    number_cell(value; texts, _number_cell_format(format)...) : h.td(string(value))
+# A column's number format as `number_cell` takes it: `compact = nothing`
+# (each value's default) is a number's default, `false`.
+_number_cell_format(::Nothing) = (;)
+_number_cell_format(f::NamedTuple) = (; f..., compact=something(get(f, :compact, nothing), false))
 
 # A cell of a column `ColumnSpec(…; date)` writes as days (`_date_cell`), of
 # a column `ColumnSpec(…; labels)` as its value's label (`_label_cell`); any
@@ -30253,15 +30309,21 @@ function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
     const out = (x < 0 && scaled !== 0 ? minus : '') + htmxoGrouped(s.slice(0, s.length - digits), thousands);
     return digits > 0 ? out + decimal + s.slice(s.length - digits) : out;
 }
+// `_decade`: the exponent of the leading digit of a > 0, from exact powers of ten.
+function htmxoDecade(a) {
+    const pow10 = n => Number('1e' + n);
+    let e = Math.floor(Math.log10(a));
+    while (a < pow10(e)) e--;
+    while (a >= pow10(e + 1)) e++;
+    return e;
+}
 // `_round_sig`: x to k significant digits, halves away from zero, as
 // [negative, digits, point] for ±0.digits × 10^point, by the same steps.
 function htmxoSigDigits(x, k) {
     const a = Math.abs(x), pow10 = n => Number('1e' + n);
     if (!isFinite(a)) throw new RangeError('cannot round ' + x + ' to significant digits: it is not a finite number');
     if (a === 0) return [false, '', 0];
-    let e = Math.floor(Math.log10(a));
-    while (a < pow10(e)) e--;
-    while (a >= pow10(e + 1)) e++;
+    const e = htmxoDecade(a);
     const d = k - 1 - e;
     const s = String(Math.round(d > 300 ? a * 1e300 * pow10(d - 300) : d >= 0 ? a * pow10(d) : a / pow10(-d)));
     return [x < 0, s.replace(/0+$/, ''), s.length + e + 1 - k];
@@ -30276,6 +30338,75 @@ function htmxoDigitsText(negative, ds, point, decimal, thousands, sci, minus = '
     if (point >= ds.length) return out + htmxoGrouped(ds + '0'.repeat(point - ds.length), thousands);
     return out + htmxoGrouped(ds.slice(0, point), thousands) + decimal + ds.slice(point);
 }
+// `_round_place`: x rounded at 10^p, halves away from zero, as [negative, digits, point]
+// (at most 15 significant digits, `_MAX_SIGDIGITS`).
+function htmxoRoundPlace(x, p) {
+    const a = Math.abs(x);
+    if (a === 0) return [false, '', 0];
+    const k = htmxoDecade(a) - p + 1;
+    if (k >= 1) return htmxoSigDigits(x, Math.min(k, 15));
+    return k === 0 && a >= Number('5e' + (p - 1)) ? [x < 0, '1', p + 1] : [false, '', 0];
+}
+// `_format_place(...; fixed_notation = true)`: ±0.ds × 10^point with every
+// decimal down to 10^p, never as a power of ten.
+function htmxoPlaceText(negative, ds, point, p, decimal, thousands, minus) {
+    if (!ds) return p < 0 ? '0' + decimal + '0'.repeat(-p) : '0';
+    const digits = ds + '0'.repeat(point - p - ds.length), out = negative ? minus : '';
+    if (p >= 0) return out + htmxoGrouped(digits + '0'.repeat(p), thousands);
+    return out + htmxoGrouped(point > 0 ? digits.slice(0, point) : '0', thousands) + decimal +
+        (point > 0 ? digits.slice(point) : '0'.repeat(-point) + digits);
+}
+// `_compact_power`: the unit (3, 6, 9 or 12) of ±0.d × 10^point; 0 below 1,000.
+function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.floor((point - 1) / 3), 12); }
+// `_compact_round`: v rounded for the unit 10^u as `f` says (`sigdigits`;
+// `digits`, counted in the unit; else two significant digits that never cut
+// a whole unit), as [negative, digits, point, place] (place null: as they are).
+function htmxoCompactRound(v, f, u) {
+    if (f.sigdigits) return htmxoSigDigits(v, f.sigdigits).concat([null]);
+    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(v, u - f.digits).concat([u - f.digits]);
+    if (v === 0) return [false, '', 0, u];
+    const e = htmxoDecade(Math.abs(v));
+    let p = Math.min(e - 1, u);
+    const r = htmxoRoundPlace(v, p);
+    if (r[2] > e + 1 && p < u) p++;
+    return r.concat([p]);
+}
+// `_compact_values`: the numbers of one text rounded for the unit of the
+// largest, [rounded, u], or null below `from` (the text takes no unit).
+function htmxoCompactValues(values, f, from) {
+    const finite = values.filter(v => typeof v === 'number' && isFinite(v) && v !== 0).map(Math.abs);
+    if (!finite.length || Math.max(...finite) >= 1e15) return null;
+    let u = htmxoCompactPower(htmxoDecade(Math.max(...finite)) + 1);
+    for (;;) {
+        const rounded = values.map(v => typeof v === 'number' && isFinite(v) ? htmxoCompactRound(v, f, u) : null);
+        const shown = rounded.filter(r => r && r[1]);
+        if (!shown.length) return null;
+        const top = Math.max(...shown.map(r => r[2]));
+        if (top > 15) return null;
+        const next = htmxoCompactPower(top);
+        if (next <= u) {
+            const largest = Math.max(...shown.map(r => Number('0.' + r[1] + 'e' + r[2])));
+            return u > 0 && largest >= from ? [rounded, u] : null;
+        }
+        u = next;
+    }
+}
+// `_compact_text`: a rounded number of `htmxoCompactValues` in the unit 10^u,
+// with the unit's text of `t` when `unit`.
+function htmxoCompactText(r, u, t, unit) {
+    const [negative, ds, point, place] = r;
+    const s = place === null ? htmxoDigitsText(negative, ds, point - u, t.decimal, t.thousands, false, t.minus) :
+        htmxoPlaceText(negative, ds, point - u, place - u, t.decimal, t.thousands, t.minus);
+    if (!unit) return s;
+    return t[u === 3 ? 'compact_thousand' : u === 6 ? 'compact_million' : u === 9 ? 'compact_billion' : 'compact_trillion']
+        .replace('{number}', () => s);
+}
+// `_compact_key`: a rounded number written out for the ⬇ CSV (`29000`).
+function htmxoCompactKey(r) { return htmxoDigitsText(r[0], r[1], r[2], '.', '', false); }
+// `_compact_plain`: how a compact number below `compact_from` is rounded.
+function htmxoCompactPlain(f) {
+    return f.sigdigits || (f.digits !== undefined && f.digits !== null) ? f : Object.assign({}, f, {digits: f.below});
+}
 // `_shortest_digits`: the digits of the number's shortest round-trip form,
 // which the browser's `toExponential()` writes as Julia's `string` does.
 function htmxoShortestDigits(x) {
@@ -30289,14 +30420,20 @@ function htmxoPercentValue(x, integer) {
     return ds ? Number((negative ? '-' : '') + '0.' + ds + 'e' + (point + 2)) : 0;
 }
 // `format_number`: the number `x` (`integer` when it is a Julia integer) with
-// `f.digits` or `f.sigdigits` and `f.percent`, in the language of `f.texts`
-// (`decimal`, `thousands`, `minus`, `percent`).
+// `f.digits` or `f.sigdigits`, `f.percent` and `f.compact` (`f.below`: the
+// decimals of its default below `compact_from`), in the language of `f.texts`
+// (`decimal`, `thousands`, `minus`, `percent`, the `compact_` texts).
 function htmxoNumberText(x, f, integer) {
     const t = f.texts || htmxoTableTextsDefault, minus = t.minus;
     if (x === null || x === undefined) return '–';
     if (x !== x) return 'NaN';
     if (x === Infinity || x === -Infinity) return (x < 0 ? minus : '') + '∞';
     if (f.percent) x = htmxoPercentValue(x, integer);
+    if (f.compact) {
+        const c = htmxoCompactValues([x], f, t.compact_from);
+        if (c) return htmxoCompactText(c[0][0], c[1], t, true);
+        f = htmxoCompactPlain(f);
+    }
     let s;
     if (integer && !f.sigdigits) {
         s = (x < 0 ? minus : '') + htmxoGrouped(String(Math.abs(x)), t.thousands);
@@ -31620,6 +31757,26 @@ end
 # for not at all.
 struct _FixedDigits; k::Int; end
 struct _SigDigits; k::Int; end
+
+# How `compact = true` rounds a number when the call names no `digits` or
+# `sigdigits`: two significant digits that never cut a whole unit ("76 Tsd.",
+# "263 Tsd.", "1,7 Mio."), the default of RegionExplorer's `de_compact`
+# (decision `0okiig0`). Below `compact_from` the number is written as `below`
+# rounds it: every digit (`nothing`), or whole for a group summary.
+struct _CompactDigits
+    below::Union{Nothing,_FixedDigits}
+end
+
+# A rounding written in compact units: `nothing` (every digit), `_FixedDigits`
+# (decimals counted in the unit: `digits = 1` writes "76,2 Tsd."), `_SigDigits`,
+# or `_CompactDigits`. `_format_finite` writes a number with it.
+struct _Compact{R}
+    rounding::R
+end
+# The rounding a number below `compact_from` is written with.
+_compact_plain(r) = r
+_compact_plain(r::_CompactDigits) = r.below
+
 # Exact powers of ten, the same literals in the browser (`htmxoFixed`).
 const _SUMMARY_POW10 = (1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10)
 # Up to 15 significant digits a rounded number's digits stay an exact Float64
@@ -31636,8 +31793,8 @@ _number_rounding(::Integer, ::Integer, who="format_number") = throw(ArgumentErro
     "$who: give digits (fixed decimals) or sigdigits (significant digits), not both"))
 
 """
-    ColumnSummary(reduce, values...; digits=0, sigdigits=nothing)
-    ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing)
+    ColumnSummary(reduce, values...; digits=0, sigdigits=nothing, compact=false)
+    ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing, compact=false)
 
 One column of a group row in a regroupable [`master_detail_table`](@ref),
 computed from the leaves under the group: pass it in `group_summary` under the
@@ -31706,19 +31863,26 @@ written with the table's `decimal` and `thousands` texts
   estimates that are each good to two digits shows no more than it supports:
   with `sigdigits=2`, 29 210 writes `29,000` (`29.000` in German) and 0.15623
   writes `0.16`. The ⬇ CSV gets the rounded number (`29000`).
+- `compact=true` writes a large sum in the unit of its size, as
+  [`format_number`](@ref)`(x; compact=true)` does: `29k` (`29 Tsd.` in
+  German) for 29 210, with two significant digits that never lose a whole
+  unit unless `digits` or `sigdigits` says otherwise (`digits` then counts
+  the decimals in the unit). Below the texts' `compact_from` (10,000) a sum is
+  written as without it, whole by default. A range takes the unit of its
+  larger end once, `60–103k`. The ⬇ CSV gets the rounded number (`29000`).
 
 Give `digits` or `sigdigits`, not both.
 """
 struct ColumnSummary
     reduce::Symbol
     values::Tuple
-    rounding::Union{_FixedDigits,_SigDigits}
+    rounding::Union{_FixedDigits,_SigDigits,_Compact}
     # `:tally` only: the categories' order, names and colours.
     order::Vector{Any}
     label::Any
     color::Any
     function ColumnSummary(reduce::Symbol, values...; digits::Union{Nothing,Integer}=nothing,
-                           sigdigits::Union{Nothing,Integer}=nothing, order=nothing, label=nothing, color=nothing)
+                           sigdigits::Union{Nothing,Integer}=nothing, compact::Bool=false, order=nothing, label=nothing, color=nothing)
         arity = get(_SUMMARY_ARITY, reduce, nothing)
         isnothing(arity) && throw(ArgumentError(string("ColumnSummary: unknown reduce ", repr(reduce),
             "; use one of ", join(repr.(keys(_SUMMARY_ARITY)), ", "))))
@@ -31726,7 +31890,9 @@ struct ColumnSummary
             arity, arity == 1 ? " function" : " functions", ", got ", length(values))))
         reduce === :tally || all(isnothing, (order, label, color)) || throw(ArgumentError(string(
             "ColumnSummary: order, label and color name the categories of a :tally, not of ", repr(reduce))))
-        new(reduce, values, something(_number_rounding(digits, sigdigits, "ColumnSummary"), _FixedDigits(0)),
+        rounding = _number_rounding(digits, sigdigits, "ColumnSummary")
+        new(reduce, values, compact ? _Compact(something(rounding, _CompactDigits(_FixedDigits(0)))) :
+            something(rounding, _FixedDigits(0)),
             Any[something(order, ())...], something(label, string), color)
     end
 end
@@ -31917,15 +32083,28 @@ _md_summary_cell(s::ColumnSummary, x, texts::TableTexts, attrs; kw...) =
 _md_summary_cell(::Val, s, x, texts, attrs; wrap=false, kw...) = _md_number_cell(s, x, texts, attrs, wrap)
 _md_number_cell(s, ::Nothing, texts, attrs, wrap) = h.td(wrap ? h.span(; data_htmxo_summary_value="") : ""; attrs...)
 _md_number_cell(s, x::Float64, texts, attrs, wrap) = let text = _format_finite(x, texts, s.rounding)
-    h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_htmxo_number=_summary_key(x, s.rounding))
+    h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_htmxo_number=_summary_key(x, s.rounding, texts))
 end
 function _md_number_cell(s, r::_SummaryRange, texts, attrs, wrap)
-    lower, upper = _format_finite(r.lo, texts, s.rounding), _format_finite(r.hi, texts, s.rounding)
+    (lower, upper), (low, high) = _summary_range_texts(r.lo, r.hi, s.rounding, texts)
     lower == upper && return _md_number_cell(s, r.lo, texts, attrs, wrap)
     text = _range_text(texts, lower, upper)
-    low = _summary_key(r.lo, s.rounding)
     h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_sort_value=low,
-         data_htmxo_number=string(low, "–", _summary_key(r.hi, s.rounding)))
+         data_htmxo_number=string(low, "–", high))
+end
+# A range's two written ends and their ⬇ CSV numbers. Compact, both ends take
+# the unit of the larger, written once after the upper: "60–103 Tsd.". When
+# the ends read alike, the cell writes the low end alone as a number.
+_summary_range_texts(lo, hi, rounding, texts) =
+    ((_format_finite(lo, texts, rounding), _format_finite(hi, texts, rounding)),
+     (_summary_key(lo, rounding, texts), _summary_key(hi, rounding, texts)))
+function _summary_range_texts(lo, hi, c::_Compact, texts)
+    v = _compact_values((lo, hi), c.rounding, texts)
+    isnothing(v) && return _summary_range_texts(lo, hi, _compact_plain(c.rounding), texts)
+    (l, u), unit = v
+    lower, upper = _compact_text(l, unit, texts; unit=false), _compact_text(u, unit, texts)
+    lower == _compact_text(u, unit, texts; unit=false) && (upper = lower)
+    ((lower, upper), (_compact_key(l), _compact_key(u)))
 end
 # Two written ends of a range, joined as `format_interval` joins an interval's
 # bounds: a word where an end's minus would make a dash read as a minus.
@@ -31952,7 +32131,7 @@ function _md_summary_cell(::Val{:tally}, s, t, texts, attrs; cats, scale=nothing
         string(sum_text, " (", join((string(c.label, ": ", num(n)) for (c, n) in shown), "; "), ")")
     segments = (h.span(; style="--htmxo-tally-n:$(_md_js_number(n));--htmxo-tally-color:$(c.color)", title=string(c.label, ": ", num(n)))
                 for (c, n) in shown)
-    h.td(; attrs..., data_htmxo_number=_summary_key(_md_tally_total(t), s.rounding))(
+    h.td(; attrs..., data_htmxo_number=_summary_key(_md_tally_total(t), s.rounding, texts))(
         h.span(; value..., role="img", aria_label=text)(
             html_only(h.span(sum_text; class="htmxo-tally-total")),
             html_only(h.span(; class="htmxo-tally-track")(h.span(; class="htmxo-tally-bar")(segments...)))),
@@ -31987,16 +32166,27 @@ function summary_cell(s::ColumnSummary, items; texts::TableTexts=_EN_TABLE_TEXTS
     inputs = Any[_md_summary_input(s, item) for item in items]
     _md_summary_cell(s, _md_summary_value(s, inputs), texts, (;); cats=_md_summary_categories(s, inputs))
 end
-_summary_key(x::Float64, r::_FixedDigits) = _format_fixed(x, r.k, ".", "")
-_summary_key(x::Float64, r::_SigDigits) = let (negative, ds, point) = _round_sig(x, r.k)
+_summary_key(x::Float64, r::_FixedDigits, texts) = _format_fixed(x, r.k, ".", "")
+_summary_key(x::Float64, r::_SigDigits, texts) = let (negative, ds, point) = _round_sig(x, r.k)
     _format_digits(negative, ds, point, ".", "", false)
 end
-# How the browser rounds a summary: `"digits":k` or `"sigdigits":k`.
+# Compact: the number as rounded for its unit, written out (`29000` for
+# "29 Tsd."); below `compact_from`, as its plain rounding writes it.
+function _summary_key(x::Float64, c::_Compact, texts)
+    v = _compact_values((x,), c.rounding, texts)
+    isnothing(v) ? _summary_key(x, _compact_plain(c.rounding), texts) : _compact_key(only(first(v)))
+end
+_compact_key((negative, ds, point, place)) = _format_digits(negative, ds, point, ".", "", false)
+# How the browser rounds a summary: `"digits":k` or `"sigdigits":k`; compact
+# adds `"compact":true`, and without either its default keeps `"below":k`
+# decimals under `compact_from` (no `below`: every digit).
 _summary_rounding_fields(r::_FixedDigits) = (; digits=r.k)
 _summary_rounding_fields(r::_SigDigits) = (; sigdigits=r.k)
+_summary_rounding_fields(r::_CompactDigits) = isnothing(r.below) ? (;) : (; below=r.below.k)
+_summary_rounding_fields(c::_Compact) = (; compact=true, _summary_rounding_fields(c.rounding)...)
 
 """
-    format_number(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false) -> String
+    format_number(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false) -> String
 
 Format a number using the decimal mark, grouping and rounding rules of the selected table language.
 
@@ -32027,10 +32217,26 @@ writes `0,156`, `1.234.567` and `3,81·10⁻⁵`; the default English texts writ
   `digits` or `sigdigits` round the percent: `0.4517` writes `45.2%` with
   `digits=1`. `∞`, `-∞` and `NaN` take no `%`.
 
-The group sums of [`ColumnSummary`](@ref) take the same `digits` or
-`sigdigits` and write the same text, in the browser too, and so do the values
-`bound(x; digits, sigdigits, percent, texts)` shows on a page whose results the
-browser computes.
+- `compact=true` writes a large number in the unit of its size, with the
+  words of `texts`: `76 Tsd.`, `1,7 Mio.`, `2,3 Mrd.`, `1,2 Bio.` with
+  `table_texts(:de)` (a no-break space before the unit), and `76k`, `1.7M`,
+  `2.3B`, `1.2T` in English. A number takes a unit from the texts'
+  `compact_from` on (10,000; `table_texts(:de; compact_from = 1000)` starts
+  at 1.000), counted once rounded; below it, `compact` changes nothing. Without `digits` or
+  `sigdigits` the number keeps two significant digits and never loses a whole
+  unit: `76_200` writes `76k`, `263_456` writes `263k`, `1_682_946` writes
+  `1.7M`, and `999_700` writes `1.0M`. `sigdigits=k` keeps `k` significant
+  digits (`260k` for 263,456 with `sigdigits=2`), and `digits=k` writes `k`
+  decimals in the unit (`76.2k` with `digits=1`). The exact value is still
+  the sort key and the ⬇ CSV's of a [`number_cell`](@ref). A percent takes no
+  unit: `compact` with `percent` throws. Estimates with an interval are
+  compact by default (see [`format_interval`](@ref)); a single number may be
+  an exact count, so it is written compactly only when asked.
+
+The group sums of [`ColumnSummary`](@ref) take the same `digits`,
+`sigdigits` and `compact` and write the same text, in the browser too, and so
+do the values `bound(x; digits, sigdigits, percent, compact, texts)` shows on a
+page whose results the browser computes.
 
 `missing` and `nothing` write `–`; `Inf`, `-Inf` and `NaN` write `∞`, `-∞` and
 `NaN`. A negative number starts with the `minus` of `texts`: `-` in English,
@@ -32043,15 +32249,15 @@ value. Unlike [`fmt_number`](@ref), which shortens a number with an English
 unit suffix (`1.5K`), `format_number` writes the number itself.
 """
 format_number(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-              sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false) =
-    _format_number(_number_value(x), texts, _number_rounding(digits, sigdigits), percent)
+              sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false) =
+    _format_number(_number_value(x), texts, _number_format_rounding(digits, sigdigits, percent, compact), percent)
 
 """
-    number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, attrs...)
+    number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false, attrs...)
 
 Render a numeric table cell with localized display text and its unformatted value for sorting and export.
 
-A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, percent)`
+A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, percent, compact)`
 (see [`format_number`](@ref)) and keeps the exact value of `x` twice (the
 share itself under `percent=true`, `0.45` for `45%`):
 
@@ -32069,8 +32275,8 @@ pass the table's `texts` to cells you build for
 [`sortable_table`](@ref).
 """
 number_cell(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-            sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, attrs...) =
-    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, percent), attrs)
+            sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false, attrs...) =
+    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, percent, compact), attrs)
 _number_cell(::Nothing, text, attrs) = h.td(; data_htmxo_number="", attrs...)(text)
 _number_cell(x, text, attrs) = let key = _number_key(x)
     h.td(; data_sort_value=key, data_htmxo_number=key, attrs...)(text)
@@ -32273,7 +32479,7 @@ _number_key(x::Integer) = string(x)
 _number_key(x::AbstractFloat) = isinf(x) ? (x > 0 ? "Infinity" : "-Infinity") : string(x)
 
 """
-    IntervalEstimate(estimate, lower, upper; width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing)
+    IntervalEstimate(estimate, lower, upper; width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true)
 
 Store an estimate and its lower and upper interval bounds as one value. Tables format the estimate together with the interval, using its width to choose display precision.
 
@@ -32301,7 +32507,8 @@ master_detail_table(["Zone", "Employees"], zones; key, detail,
 ```
 
 The keywords are the rounding options of [`format_interval`](@ref), kept on
-the value, so every table writes it with them: a positive quantity whose
+the value, so every table writes it with them (`compact = false` writes a
+large one in full, `22,400 (21,500–23,300)` rather than `22.4k (21.5–23.3k)`): a positive quantity whose
 interval spans orders of magnitude is `IntervalEstimate(0.5, 0.02, 3.1; log =
 true)`, written `0.5 (0.02–3)` (the default writes `0.5 (0.0–3.1)`). Options
 that `format_interval` refuses are refused here, when the value is made:
@@ -32314,7 +32521,7 @@ band = select(df, :sample, [:q50, :q2_5, :q97_5] => ByRow((m, l, u) -> IntervalE
 
 Each of `estimate`, `lower` and `upper` is a real number, `missing` or
 `nothing`; the fields keep them as given (`x.estimate`, `x.lower`, `x.upper`),
-beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`).
+beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`, `x.compact`).
 `lower > upper` throws. A `NaN` is no value, as `missing` is, wherever the
 value is written (see [`format_interval`](@ref)); `Inf` and `-Inf` are bounds,
 an interval open at that end.
@@ -32328,9 +32535,10 @@ struct IntervalEstimate
     digits::Union{Nothing,Int}
     sigdigits::Union{Nothing,Int}
     max_sigdigits::Union{Nothing,Int}
+    compact::Bool
     function IntervalEstimate(estimate, lower, upper; width_digits::Integer=2, log::Bool=false,
                               digits::Union{Nothing,Integer}=nothing, sigdigits::Union{Nothing,Integer}=nothing,
-                              max_sigdigits::Union{Nothing,Integer}=nothing)
+                              max_sigdigits::Union{Nothing,Integer}=nothing, compact::Bool=true)
         _interval_value(estimate)
         lo, hi = _interval_value(lower), _interval_value(upper)
         # Refused: an interval that ends before it starts has no width to set digits by.
@@ -32340,7 +32548,7 @@ struct IntervalEstimate
         # `format_interval` would refuse for this interval.
         _interval_rounding(lo, hi, width_digits, log, digits, sigdigits, "IntervalEstimate")
         _check_interval_cap(max_sigdigits, "IntervalEstimate")
-        new(estimate, lower, upper, width_digits, log, digits, sigdigits, max_sigdigits)
+        new(estimate, lower, upper, width_digits, log, digits, sigdigits, max_sigdigits, compact)
     end
 end
 
@@ -32350,7 +32558,8 @@ function Base.show(io::IO, x::IntervalEstimate)
     join(io, (repr(v; context=io) for v in (x.estimate, x.lower, x.upper)), ", ")
     options = [string(name, " = ", repr(value)) for (name, value, default) in
                ((:width_digits, x.width_digits, 2), (:log, x.log, false), (:digits, x.digits, nothing),
-                (:sigdigits, x.sigdigits, nothing), (:max_sigdigits, x.max_sigdigits, nothing)) if value !== default]
+                (:sigdigits, x.sigdigits, nothing), (:max_sigdigits, x.max_sigdigits, nothing),
+                (:compact, x.compact, true)) if value !== default]
     isempty(options) || print(io, "; ", join(options, ", "))
     print(io, ")")
 end
@@ -32370,7 +32579,7 @@ _interval_value(x) = throw(ArgumentError(string(
 _interval_parts(x::IntervalEstimate) = map(_interval_value, (x.estimate, x.lower, x.upper))
 
 """
-    format_interval(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing) -> String
+    format_interval(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true) -> String
     format_interval(x::IntervalEstimate; kw...)
 
 Format an estimate and its interval with language-specific separators and precision determined by the interval width or explicit rounding options.
@@ -32384,12 +32593,25 @@ away from zero, at the place of the second significant digit of the interval's
 width `upper - lower` (`width_digits = 2`), and written with every decimal of
 that place, so the last digit shown is one the uncertainty supports:
 
-| values | written |
-| --- | --- |
-| `22.3, 13.1, 34.2` | `22 (13–34)` |
-| `22_430, 21_510, 23_320` | `22,400 (21,500–23,300)` |
-| `3.214, 2.951, 3.482` | `3.21 (2.95–3.48)` |
-| `3.2, 2.95, 3.48` | `3.20 (2.95–3.48)` |
+| values | written | with `table_texts(:de)` |
+| --- | --- | --- |
+| `22.3, 13.1, 34.2` | `22 (13–34)` | `22 (13–34)` |
+| `22_300, 13_100, 34_200` | `22k (13–34k)` | `22 Tsd. (13–34 Tsd.)` |
+| `22_430, 21_510, 23_320` | `22.4k (21.5–23.3k)` | `22,4 Tsd. (21,5–23,3 Tsd.)` |
+| `2_237_982, 1_961_148, 2_547_167` | `2.24M (1.96–2.55M)` | `2,24 Mio. (1,96–2,55 Mio.)` |
+| `3.214, 2.951, 3.482` | `3.21 (2.95–3.48)` | `3,21 (2,95–3,48)` |
+| `3.2, 2.95, 3.48` | `3.20 (2.95–3.48)` | `3,20 (2,95–3,48)` |
+
+From 10,000 on (counted once rounded), the numbers are written in the unit
+of the largest (`compact`, on by default): thousands, millions, billions or
+trillions, in the words of `texts` (`k`, `M`, `B`, `T`; German `Tsd.`,
+`Mio.`, `Mrd.`, `Bio.`, see [`format_number`](@ref)). The unit is written
+once on the estimate and once on the interval, after its upper bound (the
+lower one when the upper is `∞`). It moves the decimal point only: the
+digits are those the rounding keeps. `compact = false` writes every number in
+full, `22,400 (21,500–23,300)`; `table_texts(; compact_from = 1000)` starts
+at 1,000. An estimate is an estimate, so its interval is compact by default,
+where a single [`format_number`](@ref) is written in full unless asked.
 
 - `width_digits = 1` rounds at the width's first significant digit instead
   (1 to 15).
@@ -32400,7 +32622,7 @@ that place, so the last digit shown is one the uncertainty supports:
   `0.5 (0.0–3.1)`. A lower bound of zero or below throws.
 - `digits` or `sigdigits` set one precision instead, as in
   [`format_number`](@ref): `digits = 1` writes every number of a column with
-  one decimal.
+  one decimal (in a compact interval, one decimal in its unit: `22.4k`).
 - `max_sigdigits` (1 to 15) caps the chosen precision. For example,
   `IntervalEstimate(1.0, 1.0, 1.0000011; max_sigdigits=4)` displays as
   `1.000 (1.000–1.000)`, while `1.7 (1.3–2.7)` keeps its coarser precision.
@@ -32415,8 +32637,9 @@ together, as one rule, so `format_interval(IntervalEstimate(0.5, 0.02, 3.1;
 log = true); digits = 1)` is `0.5 (0.0–3.1)`. The cap can be changed independently. Pass `max_sigdigits=nothing` to remove a stored limit for one call.
 
 A number below 10⁻⁴ or from 10¹⁶ up is written as a power of ten
-(`1.20·10⁻⁵`), as `format_number` writes it. Without both bounds the estimate
-is written alone (`format_number`'s digits, since there is no width); without
+(`1.20·10⁻⁵`), as `format_number` writes it, unless a unit writes it. Without
+both bounds the estimate is written alone (`format_number`'s digits, since
+there is no width; compact, `format_number(x; compact = true)`'s); without
 an estimate it is `–`. A `NaN` is no value, as `missing` is, the way a
 computation that returns numbers only says "none":
 `format_interval(5.0, NaN, NaN; texts = table_texts(:de))` is `5`, and a `NaN`
@@ -32431,7 +32654,8 @@ format_interval(estimate, lower, upper; kw...) = format_interval(IntervalEstimat
 format_interval(x::IntervalEstimate; kw...) = _format_interval(_fill_text, x, _interval_parts(x); kw...)
 function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_TEXTS, width_digits::Union{Nothing,Integer}=nothing,
                          log::Union{Nothing,Bool}=nothing, digits::Union{Nothing,Integer}=nothing,
-                         sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits)
+                         sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits,
+                         compact::Union{Nothing,Bool}=nothing)
     rounding = _interval_rounding(lo, hi, _interval_options(x, width_digits, log, digits, sigdigits)..., "format_interval")
     display_rounding = if isnothing(max_sigdigits)
         rounding
@@ -32441,10 +32665,27 @@ function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_
         _cap_interval_rounding(rounding, Int(max_sigdigits), visible)
     end
     shown(v) = _format_interval_number(v, texts, display_rounding)
-    (isnothing(lo) || isnothing(hi)) && return shown(est)
-    lower, upper = shown(lo), shown(hi)
+    alone = isnothing(lo) || isnothing(hi)
+    # Compact (the default): the three numbers in the unit of the largest, written
+    # once on the estimate and once on the interval, "22 Tsd. (13–34 Tsd.)", at
+    # the digits the rounding above keeps. An estimate alone rounds as
+    # `format_number(x; compact = true)` does without `digits`.
+    c = something(compact, x.compact) ?
+        _compact_values(alone ? (est,) : (est, lo, hi), alone ? something(display_rounding, _CompactDigits(nothing)) : display_rounding, texts) :
+        nothing
+    if !isnothing(c)
+        rounded, u = c
+        # The interval's unit follows its upper bound, or its lower one where the upper is open (∞).
+        text(i, unit) = isnothing(rounded[i]) ? shown((est, lo, hi)[i]) : _compact_text(rounded[i], u, texts; unit)
+        alone && return text(1, true)
+        upper_unit = !isnothing(rounded[3])
+        estimate, lower, upper = text(1, true), text(2, !upper_unit), text(3, upper_unit)
+    else
+        alone && return shown(est)
+        estimate, lower, upper = shown(est), shown(lo), shown(hi)
+    end
     signed = !isempty(texts.minus) && (startswith(lower, texts.minus) || startswith(upper, texts.minus))
-    render(signed ? texts.interval_signed : texts.interval; estimate=shown(est), lower, upper)
+    render(signed ? texts.interval_signed : texts.interval; estimate, lower, upper)
 end
 
 # The rounding options `format_interval(x; …)` writes `x` with, in
@@ -32562,8 +32803,108 @@ function _format_place((negative, ds, point)::Tuple, p::Int, texts; fixed_notati
     String(take!(io))
 end
 
+# --- Compact numbers: 76 Tsd., 2,24 Mio. (1,96–2,55 Mio.), 76k ---------------
+#
+# A number from the texts' `compact_from` on (10.000) is written in the unit
+# of its size, thousands to trillions, with the unit's text of the table's
+# language ("76 Tsd.", "76k"): user decision `028wwxo` on todo `0d6os6z`
+# (principle `german-compact-numbers`). The digits shown are those the
+# rounding keeps; the unit only moves the decimal point. Sort keys and the ⬇ CSV
+# keep the exact value. `htmxoCompactValues` / `htmxoCompactText` write the same
+# in the browser: keep them in step.
+
+# `format_number`'s rounding with `compact` and `percent`: `who` names the
+# caller in what it refuses.
+function _number_format_rounding(digits, sigdigits, percent::Bool, compact::Bool, who="format_number")
+    rounding = _number_rounding(digits, sigdigits, who)
+    compact || return rounding
+    percent && throw(ArgumentError(string(who, ": compact writes a large number in thousands or ",
+        "millions and a percent is a share; give compact or percent, not both")))
+    _Compact(something(rounding, _CompactDigits(nothing)))
+end
+
+# The power of ten (3, 6, 9 or 12) of the unit of ±0.d × 10^point: thousands
+# from 1.000 (point 4) on, at most trillions; 0 below 1.000.
+_compact_power(point::Int) = point <= 3 ? 0 : min(3 * fld(point - 1, 3), 12)
+
+# `v` (finite) rounded as `rounding` says when it is written in the unit
+# 10^u, as `(negative, digits, point, place)`: written with every decimal
+# down to 10^place, or with its digits as they are for `place = nothing`.
+_compact_round(v, ::Nothing, u) = (_shortest_digits(v)..., nothing)
+_compact_round(v, r::_SigDigits, u) = (_round_sig(Float64(v), r.k)..., nothing)
+_compact_round(v, r::_PlaceDigits, u) = (_round_place(Float64(v), r.p)..., r.p)
+_compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), u - r.k)..., u - r.k)
+function _compact_round(v, ::_CompactDigits, u)
+    iszero(v) && return (false, "", 0, u)
+    e = _decade(abs(Float64(v)))
+    p = min(e - 1, u)
+    negative, ds, point = _round_place(Float64(v), p)
+    # A carry (9.960 → 10.000) adds a digit, so the two digits end one place up.
+    point > e + 1 && p < u && (p += 1)
+    (negative, ds, point, p)
+end
+function _compact_round(v, cap::_CappedDigits, u)
+    negative, ds, point = _shortest_digits(v)
+    ds, point = _limit_interval_digits(ds, point, isnothing(cap.place) ? cap.k : point - cap.place)
+    (negative, ds, point, cap.place)
+end
+
+# The value of the digits `_compact_round` keeps, ±0.ds × 10^point, unsigned.
+_digits_value(ds::AbstractString, point::Int) = isempty(ds) ? 0.0 : parse(Float64, string("0.", ds, "e", point))
+
+# The numbers of one text (a number alone, or an estimate with its bounds)
+# rounded for the unit of the largest of them once rounded: `(rounded, u)`,
+# with `rounded[i]` as `_compact_round` gives it (`nothing` for no value or
+# ±∞) and `u` the unit's power. `nothing` when the largest is below the
+# texts' `compact_from`: the text takes no unit. A rounding that reaches the
+# next unit takes it, rounded again for it (999.700 is "1,0 Mio.").
+function _compact_values(values, rounding, texts::TableTexts)
+    finite = [abs(v) for v in values if !isnothing(v) && isfinite(v) && !iszero(v)]
+    isempty(finite) && return nothing
+    # From 10¹⁵ up a float is written as a power of ten (`_float_sci`), which
+    # stays: the units end at "999 Bio.".
+    largest = maximum(finite)
+    largest < 1e15 || return nothing
+    u = _compact_power(_decade(Float64(largest)) + 1)
+    while true
+        rounded = map(v -> isnothing(v) || !isfinite(v) ? nothing : _compact_round(v, rounding, u), values)
+        shown = [r for r in rounded if !isnothing(r) && !isempty(r[2])]
+        isempty(shown) && return nothing
+        top = maximum(r[3] for r in shown)
+        top <= 15 || return nothing
+        next = _compact_power(top)
+        if next <= u
+            largest = maximum(_digits_value(r[2], r[3]) for r in shown)
+            return u > 0 && largest >= texts.compact_from ? (rounded, u) : nothing
+        end
+        u = next
+    end
+end
+
+# One rounded number of `_compact_values` in the unit 10^u, and with `unit`
+# the unit's text around it ("76 Tsd.", "76k").
+function _compact_text((negative, ds, point, place), u::Int, texts::TableTexts; unit::Bool=true)
+    number = isnothing(place) ?
+        _format_digits(negative, ds, point - u, texts.decimal, texts.thousands, false; texts.minus) :
+        _format_place((negative, ds, point - u), place - u, texts; fixed_notation=true)
+    unit ? _fill_text(_compact_unit(texts, u); number) : number
+end
+_compact_unit(texts::TableTexts, u::Int) = u == 3 ? texts.compact_thousand : u == 6 ? texts.compact_million :
+    u == 9 ? texts.compact_billion : texts.compact_trillion
+# The texts a compact number is written with (`htmxoCompactText` reads them).
+const _COMPACT_TEXTS = (:compact_thousand, :compact_million, :compact_billion, :compact_trillion, :compact_from)
+
+# A finite number written compactly, or as its plain rounding writes it below
+# `compact_from`.
+function _format_compact(x::Real, texts::TableTexts, rounding)
+    c = _compact_values((x,), rounding, texts)
+    isnothing(c) ? _format_finite(x, texts, _compact_plain(rounding)) : _compact_text(only(first(c)), last(c), texts)
+end
+_format_finite(x::Integer, texts, c::_Compact) = _format_compact(x, texts, c.rounding)
+_format_finite(x::AbstractFloat, texts, c::_Compact) = _format_compact(x, texts, c.rounding)
+
 """
-    interval_cell(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, attrs...)
+    interval_cell(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true, attrs...)
     interval_cell(x::IntervalEstimate; kw...)
 
 Render an estimate and its interval in a table cell while retaining the underlying numbers for sorting and export.
@@ -32602,9 +32943,10 @@ sortable_table(["Zone", "Employees"],
 interval_cell(estimate, lower, upper; kw...) = interval_cell(IntervalEstimate(estimate, lower, upper); kw...)
 function interval_cell(x::IntervalEstimate; texts::TableTexts=_EN_TABLE_TEXTS, width_digits::Union{Nothing,Integer}=nothing,
                        log::Union{Nothing,Bool}=nothing, digits::Union{Nothing,Integer}=nothing,
-                       sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits, attrs...)
+                       sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits,
+                       compact::Union{Nothing,Bool}=nothing, attrs...)
     est, lo, hi = _interval_parts(x)
-    content = _format_interval(_interval_cell_content, x, (est, lo, hi); texts, width_digits, log, digits, sigdigits, max_sigdigits)
+    content = _format_interval(_interval_cell_content, x, (est, lo, hi); texts, width_digits, log, digits, sigdigits, max_sigdigits, compact)
     key = isnothing(est) ? (;) : (; data_sort_value=_number_key(est))
     h.td(; key..., data_htmxo_number=isnothing(est) ? "" : _number_key(est), interval_sort_values(est, lo, hi)...,
          data_htmxo_interval=_interval_csv_json(est, lo, hi), attrs...)(content)
@@ -32628,7 +32970,8 @@ _interval_csv_json(values...) = JSON.json(map(v -> isnothing(v) ? "" : _number_k
 # An `IntervalEstimate` is its cell wherever a table makes a float a
 # `number_cell`: a `render_table` column, a bare `master` cell, and the text
 # in a `SemanticTable`'s Markdown.
-_render_table_cell(::Nothing, value::IntervalEstimate, c, ri, texts, empty_align, format) = interval_cell(value; texts)
+_render_table_cell(::Nothing, value::IntervalEstimate, c, ri, texts, empty_align, format) =
+    interval_cell(value; texts, compact=format isa NamedTuple ? format.compact : nothing)
 _render_shows_text(::IntervalEstimate) = false
 _md_master_cell(x::IntervalEstimate, texts) = interval_cell(x; texts)
 _semantic_table_cell(x::IntervalEstimate) = format_interval(x)
