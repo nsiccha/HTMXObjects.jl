@@ -33,6 +33,48 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.244
+
+- `send_ahead(content; keep=true)` keeps a part of a route's answer: the
+  answer is the kept parts, in the order they were kept, followed by what the
+  route returns. A Markdown or plain-text read (`?plain`, `?markdown`,
+  `Accept: text/markdown`) through `serve` gets each part the moment it is
+  kept, in one chunked response, so a `curl` reader sees the cheap lines of a
+  slow route at once:
+
+  ```julia
+  @get retire_check() = begin
+      send_ahead(cheap_lines(id); keep=true)   # written at once
+      slow_lines(id)                            # written when it is ready
+  end
+  ```
+
+  Each part is rendered as a returned value is, in the format the request
+  asked for, and parts are joined by one blank line. The status (200) and
+  headers go out with the first part; with `serve(; compress=true)` and a
+  client that admits gzip, the parts go through one gzip stream flushed after
+  each part. A failure before the first part is the ordinary error answer with
+  its status. A failure after it is recorded in the error log, its rendering
+  is written as the last part, and the response is left without its
+  terminating chunk (and gzip trailer), so the reader can tell the answer is
+  incomplete (`curl` exits 18). Every reader that does not stream (an HTML
+  read, an htmx swap, `dispatch`, static export and recording) gets
+  the same answer whole; a browser's poller shows kept parts while the route
+  runs, as it shows parts sent ahead. A memoized route keeps its parts with
+  its value. A part can be kept from a helper, from a task the route waits
+  for, and from a `@queued` route's worker process. Outside a route
+  computation, after its route answered, or before a finished response
+  (`HTTP.Response`, `MIMEResponse`, `HXResponse`, `JSONResponse`), a kept
+  part is an `ArgumentError`. Routes that keep nothing answer as before, byte
+  for byte.
+- The `serve` docstring no longer says a streamed `IO` body keeps HTTP.jl's
+  framing: HTTP.jl 2 refuses an `IO` body (the route answers 500); a raw
+  streamed body there is an `HTTP.CallbackBody`.
+
+  Snag `streamed-plain-t-d79feb34` from Claude:remote-agents (the KB's
+  `retire_check?plain=1`), the user's pick on decision `1clw4yg`, following
+  the principles `kb-fragments` and `htmxo-send-ahead-default`.
+
 ## 0.1.243
 
 - Large numbers in the unit of their size: `76k`, `1.7M`, `2.3B`, `1.2T` in

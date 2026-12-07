@@ -341,7 +341,12 @@ A response whose body is held in memory (bytes or a string) is sent with a
 without content (1xx, 204, 304). The client then has the complete response as
 soon as the body is written. On HTTP.jl 1.x such a response would otherwise go
 out chunked, and its last chunk is written only when the connection task
-resumes. A streamed body (an `IO`) keeps HTTP.jl's own framing.
+resumes. A body that is not held in memory keeps HTTP.jl's own framing: an
+`HTTP.CallbackBody` on HTTP.jl 2, an `IO` on HTTP.jl 1 (HTTP.jl 2 refuses an
+`IO` body). A route that streams its answer to a reader keeps parts with
+[`send_ahead`](@ref)`(content; keep=true)` instead: a Markdown read then gets
+each part as it is kept, with content negotiation, compression and failures
+handled as for any answer.
 
 With `compress=true`, such a body of at least 1 KiB whose `Content-Type` is
 text (`text/*`, JSON, JavaScript, XML or SVG) is gzipped when the request's
@@ -351,12 +356,12 @@ one. Every such response carries `Vary: Accept-Encoding`, compressed or not,
 so a cache keeps the two forms apart. A client that sends no
 `Accept-Encoding` (plain `curl`, for example) gets the body unchanged. Left
 alone: HEAD answers, `206` and `Content-Range` answers, responses that
-already carry `Content-Encoding` or `Cache-Control: no-transform`, a streamed
-`IO` body, and WebSocket upgrades. An event stream (an `@sse` route, and the
-page's operation stream with the answers it pushes) is gzipped as one stream
-for a client that admits gzip, each write flushed through the compressor so
-an event arrives as soon as it is sent; it carries `Vary: Accept-Encoding`
-too. [`dispatch`](@ref) and static recording do not go through `serve` and
+already carry `Content-Encoding` or `Cache-Control: no-transform`, a body
+not held in memory, and WebSocket upgrades. An event stream (an `@sse` route,
+and the page's operation stream with the answers it pushes) and a Markdown
+answer streamed from kept parts are gzipped as one stream for a client that
+admits gzip, each write flushed through the compressor so an event or part
+arrives as soon as it is sent; they carry `Vary: Accept-Encoding` too. [`dispatch`](@ref) and static recording do not go through `serve` and
 always see the uncompressed body.
 
 With `prestart=true`, a response a browser receives — a page navigation
@@ -606,7 +611,9 @@ function _fallback_middleware(handler)
             response = handler(req)
             return response isa HTTP.Response ? response : to_response(response)
         catch err
-            err isa _WebSocketClosed && rethrow()
+            # A streamed answer cut after its first part must reach HTTP.jl,
+            # which then leaves the body unterminated (`_KeptStreamCut`).
+            err isa Union{_WebSocketClosed,_KeptStreamCut} && rethrow()
             @error "Unhandled error serving $(req.method) $(req.target)" exception=(err, catch_backtrace())
             body = "500: Internal Server Error"
             return HTTP.Response(500, ["Content-Type" => "text/plain; charset=utf-8",
@@ -1717,6 +1724,63 @@ function _wrap_stream_bodies!(struct_expr)
         end
     end
     struct_expr
+end
+
+# The verbs whose routes answer once, with a value (`@sse` and `@ws` write
+# their own streams).
+const _ANSWER_VERBS = (:GET, :POST, :PUT, :PATCH, :DELETE)
+
+"""
+    _wrap_route_answers!(block)
+
+Run the body of every route method DynamicObjects lowered for an answering
+verb inside `_keeping_parts`, which returns the parts the computation keeps
+(`send_ahead(content; keep=true)`) together with its value, so a memoized
+route keeps them too. It wraps the method as lowered, outside DynamicObjects'
+progress scope: an inline `@progress "phase"` marker must stay a direct
+statement of the body that scope receives. A route method is recognised by
+the `__verb__::Verb{V}` argument `_inject_verb_in_route_lhs!` gave it; a
+method already wrapped (an inline child's, met again in its parent's block)
+is left alone.
+"""
+function _wrap_route_answers!(ex)
+    (ex isa Expr && ex.head !== :quote) || return ex
+    if ex.head in (:(=), :function) && length(ex.args) == 2 &&
+            _answer_route_method(ex.args[1])
+        body = ex.args[2]
+        if !_keeps_parts(body)
+            lnn = Meta.isexpr(body, :block) ?
+                findfirst(a -> a isa LineNumberNode, body.args) : nothing
+            call = Expr(:call, GlobalRef(@__MODULE__, :_keeping_parts),
+                        Expr(:->, Expr(:tuple), body))
+            ex.args[2] = lnn === nothing ? Expr(:block, call) :
+                         Expr(:block, body.args[lnn], call)
+        end
+        return ex
+    end
+    foreach(_wrap_route_answers!, ex.args)
+    ex
+end
+
+function _answer_route_method(lhs)
+    Meta.isexpr(lhs, :where) && return _answer_route_method(lhs.args[1])
+    Meta.isexpr(lhs, :call) || return false
+    f = lhs.args[1]
+    (f === :compute_property || (f isa GlobalRef && f.name === :compute_property) ||
+     (Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:compute_property))) || return false
+    any(lhs.args) do a
+        Meta.isexpr(a, :(::), 2) && a.args[1] === :__verb__ || return false
+        T = a.args[2]
+        Meta.isexpr(T, :curly, 2) && T.args[2] isa QuoteNode &&
+            T.args[2].value in _ANSWER_VERBS
+    end
+end
+
+function _keeps_parts(body)
+    stmts = Meta.isexpr(body, :block) ?
+        filter(a -> !(a isa LineNumberNode), body.args) : Any[body]
+    length(stmts) == 1 && Meta.isexpr(stmts[1], :call) &&
+        stmts[1].args[1] == GlobalRef(@__MODULE__, :_keeping_parts)
 end
 
 """
@@ -3058,6 +3122,7 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
         is_child, kwargs...)
     type_name = _struct_type_name(struct_expr)
     @assert Meta.isexpr(block, :escape)
+    _wrap_route_answers!(block)
     # Emit one `_extract_args(::Type{T}, ::Val{name}, ::Verb{V}, …)` method
     # per route entry. Keying on `Verb{V}` lets multiple routes share the
     # same property name (different verbs) without colliding.
@@ -12797,13 +12862,15 @@ end
 
 # A gzipped stream's trailer, written before the response ends, and zlib's
 # memory freed whether or not the client is still there to take it.
-function _end_sse_gzip!(sse::SSEStream)
+# `trailer=false` only frees it: a cut answer (`_cut_kept_stream`) ends
+# without one.
+function _end_sse_gzip!(sse::SSEStream; trailer::Bool=true)
     @lock sse.lock begin
         gz = sse.gzip
         gz === nothing && return nothing
         sse.gzip = nothing
         try
-            _gzip_write(gz, sse.stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+            trailer && _gzip_write(gz, sse.stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
         catch err
             @debug "SSE client left before the gzip trailer" exception=(err, catch_backtrace())
         finally
@@ -15952,6 +16019,16 @@ _save_recording(record_dir, path, resp; kwargs...) =
     save_response(record_dir, path, _check_public(resp, "the recording of $path"); kwargs...)
 
 function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing, record_base::String="")
+    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
+    # Markdown as blocks, each part and then the value's own answer, which is
+    # what a streamed read gets; otherwise as the vector they are.
+    if val isa _KeptAnswer
+        _kept_markdown_read(req) &&
+            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
+                _resolve_response(obj, req, value; record_base)
+            end
+        val = Any[_checked_kept(val)...]
+    end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
     # Pre-finalized values (a route handler returning an `HTTP.Response`
@@ -17259,11 +17336,12 @@ const _SENT_AHEAD_BYTE_LIMIT = 32 * 2^20
 const _SENT_AHEAD_HEADER = "HTMXO-Sent-Ahead"
 
 """
-    send_ahead(content)
-    send_ahead(build::Function)
+    send_ahead(content; keep=false)
+    send_ahead(build::Function; keep=false)
 
 Put `content` in front of the reader while the route that calls it is still
-running. Under the default `:auto` [`OperationPolicy`](@ref) a route that takes
+running. With `keep=true` the part is also the beginning of the route's
+answer, for every reader: see "Kept parts" below. Under the default `:auto` [`OperationPolicy`](@ref) a route that takes
 longer than its grace period answers with a progress poller; each part sent
 ahead lands once, in the order sent, in a region above that poller's progress
 tree, and the route's finished answer replaces the parts together with the
@@ -17295,7 +17373,7 @@ updates of a figure an earlier part drew), and an element marked
 end
 ```
 
-Only a running poller shows parts. A Markdown or `?plain` read, a
+Only a running poller shows parts that are not kept. A Markdown or `?plain` read, a
 [`dispatch`](@ref) with `operation_policy=:blocking`, a static export
 ([`record!`](@ref)), and an answer that finishes within the grace period get
 the finished answer alone, so the route needs no branch for them: passing finished
@@ -17327,9 +17405,53 @@ $(_SENT_AHEAD_BYTE_LIMIT ÷ 2^20) MiB; past that a part is refused, the first
 refusal is recorded like a caught error ([`record_error`](@ref)), and the
 finished answer still lands. The page applies parts with the `htmx()` shell's
 `sent_ahead_script()`, installed with the Treebars assets.
+
+# Kept parts
+
+`send_ahead(content; keep=true)` makes `content` the beginning of the route's
+answer; what the route returns follows it. A Markdown or `?plain` read on a
+live connection (`curl`) gets each kept part the moment it is kept, in one
+streamed response, and the returned value's answer when the route returns:
+
+```julia
+@get retire_check() = begin
+    send_ahead(cheap_lines(id); keep=true)   # the reader has these at once
+    slow_lines(id)                            # and these once they are ready
+end
+```
+
+A part is rendered as a returned value is, in the format the request asks
+for, so the route needs no `wants_markdown` branch. In Markdown each part,
+then the returned value's own answer, is a block, and blocks are separated by
+one blank line. The status (200) and headers go out with the first part.
+Under `serve(; compress=true)` a client that admits gzip gets one gzip stream,
+flushed after every part. A failure before the first part is the route's
+ordinary error answer. A failure after it is recorded like any route error,
+its Markdown is the last block, and the response ends without its terminating
+chunk, so the reader can tell the answer is incomplete (`curl` exits with
+status 18).
+
+Every other read gets the same answer whole. A browser read under `:auto`
+shows kept parts above its poller like any part, then the parts followed by
+the returned value. An answer within the grace period, an htmx swap,
+[`dispatch`](@ref), a static export and `?error` get the parts followed by the
+returned value. A route that keeps parts must return content, not an
+`HTTP.Response`, `MIMEResponse`, `HXResponse` or `JSONResponse`.
+
+The route's value is its kept parts followed by what it returned (a vector of
+them, to Julia code that reads the route property), so a memoized route's
+later readers get its parts too, all at once. Parts are kept from the same
+places as other parts: the body, its helpers, the tasks it spawns and waits
+for, the properties it computes, a worker-bound computation. A part kept
+outside a route, or after its route returned, is an `ArgumentError`. Only the
+route the request names streams; a route that returns another route's value
+gets that route's kept parts with it, at the end. The function form builds its
+content every time.
 """
-send_ahead(content) = _send_ahead_content(content)
-function send_ahead(build::Function)
+send_ahead(content; keep::Bool=false) =
+    keep ? _keep_part(content) : _send_ahead_content(content)
+function send_ahead(build::Function; keep::Bool=false)
+    keep && return _keep_part(build())
     _has_preview_reader(_PREVIEW_READER[]) && _send_ahead_content(build())
     nothing
 end
@@ -18372,8 +18494,14 @@ _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 # here, on the request's task, has no poller to show them.
 function _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
         fetch=Base.fetch, kwargs...)
-    materialize() = _materialize_route(target, name, verb_inst, idx_vals,
-                                       kw_pairs; fetch, kwargs...)
+    # The live stream of this request's Markdown read, if it has one: the
+    # route's computation claims it (`_keeping_parts`); a route that
+    # computation computes in turn keeps its parts in its own value.
+    kept = _kept_stream_of(target)
+    materialize() = ScopedValues.with(_KEPT_STREAM => kept) do
+        _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
+                           fetch, kwargs...)
+    end
     fetch === Base.fetch && return ScopedValues.with(materialize, _PREVIEW_READER => nothing)
     _with_sent_ahead(materialize)
 end
@@ -19165,6 +19293,9 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # node through the request context; real HTTP requests never
             # carry this key (context is server-side, not client-controlled).
             parent_progress = dispatch_parent(req)
+            # A Markdown read on a live connection gets the parts the route
+            # keeps (`send_ahead(…; keep=true)`) the moment it keeps them.
+            kept = _open_kept_stream!(req, record_dir)
             # The declared page language holds while the operation runs, so a
             # poller it renders writes in it (`page_lang`).
             operation = _with_page_meta(page_meta) do
@@ -19185,32 +19316,36 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
 
             # A result a numbered document fetched renders as it asked
             # (`_with_result_numbers`).
-            if is_included
-                page_chain = _collect_page_chain(root, chain, req, root_segs)
-                return _stamp_operation_headers(req, _with_page_meta(page_meta) do
-                        _with_result_numbers(req) do
-                            _resolve_response_nested(page_chain, req, val;
-                                                     root, record_dir, save_path, record_base)
-                        end
-                    end, running)
-            else
-                return _stamp_operation_headers(req, _with_page_meta(page_meta) do
-                        _with_result_numbers(req) do
-                            _resolve_response(leaf, req, val; record_dir, save_path, record_base)
-                        end
-                    end, running)
-            end
+            page_chain = is_included ?
+                _collect_page_chain(root, chain, req, root_segs) : nothing
+            answer(value) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
+                    _with_result_numbers(req) do
+                        is_included ?
+                            _resolve_response_nested(page_chain, req, value;
+                                                     root, record_dir, save_path, record_base) :
+                            _resolve_response(leaf, req, value; record_dir, save_path, record_base)
+                    end
+                end, running)
+            # The parts already went out: the returned value's answer follows them.
+            kept !== nothing && _kept_started(kept) &&
+                return _finish_kept_stream(kept, val, answer)
+            return answer(val)
         catch err
             # These are export-contract failures the caller must see at the
-            # call, not route errors to render.
-            err isa Union{_RecordDestinationCollision,StaticExportRefused,PrivateContentEscaped} && rethrow()
+            # call, not route errors to render. A cut streamed answer ends the
+            # connection (`_KeptStreamCut`).
+            err isa Union{_RecordDestinationCollision,StaticExportRefused,
+                          PrivateContentEscaped,_KeptStreamCut} && rethrow()
             bt = catch_backtrace()
             page_chain = is_included ?
                 _collect_page_chain(root, chain, req, root_segs) :
                 (_has_page(leaf) ? Any[leaf] : Any[])
-            return _with_page_meta(page_meta) do
+            response = _with_page_meta(page_meta) do
                 _route_error_response(req, err, bt; error_obj=leaf, page_chain)
             end
+            # After the first kept part the status has gone out: the failure
+            # is the answer's last block, and the answer is cut.
+            return _kept_failure(req, response)
         end
     end; resume_only, operation=!resume_only)
 end
@@ -19991,6 +20126,14 @@ _page_chain_to_apply(page_chain, req::HTTP.Request; root=nothing) =
 """Like `_resolve_response`, but applies nested page wrappers (innermost first, then outward)."""
 function _resolve_response_nested(page_chain, req, val; root=nothing,
         record_dir=nothing, save_path=nothing, record_base::String="")
+    # Kept parts, as in `_resolve_response`.
+    if val isa _KeptAnswer
+        _kept_markdown_read(req) &&
+            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
+                _resolve_response_nested(page_chain, req, value; root, record_base)
+            end
+        val = Any[_checked_kept(val)...]
+    end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
     # Same finalized-value passthrough as `_resolve_response`. Routes
@@ -22666,7 +22809,8 @@ _md_has_text(x) = true  # a caption number, a semantic value: they write their o
 
 Create a `text/markdown` HTTP response from a string.
 """
-markdown_response(text) = HTTP.Response(200, ["Content-Type" => "text/markdown; charset=utf-8"], body=text)
+const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
+markdown_response(text) = HTTP.Response(200, ["Content-Type" => _MARKDOWN_CONTENT_TYPE], body=text)
 
 # --- Accessible PDF export ---
 
@@ -33647,6 +33791,7 @@ include("routes/test_routes.jl")
 include("routes/structure_routes.jl")
 
 include("json_response.jl")
+include("kept_answers.jl")
 
 include("routes/openapi_routes.jl")
 
@@ -48252,6 +48397,9 @@ function __init__()
     # A part a worker-bound body sends ahead comes back as a requester message.
     _has_requester_messages() &&
         DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
+    # So does a part it keeps (`send_ahead(…; keep=true)`).
+    _has_requester_messages() &&
+        DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
     # The answer's page language, audience and report flag reach a
     # worker-bound body: the worker binds these scopes to the requester's
     # values around its computation (DynamicObjects 0.5.8, `carry_to_worker!`).
@@ -48264,6 +48412,10 @@ function __init__()
         DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
         DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
         DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
+        # A worker-bound computation keeps parts for the route here, and
+        # streams them to this request's reader.
+        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
+        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
     end
 end
 
