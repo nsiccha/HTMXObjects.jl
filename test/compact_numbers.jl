@@ -179,21 +179,25 @@ end
         end
         # ColumnSummary → htmxoSummaryText (text and ⬇ CSV key) and range ends.
         summaries = String[]
-        tjs = JSON.json(Dict(string(n) => getfield(de, n) for n in
-            (:decimal, :thousands, :minus, :percent, :range, :range_signed, HTMXObjects._COMPACT_TEXTS...)))
+        tjs = HTMXObjects._table_texts_json(de)
         for f in ((;), (; digits=1), (; sigdigits=2)), x in xs
             s = ColumnSummary(:sum, identity; compact=true, f...)
             v = Float64(x)
             push!(summaries, string("[", js(v), ",", JSON.json(HTMXObjects._summary_rounding_fields(s.rounding)), ",",
                 JSON.json(HTMXObjects._format_finite(v, de, s.rounding)), ",", JSON.json(HTMXObjects._summary_key(v, s.rounding, de)), "]"))
         end
+        # A group sum's range: the cell's text and ⬇ CSV number, as `_md_number_cell` writes them
+        # (ends that read alike: the low end alone).
         ranges = String[]
-        for (lo, hi) in ((60_400.0, 103_200.0), (4_000.0, 6_000.0), (9_000.0, 12_000.0), (-34_200.0, -13_100.0),
-                         (1_200_000.0, 1_240_000.0), (29_210.0, 29_240.0), (999_000.0, 1_001_000.0))
-            s = ColumnSummary(:sum, identity; compact=true)
-            (texts, keys) = HTMXObjects._summary_range_texts(lo, hi, s.rounding, de)
+        for f in ((;), (; digits=1)), (lo, hi) in ((60_400.0, 103_200.0), (4_000.0, 6_000.0), (9_000.0, 12_000.0),
+                (-34_200.0, -13_100.0), (-4_000.0, 22_000.0), (1_200_000.0, 1_240_000.0), (29_210.0, 29_240.0),
+                (999_000.0, 1_001_000.0), (999_400.0, 1_000_400.0), (7_000.0, 7_000.4))
+            s = ColumnSummary(:sum, identity; compact=true, f...)
+            ((lower, upper), (low, high)) = HTMXObjects._summary_range_texts(lo, hi, s.rounding, de)
+            text, number = lower == upper ? (HTMXObjects._format_finite(lo, de, s.rounding), HTMXObjects._summary_key(lo, s.rounding, de)) :
+                (HTMXObjects._range_text(de, lower, upper), string(low, "–", high))
             push!(ranges, string("[", js(lo), ",", js(hi), ",", JSON.json(HTMXObjects._summary_rounding_fields(s.rounding)), ",",
-                JSON.json(collect(texts)), ",", JSON.json(collect(keys)), "]"))
+                JSON.json(text), ",", JSON.json(number), "]"))
         end
         driver = h.script(Raw(string("const NUMBERS = [", join(numbers, ","), "];\nconst SUMMARIES = [", join(summaries, ","),
             "];\nconst RANGES = [", join(ranges, ","), "];\nconst T = ", tjs, ";\n", raw"""
@@ -208,12 +212,16 @@ end
                     const csv = htmxoSummaryText(x, s, '.', '', true, '-', T);
                     if (got !== text || csv !== key) wrong.push(['summary', x, s, got, csv, text, key]);
                 }
-                for (const [lo, hi, s, texts, keys] of RANGES) {
-                    const c = htmxoCompactValues([lo, hi], s, T.compact_from);
-                    const got = c ? [htmxoCompactText(c[0][0], c[1], T, false), htmxoCompactText(c[0][1], c[1], T, true)] : null;
-                    const k = c ? [htmxoCompactKey(c[0][0]), htmxoCompactKey(c[0][1])] : null;
-                    if (c && (got[0] !== texts[0] || got[1] !== texts[1] || k[0] !== keys[0] || k[1] !== keys[1]))
-                        wrong.push(['range', lo, hi, got, k, texts, keys]);
+                // The runtime's own cell writer, in a German table.
+                const table = document.createElement('table');
+                table.dataset.htmxoTexts = JSON.stringify(T);
+                const cell = table.insertRow().insertCell(), target = document.createElement('span');
+                cell.appendChild(target);
+                document.body.appendChild(table);
+                for (const [lo, hi, s, text, number] of RANGES) {
+                    htmxoSummaryFill(cell, target, {lo, hi}, s, table);
+                    if (target.textContent !== text || cell.dataset.htmxoNumber !== number)
+                        wrong.push(['range', lo, hi, s, target.textContent, cell.dataset.htmxoNumber, text, number]);
                 }
                 const out = document.createElement('pre'); out.id = 'wrong';
                 out.textContent = JSON.stringify(wrong.slice(0, 20)) + '|' + wrong.length;
