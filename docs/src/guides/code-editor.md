@@ -17,11 +17,14 @@ println("The form submits its source as body.")
 The component supplies line numbers, highlighting, selection, copying,
 undo/redo, search, labels and HTMX swap cleanup. Tab leaves the editor;
 Ctrl-[ and Ctrl-] indent. `readonly=true` shows generated code with selection,
-copying and search enabled. Languages are `:julia` (default), `:stan`, `:r`,
-`:python` and `:text`; Stan highlighting is lexical, not model validation.
+copying and search enabled. Languages are `:julia` (default), `:stan`,
+`:flatppl`, `:r`, `:python` and `:text`; Stan and FlatPPL highlighting is
+lexical, not model validation. FlatPPL's `#`/`###` comments and its `%`/`%%%`
+doc-comment prose read as comments.
 
 For several editors, pass `assets=false` and place `code_editor_assets()` in
-`htmx(...; extra_head=...)` once. The assets are bundled and pinned, work
+`htmx(...; extra_head=...)` once; a hand-built head splats the tuple into its
+`h.head(...)`. The assets are bundled and pinned, work
 offline, and support the normal `runtime=:linked` vendor mount and static
 export. A failed asset or initialization leaves a labelled native textarea
 that remains editable and submits. Enhanced form fields preserve the exact

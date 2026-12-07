@@ -20,9 +20,12 @@
     @test occursin("α =", md)
     @test occursin("```julia", md)
     @test !occursin("data-htmxo-code-editor", md)
-    for language in (:julia, :stan, :r, :python, :text)
+    for language in (:julia, :stan, :flatppl, :r, :python, :text)
         @test occursin("readonly", repr("text/html", code_editor(""; name="x", label="Empty", source_id="x", language, readonly=true, assets=false)))
     end
+    flatppl = code_editor("mu ~ Normal(0, 1)  % prior\n"; name="m", label="Model", source_id="m", language=:flatppl, assets=false)
+    @test JSON.parse(HTMX.attrs(first(HTMX.children(flatppl)).content)[Symbol("data-htmxo-code-editor")])["language"] == "flatppl"
+    @test occursin("```flatppl", HTMXObjects.to_markdown_string(flatppl))
     @test_throws ArgumentError code_editor(""; name="", label="Source", source_id="x")
     @test_throws ArgumentError code_editor(""; name="x", label="", source_id="x")
     @test_throws ArgumentError code_editor(""; name="x", label="Source", source_id="")
@@ -47,4 +50,7 @@ end
     inline = repr("text/html", code_editor(""; name="x", label="Source", source_id="inline"))
     @test occursin("htmxoCodeEditor", inline)
     @test occursin(".htmxo-code-editor", inline)
+    # The docstring's hand-built head: the tuple splatted into a head node.
+    head = repr("text/html", h.head(h.meta(charset="utf-8"), code_editor_assets()...))
+    @test occursin("htmxoCodeEditor", head) && occursin(".htmxo-code-editor", head)
 end

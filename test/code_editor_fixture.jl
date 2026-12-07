@@ -1,6 +1,21 @@
 # Generate the same Julia-rendered page for the real-input browser regression.
 using HTMXObjects
 
+# Doc-comment prose with Julia keywords and `$` in it, as a FlatPPL model page shows it.
+const FLATPPL_FIXTURE = raw"""
+%%%
+# A Poisson funnel
+Prose names `for` and module, and $\theta_j$.
+%%%
+flatppl_compat = "0.1"
+
+# Five groups, one count each.
+counts = [1, 2, 3, 4, 5]
+mu ~ Normal(0, 5)  % Population mean of the log rates
+theta ~ iid(Normal(mu, 1), 5)
+Pi_prior = lawof(record(mu = mu, theta = theta))
+"""
+
 function code_editor_fixture(dir)
     mkpath(dir)
     value = "α = \"😀\"\n# e\u0301 and <markup>\n\n"
@@ -14,6 +29,8 @@ function code_editor_fixture(dir)
             h.button("Submit"; type="submit"), h.button("Reset"; type="reset")),
         code_editor("parameters { real mu; }\nmodel { mu ~ normal(0, 1); }\n";
                     name="output", label="Generated Stan", source_id="output", language=:stan, readonly=true, rows=5, assets=false),
+        code_editor(FLATPPL_FIXTURE; name="flatppl", label="FlatPPL model", source_id="flatppl", language=:flatppl,
+                    readonly=true, rows=12, assets=false),
         h.div(; id="echo")(),
         h.div(; id="swap-slot")(code_editor("old\n"; name="card", label="Source card", source_id="card", rows=3, assets=false)),
         h.button("Replace source card"; id="swap", hx_get="/fragment", hx_target="#swap-slot", hx_swap="innerHTML"))

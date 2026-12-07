@@ -33,6 +33,23 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.242
+
+- `code_editor(...; language=:flatppl)` highlights FlatPPL models. `#` and
+  `###` comments and `%` and `%%%` doc-comment prose read as comments, so
+  words like `for` and `module` and a `$\theta_j$` in a model's prose stay
+  prose; distributions and predefined sets read as types; `~`, `=`, `:=`,
+  `->` and the model-building operations (`lawof`, `kernelof`, `iid`,
+  `likelihoodof`, `bayesupdate`, …) as keywords; strings and numbers as
+  such. The rules follow the canonical TextMate grammar of
+  flatppl-grammars, and its word list (`keyword-lists.json`, MIT) is
+  vendored unchanged into the bundle (`assets/code_editor/vendor/`), which
+  grows by 6 KB. Before, a FlatPPL page had to pick `:julia`, which colours
+  prose words as Julia keywords and leaves `%` notes as code, or `:text`,
+  which colours nothing. `code_editor_assets()` documents its tuple for a
+  hand-built head: splat it into `h.head(...)`. Snag
+  `code-editor-no-f-25bba67f` (reporter SamplerPlayground:page).
+
 ## 0.1.241
 
 - On a phone (a touch screen narrower than 576 px) a swiping row's cut edge
