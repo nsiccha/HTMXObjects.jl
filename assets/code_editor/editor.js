@@ -12,6 +12,7 @@ import {r} from '@codemirror/legacy-modes/mode/r';
 import {python} from '@codemirror/legacy-modes/mode/python';
 import {clike} from '@codemirror/legacy-modes/mode/clike';
 import {classHighlighter} from '@lezer/highlight';
+import {flatppl} from './flatppl.js';
 
 // Use CodeMirror's C-like lexer for Stan's lexical syntax, with Stan's block/type
 // vocabulary. This is highlighting, not parsing or validation of a Stan model.
@@ -22,7 +23,7 @@ const stan = clike({
   builtin: words('print reject get_lp increment_log_prob'),
   isOperatorChar: /[+\-*&%=<>!?|\/~^]/,
 });
-const languages = {julia, stan, r, python};
+const languages = {julia, stan, r, python, flatppl};
 const selector = '[data-htmxo-code-editor]';
 
 // One runtime, even when several swapped fragments carry the inline bundle.

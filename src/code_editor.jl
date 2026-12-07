@@ -7,8 +7,13 @@ Render a labelled CodeMirror source editor with a native textarea fallback.
 `name` is the form field name; `source_id` is a stable, page-unique source
 identity, independent of the field name. Each editor owns its selection,
 scroll position and undo history. Supported languages are `:julia`, `:stan`,
-`:r`, `:python` and `:text`. Stan uses CodeMirror's C-like lexical highlighter
-with Stan keywords; it does not validate the model. `readonly=true` keeps
+`:flatppl`, `:r`, `:python` and `:text`. Stan uses CodeMirror's C-like lexical
+highlighter with Stan keywords; it does not validate the model. FlatPPL follows
+the canonical grammar of `flatppl-grammars`, whose word lists it bundles: `#`
+and `###` comments and `%` and `%%%` doc-comment prose read as comments,
+distributions and predefined sets as types, and `~`, `=`, `:=`, `->` and the
+model-building operations (`lawof`, `iid`, `bayesupdate`, …) as keywords. It
+highlights; it does not parse the model. `readonly=true` keeps
 selection, copying, search and diagnostic focus, while preventing user edits.
 
 The component carries pinned, bundled assets by default, including in an
@@ -64,7 +69,7 @@ function code_editor(value::AbstractString; name::AbstractString, label::Abstrac
     isempty(name) && throw(ArgumentError("code_editor: name must not be empty"))
     isempty(label) && throw(ArgumentError("code_editor: label must not be empty"))
     isempty(source_id) && throw(ArgumentError("code_editor: source_id must not be empty"))
-    language in (:julia, :stan, :r, :python, :text) || throw(ArgumentError("code_editor: unsupported language $language"))
+    language in (:julia, :stan, :flatppl, :r, :python, :text) || throw(ArgumentError("code_editor: unsupported language $language"))
     rows > 0 || throw(ArgumentError("code_editor: rows must be positive"))
     # Encode the identity as hex so every label/input id is safe, deterministic
     # and collision-free even for punctuation, Unicode and hostile source names.
@@ -93,6 +98,9 @@ Return the shared stylesheet and bundled script for [`code_editor`](@ref).
 
 Place them once in a page's `extra_head` when its editors use `assets=false`.
 The ordinary runtime catalog supports inline, linked and static export modes.
+The result is a tuple of nodes, as [`vendor_head`](@ref) returns: a hand-built
+head splats it into its node, `h.head(h.meta(charset="utf-8"),
+code_editor_assets()...)`, since only a node has an HTML rendering.
 """
 code_editor_assets() = (code_editor_styles(), code_editor_script())
 

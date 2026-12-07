@@ -51,7 +51,7 @@ const checks = [];
 async function check(name, run) { await run(); checks.push(name); console.log('PASS', name); }
 try {
   await page.goto(origin);
-  await page.waitForFunction(() => document.querySelectorAll('[data-code-editor-ready]').length === 4);
+  await page.waitForFunction(() => document.querySelectorAll('[data-code-editor-ready]').length === 5);
   const original = 'α = "😀"\n# e\u0301 and <markup>\n\n';
   await check('exact Unicode/newline/empty form values and HTMX posts', async () => {
     const values = [original, '', '\n', '\r\nα\r\n😀\rX\n', '\t e\u0301\n</textarea><script>window.injected=1</script>\n'];
@@ -149,6 +149,27 @@ try {
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), output);
     assert((await editor('output').locator('.tok-keyword, .tok-typeName').count()) > 0);
     assert((await editor('helper').locator('.tok-number').count()) > 0);
+  });
+  await check('FlatPPL comments, doc-comment prose and model vocabulary', async () => {
+    // Each rendered line as [class, text] pairs of its highlighted spans.
+    const lines = await editor('flatppl').locator('.cm-content').evaluate(content =>
+      [...content.querySelectorAll('.cm-line')].map(line => ({text: line.textContent,
+        tokens: [...line.querySelectorAll('[class*="tok-"]')].map(span => [span.className, span.textContent])})));
+    const has = (i, cls, text) => assert(lines[i].tokens.some(([c, t]) => c === cls && t === text), `${i}: ${cls} ${text} in ${JSON.stringify(lines[i])}`);
+    // The %%% block, fences included, is one comment per line: `for`, `module` and `$` stay prose.
+    for (const i of [0, 1, 2, 3]) assert.deepEqual(lines[i].tokens, [['tok-comment', lines[i].text]], JSON.stringify(lines[i]));
+    has(4, 'tok-keyword', 'flatppl_compat'); has(4, 'tok-keyword', '='); has(4, 'tok-string', '"0.1"');
+    assert.deepEqual(lines[6].tokens, [['tok-comment', '# Five groups, one count each.']]);
+    has(7, 'tok-number', '5');
+    has(8, 'tok-keyword', '~'); has(8, 'tok-typeName', 'Normal'); has(8, 'tok-comment', '% Population mean of the log rates');
+    has(9, 'tok-keyword', 'iid');
+    has(10, 'tok-keyword', 'lawof');
+    assert(!lines[10].tokens.some(([c, t]) => t === 'record' && c.includes('tok-keyword')));
+    if (evidence) for (const theme of ['light', 'dark']) {
+      await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
+      await editor('flatppl').screenshot({path: join(evidence, `flatppl-${theme}.png`)});
+    }
+    await page.evaluate(() => delete document.documentElement.dataset.theme);
   });
   await check('input/change events exactly once and form reset', async () => {
     await page.evaluate(() => {
