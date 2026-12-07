@@ -8,11 +8,11 @@
     @test f(22.3, 13.1, 34.2) == "22 (13–34)" && f(52, 31, 78) == "52 (31–78)"
     @test f(3.214, 2.951, 3.482) == "3.21 (2.95–3.48)" && f(3.2, 2.95, 3.48) == "3.20 (2.95–3.48)"
     @test f(0.523, 0.361, 0.712) == "0.52 (0.36–0.71)" && f(450, 120, 1800) == "500 (100–1,800)"
-    @test f(22_430, 21_510, 23_320) == "22,400 (21,500–23,300)"
+    @test f(22_430, 21_510, 23_320; compact=false) == "22,400 (21,500–23,300)"
     # An estimate outside its interval is rounded at the same place.
     @test f(9.96, 9.1, 9.6) == "9.96 (9.10–9.60)"
     # In the table's language.
-    @test f(22_430, 21_510, 23_320; texts=de) == "22.400 (21.500–23.300)" && f(3.2, 2.95, 3.48; texts=de) == "3,20 (2,95–3,48)"
+    @test f(22_430, 21_510, 23_320; texts=de, compact=false) == "22.400 (21.500–23.300)" && f(3.2, 2.95, 3.48; texts=de) == "3,20 (2,95–3,48)"
     # A power of ten where format_number writes one, its digits kept.
     @test f(1.23e-5, 1.05e-5, 1.41e-5) == "1.23·10⁻⁵ (1.05·10⁻⁵–1.41·10⁻⁵)"
     @test f(2.2e16, 1.0e16, 3.0e16; texts=de) == "2,2·10¹⁶ (1,0·10¹⁶–3,0·10¹⁶)"
@@ -92,7 +92,7 @@ end
     # A carry across a power of ten, and an estimate outside its bounds.
     @test f(-9.99999, -9.999999, -9.99998) == "-10.00 (-10.00 to -10.00)"
     @test f(12.34567, 1.234501, 1.234509) == "12.35 (1.23–1.23)"
-    @test f(12890, 0.4, 5.0) == "12,890 (0–10)"
+    @test f(12890, 0.4, 5.0; compact=false) == "12,890 (0–10)"
     @test f(1.234499, 1.234498, 1.234501) == "1.234 (1.234–1.235)"
     @test format_interval(x; digits=7) == format_interval(x)
     @test format_interval(x; digits=1) == "1.0 (1.0–1.0)"
@@ -107,8 +107,8 @@ end
     @test f(0.1f0, nothing, nothing; max_sigdigits=15) == "0.1"
     @test f(1.23456, missing, 1e6; digits=5) == "1.235"
     @test f(1.23456, 1.0, Inf) == "1.235 (1–∞)" && f(1.23456, NaN, Inf) == "1.235"
-    @test f(missing, 123456, Inf) == "– (123,500–∞)"
-    @test f(99995, nothing, nothing) == "100,000"
+    @test f(missing, 123456, Inf; compact=false) == "– (123,500–∞)"
+    @test f(99995, nothing, nothing; compact=false) == "100,000"
     @test f(1.23456e-5, nothing, nothing; digits=10) == "0.00001235"
     huge = big(12345) * big(10)^396
     @test f(huge, nothing, nothing; digits=3) == format_number(big(1235) * big(10)^397)
@@ -294,13 +294,14 @@ end
                  Median=[IntervalEstimate(22.3, 13.1, 34.2; max_sigdigits=1), IntervalEstimate(3.2, 2.95, 3.48),
                          IntervalEstimate(40.0, 39.0, 41.0), IntervalEstimate(missing, 1.0, 2.0), missing, nothing])
         t = render_table(table; texts=de, id="iv", download=false)
-        cells = [interval_cell(9_800, 7_400, 12_800; digits=0) for _ in 1:3]
+        # Long text on purpose: written in full, not in thousands.
+        cells = [interval_cell(9_800, 7_400, 12_800; digits=0, compact=false) for _ in 1:3]
         layout = h.div(sortable_table(["A", "B", "C"], [h.tr(cells...)]; sortable=false, column_menu=false);
                        id="layout")
         # One unusually wide range competes with fourteen ordinary ranges
         # and a multi-word label. Count actual text lines in the held table.
         ordinary = first(cells)
-        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0)
+        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0, compact=false)
         rows = [h.tr(h.td("Minimum over the last measurement of this quantity"),
                      ordinary, ordinary, i == 1 ? wide : ordinary) for i in 1:5]
         crowded = h.div(sortable_table(["Quantity", "A", "B", "C"], rows; sortable=false, column_menu=false);

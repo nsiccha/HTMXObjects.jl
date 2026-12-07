@@ -2809,7 +2809,7 @@ end
             if !isnothing(numbers)
                 browser = split(numbers[1], '\n')
                 server_side = [HTMXObjects._format_finite(x, de, HTMXObjects._SigDigits(k)) * "\t" *
-                               HTMXObjects._summary_key(x, HTMXObjects._SigDigits(k)) for (x, k) in cases]
+                               HTMXObjects._summary_key(x, HTMXObjects._SigDigits(k), de) for (x, k) in cases]
                 @test length(browser) == length(cases)
                 @test [(cases[i], browser[i], server_side[i]) for i in eachindex(cases, browser) if browser[i] != server_side[i]] == []
             end
