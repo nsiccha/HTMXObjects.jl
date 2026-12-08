@@ -14149,14 +14149,20 @@ opens a row's detail writes that link into the address (see
 [`master_detail_table`](@ref), *Row links*), so the address bar is the row's
 link. A row the address's search hides stays hidden.
 
+An element in a hidden panel of a [`tabset`](@ref), such as a glossary entry on
+another tab, opens that tab, and the tab of every tabset around it, as a click
+on the tab does ([`tabset_script`](@ref)). The tab's name goes into the address
+of the link's own history entry, so Back shows the tab the reader was on.
+
 It scrolls after a fresh navigation and whenever the `#id` changes on the open
 page, as a fresh navigation would: a link followed on the page (one to the
 address the page already has too), a script setting `location.hash`, an address
 pasted in the same tab. A reload, Back or Forward keeps the position the browser
-restores, though what holds the target still opens (Back and Forward are told
-apart where the browser has the Navigation API). It scrolls only until the
-reader scrolls, clicks or types. A page scrolled before a swap brings the
-element it was opened at stays where it is.
+restores, though what holds the target still opens, except a tab other than the
+one the address names (Back and Forward are told apart where the browser has
+the Navigation API). It scrolls only until the reader scrolls, clicks or
+types. A page scrolled before a swap brings the element it was opened at stays
+where it is.
 
 Safe to include more than once. Auto-included by [`htmx`](@ref); include it
 yourself only on pages built without the shell.
@@ -14178,9 +14184,14 @@ url_anchor_script() = h.script(Raw(raw"""
     return document.getElementById(id) ||
       (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
   }
-  // Open the groups and details holding the target, and a row's own detail.
-  function open(target) {
-    var opened = typeof htmxoMdReveal === 'function' && htmxoMdReveal(target);
+  // Open what holds the target: the tabs whose panels hide it
+  // (`htmxoTabReveal`, `tabset_script`), the groups and details around it,
+  // and a row's own detail. `landing` (the page lands on the target) opens
+  // every tab on the way; a reload, Back or Forward keeps a tab its address
+  // names.
+  function open(target, landing) {
+    var opened = typeof htmxoTabReveal === 'function' && htmxoTabReveal(target, landing);
+    if (typeof htmxoMdReveal === 'function' && htmxoMdReveal(target)) opened = true;
     if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
@@ -14193,7 +14204,7 @@ url_anchor_script() = h.script(Raw(raw"""
   window.addEventListener('popstate', stop);
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
-    var opened = open(target);
+    var opened = open(target, true);
     // The browser already scrolls to a visible element of that id; a row
     // found by its key has no such id.
     if (opened || afterSwap || target.id !== id) target.scrollIntoView();
@@ -14215,13 +14226,14 @@ url_anchor_script() = h.script(Raw(raw"""
   }
   function reach() {
     var target = find();
-    if (!pending) { if (target) open(target); return; }
+    if (!pending) { if (target) open(target, false); return; }
     if (target) { reached = true; land(target, false); return; }
     // A leaf of a group whose rows load on demand: open the group's groups
     // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
     // without an htmx swap), then land on the row as after a swap.
     var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
     if (group && typeof htmxoLoadRows === 'function') {
+      if (typeof htmxoTabReveal === 'function') htmxoTabReveal(group, true);
       if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
       var followed = hash;
       Promise.resolve(htmxoLoadRows(group)).then(function () {
@@ -46999,8 +47011,14 @@ JS that opens a [`tabset`](@ref)'s tabs, keeps the open tab in the page URL and
 operates the tabs from the keyboard. A tab click shows the tab's panel and
 replaces the tabset's URL parameter with the tab's name, and a page opened with
 that parameter — reloaded, reached with Back, or a shared link — shows the
-named tab. The arrow keys, Home and End move the focus along the tabs, and
-Enter or Space opens the focused one. On a phone, where a too-wide tab bar is
+named tab. A link or an address that names an element in a hidden panel, such
+as a glossary entry on another tab, opens that panel's tab, and the tab of each
+tabset around it, with a click on the tab, once the browser has followed the
+link ([`url_anchor_script`](@ref) calls `window.htmxoTabReveal`): the tab is
+written on the link's own history entry, and Back and Forward between the
+page's entries show the tabs their addresses name. The arrow keys, Home and
+End move the focus along the tabs, and Enter or Space opens the focused one.
+On a phone, where a too-wide tab bar is
 one row that swipes sideways ([`tabset_styles`](@ref)), it keeps the open tab
 in view and fades the edge with more tabs beyond it, with a button there that
 scrolls the bar: it carries the swipe-row
@@ -47103,7 +47121,9 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     // Called by the script each tabset renders as its last child, so it runs
     // while the tabset is inserted: during parsing, or on an htmx swap before
     // htmx's settle-time processing. The URL's tab shows from the start.
-    const warned = new Set();
+    // `initial` keeps the tab it showed before that: the tab Back and Forward
+    // show for an address that names none.
+    const warned = new Set(), initial = new WeakMap();
     window.htmxoTabset = ts => {
         swipe(ts);
         const aside = ts.querySelector(':scope > aside[data-htmxo-fold-below]');
@@ -47112,6 +47132,7 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
             window.addEventListener('resize', resizeSidebars);
         }
         if (!recording(ts)) return;
+        if (!initial.has(ts)) initial.set(ts, links(ts).find(l => l.classList.contains('contrast')));
         const params = new URLSearchParams(location.search);
         const key = readKey(ts, params);
         const name = params.get(key);
@@ -47176,6 +47197,44 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
         history.replaceState(history.state, '', url);
         if (window.htmx) try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
     }, true);
+
+    // A link or an address that names an element in a hidden panel (a
+    // glossary entry on another tab) opens the panel's tab, and the tab of
+    // every tabset around it, outermost first, with a click on the tab: the
+    // tab opens as the reader's click opens it, a lazy one loads, and its
+    // name goes into the address. `url_anchor_script` calls it once the
+    // browser has followed the link, so the name is written on the link's
+    // own history entry and Back shows the tab the reader was on. Without
+    // `landing` (a reload, Back or Forward) a tabset whose tab the address
+    // names keeps that tab. True when a tab opened.
+    const HIDDEN = '.tabset > .tab-panel.u-hidden';
+    window.htmxoTabReveal = (target, landing) => {
+        const panels = [], params = new URLSearchParams(location.search);
+        for (let p = target.closest(HIDDEN); p; p = p.parentElement.closest(HIDDEN)) panels.unshift(p);
+        let opened = false;
+        for (const p of panels) {
+            const ts = p.parentElement;
+            const a = ts.querySelector(':scope > nav [role=tab][data-panel="' + p.dataset.panel + '"]');
+            if (!a || (!landing && recording(ts) && params.get(readKey(ts, params)) !== null)) break;
+            a.click();
+            opened = true;
+        }
+        return opened;
+    };
+
+    // Back and Forward between entries of one page show the tabs their
+    // addresses name (a link into a hidden panel wrote its tab on its own
+    // entry); a tabset the address names no tab for shows the tab it showed
+    // when it reached the page (`initial`).
+    window.addEventListener('popstate', () => {
+        const params = new URLSearchParams(location.search);
+        document.querySelectorAll('.tabset[data-tab-param]').forEach(ts => {
+            if (!recording(ts)) return;
+            const name = params.get(readKey(ts, params));
+            const a = name === null ? initial.get(ts) : links(ts).find(l => l.dataset.tabName === name);
+            if (a && !a.classList.contains('contrast')) select(ts, a);
+        });
+    });
 
     // The arrow keys, Home and End move the focus; Enter (a link's own click)
     // or Space opens the focused tab. Moving the focus opens nothing: it would
@@ -47504,6 +47563,13 @@ that should land on the tab names the tabset's `id` too, `?tab=trends#sample-tab
 the browser scrolls to it, and an `htmx()` page keeps it there while lazy parts
 load after the page, and scrolls to a tabset that arrives in a fragment
 ([`url_anchor_script`](@ref)).
+
+A link to an element in a hidden panel, such as a glossary entry on another tab,
+a heading or a table row, opens that panel's tab, and the tab of each tabset
+around it, as a click on the tab does; so does a page opened at such an `#id`.
+The tab is written on the link's own history entry, so Back shows the tab the
+reader was on and Forward the linked one; a reload keeps the tab its address
+names. [`url_anchor_script`](@ref) does this, which [`htmx`](@ref) pages carry.
 
 `active` picks the tab shown when the URL names none, by position or by name
 (`active="sonden"`). Keeping the tab in the URL needs [`tabset_script`](@ref),

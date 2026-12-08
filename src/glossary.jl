@@ -1090,6 +1090,9 @@ glossary_script() = h.script(Raw(raw"""
   // that hides it is cleared (`htmxoDeck.show`), and it is brought into view,
   // where `:target` highlights it. A link on the page opens the glossary before
   // the browser follows it, so the browser scrolls to the target as to any.
+  // A glossary in a hidden tab's panel opens with its tab only after that:
+  // `url_anchor_script` opens the tab (`htmxoTabReveal`) and lands on the
+  // entry, so the tab is written on the link's own history entry.
   function targetOf(hash) {
     var id;
     try { id = decodeURIComponent(hash.slice(1)); } catch (_) { return null; }
