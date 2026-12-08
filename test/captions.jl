@@ -252,6 +252,115 @@ end
     @test !contains(html(render_caption(CaptionSpec(; title="T", short="S"))), "summary")
 end
 
+@testitem "a caption's title can be its figure's heading" tags=[:unit] begin
+    # snag caption-title-ca-99bcd6c6 (OutbreakNow:app, UX review b4y4z9 finding
+    # 21): a page of captioned figures had no heading a screen reader could
+    # jump to per figure. `heading` makes the title that heading in HTML only.
+    using HTMXObjects
+    html(node) = repr("text/html", node)
+    md(node; kw...) = HTMXObjects.to_markdown_string(node; kw...)
+    plain(node) = HTMXObjects._plain_string(node)
+    spec(; kw...) = CaptionSpec(; title="Weekly cases", short="per province", long="Notes.", kw...)
+
+    @test spec().heading === nothing
+    @test html(render_caption(spec(; heading=3))) ==
+        "<figcaption class=\"caption\"><div class=\"caption-header\">" *
+        "<div><h3 class=\"caption-title\"><strong>Weekly cases</strong></h3> — per province</div></div>" *
+        "<details class=\"caption-long\"><summary aria-label=\"More: Weekly cases\">More</summary>" *
+        "<div>Notes.</div></details></figcaption>"
+    @test contains(html(render_caption(spec(; heading=1))), "<h1 class=\"caption-title\"><strong>Weekly cases</strong></h1>")
+    @test contains(html(render_caption(spec(; heading=6))), "<h6 class=\"caption-title\">")
+    # Without a heading the markup is today's.
+    @test !contains(html(render_caption(spec())), "caption-title")
+
+    # Markdown, a report's Markdown and plain text are those of the caption
+    # without a heading: one `**Title** — short` paragraph.
+    for node in (heading -> render_caption(spec(; heading)),
+                 heading -> with_caption(spec(; heading), h.p("plot"); id="fig-cases"),
+                 heading -> render_table((dose=[1, 2],); caption=spec(; heading), download=false))
+        @test md(node(2)) == md(node(nothing))
+        @test md(node(2); report=true) == md(node(nothing); report=true)
+        @test plain(node(2)) == plain(node(nothing))
+        @test contains(md(node(2)), "**Weekly cases** — per province")
+    end
+
+    # In a numbered document the number is part of the heading, in HTML, and
+    # Markdown, plain text and a static export number the figure alike.
+    doc(heading) = numbered(with_caption(spec(; heading), h.p("plot"); id="fig-cases"),
+                            with_caption(CaptionSpec(; title="Deaths", heading), h.p("plot")))
+    @test contains(html(doc(3)), "<h3 class=\"caption-title\"><strong><span><span class=\"htmxo-caption-number\">Figure 1:</span> </span>Weekly cases</strong></h3>")
+    @test contains(html(doc(3)), "<span class=\"htmxo-caption-number\">Figure 2:</span> </span>Deaths</strong></h3>")
+    @test md(doc(3)) == md(doc(nothing))
+    @test plain(doc(3)) == plain(doc(nothing))
+    exported = html(static_transform(doc(3)))
+    @test contains(exported, "<h3 class=\"caption-title\"><strong><span><span class=\"htmxo-caption-number\">Figure 1:</span>")
+
+    # A caption without a title has nothing to make a heading of.
+    untitled = CaptionSpec(; title=" ", short="Cases per week", heading=3)
+    @test html(render_caption(untitled)) == html(render_caption(CaptionSpec(; title=" ", short="Cases per week")))
+
+    # A level is 1 to 6; anything else is refused where the spec is made.
+    for bad in (0, 7, -1, true, 2.5, "3", :h3)
+        @test_throws ArgumentError CaptionSpec(; title="T", heading=bad)
+    end
+    @test CaptionSpec(; title="T", heading=Int8(2)).heading === 2
+end
+
+@testitem "a caption's heading looks like its title and is a heading to a screen reader" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        driver = h.script(Raw(raw"""
+            window.addEventListener('load', function() {
+                const out = document.body.dataset, css = e => getComputedStyle(e), box = e => e.getBoundingClientRect();
+                const q = (id, sel) => document.querySelector('#' + id + ' ' + sel);
+                // Positive control: Pico draws a plain h3 larger than the text, with a margin.
+                const plain = document.getElementById('plain-h3');
+                out.picoSizesHeadings = String(parseFloat(css(plain).fontSize) > parseFloat(css(document.body).fontSize) &&
+                    css(plain).marginBottom !== '0px');
+                // The heading's title is drawn as the plain caption's is.
+                const title = q('heading', '.caption-title'), strong = q('heading', 'strong'), bold = q('bold', 'strong');
+                out.sameLook = String(['fontSize', 'fontWeight', 'fontFamily', 'lineHeight', 'color'].every(p =>
+                    css(strong)[p] === css(bold)[p]) && css(title).marginTop === '0px' && css(title).marginBottom === '0px' &&
+                    css(title).display === 'inline');
+                // On the title's line: the summary follows it, and the headers are as tall.
+                const header = id => box(q(id, '.caption-header'));
+                out.sameLine = String(Math.abs(header('heading').height - header('bold').height) < 1 &&
+                    Math.abs((box(strong).top - header('heading').top) - (box(bold).top - header('bold').top)) < 1 &&
+                    Math.abs((box(strong).left - header('heading').left) - (box(bold).left - header('bold').left)) < 1);
+                // A screen reader reads a heading named by the title.
+                out.role = title.computedRole + ':' + title.tagName + ':' + title.computedName;
+                out.done = '1';
+            });
+            """))
+        fig(id, spec) = h.div(; id, style="width: 500px")(with_caption(spec, h.div(; style="height: 40px")("plot")))
+        content = h.main(; class="container")(
+            h.h3("Ordinary heading"; id="plain-h3"),
+            h.div(; style="display: flex; gap: 20px; align-items: flex-start")(
+                fig("heading", CaptionSpec(; title="Weekly cases", short="per province", long="Notes.", heading=3)),
+                fig("bold", CaptionSpec(; title="Weekly cases", short="per province", long="Notes."))),
+            driver)
+        dom = mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            fixture = joinpath(directory, "page.html")
+            write(fixture, repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing,
+                extra_head=(caption_style(),))))
+            profile = joinpath(directory, "profile")
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-blink-features=ComputedAccessibilityInfo --window-size=1400,900 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
+        end
+        @test contains(dom, "data-done=\"1\"")
+        @test contains(dom, "data-pico-sizes-headings=\"true\"")
+        @test contains(dom, "data-same-look=\"true\"")
+        @test contains(dom, "data-same-line=\"true\"")
+        @test contains(dom, "data-role=\"heading:H3:Weekly cases\"")
+    end
+end
+
 @testitem "a caption's toggle is named after its figure in a real browser" setup=[ChromeDump] tags=[:browser] begin
     using HTMXObjects
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
