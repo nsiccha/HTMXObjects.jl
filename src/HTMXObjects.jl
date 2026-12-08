@@ -25615,8 +25615,13 @@ function htmxoUpdateRows(update, origin) {
     });
     doomed.forEach(r => { if ('htmxoLeaf' in r.dataset) handOver(own(detailId(r)), arriving.get(r.dataset.htmxoLeaf)); });
     const held = htmxoPreserveHold([...claimed.keys(), ...parked.keys()]);
+    // A stand-in row (`data-htmxo-provisional`) that leaves, or gives way to
+    // a real row, has the columns sized again (below).
+    const standIn = r => 'htmxoProvisional' in r.dataset;
+    let standInsLeft = false;
     doomed.forEach(r => {
         const d = own(detailId(r));
+        if (standIn(r)) standInsLeft = true;
         htmxoRowDiscard(r);
         if (d) htmxoRowDiscard(d);
         (asides.get(r) || []).forEach(htmxoRowDiscard);
@@ -25681,6 +25686,7 @@ function htmxoUpdateRows(update, origin) {
             if (handed.focus) { focusTo = row.id; focusMoved = true; }
         }
         if (old) {
+            if (standIn(old) && !standIn(row)) standInsLeft = true;
             const oldDetail = own(detailId(old));
             // So does a row that moves to another parent (in a tree).
             if (parentOf(old) !== parentOf(row)) {
@@ -25723,6 +25729,8 @@ function htmxoUpdateRows(update, origin) {
     // changed, before focus returns (moving a row drops its focus).
     if (fresh.length) htmxoResort(table);
     htmxoTallyScale(table);
+    // The columns fit the rows that replaced stand-ins; other updates keep them.
+    if (standInsLeft) htmxoColumnsSizeSoon(table);
     // A branch toggle names the child rows the branch now has.
     const kidsOf = new Map();
     if (touched.size) masters().forEach(r => {
@@ -26688,6 +26696,12 @@ if (!window.htmxoRelativeBound) {
 // table already sized or not laid out yet reads none on a swap: the room's
 // observer is what notices a new width. Reading it on every swap made the
 // browser lay out the whole page there, for each update of a single cell.
+// A row marked `data-htmxo-provisional` stands in for one still on its way:
+// stand-ins take part in sizing only while the table holds nothing else
+// ("stand-ins": the CSS leaves them out), and a row update that replaces
+// any sizes the columns again (`htmxoColumnsSizeSoon`), so the columns fit
+// the rows that arrive and, once the last stand-in is gone, are those a
+// fresh load of the same rows gives.
 window.htmxoColumnsHeld = window.htmxoColumnsHeld || new WeakMap();
 window.htmxoColumnsWatched = window.htmxoColumnsWatched || new Map();
 // Tables whose room had no width when last measured (a closed tab or detail).
@@ -26737,9 +26751,11 @@ function htmxoColumnsMeasure(table, force) {
     if (!cells.length || cells.length !== cells.filter(Boolean).length) return;
     const room = table.parentElement.clientWidth;
     window.htmxoColumnsUnlaid[room ? 'delete' : 'add'](table);
-    if (!room) return;
     const held = window.htmxoColumnsHeld.get(table);
-    if (held && !force && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
+    // A table not laid out when it was due to be sized again (its stand-ins
+    // replaced, a regroup, in a closed tab) is sized again when it shows.
+    if (!room) { if (force && held) held.stale = true; return; }
+    if (held && !force && !held.stale && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
         htmxoColumnsRestore(table, cells);
         return;
     }
@@ -26750,6 +26766,10 @@ function htmxoColumnsMeasure(table, force) {
     table.style.width = own;
     table.removeAttribute('data-htmxo-columns-tight');
     table.dataset.htmxoColumns = 'sizing';
+    // Stand-in rows size the columns only while the table holds nothing else.
+    const rows = Array.from(table.querySelectorAll(':scope > tbody > tr:not([id^="detail-"])')).filter(r => !htmxoAside(r));
+    const standIns = rows.filter(r => 'htmxoProvisional' in r.dataset).length;
+    table.toggleAttribute('data-htmxo-columns-stand-ins', standIns > 0 && standIns < rows.length);
     const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
     const crowded = table.offsetWidth > room + 1;
     const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
@@ -26875,6 +26895,18 @@ function htmxoColumnsQueue(table, force) {
         pending.clear();
         due.forEach(([t, f]) => htmxoColumnsMeasure(t, f));
     }, 0);
+}
+// A row update replaced some of a table's stand-in rows: size its columns
+// again once the task's updates are all in (a part sent ahead or an answer
+// can carry several), before the browser paints them.
+function htmxoColumnsSizeSoon(table) {
+    const due = window.htmxoColumnsDue || (window.htmxoColumnsDue = new Set());
+    if (!due.size) queueMicrotask(() => {
+        const tables = Array.from(due);
+        due.clear();
+        tables.forEach(t => htmxoColumnsMeasure(t, true));
+    });
+    due.add(table);
 }
 // Size the tables in `elt` not seen before, put back what a swap dropped,
 // observe each table's room and forget tables that left the document.
@@ -29678,7 +29710,8 @@ reaches Markdown or PDF output.
 # Columns keep their widths
 Opening a detail row, a lazy detail or lazy group rows arriving, expanding a
 group or branch, a search or filter hiding rows and a row update never move
-the columns (`data-htmxo-columns` on the `<table>`). The table runtime sizes
+the columns (`data-htmxo-columns` on the `<table>`), except an update that
+replaces stand-in rows (below). The table runtime sizes
 the columns once, with the browser's own table layout over every row the
 table holds, shown or hidden: the leaves of collapsed groups and branches and
 the rows a search hides count, detail rows do not. It then holds those widths
@@ -29699,6 +29732,21 @@ sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
 row's content never takes part in sizing the columns: it gets the width the
 columns give it. Nothing here reaches Markdown or PDF output.
+
+A row marked `data-htmxo-provisional` is a stand-in for a row still on its
+way, such as one a slow route reads and sends ahead with
+[`send_ahead`](@ref)`(() -> master_detail_table(...; update_rows=key))`; in
+[`master_detail_table`](@ref),
+`master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`.
+Stand-ins take part in sizing the columns only while the table holds no other
+row: a table of nothing but stand-ins is sized over them, and a stand-in
+among other rows wraps inside the columns those give it. A row update that
+replaces stand-ins, or removes them, sizes the columns again, once for all
+the updates the browser applies together and before it paints them. So the
+columns follow the rows as they arrive, and once the last stand-in is
+replaced they are the columns a fresh load of the same rows gives, held from
+then on; an update of any other row keeps them. A table not shown at that
+moment (a closed tab) is sized when it shows.
 
 # Row selection
 With `selectable=name`, every keyed row (`data-htmxo-select-key`, else its
@@ -32219,7 +32267,11 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   of its own below the row's detail (`live_refresh_script()`) until the
   rows land. A slow route can also send rows ahead while it runs, each as it
   is ready: `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
-  [`send_ahead`](@ref)).
+  [`send_ahead`](@ref)). A table first rendered with stand-ins for those rows
+  marks them `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`:
+  the rows replacing them size the columns again, so the filled table has
+  the widths a fresh load gives (*Columns keep their widths* in
+  [`sortable_table`](@ref)).
 - `update_groups` (with `groupings`): one group key or several. Adds each group
   row of the active grouping and all its rows to the update: rows the group no
   longer has leave, new ones join it, and a group that no longer exists leaves
@@ -45573,13 +45625,16 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    `code`. A detail row's content never sizes the columns, held or not: it
    fills the width they give it, and its words break only where they must
    (`break-word`), so a table inside it keeps the widths its words give it.
-   `!important` beats Pico's `[hidden] { display: none !important }`. */
+   `!important` beats Pico's `[hidden] { display: none !important }`. Stand-in
+   rows (`data-htmxo-provisional`) stay out of the sizing of a table that also
+   holds other rows (`data-htmxo-columns-stand-ins`), hidden or not. */
 .htmxo-interval-bounds { display: inline-block; max-inline-size: 100%; }
 :where(table[data-htmxo-columns-tight] > thead > tr, table[data-htmxo-columns-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
     padding-inline: calc(var(--pico-spacing) / 2);
 }
 table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-interval-bounds { white-space: nowrap; }
 table[data-htmxo-columns^="sizing"] > tbody > tr[hidden]:not([id^="detail-"]) { display: table-row !important; visibility: collapse; }
+table[data-htmxo-columns^="sizing"][data-htmxo-columns-stand-ins] > tbody > tr[data-htmxo-provisional]:not([id^="detail-"]) { display: none !important; }
 table[data-htmxo-columns^="sizing"][data-htmxo-columns-break] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
 table[data-htmxo-columns="held"] { table-layout: fixed; }
 table[data-htmxo-columns="held"] > tbody > tr > :is(td, th) { overflow-wrap: break-word; }
