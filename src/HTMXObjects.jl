@@ -26088,8 +26088,27 @@ function htmxoStickyMeasure(el) {
         // table, shortening the page and moving the row just clicked off screen.
         held.width = table.offsetWidth > wrap.clientWidth + 1 ? 'wide' : 'fits';
         if (wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
+        held.detail = held.width === 'wide' ? htmxoDetailBox(table, wrap) : null;
+        htmxoDetailBoxSet(wrap, held.detail);
     }
     window.htmxoStickyHeld.set(table, held);
+}
+// A wide table's detail rows are read in its box's visible width, not the
+// table's, and stay at the box's start while the columns scroll sideways (the
+// CSS beside `.table-wrap[data-htmxo-width="wide"]`): that width less a detail
+// cell's inline padding, and the cell's start padding, where the content sticks.
+function htmxoDetailBox(table, wrap) {
+    const cell = table.querySelector(':scope > tbody > tr[id^="detail-"] > td');
+    const style = cell && getComputedStyle(cell);
+    const start = style ? parseFloat(style.paddingInlineStart) || 0 : 0;
+    const end = style ? parseFloat(style.paddingInlineEnd) || 0 : 0;
+    return {w: Math.max(0, wrap.clientWidth - start - end) + 'px', start: start + 'px'};
+}
+function htmxoDetailBoxSet(wrap, box) {
+    [['--htmxo-detail-box-w', box && box.w], ['--htmxo-detail-box-start', box && box.start]].forEach(([name, value]) => {
+        if (!value) { if (wrap.style.getPropertyValue(name)) wrap.style.removeProperty(name); }
+        else if (wrap.style.getPropertyValue(name) !== value) wrap.style.setProperty(name, value);
+    });
 }
 // Put back what a swap dropped from a measured element; an element not
 // measured yet is measured.
@@ -26110,6 +26129,7 @@ function htmxoStickyRestore(el) {
         table.style.setProperty('--htmxo-table-head-h', held.head);
     const wrap = table.parentElement;
     if (held.width && wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
+    if (held.width) htmxoDetailBoxSet(wrap, held.detail);
 }
 function htmxoStickyQueue(el) {
     (window.htmxoStickyPending || (window.htmxoStickyPending = new Set())).add(el);
@@ -29663,7 +29683,11 @@ column (`data-htmxo-width="wide"` on its `.table-wrap`) becomes a window-tall
 box that scrolls both ways, with its header at the box top and its sideways
 scrollbar on screen. Only the table's own width decides this: a block in a row
 that is wider than the column runs past it and the page scrolls sideways, so
-give such a block its own scroll box. A table inside another table's cell (a
+give such a block its own scroll box. In that box an open detail row's content
+(a [`master_detail_table`](@ref)'s, eager or lazy) takes the box's visible
+width, not the table's, and stays at the box's start while the columns scroll
+sideways, so its text wraps at the box's edge; a block in it wider than that
+needs its own scroll box too (a table gets one by itself). A table inside another table's cell (a
 detail row) does not stick to the window; wider than that cell, it becomes the
 same box, as tall as the window below the outer table's line and header, so its
 sideways scrollbar is on screen too. In a [`semantic_app`](@ref)`(…; presentation=:tabs)`
@@ -29698,7 +29722,8 @@ when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
 row's content never takes part in sizing the columns: it gets the width the
-columns give it. Nothing here reaches Markdown or PDF output.
+columns give it, or in a table wider than its column the box's visible width
+(above). Nothing here reaches Markdown or PDF output.
 
 # Row selection
 With `selectable=name`, every keyed row (`data-htmxo-select-key`, else its
@@ -45541,6 +45566,17 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
 .table-wrap[data-htmxo-width="wide"] { overflow: auto; max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); }
 .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { top: 0; }
 .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: var(--htmxo-table-head-h, 0px); }
+/* A wide table's open detail is read where the table sits: its content takes
+   the box's visible width, not the table's, and stays at the box's start while
+   the columns scroll sideways, so its text wraps at the box's edge. The table
+   runtime measures that width less the detail cell's inline padding
+   (`--htmxo-detail-box-w`) and the cell's start padding (`-start`). A table in
+   the detail wider than that is a box of its own; any other block that wide
+   needs one from its app (`overflow-x: auto`), as in a row: the detail itself
+   is no scroll box, so it clips no field help or menu. */
+.table-wrap[data-htmxo-width="wide"] > table > tbody > tr[id^="detail-"] > td > :is(.htmxo-md-detail, .htmxo-md-detail-slot) {
+    position: sticky; inset-inline-start: var(--htmxo-detail-box-start, 0px); max-inline-size: var(--htmxo-detail-box-w, none);
+}
 :is(td, th) .htmxo-table-toolbar[data-htmxo-sticky], :is(td, th) table[data-htmxo-sticky] > thead { position: static; }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] { max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { position: sticky; z-index: 1; }
@@ -45571,7 +45607,8 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    column breaks inside its cell instead of running into the next one; in a
    row's own cells that includes a word in an inline block, such as Pico's
    `code`. A detail row's content never sizes the columns, held or not: it
-   fills the width they give it, and its words break only where they must
+   fills the width they give it (a wide table's: its box's visible width, see
+   above), and its words break only where they must
    (`break-word`), so a table inside it keeps the widths its words give it.
    `!important` beats Pico's `[hidden] { display: none !important }`. */
 .htmxo-interval-bounds { display: inline-block; max-inline-size: 100%; }

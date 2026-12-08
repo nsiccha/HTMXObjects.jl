@@ -33,6 +33,25 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.256
+
+- An open detail of a table wider than its column is read where the table
+  sits. Such a table scrolls in its own box (`data-htmxo-width="wide"`), and a
+  `master_detail_table` detail's content, eager or lazy, now takes the box's
+  visible width instead of the whole table's and stays at the box's start
+  while the columns scroll sideways, so its text wraps at the box's edge and a
+  table in it wider than that scrolls in a box of its own. Before, the detail
+  was as wide as all the columns together: in an 888 px box a 1258 px table's
+  cooking steps were cut mid-word at the box's edge, and the reader scrolled
+  the table sideways and back for each line. A table that fits its column is
+  unchanged. The table runtime measures the box's visible width less the
+  detail cell's inline padding (`--htmxo-detail-box-w`, `--htmxo-detail-box-start`
+  on the `.table-wrap`).
+  **Changed:** a block other than a table that is wider than the box (a
+  fixed-width chart or image) moves with the detail, so the table's scroll no
+  longer reaches its far side: give it its own scroll box (`overflow-x: auto`),
+  as the docs already ask of a block wider than its column.
+
 ## 0.1.255
 
 - A row marked `data-htmxo-live` keeps its detail row beside it, and a slow
