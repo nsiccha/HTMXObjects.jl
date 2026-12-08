@@ -33,6 +33,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.247
+
+- A link to an element in a hidden panel of a `tabset`, such as a glossary
+  term whose entry sits in a glossary on another tab, opens that tab, and the
+  tab of each tabset around it, as a click on the tab does, and lands on the
+  element; so does a page opened at such an `#id`. Before, the link did
+  nothing visible and cost a Back press. The tab is written into the address
+  of the link's own history entry (no extra entry), and Back and Forward
+  between a page's entries now show the tabs their addresses name, so Back
+  returns to the tab the reader was on. A reload, Back or Forward keeps the
+  tab its address names. `url_anchor_script` does this through
+  `window.htmxoTabReveal(element, landing)`, which `tabset_script` provides.
+
 ## 0.1.246
 
 - A static bundle can be installed as an app and keep working without a
