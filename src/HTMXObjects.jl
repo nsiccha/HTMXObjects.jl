@@ -23754,9 +23754,9 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     # the figure's: the title, else the summary (WCAG 2.4.6, 4.1.2). The name
     # starts with the visible word, so a voice command naming it still works
     # (2.5.3). `<details>` reports open and closed itself.
-    name = has_title ? spec.title : has_short ? spec.short : nothing
+    name = _caption_name(spec)
     toggle = isnothing(name) ? h.summary(texts.more) :
-        h.summary(texts.more; aria_label=texts.more * ": " * strip(name))
+        h.summary(texts.more; aria_label=texts.more * ": " * name)
     body = html_only(h.details(; class="caption-long")(toggle, long))
     # Markdown joins the long tier onto the header line with " — ", so its first
     # paragraph stays in the caption paragraph Quarto numbers. HTMX.jl starts
@@ -23769,6 +23769,11 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     h.figcaption(; class="caption")(header, isempty(long_md) ? "" : markdown_only(sep * long_md), body)
 end
 _caption_blank(s::AbstractString) = all(isspace, s)
+# The name a caption gives what it labels, for screen readers: its title, else
+# its short summary, else `nothing`. Its "More" toggle's name ends with it, and a
+# captioned table is named by it (`_caption_name_attrs`).
+_caption_name(spec::CaptionSpec) = !_caption_blank(spec.title) ? String(strip(spec.title)) :
+    !_caption_blank(spec.short) ? String(strip(spec.short)) : nothing
 render_caption(title::AbstractString; kwargs...) = render_caption(CaptionSpec(; title); kwargs...)
 
 _as_children(content) = (content,)
@@ -23795,6 +23800,18 @@ function with_caption(spec::Union{CaptionSpec,AbstractString}, content; actions=
 end
 
 # --- Table rendering ---
+
+# A captioned table's accessible name is its caption's (`_caption_name`): a
+# `<figcaption>` names the `<figure>` around the table, which a screen reader's
+# list of tables does not show. A name the caller gives the table
+# (`aria_label`, `aria_labelledby`) wins.
+function _caption_name_attrs(caption, kwargs)
+    isnothing(caption) && return (;)
+    given = (:aria_label, :aria_labelledby, Symbol("aria-label"), Symbol("aria-labelledby"))
+    any(in(given), keys(kwargs)) && return (;)
+    name = _caption_name(caption isa CaptionSpec ? caption : CaptionSpec(; title=string(caption)))
+    isnothing(name) ? (;) : (; aria_label=name)
+end
 
 # Normalise a `default_sort` direction to the `data-sort-dir` token.
 function _sort_dir_token(dir)
@@ -25132,17 +25149,20 @@ function htmxoFilterTable(target) {
     // an item is shown when the search and the predicates keep
     // it, whether or not its group or branch is open. The leaves of a group
     // that has not loaded yet count once each, shown when the group's row is
-    // kept and the 'search' predicate keeps their own text.
+    // kept and the 'search' predicate keeps their own text. A shown item
+    // none of whose rows is on screen (its group or branch is collapsed, or
+    // not loaded yet) is counted in `collapsed` too.
     const items = new Map();
-    const tally = (key, shown, by) => {
+    const tally = (key, shown, by, onScreen) => {
         const was = items.get(key);
-        if (!was || (shown && !was.shown)) items.set(key, {shown, by});
+        if (!was || (shown && !was.shown)) items.set(key, {shown, by, onScreen: onScreen || Boolean(was && was.onScreen)});
+        else if (onScreen) was.onScreen = true;
     };
     const search = filters[0][1];
     rows.forEach(row => {
         if ('htmxoBranch' in row.dataset) return;
         if (!('htmxoGroup' in row.dataset)) {
-            tally('htmxoLeaf' in row.dataset ? 'leaf:' + row.dataset.htmxoLeaf : row, visible.has(row), rejectedBy.get(row));
+            tally('htmxoLeaf' in row.dataset ? 'leaf:' + row.dataset.htmxoLeaf : row, visible.has(row), rejectedBy.get(row), !row.hidden);
             return;
         }
         const leaves = htmxoLazyLeaves(row);
@@ -25155,19 +25175,24 @@ function htmxoFilterTable(target) {
             const ctx = context(() => ((node.parent ? fullText(node.parent) + ' ' : '') + ownText(node) + ' ' + t.toLocaleLowerCase()).replace(/\s+/g, ' '));
             const shown = kept && (defaultSearch ? !query.length || extend(prefix, t.toLocaleLowerCase()).matches : search(row, ctx));
             if (!shown) row.htmxoLazyFiltered.add(key);
-            tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row));
+            tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row), false);
         });
     });
     // hiddenBy counts the hidden items per predicate that first rejected
     // them; listeners may push short notes that the count line appends.
     // Predicate names are caller-owned keys, including Object.prototype names.
     const hiddenBy = Object.create(null);
-    let shown = 0;
-    items.forEach(item => { if (item.shown) shown++; else hiddenBy[item.by] = (hiddenBy[item.by] || 0) + 1; });
-    const detail = {shown, total: items.size, query, hiddenBy, notes: []};
+    let shown = 0, folded = 0;
+    items.forEach(item => {
+        if (item.shown) { shown++; if (!item.onScreen) folded++; }
+        else hiddenBy[item.by] = (hiddenBy[item.by] || 0) + 1;
+    });
+    const detail = {shown, total: items.size, collapsed: folded, query, hiddenBy, notes: []};
     root.dispatchEvent(new CustomEvent('htmxo:table-filtered', {bubbles: true, detail}));
+    // `_table_count_text`: the count, then the collapsed note, then the notes.
     const count = root.querySelector(':scope > .htmxo-table-toolbar > label > [data-htmxo-table-count]');
     if (count) count.textContent = htmxoText(root, 'count', {shown: detail.shown, total: detail.total}) +
+        (detail.collapsed > 0 ? ' · ' + htmxoText(root, 'count_collapsed', {count: detail.collapsed}) : '') +
         detail.notes.map(note => ' · ' + note).join('');
     root.querySelector(':scope > [data-htmxo-table-empty]').hidden = visible.size !== 0;
 }
@@ -25241,6 +25266,16 @@ function htmxoResort(table) {
     sortTable(th);
 }
 
+// `_md_tree_toggle_name`: a ▸/▾ control of its own names the row it opens,
+// by a group row's group name, else the row's label. `holder` is an element
+// of the table, for its texts (a row the runtime builds is not in it yet).
+function htmxoTreeToggleName(row, holder) {
+    const toggle = row.querySelector('[data-htmxo-tree-toggle]:not([data-htmxo-tree-label])');
+    if (!toggle) return;
+    const marked = row.querySelector('[data-htmxo-group-label]') || row.querySelector('[data-htmxo-row-label]');
+    const name = marked ? htmxoShownText(marked).replace(/\s+/g, ' ').trim() : '';
+    toggle.setAttribute('aria-label', name ? htmxoText(holder, 'toggle_children_of', {name}) : htmxoText(holder, 'toggle_children'));
+}
 function htmxoTreeToggle(button) {
     const row = button.closest('tr');
     if ('htmxoLazyRows' in row.dataset) { htmxoLoadRows(row); return; }
@@ -27462,6 +27497,7 @@ function htmxoRegroup(wrapper, levels) {
         }
         if ('htmxoSearch' in row.dataset) row.dataset.htmxoSearch = name;
         row.querySelector('[data-htmxo-group-label]').textContent = name;
+        htmxoTreeToggleName(row, table);
         row.querySelector('[data-htmxo-group-count]').textContent = '(' + htmxoGrouped(String(list.length), htmxoText(table, 'thousands')) + ')';
         // `_md_summary_cell`: the shown summary, and the CSV's number.
         // A cell whose row adds controls to it (the first) keeps its value
@@ -28141,8 +28177,12 @@ end
 """
     TableTexts
 
-The words a table's built-in controls show: the search field, its count and
-empty state, the selection bar, *Expand all* / *Collapse all*, the *Group by*
+The words a table's built-in controls show: the search field, its count (and
+its note on how many of the counted rows sit in collapsed groups,
+`count_collapsed`) and empty state, the selection bar, *Expand all* /
+*Collapse all*, the accessible name of a branch's ▸/▾ control
+(`toggle_children_of`, which names the row it opens: "Toggle child rows of
+Ituri"; `toggle_children` for a row without label text), the *Group by*
 control, lazy-detail status lines, the CSV button, the *Columns* menu
 (`columns`, and `columns_reset` for its button that brings back the columns
 the table opens with), the *Relative to* control of a table with
@@ -28176,7 +28216,11 @@ names each, January first, and the layouts `date_long`, `date_short` and
 
 A text in braces is a placeholder the table fills in, on the server and in the
 browser alike: `count` takes `{shown}` and `{total}` (items, not rows: see
-*Client-side search* in [`sortable_table`](@ref)); `selected`,
+*Client-side search* in [`sortable_table`](@ref)); `count_collapsed` takes
+`{count}`, how many of the `{shown}` items sit only in collapsed groups or
+branches, and follows the count after " · " when there are any (`"78 of 78
+rows match · 77 in collapsed groups"`); `toggle_children_of` takes `{name}`,
+the text of the row's label (a group row's group name); `selected`,
 `selected_filtered` and `selected_collapsed` take `{count}`; the `group_*`
 texts take `{name}` (the grouping), `group_level` also `{level}`;
 `rows_failed` takes `{status}`; `linked_deep` takes `{levels}`;
@@ -28189,12 +28233,13 @@ column's name) and `{reference}` (the column it is divided by);
 `{year}`, so `table_texts(; date_long = "{month} {day}, {year}")` writes
 American English. A number in a text is written with
 `thousands`, like a group row's own count: `"1.672 von 1.672 Messstellen"`
-under `table_texts(:de)`, `"1,672 of 1,672 rows shown"` under `table_texts(:en)`.
+under `table_texts(:de)`, `"1,672 of 1,672 rows match"` under `table_texts(:en)`.
 A date's day and year are digits alone: `2015`, never `2,015`.
 """
 struct TableTexts
     search::String              # search field label and accessible name
     count::String               # the search field's live count
+    count_collapsed::String     # note: counted rows in collapsed groups
     empty::String               # shown when the search matches no row
     selected::String            # the selection count
     selected_filtered::String   # note: selected rows the search hides
@@ -28203,7 +28248,8 @@ struct TableTexts
     clear_selection::String     # button: clear the selection
     expand_all::String
     collapse_all::String
-    toggle_children::String     # accessible name of a branch's ▸/▾ control
+    toggle_children::String     # accessible name of a branch's ▸/▾ control whose row has no label text
+    toggle_children_of::String  #   and of one whose row has: `{name}` is the label
     details::String             # accessible name of a row's detail control
     group_by::String            # label of the Group by pills
     group_add::String           # tooltip: an inactive pill, nothing grouped yet
@@ -28277,7 +28323,7 @@ end
 const _DATE_PLACEHOLDERS = (:day, :month, :month_short, :year)
 
 const _TABLE_TEXT_PLACEHOLDERS = (
-    count = (:shown, :total),
+    count = (:shown, :total), count_collapsed = (:count,), toggle_children_of = (:name,),
     selected = (:count,), selected_filtered = (:count,), selected_collapsed = (:count,),
     group_add = (:name,), group_add_inner = (:name,), group_level = (:level, :name),
     group_kept = (:name,), group_stop = (:name,), group_earlier = (:name,), group_later = (:name,),
@@ -28295,7 +28341,8 @@ const _TABLE_TEXT_PLACEHOLDERS = (
 const _TABLE_TEXT_LOCALES = (
     en = (
         search = "Search",
-        count = "{shown} of {total} rows shown",
+        count = "{shown} of {total} rows match",
+        count_collapsed = "{count} in collapsed groups",
         empty = "No matching rows",
         selected = "{count} selected",
         selected_filtered = "{count} hidden by the filter",
@@ -28305,6 +28352,7 @@ const _TABLE_TEXT_LOCALES = (
         expand_all = "Expand all",
         collapse_all = "Collapse all",
         toggle_children = "Toggle child rows",
+        toggle_children_of = "Toggle child rows of {name}",
         details = "Details",
         group_by = "Group by",
         group_add = "Group by {name}",
@@ -28359,7 +28407,8 @@ const _TABLE_TEXT_LOCALES = (
     ),
     de = (
         search = "Suche",
-        count = "{shown} von {total} Zeilen angezeigt",
+        count = "{shown} von {total} Zeilen gefunden",
+        count_collapsed = "{count} in eingeklappten Gruppen",
         empty = "Keine passenden Zeilen",
         selected = "{count} ausgewählt",
         selected_filtered = "{count} durch den Filter ausgeblendet",
@@ -28369,6 +28418,7 @@ const _TABLE_TEXT_LOCALES = (
         expand_all = "Alle aufklappen",
         collapse_all = "Alle zuklappen",
         toggle_children = "Unterzeilen ein- oder ausblenden",
+        toggle_children_of = "Unterzeilen von {name} ein- oder ausblenden",
         details = "Details",
         group_by = "Gruppieren nach",
         group_add = "Nach {name} gruppieren",
@@ -28522,8 +28572,10 @@ _with_table_texts(node, texts::TableTexts) = _table_browser_texts(texts) == _EN_
     Node(HTMX.tag(node), merge(copy(HTMX.attrs(node)),
         Dict{Symbol,Any}(Symbol("data-htmxo-texts") => _table_texts_json(texts))), HTMX.children(node))
 
-# One wording for the server's first paint and `htmxoFilterTable`'s updates.
-_table_count_text(texts::TableTexts, shown, total) = _table_text(texts, :count; shown, total)
+# One wording for the server's first paint and `htmxoFilterTable`'s updates:
+# the count, then how many of the shown items sit in collapsed groups.
+_table_count_text(texts::TableTexts, shown, total, collapsed=0) = string(_table_text(texts, :count; shown, total),
+    collapsed > 0 ? " · " * _table_text(texts, :count_collapsed; count=collapsed) : "")
 
 """
     render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, row_header=:auto, kwargs...)
@@ -28544,7 +28596,10 @@ so a wide table scrolls inside its own wrapper instead of widening the page.
 - `download_filename`: filename for the CSV download (default: `id * ".csv"`
   when `id` is supplied, otherwise `"table.csv"`)
 - `caption`: a [`CaptionSpec`](@ref), or a plain string for a caption with only
-  that title, to render above the table inside a `<figure>`
+  that title, to render above the table inside a `<figure>`. Its title (else
+  its short text) is also the table's accessible name, the `aria-label` a
+  screen reader lists it by; an `aria_label` you pass wins. A table without a
+  caption takes `aria_label="…"` for a name that is not shown.
 - `columns`: give columns a header other than their name, as `name => label`
   or `name => ColumnSpec(...)` pairs (a `Dict` or `NamedTuple` works too), e.g.
   an explanation or several sort orders computed from each Tables.jl row:
@@ -29171,7 +29226,7 @@ that fits its column drops that scroll box so its header can stay in view
   first; `key=""`, as a request carries for a column with one order, is the
   same).
 - `searchable`: add a labelled client-side search field above the table
-  (default `false`), with a live "N of M rows shown" count as its helper text
+  (default `false`), with a live "N of M rows match" count as its helper text
   and a "No matching rows" state below. See *Client-side search* below.
 - `search_param`: the page-address parameter that keeps the search, so a
   link, reload or Back shows the same rows (default `:auto`: `q.<id>`, or `q`
@@ -29264,7 +29319,12 @@ including when the field is empty.
 The count counts the table's items, not its rows: `{total}` is every item the
 table lists and `{shown}` those the search and the predicates keep, whether or
 not their group or branch is open, so with an empty field and no predicate it
-reads "42 of 42". In a regroupable [`master_detail_table`](@ref) a group row is
+reads "42 of 42 rows match". When some of the `{shown}` items sit only in
+collapsed groups or branches (their rows hidden by a closed group, or not
+loaded yet), the line says how many after ` · ` (`count_collapsed`): "42 of 42
+rows match · 39 in collapsed groups", so a reader, or a screen reader reading
+the live line after each press of a ▸/▾ control, knows how much is folded
+away. In a regroupable [`master_detail_table`](@ref) a group row is
 not an item, a leaf listed under several groups counts once, and the leaves of
 a group that has not loaded yet count too (by the `'search'` predicate alone,
 on their own text, until they load).
@@ -29280,10 +29340,12 @@ and filters; remove a predicate with `null`. A table without an `id` keeps
 this state on its wrapper element, so a swap that replaces the table drops it.
 
 After each pass the wrapper fires a bubbling `htmxo:table-filtered` event whose
-`detail` holds `shown`, `total` (the count's numbers), `query`, `hiddenBy`
-(hidden items per predicate name that first rejected them) and `notes`, an
-array a listener may push short strings into; the count line appends them
-after ` · `:
+`detail` holds `shown`, `total` (the count's numbers), `collapsed` (how many of
+the `shown` items sit only in collapsed groups or branches; a listener may set
+it to 0 to leave out its note), `query`, `hiddenBy` (hidden items per predicate
+name that first rejected them) and `notes`, an array a listener may push short
+strings into; the count line appends them after ` · `, following the collapsed
+note:
 
 ```js
 document.addEventListener('htmxo:table-filtered', e => {
@@ -29643,7 +29705,8 @@ function sortable_table(headers, rows;
     role = role === :auto ? (isnothing(selectable) ? nothing : "grid") : role
     role_attrs = isnothing(role) ? (;) : (; role)
     table_node = h.table(; class=table_class, role_attrs..., density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
-                         data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)..., kwargs...)(
+                         data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)...,
+                         _caption_name_attrs(caption, kwargs)..., kwargs...)(
         isempty(screen_hidden) ? thead : _head_columns_hidden(thead, screen_hidden),
         # Keep runtime-sized children as a collection. Splatting heterogeneous
         # master/detail rows creates large tuples with row-count-dependent
@@ -30285,26 +30348,31 @@ _table_toolbar(items; sticky::Bool=true, shown::Bool=true) =
 _is_master_row(row) = !(row isa Node && startswith(string(get(HTMX.attrs(row), :id, "")), "detail-"))
 _row_hidden(row) = row isa Node && get(HTMX.attrs(row), :hidden, false) ∉ (false, nothing)
 
-# The search count's (shown, total): of the table's items, not its rows, as
-# `htmxoFilterTable` counts them. A group row (`data-htmxo-group`), or a row of
-# a tree grouping that is no leaf (`data-htmxo-branch`), is none, a
+# The search count's (shown, total, collapsed): of the table's items, not its
+# rows, as `htmxoFilterTable` counts them. A group row (`data-htmxo-group`), or a
+# row of a tree grouping that is no leaf (`data-htmxo-branch`), is none, a
 # leaf listed under several groups (`data-htmxo-leaf`) is one, and a row hidden
-# only because its group or branch is collapsed (it has a parent) is shown.
+# only because its group or branch is collapsed (it has a parent) is shown;
+# `collapsed` counts the shown items none of whose rows is on screen.
 # `pending` are the keys of leaves whose group has not loaded yet: each counts
-# once, as shown, since the first paint applies no search.
+# once, as shown and collapsed, since the first paint applies no search.
 function _table_item_counts(rows, pending)
     shown = Dict{Any,Bool}()
+    on_screen = Dict{Any,Bool}()
     for (i, row) in enumerate(rows)
         _is_master_row(row) || continue
         attrs = row isa Node ? HTMX.attrs(row) : Dict{Symbol,Any}()
         (haskey(attrs, Symbol("data-htmxo-group")) || haskey(attrs, Symbol("data-htmxo-branch"))) && continue
         leaf = get(attrs, Symbol("data-htmxo-leaf"), nothing)
         item = isnothing(leaf) ? i : "leaf:" * string(leaf)
-        shown[item] = get(shown, item, false) || !_row_hidden(row) ||
+        hidden = _row_hidden(row)
+        shown[item] = get(shown, item, false) || !hidden ||
             !isempty(string(get(attrs, Symbol("data-htmxo-parent"), "")))
+        on_screen[item] = get(on_screen, item, false) || !hidden
     end
     foreach(k -> shown["leaf:" * k] = true, pending)
-    count(values(shown)), length(shown)
+    collapsed = count(k -> shown[k] && !get(on_screen, k, false), keys(shown))
+    count(values(shown)), length(shown), collapsed
 end
 
 # The page-address parameter a table's search is kept under (`search_param`),
@@ -30381,6 +30449,30 @@ _md_lazy_event() = "htmxo-md-load"
 # The disclosure triangle a row control shows: ▾ open, ▸ closed. Server render
 # and the client runtime (`htmxoMdToggle`) take the glyphs from here.
 _md_disclosure_glyph(open::Bool) = open ? "▾" : "▸"
+
+# The accessible name of a branch's ▸/▾ control: `toggle_children_of` with the
+# row's name ("Toggle child rows of Ituri"), or `toggle_children` for a row
+# without label text. Its open state is its `aria-expanded`, so the name stays
+# the same. The row's name is a group row's group name
+# (`data-htmxo-group-label`), else the text of its label; the runtime names a
+# group row it builds the same way (`htmxoTreeToggleName`).
+function _md_tree_toggle_name(texts::TableTexts, cells, label)
+    group = _md_marked(cells, "data-htmxo-group-label")
+    io = IOBuffer()
+    isnothing(group) ? foreach(x -> _text_content!(io, x), label) : _text_content!(io, group)
+    name = replace(strip(String(take!(io))), r"\s+" => " ")
+    isempty(name) ? texts.toggle_children : _table_text(texts, :toggle_children_of; name)
+end
+# The first node in `x`, depth first, carrying the attribute `attr`, or `nothing`.
+_md_marked(x::Node, attr) = isnothing(_node_attr(x, attr)) ? _md_marked(HTMX.children(x), attr) : x
+function _md_marked(xs::Union{Tuple,AbstractVector}, attr)
+    for x in xs
+        found = _md_marked(x, attr)
+        isnothing(found) || return found
+    end
+    nothing
+end
+_md_marked(_, attr) = nothing
 
 # `htmx.trigger` dispatches a bubbling custom event. A nested lazy table lives
 # inside its ancestor's loaded slot, so without `consume` the inner event also
@@ -31906,12 +31998,17 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   no longer exists; the groups on its path refresh their own rows). For a leaf
   that changed groups, name the group it left too.
 - Remaining `kwargs...` forward to [`sortable_table`](@ref) (`id`,
-  `caption`, `download`, `class`, …).
+  `caption`, `download`, `class`, …). A screen reader lists the table by its
+  `caption`'s title, or by `aria_label="…"` for a table without one.
 
 With `children`, column sorting reorders siblings and moves whole subtrees,
 keeping each detail directly after its master and preserving loaded DOM.
 All labels remain complete. Branch and detail buttons support native keyboard
 activation; tree levels and expansion state are represented by ARIA attributes.
+A branch whose label is plain text is its own ▸/▾ button; one whose label holds
+a link or another control, or whose first cell is a group summary, gets a
+separate ▸/▾ button named after its row ("Toggle child rows of Ituri",
+`TableTexts.toggle_children_of`), its open state in `aria-expanded`.
 
 **Row links.** The page address follows the row a reader opens, as it follows
 a [`tabset`](@ref)'s open tab: opening a row's detail writes `#<key>` (the

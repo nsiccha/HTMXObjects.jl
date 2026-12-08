@@ -33,6 +33,37 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.248
+
+- Tree tables say which row a ▸/▾ control opens, the search count says what
+  it counts, and a captioned table is named by its caption.
+  - **Branch names:** a branch whose label holds a link or another control,
+    or whose first cell is a group summary, has a ▸/▾ button of its own. That
+    button is now named after its row, "Toggle child rows of Ituri" (German
+    "Unterzeilen von Ituri ein- oder ausblenden"), from the new `TableTexts`
+    text `toggle_children_of` with `{name}`; its open state stays in
+    `aria-expanded`. A row without label text keeps `toggle_children`
+    ("Toggle child rows"). Group rows the browser builds in a regroup are
+    named the same way. Before, every such button was "Toggle child rows".
+  - **Count wording:** the default count reads "{shown} of {total} rows
+    match" (German "{shown} von {total} Zeilen gefunden") instead of "rows
+    shown" / "Zeilen angezeigt", since its number counts the items the search
+    keeps, open or not. When some of them sit in collapsed groups or branches,
+    the line adds how many after " · ", from the new text `count_collapsed`
+    ("{count} in collapsed groups", German "{count} in eingeklappten
+    Gruppen"): "78 of 78 rows match · 77 in collapsed groups". An app's own
+    `count` text keeps its words and gets the note too. The
+    `htmxo:table-filtered` event's `detail` gains `collapsed`; a listener may
+    set it to 0 to leave the note out.
+  - **Table names:** a table with a `caption` carries `aria-label` with the
+    caption's title (else its short text), so a screen reader lists it by
+    name; a `<figcaption>` names only the figure around it. An `aria_label`
+    or `aria_labelledby` the caller passes wins, and `aria_label="…"` names a
+    table without a caption.
+  - **Changed markup:** a test that matched "rows shown" / "Zeilen
+    angezeigt", a branch's `aria-label="Toggle child rows"`, or a captioned
+    table's `<table …>` tag verbatim now sees the new words and `aria-label`.
+
 ## 0.1.247
 
 - A caption's "More" toggle is named after its figure for screen readers:
