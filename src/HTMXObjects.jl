@@ -17447,8 +17447,11 @@ must be able to produce its final answer even when no builder runs.
 
 A part lands the way htmx swaps an answer at the end of the region: a script in
 it runs once (AlgebraOfVega's `append_data` / `replace_data` / `update_spec`
-updates of a figure an earlier part drew), and an element marked
-`hx-swap-oob` replaces its target instead (a status line, a table row).
+updates of a figure an earlier part drew), an element marked
+`hx-swap-oob` replaces its target instead (a status line, a table row), and a
+[`master_detail_table`](@ref)`(...; update_rows=key)` row update replaces its
+rows in their table, wherever the table is on the page, so a table fills row by
+row: `send_ahead(() -> master_detail_table(...; update_rows=key))`.
 
 ```julia
 @fresh @get dose_response() = begin
@@ -17484,7 +17487,8 @@ When the poller sits beside a result already on the screen (a refresh of a
 `data-htmxo-live` target, such as a [`semantic_app`](@ref) tab whose inputs
 changed), the first part replaces that result, so parts for the new inputs
 never sit beside the old ones; a route that sends nothing keeps the old result
-on the screen until the new one is done, as before. When the route fails, the
+on the screen until the new one is done, as before. A part of row updates alone
+leaves that result in place and updates its rows. When the route fails, the
 parts sent so far stay above the failure.
 
 Parts reach the page on its operation stream the moment they are sent
@@ -25451,8 +25455,8 @@ function htmxoTreeRow(row, event) {
 // (`group_masters`) replace the browser's and leave the leaf rows alone. Any
 // htmx response holding such a body is applied this way, whatever the
 // requesting element's hx-target, and a poller that answer ends leaves with
-// the target as it was; `htmxoUpdateRows(html)` applies one fetched by other
-// means.
+// the target as it was; so is a part sent ahead (`htmxoPartRowUpdates`);
+// `htmxoUpdateRows(html)` applies one fetched by other means.
 function htmxoUpdateRows(update, origin) {
     if (typeof update === 'string') {
         const template = document.createElement('template');
@@ -25841,28 +25845,58 @@ function htmxoRowDiscard(el) {
     else el.remove();
 }
 
+// The row updates in the HTML of an answer, parsed into a template whose
+// content also holds the rest of the answer. The helper's template keeps
+// table tags intact even inside a div.
+function htmxoFindRowUpdates(html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+    return {template, updates};
+}
+// Whether `parent` holds an element, or text other than white space.
+function htmxoHasNodes(parent) {
+    return Array.from(parent.childNodes).some(node =>
+        node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
+}
+
+// A part a running operation sends ahead (`send_ahead`) applies its row
+// updates as an htmx answer does (the listener below), wherever their table
+// is on the page, and returns the rest of the part for `sent_ahead_script`
+// to swap into its region: `null` when the part held nothing else. An update
+// that fails is logged, and the part's other updates still apply.
+function htmxoPartRowUpdates(html, origin) {
+    if (typeof html !== 'string' || !html.includes('data-htmxo-row-update')) return html;
+    const {template, updates} = htmxoFindRowUpdates(html);
+    if (!updates.length) return html;
+    updates.forEach(update => update.remove());
+    updates.forEach(update => {
+        try {
+            htmxoUpdateRows(update, origin);
+        } catch (err) {
+            console.error('htmxo: a row update sent ahead failed to apply', err);
+        }
+    });
+    return htmxoHasNodes(template.content) ? template.innerHTML : null;
+}
+
 if (!window.htmxoRowUpdateBound) {
     window.htmxoRowUpdateBound = true;
     document.addEventListener('htmx:beforeSwap', e => {
         const d = e.detail;
         if (!d.shouldSwap || typeof d.serverResponse !== 'string' || !d.serverResponse.includes('data-htmxo-row-update')) return;
-        const template = document.createElement('template');
-        template.innerHTML = d.serverResponse;
-        const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+        const {template, updates} = htmxoFindRowUpdates(d.serverResponse);
         if (!updates.length) return;
         const terminal = updates[0].closest('.treebar-terminal-content');
-        // The helper's template keeps table tags intact even inside a div.
         // Remove only the transport: the rest is the ordinary htmx response.
         updates.forEach(update => update.remove());
-        const hasNodes = parent => Array.from(parent.childNodes).some(node =>
-            node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
         // An automatic terminal is only transport too. With rows alone it
         // must retire the poller and restore the target, as a bare update does.
         template.content.querySelectorAll('.treebar-terminal-content[data-htmxo-auto-terminal]').forEach(el => {
-            if (!hasNodes(el)) el.remove();
+            if (!htmxoHasNodes(el)) el.remove();
         });
         const remainder = template.innerHTML;
-        const hasContent = hasNodes(template.content);
+        const hasContent = htmxoHasNodes(template.content);
         d.shouldSwap = false;
         // A rows-only answer replaces no poller: restore what it displaced
         // before updating (it can be the row itself). A surrounding response
@@ -32146,7 +32180,10 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   per-row action: it renders the same call with `update_rows=key`. A route slow
   enough to answer first with an `:auto` poller keeps that poller in the
   element's `hx-target` until the rows land; it then leaves and the target has
-  what it held before when the final response contains only updates.
+  what it held before when the final response contains only updates. A slow
+  route can also send rows ahead while it runs, each as it is ready:
+  `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
+  [`send_ahead`](@ref)).
 - `update_groups` (with `groupings`): one group key or several. Adds each group
   row of the active grouping and all its rows to the update: rows the group no
   longer has leave, new ones join it, and a group that no longer exists leaves
@@ -41892,13 +41929,19 @@ running poller's answers (`[data-htmxo-part]`): a first paint holds every part
 so far, and each poll sends the count the page has applied
 (`HTMXO-Sent-Ahead`) so its answer carries only newer ones. A part lands
 through `htmx.swap` at the region's end, so its scripts run once and an
-`hx-swap-oob` element in it replaces its target.
+`hx-swap-oob` element in it replaces its target. A table's row updates in a
+part ([`master_detail_table`](@ref)`(...; update_rows)`) replace their rows
+wherever the table is, as they do in an htmx answer, and only the rest of the
+part lands in the region; the table runtime ([`sortable_table_js`](@ref))
+applies them.
 
 A poller that a live refresh diverted beside a result already on the screen
 (`data-htmxo-live`, `live_refresh_script()`) moves its region into that
 element at its first part, replacing the old result, so new parts never sit
 beside old figures or rows with the same ids; a table row, table section or
-list keeps its content and the parts stay with the poller. The finished answer
+list keeps its content and the parts stay with the poller. A part of row
+updates alone does not count as that first part: it updates rows on the
+screen, which may be the old result's. The finished answer
 replaces the parts: a bare `:auto` terminal replaces the whole poller, and a
 kept progress tree's terminal removes the region. A failure keeps them above
 the error.
@@ -41910,6 +41953,7 @@ sent_ahead_script() = h.script(Raw(raw"""
 (function() {
   if (window.htmxoSentAhead) return;
   var APPLIED = 'data-htmxo-sent-ahead-applied';
+  var PLACED = 'data-htmxo-sent-ahead-placed';
   var POLL = /[?&]__htmxo_poll=1(&|#|$)/;
   function count(r) { return +(r.getAttribute(APPLIED) || 0); }
   // The region of the running poller `el` is in, made for its first part. It
@@ -41938,7 +41982,11 @@ sent_ahead_script() = h.script(Raw(raw"""
     live.replaceChildren(r);
   }
   // Part `n` of the operation whose poller `el` is in: parts land in order,
-  // once each; one that arrives early waits for those before it.
+  // once each; one that arrives early waits for those before it. A table's
+  // row updates in a part (`master_detail_table(...; update_rows)`) replace
+  // their rows where the table is, as in an htmx answer, and the rest of the
+  // part lands in the region. A part of row updates alone adds nothing to the
+  // region, so it does not replace a live result, whose rows it may update.
   function land(el, n, html) {
     var p = el && el.closest && el.closest('.treebar-poller');
     if (!p || !(n >= 1) || typeof html !== 'string') return;
@@ -41949,9 +41997,14 @@ sent_ahead_script() = h.script(Raw(raw"""
     for (var k = count(r) + 1; waiting[k] !== undefined; k++) {
       var part = waiting[k];
       delete waiting[k];
-      if (k === 1) placeLive(r, p);
       r.setAttribute(APPLIED, String(k));
       try {
+        if (typeof window.htmxoPartRowUpdates === 'function') part = window.htmxoPartRowUpdates(part, r);
+        if (part === null) continue;
+        if (!r.hasAttribute(PLACED)) {
+          r.setAttribute(PLACED, '');
+          placeLive(r, p);
+        }
         if (window.htmx && htmx.swap) {
           htmx.swap(r, part, { swapStyle: 'beforeend' }, { contextElement: r });
         } else {

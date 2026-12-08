@@ -33,6 +33,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.254
+
+- A table's row updates sent ahead by a running read now fill the table as
+  they arrive. A part `send_ahead(() -> master_detail_table(...; update_rows=key))`
+  replaces that row in its table, wherever the table is on the page, as the
+  same update in an htmx answer does, and the rest of the part lands above the
+  progress tree as before. Before, the update sat in the parts region inert,
+  and the table changed only when the route's finished answer arrived. A part
+  of row updates alone puts nothing above the progress tree, and beside a
+  result already on the screen (a `data-htmxo-live` refresh) it does not
+  replace that result, whose rows it may be updating. A row update that fails
+  in a part is logged to the console, as a part that fails to land is.
+
 ## 0.1.253
 
 - Back from the entry a link to an `#id` made, to an entry htmx made
