@@ -25046,11 +25046,14 @@ function htmxoTreeRestore(root, state) {
 
 // Register (or, with a null predicate, remove) a named row predicate on a
 // searchable table and re-filter it. A row is shown when every predicate
-// returns true; `predicate(row, ctx)` gets ctx = {query, input, text}: the
-// normalised lower-case phrase, the field's raw value, and the row's
-// lower-case search text (ancestor text included in a hierarchy). The
-// built-in phrase match is the predicate named 'search', so registering
-// 'search' replaces it (e.g. a regex mode) while other names compose with it.
+// returns true; `predicate(row, ctx)` gets ctx = {query, input, text, words,
+// folded}: the normalised lower-case query, the field's raw value, the row's
+// lower-case search text (ancestor text included in a hierarchy), the query's
+// words folded as the search compares them (no case, accents, `ß`, or hyphen
+// or apostrophe inside a name; see `htmxoFilterTable`), and the row's search
+// text folded the same way. The built-in match (every word, any order)
+// is the predicate named 'search', so registering 'search' replaces it (e.g. a
+// regex mode) while other names compose with it.
 // Registrations belong to the table's search state (see `htmxoSearchOf`), so
 // registering a name again replaces it.
 function htmxoTableFilter(target, name, predicate) {
@@ -25103,11 +25106,21 @@ function htmxoFilterTable(target) {
     state.input = raw;
     const query = raw.toLocaleLowerCase().trim().replace(/\s+/g, ' ');
     const registered = state.filters;
-    // A German table writes a negative number with the minus sign `−`
-    // (`TableTexts.minus`); the `-` a keyboard types finds it, and back.
-    const unsigned = t => t.replace(/\u2212/g, '-');
-    const phrase = (row, ctx) => unsigned(ctx.text).includes(unsigned(ctx.query));
-    const filters = [['search', registered.get('search') || phrase],
+    // The search compares folded text, so a name is found however its accents
+    // and joins are typed: no case, no accents (`é` is `e`, as the card deck
+    // and choice list search), `ß` is `ss`, and a hyphen or apostrophe between
+    // two letters is left out (Nord-Kivu is `nordkivu`, N'Djili `ndjili`, so
+    // `nord kivu` and `ndjili` find them). A German table writes a negative
+    // number with the minus sign `−` (`TableTexts.minus`); it folds to the `-`
+    // a keyboard types, and a hyphen before a digit stays a sign.
+    const fold = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase()
+        .replace(/ß/g, 'ss').replace(/\u2212/g, '-').replace(/\u00ad/g, '')
+        .replace(/(\p{L})[-\u2010\u2011'\u2019\u02bc]+(?=\p{L})/gu, '$1');
+    // Every word of the query, in any order, somewhere in the row's text or
+    // its ancestors'. A word holds no space, so it never spans two rows' text.
+    const words = Object.freeze(fold(query).split(' ').filter(Boolean));
+    const everyWord = (row, ctx) => ctx.words.every(w => ctx.folded.includes(w));
+    const filters = [['search', registered.get('search') || everyWord],
         ...Array.from(registered).filter(([name]) => name !== 'search')];
     const visible = new Set();
     const rejectedBy = new Map();
@@ -25118,8 +25131,8 @@ function htmxoFilterTable(target) {
     const collapsed = query.length > 0 && 'htmxoSearchCollapsed' in root.dataset;
     const direct = new Set();
     // Read each row's text at most once. Full ancestor text is only assembled
-    // when a custom predicate asks for ctx.text; ordinary phrase search carries
-    // a match flag and the short suffix that can overlap the next row's text.
+    // when a custom predicate asks for ctx.text; the built-in search carries,
+    // per word, whether the row or an ancestor holds it.
     const nodes = new Map(rows.map(row => [row, {row, parent: null}]));
     nodes.forEach(node => { node.parent = nodes.get(byId.get(node.row.dataset.htmxoParent)); });
     const order = [];
@@ -25143,22 +25156,24 @@ function htmxoFilterTable(target) {
         return path.reverse().join(' ').replace(/\s+/g, ' ');
     };
     const context = (getText) => {
-        let value, ready = false;
-        return {query, input: raw,
+        let value, ready = false, folded;
+        return {query, input: raw, words,
             get text() { if (!ready) { value = getText(); ready = true; } return value; },
-            set text(t) { value = t; ready = true; }};
+            set text(t) { value = t; ready = true; folded = undefined; },
+            get folded() { return folded ??= fold(this.text); }};
     };
-    const needle = unsigned(query);
-    const extend = (parent, own) => {
-        const joined = ((parent ? parent.suffix + ' ' : '') + unsigned(own)).replace(/\s+/g, ' ');
-        return {matches: Boolean(parent && parent.matches) || joined.includes(needle),
-            suffix: needle.length > 1 ? joined.slice(-(needle.length - 1)) : ''};
+    // Which words `own` holds, given those its ancestors hold (`before`).
+    const found = (before, own) => {
+        const t = fold(own);
+        return words.map((w, i) => Boolean(before && before[i]) || t.includes(w));
     };
     const defaultSearch = !registered.get('search');
     order.forEach(node => {
         node.ancestorsOpen = !node.parent || (node.parent.ancestorsOpen && node.parent.row.dataset.htmxoTreeOpen !== 'false');
-        if (defaultSearch && query.length) Object.assign(node, extend(node.parent, text(node)));
-        else { node.matches = true; node.suffix = ''; }
+        if (defaultSearch && query.length) {
+            node.found = found(node.parent && node.parent.found, text(node));
+            node.matches = node.found.every(Boolean);
+        } else node.matches = true;
     });
     rows.forEach(row => {
         const node = nodes.get(row);
@@ -25167,7 +25182,7 @@ function htmxoFilterTable(target) {
         if (failed) rejectedBy.set(row, failed[0]);
         else visible.add(row);
         if (collapsed && !failed) {
-            const own = {query, input: raw, text: text(node)};
+            const own = context(() => text(node));
             if (filters.every(([, keep]) => keep(row, own))) direct.add(row);
         }
     });
@@ -25239,12 +25254,12 @@ function htmxoFilterTable(target) {
         const leaves = htmxoLazyLeaves(row);
         if (!leaves.length) return;
         const kept = visible.has(row), node = nodes.get(row);
-        const prefix = defaultSearch && query.length ? extend(node.parent, ownText(node)) : null;
+        const prefix = defaultSearch && query.length ? found(node.parent && node.parent.found, ownText(node)) : null;
         // The unloaded leaves this pass hides, for hover linking.
         row.htmxoLazyFiltered = new Set();
         leaves.forEach(([key, t]) => {
             const ctx = context(() => ((node.parent ? fullText(node.parent) + ' ' : '') + ownText(node) + ' ' + t.toLocaleLowerCase()).replace(/\s+/g, ' '));
-            const shown = kept && (defaultSearch ? !query.length || extend(prefix, t.toLocaleLowerCase()).matches : search(row, ctx));
+            const shown = kept && (defaultSearch ? !query.length || found(prefix, t).every(Boolean) : search(row, ctx));
             if (!shown) row.htmxoLazyFiltered.add(key);
             tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row), false);
         });
@@ -29345,9 +29360,14 @@ that fits its column drops that scroll box so its header can stay in view
 Other keyword arguments behave the same as in [`render_table`](@ref).
 
 # Client-side search
-The search matches a case-insensitive phrase against a row's visible cell text
-(a glossary term's use by its text, not the definition [`link_terms`](@ref)
-places beside it), or against its `data-htmxo-search` attribute when the row sets one (for
+The search matches every word typed, in any order, ignoring case and accents
+(`uele` finds Bas-Uélé, `strasse` finds Straße) and a hyphen or apostrophe
+between two letters (`nord kivu`, `kivu nord` and `nordkivu` find Nord-Kivu,
+`ndjili` finds N'Djili); a hyphen before a digit stays a minus sign, which
+also finds the `−` a German table writes. The words are looked for in a
+row's visible cell text (a glossary term's use by its text, not the definition
+[`link_terms`](@ref) places beside it), or in its `data-htmxo-search` attribute
+when the row sets one (for
 metadata absent from its cells; it does not affect sorting). A `detail-<key>`
 companion row is never matched or counted; it hides with its master and keeps
 its place through a sort, and sorting a filtered table keeps the filter. The
@@ -29371,7 +29391,7 @@ rendered (`search_query`) wins over the address. `htmxoTableSearch` does not
 write the address; only the reader's typing does. A table inside a docs embed
 (`.htmxo-embed`) leaves the address to the host page.
 
-App filters compose with the phrase search through named row predicates:
+App filters compose with the search through named row predicates:
 
 ```js
 htmxoTableFilter('#entries', 'unassigned', row => row.dataset.tac === 'Unassigned');
@@ -29381,10 +29401,14 @@ htmxoTableFilter('#entries', 'unassigned', null);   // remove it again
 `htmxoTableFilter(target, name, predicate)` takes the table, its wrapper or an
 element inside it (or a selector), registers `predicate(row, ctx)` and filters
 again. A row is shown only when every predicate returns `true`. `ctx` holds
-`query` (the normalised lower-case phrase), `input` (the field's raw value) and
-`text` (the row's lower-case search text). The built-in phrase match is the
-predicate named `'search'`; registering that name replaces it, e.g. with a
-regular-expression mode. Every predicate runs for every row on every pass,
+`query` (the normalised lower-case query), `input` (the field's raw value),
+`text` (the row's lower-case search text, accents kept), `words` (the query's
+words folded as the search compares them) and `folded` (the row's search text
+folded the same way, computed when read). The built-in match, every one of
+`words` in `folded`, is the predicate named `'search'`; registering that name
+replaces it, e.g. with a regular-expression mode that tests `input` against
+`text` (or, to ignore accents too, against `folded`). Every predicate runs for
+every row on every pass,
 including when the field is empty.
 
 The count counts the table's items, not its rows: `{total}` is every item the
@@ -31837,8 +31861,10 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   controls are dropped from Markdown. Sorting, search and CSV export read the
   cell's own content, not the control.
 - `searchable`: include a labelled, client-side search field (default `false`).
-  Search matches a case-insensitive phrase against master cells and ancestor
-  text, retains matching paths, and reveals descendants of a matching group.
+  Search matches every word typed, in any order, ignoring case, accents and a
+  hyphen or apostrophe inside a name (`nord kivu` finds Nord-Kivu), against
+  master cells and ancestor text, retains matching paths, and reveals
+  descendants of a matching group.
   It temporarily reveals matching branches; clearing restores branch and
   detail state. Collapsed details stay lazy. Only master text is searched.
   The live count (of items: group rows are none, a leaf under several groups
