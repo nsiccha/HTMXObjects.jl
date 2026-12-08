@@ -61,6 +61,10 @@
 - A static export of such a page keeps when each script runs:
   `StaticExport()` puts a linked runtime block back inline inside the
   template, with its marks.
+- An offline bundle (`export_site(...; offline)`, `offline_site`) registers
+  its service worker once the page has loaded and its scripts have run, not
+  while the head parses, so the precache no longer competes with the first
+  visit (co-report on the same snag: 1.0 to 3.2 s at 400 kbit/s).
 
 ## 0.1.255
 
