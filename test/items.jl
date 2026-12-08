@@ -5263,18 +5263,19 @@ end
     @test !contains(page, "https://")
 end
 
-@testitem "vendor artifacts stay lazy: install selects none, vendor load selects all eight" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
+@testitem "vendor artifacts stay lazy: install selects none, vendor load selects all of them" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     using Artifacts, TOML
     toml = joinpath(pkgdir(HTMXObjects), "Artifacts.toml")
     meta = TOML.parsefile(toml)
-    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs")
+    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs",
+             "workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching")
     # Every table carries the flag: one unflagged entry downloads at install.
     @test Set(keys(meta)) == Set(names)
     for n in names
         @test get(meta[n], "lazy", false) === true
     end
     # Ordinary installation (what Pkg resolves) fetches nothing; explicit
-    # vendor loading resolves the same eight with identical metadata.
+    # vendor loading resolves the same ones with identical metadata.
     @test isempty(Artifacts.select_downloadable_artifacts(toml))
     explicit = Artifacts.select_downloadable_artifacts(toml; include_lazy=true)
     @test Set(keys(explicit)) == Set(names)
