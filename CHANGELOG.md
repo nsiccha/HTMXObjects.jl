@@ -33,6 +33,22 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.245
+
+- Browser scripts can now format intervals and single numbers with the exact
+  rules of `format_interval` and `format_number`: every `htmx()` page shell
+  (and `master_detail_js()` / `sortable_table_js()`) exposes the globals
+  `htmxoFormatInterval(estimate, lower, upper, options)`,
+  `htmxoFormatNumber(x, options)`, and `htmxoTableTexts(source, overrides)`.
+  Options match the Julia keyword names (`texts`, `width_digits`, `log`,
+  `digits`, `sigdigits`, `max_sigdigits`, `compact`, `percent`), with
+  `compact` on by default for intervals and off for single numbers. Both `:en`
+  and `:de` formatting texts are embedded from `_TABLE_TEXT_LOCALES`: when
+  `options.texts` is omitted, the language follows the page's `<html lang>`
+  (`de` / `de-*` → German, else English); passing `'en'`, `'de'`, a DOM
+  element inside a table (resolved via `htmxoTexts(el)`), or a custom/partial
+  overrides object overrides it.
+
 ## 0.1.244
 
 - `send_ahead(content; keep=true)` keeps a part of a route's answer: the

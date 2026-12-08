@@ -28472,6 +28472,14 @@ const _EN_TABLE_BROWSER_TEXTS = _table_browser_texts(_EN_TABLE_TEXTS)
 # The texts as the JSON object `htmxoText` reads.
 _table_texts_json(texts::TableTexts) = JSON.json(_table_browser_texts(texts))
 
+# The formatting texts (`format_number` / `format_interval`) embedded once per
+# built-in locale (`htmxoFormatLocales` / `htmxoTableTexts`).
+function _format_locales_json()
+    fields = (:decimal, :thousands, :minus, :interval, :interval_signed, :percent, _COMPACT_TEXTS...)
+    JSON.json(Dict(string(k) => NamedTuple{fields}(map(n -> getfield(table_texts(k), n), fields))
+                   for k in keys(_TABLE_TEXT_LOCALES)))
+end
+
 # The outermost element of a table carries its texts for the browser runtime,
 # which writes the count, selection and lazy-detail lines; English is the
 # runtime's own default, so an English table stays byte-identical, and so does
@@ -30441,10 +30449,12 @@ if (!window.htmxoLoadOnceGuarded) {
 # native button (`_md_interactive_label`).
 const _MD_ROW_CONTROLS = (:a, :button, :input, :textarea, :select, :label, :form, :details)
 
-# How the browser writes numbers as `format_number` does (the table runtime's
-# group sums and number cells, the values a browser-computed page shows). It
-# rides the master/detail runtime, which every page shell carries
-# (`comparison`), after `htmxoGrouped` and `htmxoTableTextsDefault`.
+# How the browser writes numbers and intervals as `format_number` and
+# `format_interval` do (the table runtime's group sums and number cells,
+# browser-computed `bound` values, and the public `htmxoFormatInterval`,
+# `htmxoFormatNumber` and `htmxoTableTexts` helpers for page scripts). It rides
+# the master/detail runtime, which every page shell carries (`comparison`),
+# after `htmxoGrouped`, `htmxoTableTextsDefault` and `htmxoFormatLocales`.
 const _NUMBER_TEXT_JS = raw"""
 // `_format_fixed`; `minus` is the sign (a machine-read key keeps `-`).
 function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
@@ -30452,6 +30462,10 @@ function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
     const s = BigInt(scaled).toString().padStart(digits + 1, '0');
     const out = (x < 0 && scaled !== 0 ? minus : '') + htmxoGrouped(s.slice(0, s.length - digits), thousands);
     return digits > 0 ? out + decimal + s.slice(s.length - digits) : out;
+}
+// `_superscript`: an exponent written with Unicode superscript digits.
+function htmxoSuperscript(n) {
+    return (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
 }
 // `_decade`: the exponent of the leading digit of a > 0, from exact powers of ten.
 function htmxoDecade(a) {
@@ -30475,9 +30489,8 @@ function htmxoSigDigits(x, k) {
 // `_format_digits`: ±0.ds × 10^point, as a power of ten (`sci`) or positionally.
 function htmxoDigitsText(negative, ds, point, decimal, thousands, sci, minus = '-') {
     if (!ds) return '0';
-    const sup = n => (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
     const out = negative ? minus : '';
-    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + sup(point - 1);
+    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + htmxoSuperscript(point - 1);
     if (point <= 0) return out + '0' + decimal + '0'.repeat(-point) + ds;
     if (point >= ds.length) return out + htmxoGrouped(ds + '0'.repeat(point - ds.length), thousands);
     return out + htmxoGrouped(ds.slice(0, point), thousands) + decimal + ds.slice(point);
@@ -30491,39 +30504,69 @@ function htmxoRoundPlace(x, p) {
     if (k >= 1) return htmxoSigDigits(x, Math.min(k, 15));
     return k === 0 && a >= Number('5e' + (p - 1)) ? [x < 0, '1', p + 1] : [false, '', 0];
 }
-// `_format_place(...; fixed_notation = true)`: ±0.ds × 10^point with every
-// decimal down to 10^p, never as a power of ten.
-function htmxoPlaceText(negative, ds, point, p, decimal, thousands, minus) {
+// `_format_place`: ±0.ds × 10^point with every decimal down to 10^p, as a power
+// of ten below 10^-4 or from 10^15 up when `fixedNotation` is false.
+function htmxoPlaceText(negative, ds, point, p, decimal, thousands, minus, fixedNotation = true) {
     if (!ds) return p < 0 ? '0' + decimal + '0'.repeat(-p) : '0';
     const digits = ds + '0'.repeat(point - p - ds.length), out = negative ? minus : '';
+    if (!fixedNotation && (point <= -4 || point >= 16)) {
+        return out + digits[0] + (digits.length > 1 ? decimal + digits.slice(1) : '') + '·10' + htmxoSuperscript(point - 1);
+    }
     if (p >= 0) return out + htmxoGrouped(digits + '0'.repeat(p), thousands);
     return out + htmxoGrouped(point > 0 ? digits.slice(0, point) : '0', thousands) + decimal +
         (point > 0 ? digits.slice(point) : '0'.repeat(-point) + digits);
 }
+// `_limit_interval_digits`: round decimal digits to k significant digits,
+// halves away from zero (`k` may be zero or negative for a coarser shared place).
+function htmxoLimitIntervalDigits(digits, point, k) {
+    if (!digits || k < 0) return ['', 0];
+    if (digits.length <= k) return [digits, point];
+    const prefix = k === 0 ? 0n : BigInt(digits.slice(0, k));
+    const rounded = prefix + (digits[k] >= '5' ? 1n : 0n);
+    if (rounded === 0n) return ['', 0];
+    const s = rounded.toString();
+    return [s.replace(/0+$/, ''), point + s.length - k];
+}
+function htmxoIsFiniteNumber(v) {
+    return typeof v === 'bigint' || (typeof v === 'number' && isFinite(v));
+}
+function htmxoAbsNumber(v) {
+    return typeof v === 'bigint' ? (v < 0n ? Number(-v) : Number(v)) : Math.abs(v);
+}
 // `_compact_power`: the unit (3, 6, 9 or 12) of ±0.d × 10^point; 0 below 1,000.
 function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.floor((point - 1) / 3), 12); }
-// `_compact_round`: v rounded for the unit 10^u as `f` says (`sigdigits` or
-// `digits`, keeping the digits they keep in full; else two significant digits
-// that never cut a whole unit), as [negative, digits, point, place] (place
-// null: as they are).
+// `_compact_round`: v rounded for the unit 10^u as `f` says (`null`: every
+// digit; `kind`: interval rounding rules; else `{sigdigits, digits}` or two
+// significant digits that never cut a whole unit), as [negative, digits, point,
+// place] (`place` null: as they are).
 function htmxoCompactRound(v, f, u) {
-    if (f.sigdigits) return htmxoSigDigits(v, f.sigdigits).concat([null]);
-    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(v, -f.digits).concat([-f.digits]);
-    if (v === 0) return [false, '', 0, u];
-    const e = htmxoDecade(Math.abs(v));
+    if (f === null) return htmxoShortestDigits(v).concat([null]);
+    if (f.kind === 'capped') {
+        const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
+        const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, f.place === null ? f.k : rawPoint - f.place);
+        return [neg, ds, point, f.place];
+    }
+    const num = typeof v === 'bigint' ? Number(v) : v;
+    if (f.kind === 'sig') return htmxoSigDigits(num, f.k).concat([null]);
+    if (f.kind === 'fixed') return htmxoRoundPlace(num, -f.k).concat([-f.k]);
+    if (f.kind === 'place') return htmxoRoundPlace(num, f.p).concat([f.p]);
+    if (f.sigdigits) return htmxoSigDigits(num, f.sigdigits).concat([null]);
+    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(num, -f.digits).concat([-f.digits]);
+    if (num === 0) return [false, '', 0, u];
+    const e = htmxoDecade(Math.abs(num));
     let p = Math.min(e - 1, u);
-    const r = htmxoRoundPlace(v, p);
+    const r = htmxoRoundPlace(num, p);
     if (r[2] > e + 1 && p < u) p++;
     return r.concat([p]);
 }
 // `_compact_values`: the numbers of one text rounded for the unit of the
 // largest, [rounded, u], or null below `from` (the text takes no unit).
 function htmxoCompactValues(values, f, from) {
-    const finite = values.filter(v => typeof v === 'number' && isFinite(v) && v !== 0).map(Math.abs);
+    const finite = values.filter(v => htmxoIsFiniteNumber(v) && v !== 0 && v !== 0n).map(htmxoAbsNumber);
     if (!finite.length || Math.max(...finite) >= 1e15) return null;
     let u = htmxoCompactPower(htmxoDecade(Math.max(...finite)) + 1);
     for (;;) {
-        const rounded = values.map(v => typeof v === 'number' && isFinite(v) ? htmxoCompactRound(v, f, u) : null);
+        const rounded = values.map(v => htmxoIsFiniteNumber(v) ? htmxoCompactRound(v, f, u) : null);
         const shown = rounded.filter(r => r && r[1]);
         if (!shown.length) return null;
         const top = Math.max(...shown.map(r => r[2]));
@@ -30559,11 +30602,17 @@ function htmxoCompactPlain(f) {
 // `_shortest_digits`: the digits of the number's shortest round-trip form,
 // which the browser's `toExponential()` writes as Julia's `string` does.
 function htmxoShortestDigits(x) {
+    if (typeof x === 'bigint') {
+        if (x === 0n) return [false, '', 0];
+        const neg = x < 0n, s = (neg ? -x : x).toString();
+        return [neg, s.replace(/0+$/, ''), s.length];
+    }
     const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(x.toExponential());
     return [m[1] === '-', (m[2] + (m[3] || '')).replace(/0+$/, ''), Number(m[4]) + 1];
 }
 // `_percent_value`: 100x, its decimal point moved by two places.
 function htmxoPercentValue(x, integer) {
+    if (typeof x === 'bigint') return x * 100n;
     if (integer) return x * 100;
     const [negative, ds, point] = htmxoShortestDigits(x);
     return ds ? Number((negative ? '-' : '') + '0.' + ds + 'e' + (point + 2)) : 0;
@@ -30575,6 +30624,7 @@ function htmxoPercentValue(x, integer) {
 function htmxoNumberText(x, f, integer) {
     const t = f.texts || htmxoTableTextsDefault, minus = t.minus;
     if (x === null || x === undefined) return '–';
+    if (typeof x === 'bigint') integer = true;
     if (x !== x) return 'NaN';
     if (x === Infinity || x === -Infinity) return (x < 0 ? minus : '') + '∞';
     if (f.percent) x = htmxoPercentValue(x, integer);
@@ -30585,15 +30635,216 @@ function htmxoNumberText(x, f, integer) {
     }
     let s;
     if (integer && !f.sigdigits) {
-        s = (x < 0 ? minus : '') + htmxoGrouped(String(Math.abs(x)), t.thousands);
+        const neg = typeof x === 'bigint' ? x < 0n : x < 0;
+        const abs = typeof x === 'bigint' ? (neg ? -x : x).toString() : String(Math.abs(x));
+        s = (neg ? minus : '') + htmxoGrouped(abs, t.thousands);
         if (f.digits) s += t.decimal + '0'.repeat(f.digits);
     } else if (f.digits !== undefined && f.digits !== null) {
-        s = htmxoFixed(x, f.digits, t.decimal, t.thousands, minus);
+        s = htmxoFixed(typeof x === 'bigint' ? Number(x) : x, f.digits, t.decimal, t.thousands, minus);
     } else {
-        const [negative, ds, point] = f.sigdigits ? htmxoSigDigits(x, f.sigdigits) : htmxoShortestDigits(x);
+        const [negative, ds, point] = f.sigdigits ?
+            htmxoSigDigits(typeof x === 'bigint' ? Number(x) : x, f.sigdigits) : htmxoShortestDigits(x);
         s = htmxoDigitsText(negative, ds, point, t.decimal, t.thousands, !integer && (point <= -4 || point >= 16), minus);
     }
-    return f.percent ? t.percent.replace('{number}', s) : s;
+    return f.percent ? t.percent.replace('{number}', () => s) : s;
+}
+// Public browser formatting surface (`htmxoTableTexts`, `htmxoFormatNumber`,
+// `htmxoFormatInterval`): matches Julia `table_texts`, `format_number`, and
+// `format_interval` (decision `07dvj7a`). Uses `var` (not `const`/`let`) at
+// top level so including `master_detail_js()` alongside `sortable_table_js()`
+// stays harmless.
+var _HTMXO_TEXT_PLACEHOLDERS = {
+    interval: ['estimate', 'lower', 'upper'],
+    interval_signed: ['estimate', 'lower', 'upper'],
+    percent: ['number'],
+    compact_thousand: ['number'],
+    compact_million: ['number'],
+    compact_billion: ['number'],
+    compact_trillion: ['number'],
+};
+function htmxoPageLocale() {
+    const lang = typeof document !== 'undefined' && document.documentElement ? (document.documentElement.lang || '') : '';
+    const primary = lang.trim().toLowerCase().split(/[-_]/)[0];
+    return Object.prototype.hasOwnProperty.call(htmxoFormatLocales, primary) ? primary : 'en';
+}
+function htmxoValidateFormatTexts(t) {
+    if (typeof t.compact_from !== 'number' || !Number.isInteger(t.compact_from) || t.compact_from < 1000)
+        throw new RangeError('htmxoTableTexts: compact_from must be a whole number from 1000 up; got ' + t.compact_from);
+    for (const name of Object.keys(_HTMXO_TEXT_PLACEHOLDERS)) {
+        if (typeof t[name] !== 'string')
+            throw new TypeError('htmxoTableTexts: ' + name + ' must be a string');
+        const allowed = _HTMXO_TEXT_PLACEHOLDERS[name];
+        t[name].replace(/\{([A-Za-z_]+)\}/g, (m, k) => {
+            if (!allowed.includes(k))
+                throw new RangeError('htmxoTableTexts: ' + name + ' has no placeholder {' + k + '}; it takes ' +
+                    allowed.map(p => '{' + p + '}').join(', '));
+            return m;
+        });
+    }
+    return t;
+}
+function htmxoTableTexts(source, overrides) {
+    let base;
+    if (source === undefined || source === null) {
+        base = htmxoFormatLocales[htmxoPageLocale()];
+    } else if (typeof source === 'string') {
+        const tag = source.trim().toLowerCase();
+        const key = Object.prototype.hasOwnProperty.call(htmxoFormatLocales, tag) ? tag :
+            /^[a-z]{2,3}(?:-[a-z0-9]+)*$/.test(tag) && Object.prototype.hasOwnProperty.call(htmxoFormatLocales, tag.split('-')[0]) ?
+                tag.split('-')[0] : null;
+        if (!key)
+            throw new RangeError('htmxoTableTexts: unknown locale ' + JSON.stringify(source) +
+                '; available locales are ' + Object.keys(htmxoFormatLocales).join(', '));
+        base = htmxoFormatLocales[key];
+    } else if (typeof source === 'object' && !Array.isArray(source) && typeof source.closest === 'function') {
+        base = htmxoTexts(source);
+    } else if (typeof source === 'object' && !Array.isArray(source)) {
+        base = Object.assign({}, htmxoFormatLocales[htmxoPageLocale()], source);
+    } else {
+        throw new TypeError('htmxoTableTexts: expected a locale name, DOM element, or texts object');
+    }
+    if (overrides !== undefined && overrides !== null && (typeof overrides !== 'object' || Array.isArray(overrides)))
+        throw new TypeError('htmxoTableTexts: overrides must be an object');
+    return htmxoValidateFormatTexts(Object.assign({}, base, overrides || {}));
+}
+function htmxoCheckPlainOptions(opts, allowed, who) {
+    if (opts === undefined || opts === null) return {};
+    if (typeof opts !== 'object' || Array.isArray(opts))
+        throw new TypeError(who + ': options must be an object');
+    for (const k of Object.keys(opts)) {
+        if (!allowed.includes(k))
+            throw new RangeError(who + ': unknown option ' + JSON.stringify(k) + '; options are ' + allowed.join(', '));
+    }
+    return opts;
+}
+function htmxoCheckIntRange(v, name, lo, hi, who) {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < lo || v > hi)
+        throw new RangeError(who + ': ' + name + ' must be an integer between ' + lo + ' and ' + hi + ', got ' + v);
+    return v;
+}
+function htmxoCheckBool(v, name, who) {
+    if (typeof v !== 'boolean')
+        throw new TypeError(who + ': ' + name + ' must be a boolean, got ' + typeof v);
+    return v;
+}
+function htmxoFormatNumber(x, opts) {
+    const o = htmxoCheckPlainOptions(opts, ['texts', 'digits', 'sigdigits', 'percent', 'compact'], 'htmxoFormatNumber');
+    if (x !== null && x !== undefined) {
+        if (typeof x === 'boolean') throw new TypeError('htmxoFormatNumber: ' + x + ' is a boolean, not a number');
+        if (typeof x !== 'number' && typeof x !== 'bigint')
+            throw new TypeError('htmxoFormatNumber: expected a number, null or undefined; got ' + typeof x);
+    }
+    const digits = o.digits === undefined || o.digits === null ? null : htmxoCheckIntRange(o.digits, 'digits', 0, 10, 'htmxoFormatNumber');
+    const sigdigits = o.sigdigits === undefined || o.sigdigits === null ? null : htmxoCheckIntRange(o.sigdigits, 'sigdigits', 1, 15, 'htmxoFormatNumber');
+    if (digits !== null && sigdigits !== null)
+        throw new RangeError('htmxoFormatNumber: give digits or sigdigits, not both');
+    const percent = o.percent === undefined || o.percent === null ? false : htmxoCheckBool(o.percent, 'percent', 'htmxoFormatNumber');
+    const compact = o.compact === undefined || o.compact === null ? false : htmxoCheckBool(o.compact, 'compact', 'htmxoFormatNumber');
+    if (percent && compact)
+        throw new RangeError('htmxoFormatNumber: give compact or percent, not both');
+    const texts = htmxoTableTexts(o.texts);
+    return htmxoNumberText(x, {texts, digits, sigdigits, percent, compact}, typeof x === 'bigint');
+}
+function htmxoIntervalValue(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'boolean') throw new TypeError('htmxoFormatInterval: ' + v + ' is a boolean, not a number');
+    if (typeof v === 'bigint') return v;
+    if (typeof v !== 'number')
+        throw new TypeError('htmxoFormatInterval: expected a number, null or undefined; got ' + typeof v);
+    return v !== v ? null : v;
+}
+function htmxoCapIntervalRounding(rounding, cap, values) {
+    if (rounding === null) return {kind: 'capped', k: cap, place: null, fixed_notation: false};
+    if (rounding.kind === 'sig') return cap < rounding.k ? {kind: 'capped', k: cap, place: null, fixed_notation: false} : rounding;
+    const place = rounding.kind === 'place' ? rounding.p : -rounding.k;
+    let capped = place;
+    for (const v of values) {
+        if (v === null || !htmxoIsFiniteNumber(v) || v === 0 || v === 0n) continue;
+        const [, digits, point] = htmxoShortestDigits(v);
+        const [, roundedPoint] = htmxoLimitIntervalDigits(digits, point, cap);
+        capped = Math.max(capped, roundedPoint - cap);
+    }
+    return capped > place ? {kind: 'capped', k: cap, place: capped, fixed_notation: rounding.kind === 'fixed'} : rounding;
+}
+function htmxoIntervalNumber(v, t, rounding) {
+    if (v === null || v === undefined) return '–';
+    if (typeof v === 'number' && !isFinite(v)) return htmxoNumberText(v, {texts: t}, false);
+    const integer = typeof v === 'bigint';
+    if (rounding === null) return htmxoNumberText(v, {texts: t}, integer);
+    if (rounding.kind === 'fixed') return htmxoNumberText(v, {texts: t, digits: rounding.k}, integer);
+    if (rounding.kind === 'sig') return htmxoNumberText(v, {texts: t, sigdigits: rounding.k}, integer);
+    if (rounding.kind === 'place') {
+        const [neg, ds, point] = htmxoRoundPlace(integer ? Number(v) : v, rounding.p);
+        return htmxoPlaceText(neg, ds, point, rounding.p, t.decimal, t.thousands, t.minus, false);
+    }
+    const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
+    const k = rounding.place === null ? rounding.k : rawPoint - rounding.place;
+    const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, k);
+    if (rounding.place !== null) {
+        return htmxoPlaceText(neg, ds, point, rounding.place, t.decimal, t.thousands, t.minus, rounding.fixed_notation);
+    }
+    return htmxoDigitsText(neg, ds, point, t.decimal, t.thousands, !integer && (point <= -4 || point >= 16), t.minus);
+}
+function htmxoFormatInterval(estimate, lower, upper, opts) {
+    const o = htmxoCheckPlainOptions(opts,
+        ['texts', 'width_digits', 'log', 'digits', 'sigdigits', 'max_sigdigits', 'compact'], 'htmxoFormatInterval');
+    const est = htmxoIntervalValue(estimate), lo = htmxoIntervalValue(lower), hi = htmxoIntervalValue(upper);
+    if (lo !== null && hi !== null && lo > hi)
+        throw new RangeError('htmxoFormatInterval: the lower bound ' + lo + ' is above the upper bound ' + hi);
+    const width_digits = o.width_digits === undefined || o.width_digits === null ? 2 :
+        htmxoCheckIntRange(o.width_digits, 'width_digits', 1, 15, 'htmxoFormatInterval');
+    const log = o.log === undefined || o.log === null ? false : htmxoCheckBool(o.log, 'log', 'htmxoFormatInterval');
+    const digits = o.digits === undefined || o.digits === null ? null :
+        htmxoCheckIntRange(o.digits, 'digits', 0, 10, 'htmxoFormatInterval');
+    const sigdigits = o.sigdigits === undefined || o.sigdigits === null ? null :
+        htmxoCheckIntRange(o.sigdigits, 'sigdigits', 1, 15, 'htmxoFormatInterval');
+    if (digits !== null && sigdigits !== null)
+        throw new RangeError('htmxoFormatInterval: give digits or sigdigits, not both');
+    if (log && (digits !== null || sigdigits !== null))
+        throw new RangeError('htmxoFormatInterval: give log=true or digits/sigdigits, not both');
+    const max_sigdigits = o.max_sigdigits === undefined || o.max_sigdigits === null ? null :
+        htmxoCheckIntRange(o.max_sigdigits, 'max_sigdigits', 1, 15, 'htmxoFormatInterval');
+    const compact = o.compact === undefined || o.compact === null ? true : htmxoCheckBool(o.compact, 'compact', 'htmxoFormatInterval');
+    const t = htmxoTableTexts(o.texts);
+    let rounding = null;
+    if (digits !== null) rounding = {kind: 'fixed', k: digits};
+    else if (sigdigits !== null) rounding = {kind: 'sig', k: sigdigits};
+    else if (lo !== null && hi !== null && htmxoIsFiniteNumber(lo) && htmxoIsFiniteNumber(hi) && lo !== hi && Number(lo) !== Number(hi)) {
+        const lof = Number(lo), hif = Number(hi);
+        if (!log) {
+            rounding = {kind: 'place', p: htmxoDecade(hif - lof) - (width_digits - 1)};
+        } else {
+            if (!(lof > 0))
+                throw new RangeError('htmxoFormatInterval: log=true is for positive quantities; the lower bound is ' + lo);
+            const k = Math.min(15, Math.max(1, width_digits - 1 - htmxoDecade(Math.log10(hif / lof))));
+            rounding = {kind: 'sig', k};
+        }
+    }
+    const alone = lo === null || hi === null;
+    const displayRounding = max_sigdigits === null ? rounding :
+        htmxoCapIntervalRounding(rounding, max_sigdigits, alone ? [est] : [est, lo, hi]);
+    const c = compact ?
+        htmxoCompactValues(alone ? [est] : [est, lo, hi], alone ? (displayRounding === null ? {} : displayRounding) : displayRounding, t.compact_from) :
+        null;
+    let estText, loText, hiText;
+    if (c !== null) {
+        const [rounded, u] = c, parts = [est, lo, hi];
+        const text = (i, unit) => rounded[i] === null ? htmxoIntervalNumber(parts[i], t, displayRounding) :
+            htmxoCompactText(rounded[i], u, t, unit);
+        if (alone) return text(0, true);
+        const upperUnit = rounded[2] !== null;
+        estText = text(0, true);
+        loText = text(1, !upperUnit);
+        hiText = text(2, upperUnit);
+    } else {
+        if (alone) return htmxoIntervalNumber(est, t, displayRounding);
+        estText = htmxoIntervalNumber(est, t, displayRounding);
+        loText = htmxoIntervalNumber(lo, t, displayRounding);
+        hiText = htmxoIntervalNumber(hi, t, displayRounding);
+    }
+    const signed = t.minus !== '' && (loText.startsWith(t.minus) || hiText.startsWith(t.minus));
+    const tpl = signed ? t.interval_signed : t.interval;
+    return tpl.replace(/\{(estimate|lower|upper)\}/g, (m, k) => k === 'estimate' ? estText : k === 'lower' ? loText : hiText);
 }
 // `_date_day`: the UTC day of `ms` milliseconds since 1970 (a `Date`), or
 // null for no day (no number, NaN, ±Inf, beyond ±8.64e15 ms).
@@ -30625,6 +30876,7 @@ _md_runtime_js() = _move_before_guard_js() * _load_once_guard_js() * """
 // A table text (`TableTexts`) with its {placeholders} filled in: from the
 // nearest `data-htmxo-texts` the table's `texts=` wrote, else English.
 var htmxoTableTextsDefault = $(_table_texts_json(_EN_TABLE_TEXTS));
+var htmxoFormatLocales = $(_format_locales_json());
 // `_print_grouped`: an integer's digits with `thousands` every three from the right.
 function htmxoGrouped(whole, thousands) {
     let out = '';
@@ -32388,6 +32640,15 @@ The group sums of [`ColumnSummary`](@ref) take the same `digits`,
 do the values `bound(x; digits, sigdigits, percent, compact, texts)` shows on a
 page whose results the browser computes.
 
+**In browser scripts:** every [`htmx`](@ref) page shell (and
+[`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes
+`htmxoFormatNumber(x, options)` and `htmxoTableTexts(source, overrides)` with
+the same rules and option names (`{texts, digits, sigdigits, percent, compact}`).
+When `options.texts` is omitted, the language follows the page's `<html lang>`
+(`"de"` / `"de-*"` → German, else English); pass `'en'`, `'de'`, a DOM element
+inside a table, or an overrides object (or `htmxoTableTexts('de', {...})`) to
+override it. See [`format_interval`](@ref) for `htmxoFormatInterval`.
+
 `missing` and `nothing` write `–`; `Inf`, `-Inf` and `NaN` write `∞`, `-∞` and
 `NaN`. A negative number starts with the `minus` of `texts`: `-` in English,
 and in German the minus sign `−` (U+2212) German typography writes, `−1.234,5`
@@ -32674,7 +32935,9 @@ Each of `estimate`, `lower` and `upper` is a real number, `missing` or
 beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`, `x.compact`).
 `lower > upper` throws. A `NaN` is no value, as `missing` is, wherever the
 value is written (see [`format_interval`](@ref)); `Inf` and `-Inf` are bounds,
-an interval open at that end.
+an interval open at that end. For estimates computed in browser scripts (such as
+a WebAssembly fit), call `htmxoFormatInterval(est, lo, hi, options)` from the
+page shell runtime — see [`format_interval`](@ref).
 """
 struct IntervalEstimate
     estimate::Union{Real,Missing,Nothing}
@@ -32799,6 +33062,19 @@ digits either. A negative number is written with the `minus` of
 `texts`, as `format_number` writes it: `-0.42` in English, `−0,42` (U+2212)
 in German. A negative bound changes the dash to a word (`-5 (-8 to -2)`,
 German `−5 (−8 bis −2)`): the `interval` and `interval_signed` texts.
+
+**In browser scripts:** every [`htmx`](@ref) page shell (and
+[`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes the same
+rule as `htmxoFormatInterval(estimate, lower, upper, options)`, with the same
+options (`{texts, width_digits, log, digits, sigdigits, max_sigdigits, compact}`;
+`compact` defaults to `true`, `width_digits` to `2`). `null`, `undefined` and
+`NaN` are no value, `±Infinity` is an open bound, and invalid bounds or options
+throw. When `options.texts` is omitted, the language follows `<html lang>`
+(`"de"` / `"de-*"` → German `TableTexts`, else English); pass `'en'`, `'de'`, a
+DOM element (resolved through `htmxoTexts(el)` to its nearest table's
+`data-htmxo-texts`), or a custom/partial overrides object (or
+`htmxoTableTexts(source, overrides)`). For single numbers, see
+`htmxoFormatNumber` under [`format_number`](@ref).
 """
 format_interval(estimate, lower, upper; kw...) = format_interval(IntervalEstimate(estimate, lower, upper); kw...)
 format_interval(x::IntervalEstimate; kw...) = _format_interval(_fill_text, x, _interval_parts(x); kw...)
