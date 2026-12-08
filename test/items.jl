@@ -932,9 +932,10 @@ function live_gate_driver()
             if (s.__gateIdentity === 'original') mark('identity');
             if (text.indexOf('rows n=1') !== -1) mark('text');
             if (s.getAttribute('data-client') === 'kept') mark('client');
-            var rep = s.nextElementSibling;
-            if (rep && rep.classList.contains('htmxo-live-reporter') &&
-                rep.hidden && !rep.firstChild) mark('reporter');
+            // The reporter emptied and left the page with its refresh.
+            var rep = s.__htmxoReporter;
+            if (rep && !rep.isConnected && rep.hidden && !rep.firstChild &&
+                !document.querySelector('.htmxo-live-reporter')) mark('reporter');
             fire(3);
             phase = 4;
           } else if (phase === 4 && text.indexOf('rows n=3') !== -1) {
@@ -4479,12 +4480,11 @@ end
             # Exactly one live section: the diverted terminals morphed in
             # place instead of nesting (pre-fix: 2, a duplicate id).
             @test length(collect(eachmatch(r"id=\"live-morph\"", dom))) == 1
-            # Exactly one reporter, hidden and empty, sitting after the
-            # section as a true sibling — never stranded inside it.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "rows n=3</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left: it was a true sibling of the section while
+            # a refresh ran (never stranded inside it), and left the page
+            # with the refresh (snag `live-reporter-br-4331f0a6`).
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "rows n=3</section>")
         finally
             close(server)
             _clear_operation_polls!()
@@ -4540,19 +4540,13 @@ end
             # keeps replace semantics via core `outerHTML` — one section,
             # current content, no nesting.
             @test length(collect(eachmatch(r"id=\"live-morph\"", dom))) == 1
-            # Every reporter is hidden, empty, and outside the section. (A
-            # stale hidden sibling survives the replace — the re-stamp mints
-            # a fresh reporter for the new node — pre-existing outerHTML
-            # behavior, not nesting.)
+            # No reporter is left, in the section or beside it: each left
+            # the page with its refresh, the one beside the replaced node
+            # too (snag `live-reporter-br-4331f0a6`).
             sec = match(r"<section id=\"live-morph\".*?</section>"s, dom)
             @test !isnothing(sec)
             @test !contains(sec.match, "htmxo-live-reporter")
-            opens = length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom)))
-            @test opens >= 1
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\" hidden=\"\"></div>",
-                dom))) == opens
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
         finally
             close(server)
             _clear_operation_polls!()
@@ -4705,13 +4699,10 @@ end
             # Exactly one marked section: both diverted terminals morphed in
             # place instead of nesting or evicting.
             @test length(collect(eachmatch(r"id=\"event-morph\"", dom))) == 1
-            # Exactly one reporter, hidden and empty, sitting after the
-            # marked section as a true sibling — the control (unmarked) mints
-            # none.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "rows n=2</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left: the marked section's left the page with its
+            # refreshes, and the control (unmarked) minted none.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "rows n=2</section>")
             # The cycle completed cleanly: no liveness flag left behind. (The
             # bare name appears in the page's own scripts, so match the
             # attribute form.)
@@ -4791,11 +4782,9 @@ end
             @test contains(dom, "data-race-third=\"h\"")
             @test contains(dom, "data-race-busy-left=\"0\"")
             @test length(collect(eachmatch(r"id=\"race\"", dom))) == 1
-            # One reporter, hidden and empty, after the section.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "view=h</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left beside the section.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "view=h</section>")
         finally
             close(server)
             _clear_operation_polls!()
@@ -4866,11 +4855,9 @@ end
             @test contains(dom, "data-veto-second=\"e\"")
             @test contains(dom, "data-veto-busy-left=\"0\"")
             @test length(collect(eachmatch(r"id=\"veto\"", dom))) == 1
-            # One reporter, hidden and empty, after the section.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "view=e</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left beside the section.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "view=e</section>")
         finally
             close(server)
             _clear_operation_polls!()

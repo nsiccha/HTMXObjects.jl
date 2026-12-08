@@ -33,6 +33,26 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.255
+
+- A row marked `data-htmxo-live` keeps its detail row beside it, and a slow
+  refresh of it leaves nothing behind. A live refresh's progress reporter
+  joins the page when a refresh diverts into it and leaves once the refresh is
+  over, so a page at rest holds none; it was a hidden `div` put after every
+  marked element at page load. A table row's reporter is a row of its own
+  (`<tr class="htmxo-live-reporter">`), one cell spanning the row's columns,
+  after the row and its `detail-<key>` row, so in a `master_detail_table` whose
+  master rows are marked (`master_attrs = _ -> (data_htmxo_live = "",)`) the
+  progress of a row's slow action (`hx-target = "closest tr"`) shows at the
+  table's width while the row keeps its cells. The table runtime keeps that row
+  with its row: sorting moves it along, the search hides it with its row, the
+  CSV leaves it out, and a row update (`update_rows`) places rows past it and
+  removes it with a row that leaves. When the action answers with the rows
+  alone, its reporter leaves as they land; it stayed on the page as an empty
+  strip under the rows. Before, every marked master had a hidden `div` between
+  it and its detail row, and a row update placed rows after a master with its
+  detail still to come (snag `live-reporter-br-4331f0a6`).
+
 ## 0.1.254
 
 - A table's row updates sent ahead by a running read now fill the table as
