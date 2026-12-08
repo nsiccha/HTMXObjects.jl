@@ -33,6 +33,32 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.246
+
+- A static bundle can be installed as an app and keep working without a
+  network. `export_site(dir; pages, offline=(; name, icon, theme_color, …))`
+  does it for the exported site, and `offline_site(dir; name, …)` for a
+  bundle a build script wrote with `htmx(...; assets="vendor")` and
+  `copy_vendorfiles`. Both write `manifest.webmanifest`, a service worker
+  `sw.js` built on Workbox 7.4.1 (vendored and pinned like htmx, in
+  `workbox/`), and its registration in every page, relative to the page's
+  folder, so the bundle also works from a GitHub Pages project path.
+  - **Updates:** the worker caches every file of the bundle on install, each
+    with a revision (a SHA-256 prefix of its bytes), so a rebuild fetches
+    only the changed files.
+  - **What is cached:** KaTeX is cached only when a page or fragment shows
+    math, and then only its `woff2` fonts. Of PrismJS's grammars, only those
+    of the languages the code elements name are cached, with the grammars
+    they build on.
+  - **Online and offline:** an online visit gets pages, fragments and data
+    from the network. When the network fails, or has not answered within
+    3 s, this build's cached copy answers. A file linked with a version
+    query (`?v=…`) comes straight from the cache.
+  - **Refused:** a page that loads a library from another site
+    (`assets=:cdn`).
+- `install_button(label)`: a button, hidden until the browser offers to
+  install the page as an app, that opens the browser's install prompt.
+
 ## 0.1.245
 
 - Browser scripts can now format intervals and single numbers with the exact

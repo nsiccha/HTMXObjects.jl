@@ -61,3 +61,34 @@ git-tree-sha1 = "92695bc7735ebec34d41bceba195174098f989c0"
 [[prismjs.download]]
 url = "https://registry.npmjs.org/prismjs/-/prismjs-1.30.0.tgz"
 sha256 = "ac16a9106a28c53b6a6313993c816a3a02525fdfefd7614fc1703df915a9fc11"
+
+# Workbox's browser builds, for the service worker `offline_site` writes
+# (`export_site(...; offline)`): each `build/workbox-<module>.prod.js` attaches
+# its module to `self.workbox` when the worker `importScripts` it.
+[workbox-core]
+lazy = true
+git-tree-sha1 = "9339e43bb01d568f1f45301fb5fe1316d2635b07"
+[[workbox-core.download]]
+url = "https://registry.npmjs.org/workbox-core/-/workbox-core-7.4.1.tgz"
+sha256 = "19f37bead638ef44747b32893ec4f73e1cac1db940f3083917c3ad91525e750d"
+
+[workbox-routing]
+lazy = true
+git-tree-sha1 = "677887c5fb8eb16c8aa1424e7270760c230243f9"
+[[workbox-routing.download]]
+url = "https://registry.npmjs.org/workbox-routing/-/workbox-routing-7.4.1.tgz"
+sha256 = "0ed2d18a95cd05beae8fd9cd87974b9c67c2ab74ad417d624710c847a6a9fbd1"
+
+[workbox-strategies]
+lazy = true
+git-tree-sha1 = "79963e6793ef16df32042817c72b65794cb8d426"
+[[workbox-strategies.download]]
+url = "https://registry.npmjs.org/workbox-strategies/-/workbox-strategies-7.4.1.tgz"
+sha256 = "0cd8c08f989cdabda11f713302a7d35cfa236087994540a17866c6d66cfa6adc"
+
+[workbox-precaching]
+lazy = true
+git-tree-sha1 = "f7db0e23b56f885e41995498939736f58f291add"
+[[workbox-precaching.download]]
+url = "https://registry.npmjs.org/workbox-precaching/-/workbox-precaching-7.4.1.tgz"
+sha256 = "a14f087522ce14d4b887e38fec78be9dcd2934f9744d3a77e26f3ebe1330763f"

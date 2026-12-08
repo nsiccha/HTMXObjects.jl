@@ -20,7 +20,7 @@ export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
 export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, JSONResponse,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
-    export_site, adopt_export_site, static_file_name, StaticSiteIncomplete,
+    export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
     private, Private, export_audience, with_audience, PrivateContentEscaped
 export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnavailable, SemanticProse, SemanticTable, SemanticPlot,
@@ -9124,7 +9124,7 @@ end
 """
     export_site(dir; pages, file_name=static_file_name, controls=:remove,
                 aliases=Dict{String,String}(), parent=nothing, audience=:public,
-                parallel=<threads ≤ CPUs>, owner=nothing, replace=false)
+                parallel=<threads ≤ CPUs>, owner=nothing, replace=false, offline=nothing)
         -> (; files, bytes)
 
 Write the mounted app into `dir` as a static site, creating a new snapshot or
@@ -9303,6 +9303,16 @@ can run inside a serving app (it renders in process with
 - A route can tell it is being exported with `static_export(__req__) !== nothing`
   (to show a snapshot notice, say), and for whom with
   [`export_audience`](@ref)`(__req__)`.
+- **Installable and offline.** `offline=(; name="Bericht", icon="/abs/icon.svg",
+  theme_color="#1b1b1b")` makes the bundle an app a browser can install and
+  that keeps working without a network: once the crawl has written and checked
+  every file, [`offline_site`](@ref) is called on the bundle with these keywords
+  (in the staging folder of an owned snapshot, so its inventory holds the
+  result). It writes `manifest.webmanifest`, the service worker `sw.js` with
+  its library in `workbox/`, and the worker's registration in every page; an
+  online visit still shows the current build. A page that loads a library
+  from another site (`assets=:cdn`) is refused there. Their files count in
+  the returned `files` and `bytes`.
 
 `.nojekyll` is written too (GitHub Pages otherwise drops `_`-prefixed files
 such as `_hyperscript.min.js`). Then every `href`, `src`, `hx-get`,
@@ -9330,20 +9340,23 @@ export_site("site"; pages = ["/", "/bericht", "/daten"])
 function export_site(dir::AbstractString; pages, file_name=static_file_name, controls::Symbol=:remove,
                      aliases=Dict{String,String}(), parent=nothing, audience=:public,
                      parallel::Bool=_parallel_pays(), owner::Union{Nothing,AbstractString}=nothing,
-                     replace::Bool=false)
+                     replace::Bool=false, offline::Union{Nothing,NamedTuple}=nothing)
     replace && isnothing(owner) && throw(ArgumentError("export_site: replace=true requires owner"))
     isnothing(owner) || _site_check_owner(owner)
+    isnothing(offline) || haskey(offline, :name) || throw(ArgumentError(
+        "export_site: offline names the app at least, as in offline=(; name=\"…\")"))
     _with_site_destination(dir) do root, check_path
         render = target -> DynamicObjects.with_compute_scope() do
-            _export_site(target, pages, file_name, controls, aliases, parent, audience, parallel)
+            _export_site(target, pages, file_name, controls, aliases, parent, audience, parallel, offline)
         end
         isnothing(owner) ? render(root) : _site_transaction(render, root, String(owner), replace, check_path)
     end
 end
 
 include("site_destination.jl")
+include("offline_site.jl")
 
-function _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel)
+function _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel, offline=nothing)
     # refuses a `controls` or `audience` it does not know
     audience = StaticExport(nothing, controls, "", :linked, audience).audience
     isdir(dir) && !isempty(readdir(dir)) && throw(ArgumentError(
@@ -9434,7 +9447,11 @@ function _export_site(dir, pages, file_name, controls, aliases, parent, audience
     files = length(written.paths)
     isempty(crawl.failed) && isempty(unresolved) ||
         throw(StaticSiteIncomplete(root, crawl.failed, unresolved, files, bytes))
-    (; files, bytes)
+    isnothing(offline) && return (; files, bytes)
+    added = offline_site(root; offline...).files
+    # The pages now register the worker, so their sizes changed too.
+    (; files=files + length(added),
+       bytes=sum(filesize, values(written.paths); init=0) + sum(f -> filesize(joinpath(root, f)), added; init=0))
 end
 
 # What the crawl has written, by entry: its file, the address pages link it
