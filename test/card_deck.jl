@@ -39,7 +39,11 @@ end
     @test occursin("<div class=\"htmxo-deck-groups\"><fieldset><legend>Group</legend><label><input type=\"radio\" name=\"htmxo-deck-group-karten\" value=\"\" checked=\"true\">All</label><label><input type=\"radio\" name=\"htmxo-deck-group-karten\" value=\"A · Sammlung\">A · Sammlung</label>", s)
     @test occursin(r"<button type=\"button\" data-htmxo-deck-step=\"-1\" aria-label=\"Previous card\" title=\"Previous card\" disabled[^>]*>‹</button><span class=\"htmxo-deck-position\" data-htmxo-deck-position=\"\" aria-live=\"polite\">1 of 6</span><span class=\"htmxo-deck-current-group\" data-htmxo-deck-current-group=\"\">A · Sammlung</span><button type=\"button\" data-htmxo-deck-step=\"1\" aria-label=\"Next card\" title=\"Next card\">›</button>", s)
     @test occursin("<p class=\"htmxo-deck-empty\" data-htmxo-deck-empty-note=\"\" hidden", s) && occursin(">No card matches the search.</p>", s)
-    @test endswith(s, "<script>(window.htmxoDeck || (d => console.warn('card_deck: card_deck_script() is not on this page, so the deck has no controls')))(document.currentScript.parentElement)</script></div>")
+    # The deck sets itself up as it is inserted, waiting for a script that
+    # runs after the page painted (`htmxoReady`), and says when there is none.
+    @test endswith(s, "<script>" * HTMXObjects._DECK_INIT * "</script></div>")
+    @test contains(HTMXObjects._DECK_INIT, "console.warn('card_deck: card_deck_script() is not on this page, so the deck has no controls')")
+    @test contains(HTMXObjects._DECK_INIT, "htmxoReady(")
     @test !occursin("window.htmxoDeck = init", s)                                                # assets=false
     @test !occursin("<select", s)
     # carried by default: the style and the script, inside the deck

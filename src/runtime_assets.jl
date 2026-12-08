@@ -6,6 +6,8 @@
 # which blocks a page carries; this table only names them. Producers resolve
 # at call time, so the file may name functions defined further down.
 _runtime_blocks() = (
+    # `htmxoReady` for a page whose scripts the head runs (`_ready_script`).
+    ready = (:js, _ready_script),
     preload_runtime = (:js, preload_runtime_js),
     theme = (:css, htmxo_theme),
     juliabayes = (:css, _juliabayes_styles),

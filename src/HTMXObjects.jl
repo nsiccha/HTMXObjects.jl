@@ -3971,6 +3971,7 @@ end
 #
 include("page_theme.jl")
 include("runtime_assets.jl")
+include("script_loading.jl")
 
 # `runtime` → the mount the shell links its runtime from, or `nothing` to
 # inline it. Linking needs a same-origin mount, which `assets` names.
@@ -3984,7 +3985,7 @@ _runtime_mount(::Val{R}, assets) where {R} =
     error("htmx: unknown runtime mode $(repr(R)) — use :inline or :linked.")
 
 """
-    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, feedback=true, thread=true, tables=true, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
+    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
 
 Generate a full HTML page with HTMX and optionally Hyperscript/PicoCSS loaded from CDN.
 Pass `nothing` to any version kwarg to skip that library.
@@ -4124,6 +4125,47 @@ path-stripping proxy, pass the request mount with the prefix:
 `assets=__prefix__ * "/vendor"` in a root `__page__`. The default
 `runtime=:inline` leaves the page byte-identical.
 
+`scripts=:after_paint` shows the page before its scripts run. Each script in
+the head — htmx and its extensions, hyperscript, the runtime above and the
+scripts in `extra_head` — otherwise holds the first paint until it has
+arrived, so on a slow link the page stays blank until all of them have: a
+static dashboard measured at 400 kbit/s painted after 16.1 s, and after 2.3 s
+in this mode. The head keeps its stylesheets, which alone hold the paint, and
+an inline loader (5 KB, 2 KB compressed). Every script that would hold the
+paint waits in the inert `<template id="htmxo-scripts">` and runs once the
+page has painted, in the same order and as in a parsed head: while they run
+`document.readyState` reads `"loading"`, and the `DOMContentLoaded` listeners
+they add are called after them. A script of the runtime runs only once the
+page shows what uses it, at the first paint or whenever a swap or a script
+brings it: the table runtime with a table, `tabset_script` with a tabset,
+`math_script` with math, `syntax_script` with highlighted code, a component's
+script with the component. htmx, its extensions and the blocks that act on its
+requests run once the page shows an htmx attribute (`hx-*`, `data-hx-*`,
+`sse-connect`, `ws-connect`), so a static page without one fetches no htmx.
+The browser formatters ([`master_detail_js`](@ref)) and
+[`toast_script`](@ref)'s `htmxoToast` always run, and so does every other
+script in `extra_head`, unless it carries its own `data-htmxo-uses` selector:
+`h.script(; src="/app/map.js", data_htmxo_uses=".app-map")` runs once the page
+shows an `.app-map`, and `data-htmxo-block` names such a script for another's
+`data-htmxo-needs` (space-separated names that run first). Modules,
+`async`/`defer` scripts and data blocks (`type="application/json"`) stay in
+place. Until the scripts have run, the page shows its content but its
+controls do not act yet; a tabset opens its tabs anyway and keeps them in the
+URL once its script has run. A static
+export keeps the mode: [`StaticExport`](@ref) puts the runtime back inline
+inside the template, and `StaticExport(; runtime=:linked)` keeps its links.
+The mode works with either `runtime` and either `assets` mode.
+
+Page code that calls htmx or the runtime while the page parses, such as an
+inline `<script>` in the body, waits for them with `htmxoReady(fn)`: it calls
+`fn` once every script the page's content uses has run (at once in the
+default mode, where every shell defines it too). Code that inserts markup and
+then calls into the runtime calls it from `htmxoReady` after inserting, so the
+script that markup uses runs first. A library whose markup calls it while the
+page parses, such as an AlgebraOfVega figure's inline `AoV.embed`, needs the
+same wait before its pages can use this mode. The default `scripts=:blocking`
+leaves the head as it was.
+
 Returns an [`HTMLDocument`](@ref) — the `<html>` element together with the
 `<!DOCTYPE html>` preamble, so the page renders in standards mode.
 """
@@ -4143,6 +4185,7 @@ function htmx(args...;
     prism_version       = _PRISM_VERSION,
     assets              = :cdn,
     runtime             = :inline,
+    scripts             = :blocking,
     feedback             = true,
     compose              = true,
     thread               = true,
@@ -4168,16 +4211,19 @@ function htmx(args...;
         "title as `__title__` on the root struct, or pass it as `title=`."))))
     mount = _runtime_mount(runtime, assets)
     versioned = !isnothing(mount)
+    after_paint = _scripts_after_paint(scripts)
+    # A library's script, named for the loader when it runs after the paint.
+    library(pkg, node) = after_paint ? _script_entry(node, pkg) : node
     cdn = []
-    isnothing(htmx_version)        || push!(cdn, _head_asset_node(Val(:htmx), _head_asset_src(:htmx, htmx_version, "https://cdn.jsdelivr.net/npm/htmx.org@$(htmx_version)/dist/htmx.min.js", assets; versioned)))
-    isnothing(htmx_version) || isnothing(sse_version) || push!(cdn, _head_asset_node(Val(:sse), _head_asset_src(:sse, sse_version, "https://cdn.jsdelivr.net/npm/htmx-ext-sse@$(sse_version)/dist/sse.min.js", assets; versioned)))
-    isnothing(htmx_version) || isnothing(ws_version) || push!(cdn, _head_asset_node(Val(:ws), _head_asset_src(:ws, ws_version, "https://cdn.jsdelivr.net/npm/htmx-ext-ws@$(ws_version)/dist/ws.min.js", assets; versioned)))
+    isnothing(htmx_version)        || push!(cdn, library(:htmx, _head_asset_node(Val(:htmx), _head_asset_src(:htmx, htmx_version, "https://cdn.jsdelivr.net/npm/htmx.org@$(htmx_version)/dist/htmx.min.js", assets; versioned))))
+    isnothing(htmx_version) || isnothing(sse_version) || push!(cdn, library(:sse, _head_asset_node(Val(:sse), _head_asset_src(:sse, sse_version, "https://cdn.jsdelivr.net/npm/htmx-ext-sse@$(sse_version)/dist/sse.min.js", assets; versioned))))
+    isnothing(htmx_version) || isnothing(ws_version) || push!(cdn, library(:ws, _head_asset_node(Val(:ws), _head_asset_src(:ws, ws_version, "https://cdn.jsdelivr.net/npm/htmx-ext-ws@$(ws_version)/dist/ws.min.js", assets; versioned))))
     # The extension registers itself on load, so it must follow htmx.
     preload = !isnothing(htmx_version) && !isnothing(preload_version)
     preload && push!(cdn,
-        _head_asset_node(Val(:preload), _head_asset_src(:preload, preload_version, "https://cdn.jsdelivr.net/npm/htmx-ext-preload@$(preload_version)/dist/preload.min.js", assets; versioned)),
+        library(:preload, _head_asset_node(Val(:preload), _head_asset_src(:preload, preload_version, "https://cdn.jsdelivr.net/npm/htmx-ext-preload@$(preload_version)/dist/preload.min.js", assets; versioned))),
         _runtime_head(:preload_runtime, mount))
-    isnothing(hyperscript_version) || push!(cdn, _head_asset_node(Val(:hyperscript), _head_asset_src(:hyperscript, hyperscript_version, "https://unpkg.com/hyperscript.org@$(hyperscript_version)", assets; versioned)))
+    isnothing(hyperscript_version) || push!(cdn, library(:hyperscript, _head_asset_node(Val(:hyperscript), _head_asset_src(:hyperscript, hyperscript_version, "https://unpkg.com/hyperscript.org@$(hyperscript_version)", assets; versioned))))
     isnothing(pico_version) && !isnothing(pico_color) && throw(ArgumentError(string(
         "htmx: pico_color=", repr(pico_color), " picks a Pico colour build, but the page ",
         "loads no Pico (pico_version=nothing). Pass pico_version, or use pico_page.")))
@@ -4195,6 +4241,9 @@ function htmx(args...;
     # The runtime blocks the shell carries, before and after the overlay
     # bootstrap.
     shell_blocks = (
+        # `htmxoReady`, which the loader defines itself when the scripts
+        # run after the first paint.
+        (after_paint ? () : (:ready,))...,
         # Theme defaults: declared at zero specificity inside `@layer htmxo`
         # so any subsequent `:root { --htmxo-...: ... }` (host-supplied or
         # via `pico_bridge` / `vitepress_bridge`) wins automatically.
@@ -4274,22 +4323,25 @@ function htmx(args...;
         # A manual install alongside stays harmless but redundant.
         _operation_page_blocks(treebars_assets)...)
     carried = ((preload ? (:preload_runtime,) : ())..., shell_blocks..., page_blocks...)
+    assets_head = (
+        cdn...,
+        _runtime_heads(mount, shell_blocks...)...,
+        # Thin-hook bootstrap: load the relocated overlay bundle from
+        # `KB_ORIGIN/overlay/bar.js` instead of inlining `<style>`+`<script>`.
+        # The bar is `position:fixed`, so a deferred async load has no
+        # layout-shift to guard (no skeleton/placeholder needed).
+        (overlay ? (h.script(""; src = _overlay_bar_url(), defer = true),) : ())...,
+        _runtime_heads(mount, page_blocks...)...,
+        _page_theme_heads(theme, mount)...,
+        _shell_extra_head(extra_head, mount, carried)...,
+    )
     HTMLDocument(html(
         head(
             h.meta(charset="utf-8"),
             h.meta(name="viewport", content="width=device-width, initial-scale=1"),
             h.meta(name="color-scheme", content="light dark"),
             titles...,
-            cdn...,
-            _runtime_heads(mount, shell_blocks...)...,
-            # Thin-hook bootstrap: load the relocated overlay bundle from
-            # `KB_ORIGIN/overlay/bar.js` instead of inlining `<style>`+`<script>`.
-            # The bar is `position:fixed`, so a deferred async load has no
-            # layout-shift to guard (no skeleton/placeholder needed).
-            (overlay ? (h.script(""; src = _overlay_bar_url(), defer = true),) : ())...,
-            _runtime_heads(mount, page_blocks...)...,
-            _page_theme_heads(theme, mount)...,
-            _shell_extra_head(extra_head, mount, carried)...,
+            (after_paint ? _after_paint_head(assets_head) : assets_head)...,
         ),
         body(args...),
     ))
@@ -8280,6 +8332,14 @@ function _static_page_url(spec::StaticExport, value::AbstractString)
 end
 _static_page_url(spec::StaticExport, value) = value
 
+# A linked runtime block's text in its place. A script the page runs after its
+# first paint (`scripts=:after_paint`) keeps what tells the loader when it runs.
+function _static_inline_runtime(node::Node, name::Symbol)
+    block = _runtime_block(name)
+    kept = filter(p -> first(p) in _SCRIPT_ENTRY_ATTRS, HTMX.attrs(node))
+    isempty(kept) ? block : Node(HTMX.tag(block), kept, copy(HTMX.children(block)))
+end
+
 function _static_walk(node::Node, rules::_StaticRules)
     spec = rules.spec
     # A linked page-runtime block goes back inline, so an exported page needs
@@ -8287,7 +8347,7 @@ function _static_walk(node::Node, rules::_StaticRules)
     # unless the bundle carries the runtime files and the spec keeps the link,
     # whose address is then rewritten below like any other.
     runtime = get(HTMX.attrs(node), Symbol("data-htmxo-runtime"), nothing)
-    isnothing(runtime) || spec.runtime === :linked || return _runtime_block(Symbol(runtime))
+    isnothing(runtime) || spec.runtime === :linked || return _static_inline_runtime(node, Symbol(runtime))
     attrs = HTMX.attrs(node)
     _static_links_private(spec, attrs) && return _STATIC_REMOVED
     new_attrs = copy(attrs)
@@ -47380,6 +47440,13 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     // show for an address that names none.
     const warned = new Set(), initial = new WeakMap();
     window.htmxoTabset = ts => {
+        // Taken over from the tabset's own opener (`_TABSET_INSERTED`), which
+        // made every tab a stop in the Tab order: the open one is again the one.
+        const all = tabs(ts);
+        if (all.length && !all.some(t => t.hasAttribute('tabindex'))) {
+            const on = all.find(t => t.getAttribute('aria-selected') === 'true') || all[0];
+            all.forEach(t => t.setAttribute('tabindex', t === on ? '0' : '-1'));
+        }
         swipe(ts);
         const aside = ts.querySelector(':scope > aside[data-htmxo-fold-below]');
         if (aside) {
@@ -47388,6 +47455,9 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
         }
         if (!recording(ts)) return;
         if (!initial.has(ts)) initial.set(ts, links(ts).find(l => l.classList.contains('contrast')));
+        // A tab the reader opened before the script ran stays open (and is the
+        // one Back and Forward show for an address that names none).
+        if (ts.htmxoTabPicked) return;
         const params = new URLSearchParams(location.search);
         const key = readKey(ts, params);
         const name = params.get(key);
@@ -47617,19 +47687,25 @@ _tabset_name_attrs(url_param, names, i) = (; data_tab_name=names[i])
 # its markup lands and needs no library for it. Such a page cannot move the
 # focus along the tabs, so there every tab stays a stop in the page's Tab
 # order, opened with Enter. The click goes no further up than the tabset, as
-# with the script (`tabset_script`'s click listener).
-const _TABSET_INSERTED = "(window.htmxoTabset || (ts => {" *
+# with the script (`tabset_script`'s click listener). A page whose scripts run
+# after its first paint (`htmx(...; scripts=:after_paint)`) opens its tabs so
+# until the script has run, which then takes the tabset over (`htmxoReady`):
+# its click listener stops the click before this one sees it.
+const _TABSET_INSERTED = "(ts => {" *
+    "if (window.htmxoTabset) return htmxoTabset(ts);" *
     "ts.querySelectorAll(':scope > nav [tabindex]').forEach(a => a.removeAttribute('tabindex'));" *
     "ts.addEventListener('click', e => {" *
     "const a = e.target instanceof Element ? e.target.closest('.tabset > nav [role=tab]') : null;" *
     "if (!a || a.closest('.tabset') !== ts) return;" *
     "e.preventDefault();" *
     "e.stopPropagation();" *
+    "ts.htmxoTabPicked = true;" *
     "(" * _TABSET_SHOW * ")(ts, a);" *
     "});" *
-    "ts.dataset.tabParam && !ts.closest('.htmxo-embed') && " *
+    "const warn = () => ts.dataset.tabParam && !ts.closest('.htmxo-embed') && " *
     "console.warn('tabset: tabset_script() is not on this page, so the open tab is not kept in the URL');" *
-    "}))(document.currentScript.parentElement)"
+    "window.htmxoReady ? htmxoReady(() => window.htmxoTabset ? htmxoTabset(ts) : warn()) : warn();" *
+    "})(document.currentScript.parentElement)"
 
 # The tab bar or one panel of a `tabset`, in every format. HTML and HXML write
 # the node as the browser shows it. Markdown, which a `?plain` reader or a PDF
