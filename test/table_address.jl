@@ -89,9 +89,9 @@ end
                 if (params().get('case') === 'open') {
                     // The table's own parameter, the page-wide `q` for a table
                     // without one, and nothing for a table kept out.
-                    check('own ' + field('issues').value, field('issues').value === 'bakery' && count('issues') === '2 of 6 rows shown');
-                    check('page-wide ' + field('other').value, field('other').value === 'gamma' && count('other') === '1 of 3 rows shown');
-                    check('kept-out', field('off').value === '' && count('off') === '3 of 3 rows shown');
+                    check('own ' + field('issues').value, field('issues').value === 'bakery' && count('issues') === '2 of 6 rows match');
+                    check('page-wide ' + field('other').value, field('other').value === 'gamma' && count('other') === '1 of 3 rows match');
+                    check('kept-out', field('off').value === '' && count('off') === '3 of 3 rows match');
                     // The address follows once the typing pauses.
                     type('other', 'al');
                     type('other', 'alpha');

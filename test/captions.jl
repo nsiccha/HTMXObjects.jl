@@ -154,6 +154,28 @@ end
     @test contains(String(response.body), "**AUC by dose**")
 end
 
+@testitem "a captioned table is named by its caption" tags=[:unit] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    table_tag(x) = match(r"<table[^>]*>", repr("text/html", x)).match
+    facts = (; Name=["a"], Score=[1])
+    # A <figcaption> names the figure; a screen reader lists the table by the
+    # name on the <table> itself.
+    @test contains(table_tag(render_table(facts; caption="Facts")), "aria-label=\"Facts\"")
+    @test contains(table_tag(render_table(facts; caption=CaptionSpec(; title="Facts", short="Per region"))), "aria-label=\"Facts\"")
+    @test contains(table_tag(render_table(facts; caption=CaptionSpec(; title="", short="Per region"))), "aria-label=\"Per region\"")
+    @test !contains(table_tag(render_table(facts)), "aria-label")
+    # A name the caller gives wins, captioned or not.
+    @test contains(table_tag(render_table(facts; caption="Facts", aria_label="Scores")), "aria-label=\"Scores\"")
+    @test count("aria-label", table_tag(render_table(facts; caption="Facts", aria_label="Scores"))) == 1
+    @test !contains(table_tag(render_table(facts; caption="Facts", aria_labelledby="h1")), "aria-label=")
+    leaf(k) = (; key=k, kids=())
+    tree(; kw...) = master_detail_table(["Name"], [(; key="g", kids=[leaf("l")])]; key=x -> x.key,
+        master=x -> (h.td(x.key),), children=x -> x.kids, detail_url=x -> isempty(x.kids) ? "/d/$(x.key)" : nothing, kw...)
+    @test contains(table_tag(tree(caption="Regions")), "aria-label=\"Regions\"")
+    @test contains(table_tag(tree(aria_label="Regions")), "aria-label=\"Regions\"")
+end
+
 @testitem "caption texts replace the long-text toggle's word" tags=[:unit] begin
     using HTMXObjects
 

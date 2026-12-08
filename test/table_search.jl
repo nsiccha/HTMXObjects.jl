@@ -9,14 +9,14 @@
     @test contains(html, "type=\"search\"")
     @test contains(html, "aria-label=\"Search\"")
     # Detail companions are not counted; a row rendered hidden is not shown.
-    @test contains(html, "<small data-htmxo-table-count=\"\" role=\"status\" aria-live=\"polite\">2 of 3 rows shown</small>")
+    @test contains(html, "<small data-htmxo-table-count=\"\" role=\"status\" aria-live=\"polite\">2 of 3 rows match</small>")
     @test contains(html, "No matching rows")
     @test contains(html, "data-htmxo-search=\"beta extra\"")
     # The count is the live region; the empty state is not a second one.
     @test count("role=\"status\"", html) == 1
     md = to_markdown_string(sortable_table(["Name", "N"], rows[[1, 3]]; searchable=true))
     @test startswith(md, "| Name | N |\n| --- | --- |\n")
-    @test !contains(md, "Search") && !contains(md, "rows shown") && !contains(md, "No matching rows")
+    @test !contains(md, "Search") && !contains(md, "rows match") && !contains(md, "No matching rows")
     # Off by default: no scaffold.
     @test !contains(repr("text/html", sortable_table(["Name"], rows[1:1])), "htmxo-searchable-table")
     # The search wraps the captioned/downloadable frame, not the bare table.
@@ -25,7 +25,7 @@
     # render_table forwards `searchable` and stamps `search_text(row)`.
     rt = repr("text/html", render_table((name=["x", "y"], n=[1, 2]); download=false,
         searchable=true, search_text=row -> "item $(row.name)"))
-    @test contains(rt, "data-htmxo-search=\"item x\"") && contains(rt, "2 of 2 rows shown")
+    @test contains(rt, "data-htmxo-search=\"item x\"") && contains(rt, "2 of 2 rows match")
 end
 
 @testitem "master_detail_table search shares the count" tags=[:unit] begin
@@ -35,14 +35,16 @@ end
     tree(; kw...) = repr("text/html", master_detail_table(["Name"], roots;
         key=x -> x.key, master=x -> (h.td(x.key),), children=x -> x.children,
         detail_url=x -> "/d/$(x.key)", kw...))
-    # The count is of items: collapsed children are hidden, but still shown.
-    @test contains(tree(searchable=true), "4 of 4 rows shown")
-    @test contains(tree(searchable=true, initially_open=true), "4 of 4 rows shown")
+    # The count is of items: collapsed children are hidden, but still counted,
+    # and the line says how many of them sit in collapsed groups.
+    @test contains(tree(searchable=true), ">4 of 4 rows match · 2 in collapsed groups<")
+    @test contains(tree(searchable=true, initially_open=true), ">4 of 4 rows match<")
+    @test contains(tree(searchable=true, texts=table_texts(:de)), ">4 von 4 Zeilen gefunden · 2 in eingeklappten Gruppen<")
     # Without `searchable`, a hierarchy keeps a hidden scaffold for its toggles.
     @test contains(tree(), "<label hidden")
     flat = repr("text/html", master_detail_table(["Name"], ["a", "b", "c"];
         key=identity, master=x -> (h.td(x),), detail=x -> h.p(x), searchable=true))
-    @test contains(flat, "3 of 3 rows shown")
+    @test contains(flat, "3 of 3 rows match")
 end
 
 @testitem "sortable_table search browser" setup=[ChromeDump] tags=[:unit, :browser] begin
@@ -76,24 +78,24 @@ end
             const shown = () => Array.from(tbody.rows).filter(r => !r.hidden && !r.id.startsWith('detail-'));
             const events = [];
             document.addEventListener('htmxo:table-filtered', e => events.push(e.detail));
-            check('initial-count', count() === '5 of 5 rows shown');
+            check('initial-count', count() === '5 of 5 rows match');
             row('beta').click();
             check('detail-open', !document.getElementById('detail-beta').hidden);
             filter('  ALPHA   gmbh ');
             check('phrase-match', shown().length === 1 && !row('alpha').hidden && row('zeta').hidden);
-            check('count-updates', count() === '1 of 5 rows shown');
+            check('count-updates', count() === '1 of 5 rows match');
             check('detail-hides-with-master', document.getElementById('detail-beta').hidden);
             check('empty-hidden', root.querySelector('[data-htmxo-table-empty]').hidden);
             filter('hidden-keyword');
             check('search-attribute', shown().length === 1 && shown()[0].cells[0].textContent === 'Delta');
             filter('nothing-matches');
-            check('empty-state', !root.querySelector('[data-htmxo-table-empty]').hidden && count() === '0 of 5 rows shown');
+            check('empty-state', !root.querySelector('[data-htmxo-table-empty]').hidden && count() === '0 of 5 rows match');
             filter('unassigned');
             const header = tbody.closest('table').tHead.rows[0].cells[2];
             header.querySelector('.htmxo-sort-control').click();
             const order = Array.from(tbody.rows).map(r => r.id).filter(Boolean).join(',');
             check('sort-keeps-pairs', order === 'row-gamma,detail-gamma,row-alpha,detail-alpha,row-beta,detail-beta,row-zeta,detail-zeta');
-            check('sort-keeps-filter', count() === '2 of 5 rows shown' && shown().length === 2 && row('alpha').hidden);
+            check('sort-keeps-filter', count() === '2 of 5 rows match' && shown().length === 2 && row('alpha').hidden);
             filter('');
             check('clear-restores-detail', !document.getElementById('detail-beta').hidden);
             // App predicates compose with the phrase search.
@@ -108,10 +110,10 @@ end
             const note = e => { const n = e.detail.hiddenBy.unassigned; if (n) e.detail.notes.push(n + ' categorized hidden'); };
             document.addEventListener('htmxo:table-filtered', note);
             htmxoFilterTable(input);
-            check('notes', count() === '2 of 5 rows shown · 3 categorized hidden');
+            check('notes', count() === '2 of 5 rows match · 3 categorized hidden');
             document.removeEventListener('htmxo:table-filtered', note);
             htmxoTableFilter('#flat', 'unassigned', null);
-            check('predicate-removed', shown().length === 5 && count() === '5 of 5 rows shown');
+            check('predicate-removed', shown().length === 5 && count() === '5 of 5 rows match');
             // Every caller-chosen name counts rejected items, including names
             // inherited by an ordinary JavaScript object.
             for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
@@ -124,9 +126,9 @@ end
                 const detail = events[events.length - 1];
                 check(name + '-count', detail.shown === 2 && detail.total === 5 &&
                     JSON.stringify(Object.entries(detail.hiddenBy)) === JSON.stringify([[name, 3]]));
-                check(name + '-note', count() === '2 of 5 rows shown · 3 hidden by ' + name);
+                check(name + '-note', count() === '2 of 5 rows match · 3 hidden by ' + name);
                 htmxoTableFilter(root, name, null);
-                check(name + '-removed', shown().length === 5 && count() === '5 of 5 rows shown' &&
+                check(name + '-removed', shown().length === 5 && count() === '5 of 5 rows match' &&
                     events[events.length - 1].hiddenBy[name] === undefined);
                 document.removeEventListener('htmxo:table-filtered', namedNote);
             }
@@ -143,7 +145,7 @@ end
             const mdRoot = document.getElementById('md').closest('.htmxo-searchable-table');
             const mdInput = mdRoot.querySelector('input[type="search"]');
             mdInput.value = 're'; mdInput.dispatchEvent(new Event('input'));
-            check('md-count', mdRoot.querySelector('[data-htmxo-table-count]').textContent === '2 of 3 rows shown');
+            check('md-count', mdRoot.querySelector('[data-htmxo-table-count]').textContent === '2 of 3 rows match');
             check('md-label-name', mdInput.labels[0].textContent.startsWith('Search') && mdInput.getAttribute('aria-label') === 'Search');
             let threw = false;
             try { htmxoTableFilter('#no-such-table', 'x', () => true); } catch (_) { threw = true; }
@@ -286,10 +288,10 @@ end
             // The user's query survives the re-render, as the selection does.
             type('rules', 'rewe');
             htmxoSelectRows('#rules', ['rewe', 'db']);
-            check('typed', shown('rules') === 'row-rewe' && count('rules') === '1 of 4 rows shown');
+            check('typed', shown('rules') === 'row-rewe' && count('rules') === '1 of 4 rows match');
             await rerender('/rules', '#rules-panel', 'rules');
             check('query-restored', input('rules').value === 'rewe');
-            check('filter-reapplied', shown('rules') === 'row-rewe' && count('rules') === '1 of 4 rows shown');
+            check('filter-reapplied', shown('rules') === 'row-rewe' && count('rules') === '1 of 4 rows match');
             check('selection-with-filter', htmxoSelectedKeys('#rules').join(',') === 'rewe,db' &&
                 root('rules').closest('[data-htmxo-select]').querySelector('[data-htmxo-selection-count]').textContent === '2 selected (1 hidden by the filter)');
             // An app predicate registered outside the swapped region survives too.
@@ -297,7 +299,7 @@ end
             htmxoTableFilter('#rules', 'cat', r => r.dataset.cat === 'Groceries');
             check('predicate', shown('rules') === 'row-rewe,row-aldi');
             await rerender('/rules', '#rules-panel', 'rules');
-            check('predicate-restored', input('rules').value === '' && shown('rules') === 'row-rewe,row-aldi' && count('rules') === '2 of 4 rows shown');
+            check('predicate-restored', input('rules').value === '' && shown('rules') === 'row-rewe,row-aldi' && count('rules') === '2 of 4 rows match');
             // Content that registers the same name when swapped in replaces it.
             await rerender('/rules?script=1', '#rules-panel', 'rules');
             check('reregister-replaces', shown('rules') === 'row-db');
@@ -312,12 +314,12 @@ end
             // Clearing the field clears what a re-render restores.
             type('rules', '');
             await rerender('/rules', '#rules-panel', 'rules');
-            check('cleared-stays-clear', input('rules').value === '' && count('rules') === '4 of 4 rows shown');
+            check('cleared-stays-clear', input('rules').value === '' && count('rules') === '4 of 4 rows match');
             // htmxoTableSearch sets the query; swapped-in content can use it to start over.
             htmxoTableSearch('#rules', 'deutsche');
             check('set-query', input('rules').value === 'deutsche' && shown('rules') === 'row-db');
             await rerender('/rules?clear=1', '#rules-panel', 'rules');
-            check('swapped-in-clear', input('rules').value === '' && count('rules') === '4 of 4 rows shown');
+            check('swapped-in-clear', input('rules').value === '' && count('rules') === '4 of 4 rows match');
             await rerender('/rules', '#rules-panel', 'rules');
             check('clear-stored', input('rules').value === '');
             // A table without an id keeps no state of its own: what brings its
@@ -339,7 +341,7 @@ end
             type('rules', 'rewe');
             history.replaceState(null, '', '/elsewhere');
             await rerender('/rules', '#rules-panel', 'rules');
-            check('other-path-fresh', input('rules').value === '' && count('rules') === '4 of 4 rows shown');
+            check('other-path-fresh', input('rules').value === '' && count('rules') === '4 of 4 rows match');
             const result = document.createElement('pre'); result.id = 'checks';
             result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
             document.body.appendChild(result);

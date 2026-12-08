@@ -251,7 +251,7 @@ function _master_detail_table(headers, items;
                     data_htmxo_tree_label="", data_htmxo_label=""))]
             else
                 push!(controls, h.button(_md_disclosure_glyph(open); branch_attrs...,
-                    aria_label=texts.toggle_children, carry...))
+                    aria_label=_md_tree_toggle_name(texts, cells, label), carry...))
             end
         end
         if has_detail
