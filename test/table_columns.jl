@@ -750,3 +750,172 @@ end
         @test got["growReads"] > 0
     end
 end
+
+# Snag placeholder-rows-b9ae166f (Recipes): an index renders every recipe as a
+# stand-in row (its address, "–", "⏳ wird gelesen …") and a running read sends
+# each real row ahead as a row update. The columns were sized over the
+# stand-ins and held: 268 of 774 cells of the filled table ran past their
+# column, where a reload of the same rows had none. Rows marked
+# `data-htmxo-provisional` take no part in sizing once the table holds another
+# row, and a row update that replaces one sizes the columns again. On the base
+# runtime the marked table behaves as its unmarked control: `mid`, `end` and
+# `fresh` fail.
+@testitem "stand-in rows filled by row updates end with the widths a fresh load gives" tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP, Sockets
+
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        names = ["Apfel-Quinoa-Mandel-Bowl", "Asiatische Sobanudeln mit Lachs", "Auberginen-Curry mit Reis",
+                 "Bandnudeln mit Feldsalat-Pesto", "Bretonische Buchweizen-Pfannkuchen (Galettes)",
+                 "Brokkoli-Linsen-Salat", "Curry-Ramen-Suppe", "Einfache Spaghetti Aglio e Olio",
+                 "Erbsensuppe mit veganen Würstchen", "Feld- und Senfsalat mit Süßkartoffeln",
+                 "Darm-Smoothie mit Hanfsamen", "Dinkelnudeln mit Spinat und Bohnen"]
+        recipes = [(; key="r$i", name,
+                    url="ndr.de/ratgeber/kochen/rezepte/" * replace(name, ' ' => '-') * ",rezept$(2500 + i).html",
+                    minutes=10 * (i % 7 + 1), ingredients=6 + i, portions=2 + i % 3,
+                    tags=isodd(i) ? ["gesund", "Vegane Pasta-Rezepte"] : ["Einfache vegane Rezepte für Anfänger*innen"])
+                   for (i, name) in enumerate(names)]
+        headers = ["Rezept", "Zeit", "Zutaten", "Port.", "Merkmale", "Korb"]
+        # Text kept on one line, chips and a button: what a column too narrow
+        # for them cannot wrap.
+        one_line(x) = h.span(x; style="white-space: nowrap")
+        chip(t) = h.span(t; style="display: inline-block; white-space: nowrap; margin-right: .25rem")
+        real_cells(r) = (h.td(r.name), h.td(one_line("$(r.minutes) min")), h.td(string(r.ingredients)),
+            h.td(string(r.portions)), h.td(chip.(r.tags)...),
+            h.td(h.button("+ Korb"; type="button", class="outline", style="white-space: nowrap")))
+        stand_in_cells(r) = (h.td(h.a(r.url; href="#")), h.td("–"), h.td("–"), h.td("–"), h.td("⏳ wird gelesen …"), h.td())
+        detail(r) = h.p("Zutaten für ", r.name)
+        # The keys read so far: "" is the marked table, "c-" its unmarked control.
+        done = Dict("" => Set{String}(), "c-" => Set{String}())
+        standins(p; kw...) = master_detail_table(headers, recipes; key=r -> p * "s-" * r.key,
+            master=r -> r.key in done[p] ? real_cells(r) : stand_in_cells(r), detail,
+            master_attrs=r -> p == "" && !(r.key in done[p]) ? (; data_htmxo_provisional="") : (;),
+            id=p * "standins", kw...)
+        fresh = master_detail_table(headers, recipes; key=r -> "f-" * r.key, master=real_cells, detail, id="fresh")
+        renamed = Ref(false)
+        held(; kw...) = master_detail_table(headers, recipes; key=r -> "h-" * r.key, detail,
+            master=r -> real_cells(renamed[] && r.key == "r2" ?
+                (; r..., name=r.name * " mit Sesam, Frühlingszwiebeln und Ingwer-Dressing", minutes=120) : r),
+            id="held", kw...)
+        driver = h.script(Raw("const keys = " * HTMXObjects.JSON.json([r.key for r in recipes]) * ";\n" * raw"""
+        const pause = ms => new Promise(r => setTimeout(r, ms));
+        const report = body => fetch('/complete', {method: 'POST', body});
+        window.addEventListener('error', e => report('error ' + e.message));
+        const table = id => document.getElementById(id).closest('table');
+        const columns = id => Array.from(table(id).tHead.rows[0].cells)
+          .map(c => { const r = c.getBoundingClientRect(); return [r.left, r.width]; });
+        const moved = (a, b) => Math.max(...a.map((x, i) => Math.max(Math.abs(x[0] - b[i][0]), Math.abs(x[1] - b[i][1]))));
+        // The cells of real rows (a real row has its basket button) whose
+        // content runs past their column.
+        const spills = id => Array.from(table(id).querySelectorAll(':scope > tbody > tr[id^="row-"]'))
+          .filter(r => r.querySelector('button'))
+          .flatMap(r => Array.from(r.cells)).filter(c => c.scrollWidth > c.clientWidth + 1).length;
+        // A row read: half sent ahead as a part, half answering an htmx request.
+        const read = async (p, k, i) => {
+          const url = '/read?t=' + encodeURIComponent(p) + '&k=' + k;
+          if (i % 2) htmxoPartRowUpdates(await (await fetch(url)).text());
+          else await htmx.ajax('GET', url, {target: '#' + p + 'standins', swap: 'none'});
+        };
+        const fill = async (from, to) => {
+          for (let i = from; i < to; i++) for (const p of ['', 'c-']) await read(p, keys[i], i);
+          await pause(300);
+        };
+        window.addEventListener('load', async () => {
+          try {
+            await pause(400);
+            const out = {};
+            // Nothing but stand-ins: sized over them, as without the mark.
+            out.load = moved(columns('standins'), columns('c-standins'));
+            await fill(0, keys.length / 2);
+            out.mid = spills('standins');
+            out.midControl = spills('c-standins');
+            await fill(keys.length / 2, keys.length);
+            out.end = spills('standins');
+            out.endControl = spills('c-standins');
+            out.fresh = moved(columns('standins'), columns('fresh'));
+            out.freshControl = moved(columns('c-standins'), columns('fresh'));
+            out.heldState = table('standins').dataset.htmxoColumns === 'held' ? 1 : 0;
+            // An update of a real row still moves no column.
+            const before = columns('held');
+            await htmx.ajax('GET', '/rename', {target: '#held', swap: 'none'});
+            await pause(300);
+            out.held = moved(before, columns('held'));
+            out.renamed = document.getElementById('row-h-r2').textContent.includes('Sesam') ? 1 : 0;
+            report(Object.entries(out).map(([k, v]) => k + ' ' + v).join('\n'));
+          } catch (e) { report('error ' + e.message); }
+        });
+        """))
+        vendor = Dict(HTMXObjects._vendor_files(:htmx)..., HTMXObjects._vendor_files(:pico)...)
+        content = h.main(; class="container-fluid")(standins(""), standins("c-"), fresh, held(), driver)
+        page = repr("text/html", htmx(content; assets="/vendor", pico_version=HTMXObjects._PICO_VERSION,
+            sse_version=nothing, ws_version=nothing, hyperscript_version=nothing, preload_version=nothing,
+            katex_version=nothing))
+        html(s) = HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], s)
+        result = Channel{String}(1)
+        served = String[]
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2])
+        close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            uri = HTTP.URI(req.target)
+            path = uri.path
+            push!(served, req.target)
+            path == "/" && return html(page)
+            if startswith(path, "/vendor/") && haskey(vendor, path[9:end])
+                type = endswith(path, ".css") ? "text/css" : "application/javascript"
+                return HTTP.Response(200, ["Content-Type" => type], read(vendor[path[9:end]]))
+            end
+            if path == "/read"
+                q = HTTP.queryparams(uri)
+                p, k = get(q, "t", ""), q["k"]
+                push!(done[p], k)
+                return html(repr("text/html", standins(p; update_rows=p * "s-" * k)))
+            end
+            if path == "/rename"
+                renamed[] = true
+                return html(repr("text/html", held(; update_rows="h-r2")))
+            end
+            path == "/complete" && (isready(result) || put!(result, String(req.body)); return HTTP.Response(204))
+            HTTP.Response(404)
+        end
+        out = try
+            mktempdir() do profile
+                log = joinpath(profile, "browser.log")
+                browser = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1000 --enable-logging=stderr --v=0 --user-data-dir=$profile http://127.0.0.1:$port/`;
+                    stdout=devnull, stderr=log); wait=false)
+                try
+                    timedwait(() -> isready(result) || process_exited(browser), 60; pollint=0.1)
+                    isready(result) || error("the page reported nothing; requests: " * join(served, ", ") *
+                        "\nbrowser log:\n" * read(log, String))
+                    body = take!(result)
+                    startswith(body, "error ") && error("the page failed: " * body[7:end] *
+                        "\nrequests: " * join(served, ", "))
+                    Dict(first(kv) => parse(Float64, last(kv)) for kv in split.(split(body, '\n')))
+                finally
+                    process_exited(browser) || kill(browser)
+                    wait(browser)
+                end
+            end
+        finally
+            close(server)
+        end
+        @info "Stand-in rows filled by row updates" out
+        # A table of nothing but stand-ins is sized over them.
+        @test out["load"] <= 0.5
+        # While the stand-ins are replaced, and once they all are, no real
+        # row runs past its column; without the mark many do.
+        @test out["mid"] == 0
+        @test out["midControl"] > 0
+        @test out["end"] == 0
+        @test out["endControl"] > 0
+        # The filled table has the widths a fresh load of its rows gives.
+        @test out["fresh"] <= 1
+        @test out["freshControl"] > 2
+        @test out["heldState"] == 1
+        # An update of a real row still moves no column.
+        @test out["renamed"] == 1
+        @test out["held"] <= 0.5
+    end
+end

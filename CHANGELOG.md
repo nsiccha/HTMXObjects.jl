@@ -33,6 +33,24 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.257
+
+- A table filled through row updates in place of stand-in rows ends with the
+  column widths a fresh load of its rows gives. A row marked
+  `data-htmxo-provisional` (in a `master_detail_table`,
+  `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`)
+  stands in for a row still on its way, such as one a slow route sends ahead
+  with `send_ahead(() -> master_detail_table(...; update_rows=key))`. Stand-ins
+  size the columns only while the table holds no other row, and a row update
+  that replaces or removes stand-ins sizes the columns again, once for all the
+  updates applied together and before the browser paints them; an update of
+  any other row still moves no column. Before, the columns kept the widths
+  measured over the stand-ins: in a 129-recipe index whose rows all started as
+  an address and "⏳ wird gelesen …", 268 of 774 cells of the filled table ran
+  past their column, and the app reloaded the whole table after each read to
+  fix them (snag `placeholder-rows-b9ae166f`). A table sized again while it is
+  not shown (a closed tab) is sized when it shows.
+
 ## 0.1.256
 
 - An open detail of a table wider than its column is read where the table
