@@ -588,7 +588,7 @@ const _INSTALL_TEXT_LOCALES = (
     install_texts(locale::Symbol=:en; texts...)
 
 The [`InstallTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
-replaced by keyword:
+replaced by keyword.
 
 ```julia
 install_button(; texts=install_texts(:de; label="Installieren"))
@@ -716,7 +716,7 @@ const _OFFLINE_TEXT_LOCALES = (
     offline_texts(locale::Symbol=:en; texts...)
 
 The [`OfflineTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
-replaced by keyword:
+replaced by keyword.
 
 ```julia
 offline_status(; texts=offline_texts(; saved="Works offline"))
@@ -739,7 +739,9 @@ _offline_texts(texts) =
     offline_status(; texts=nothing, attrs...)
 
 A short line that says whether the page works offline, for a bundle
-[`offline_site`](@ref) made installable:
+[`offline_site`](@ref) made installable.
+
+Its text is:
 
 - empty while nothing is saved: on the first visit until the service worker
   has cached every file of the bundle, and on a page without that worker
