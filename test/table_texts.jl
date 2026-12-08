@@ -96,7 +96,7 @@ end
                    "⟨details⟩", "⟨group_by⟩", "⟨group_add Group⟩", "⟨group_add_inner Party⟩",
                    "⟨group_level 2 Party⟩", "⟨group_earlier Party⟩", "⟨group_later Group⟩",
                    "⟨group_stop Group⟩", "⟨group_kept Group⟩", "⟨loading⟩", "⟨csv⟩",
-                   "<summary>⟨more⟩</summary>", "⟨sort_by⟩", "⟨sort_ascending ⟨sort_estimate⟩⟩",
+                   "<summary aria-label=\"⟨more⟩: T\">⟨more⟩</summary>", "⟨sort_by⟩", "⟨sort_ascending ⟨sort_estimate⟩⟩",
                    "⟨sort_descending ⟨sort_lower⟩⟩", "⟨sort_upper⟩", "⟨sort_width⟩", "⟨sort_relative_width⟩"]
         @test contains(shown, marker)
     end
@@ -128,9 +128,9 @@ end
     using HTMXObjects
     cap = CaptionSpec(; title="Kapazität", short="Plätze je Kreis", long="Stand: Oktober 2026.")
     table(; kw...) = repr("text/html", render_table((kreis=["Kiel"], plaetze=[3]); caption=cap, kw...))
-    @test contains(table(texts=table_texts(:de)), "<summary>Mehr</summary>")
-    @test contains(table(texts=table_texts(:de; more="Erläuterung")), "<summary>Erläuterung</summary>")
-    @test contains(table(), "<summary>More</summary>") && !contains(table(), "data-htmxo-texts")
+    @test contains(table(texts=table_texts(:de)), "<summary aria-label=\"Mehr: Kapazität\">Mehr</summary>")
+    @test contains(table(texts=table_texts(:de; more="Erläuterung")), "<summary aria-label=\"Erläuterung: Kapazität\">Erläuterung</summary>")
+    @test contains(table(), "<summary aria-label=\"More: Kapazität\">More</summary>") && !contains(table(), "data-htmxo-texts")
 end
 
 @testitem "row updates, lazy rows and pairs render their texts without the attribute" setup=[TableTextFixtures] tags=[:unit] begin

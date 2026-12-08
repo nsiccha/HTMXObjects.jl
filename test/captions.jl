@@ -46,7 +46,7 @@ using TestItemRunner
     @test repr("text/html", render_caption(CaptionSpec(; title, short, long))) ==
         "<figcaption class=\"caption\"><div class=\"caption-header\">" *
         "<span><strong>Fig 14</strong> — amplitude is shown separately.</span></div>" *
-        "<details class=\"caption-long\"><summary>More</summary>" *
+        "<details class=\"caption-long\"><summary aria-label=\"More: Fig 14\">More</summary>" *
         "<div>Shape only: NPDE decorrelates.</div></details></figcaption>"
 
     @htmx struct CaptionTierApp
@@ -163,16 +163,16 @@ end
     # No texts, or the English set, renders exactly the caption pinned above.
     @test html(render_caption(spec; texts=caption_texts())) == html(render_caption(spec))
     @test html(render_caption(spec; texts=caption_texts(:en))) == html(render_caption(spec))
-    @test contains(html(render_caption(spec)), "<summary>More</summary>")
+    @test contains(html(render_caption(spec)), "<summary aria-label=\"More: Kapazität\">More</summary>")
 
     german = html(render_caption(spec; texts=caption_texts(:de)))
-    @test contains(german, "<summary>Mehr</summary>")
+    @test contains(german, "<summary aria-label=\"Mehr: Kapazität\">Mehr</summary>")
     @test !contains(german, "More")
 
     # `with_caption` passes its texts on, and a keyword replaces one word.
     figure = html(with_caption(spec, h.p("Plot."); id="kapazitaet",
         texts=caption_texts(:de; more="Erläuterung")))
-    @test contains(figure, "<summary>Erläuterung</summary>")
+    @test contains(figure, "<summary aria-label=\"Erläuterung: Kapazität\">Erläuterung</summary>")
     @test contains(figure, "id=\"kapazitaet\"")
 
     # Markdown never shows the toggle, in any language.
@@ -185,6 +185,94 @@ end
     @test_throws ArgumentError caption_texts(:fr)
     @test_throws ArgumentError caption_texts(:de; less="Weniger")
     @test_throws ArgumentError caption_texts(:de; more="Mehr {n}")
+end
+
+# Every captioned figure's toggle shows the same word, so a screen-reader user
+# listing a page's controls heard "More" once per figure with nothing to tell
+# them apart (WCAG 2.4.6, 4.1.2; snag caption-more-tog-a96564ad, from
+# AlgebraOfVega, which names a figure's other controls "Export: <figure>").
+@testitem "a caption's long-text toggle is named after its figure" tags=[:unit] begin
+    using HTMXObjects
+    html(node) = repr("text/html", node)
+    toggle(spec; kw...) = match(r"<summary[^>]*>[^<]*</summary>", html(render_caption(spec; kw...))).match
+
+    # The title names it, the summary when there is no title; the visible word stays.
+    @test toggle(CaptionSpec(; title="Weekly cases", short="per province", long="L")) ==
+        "<summary aria-label=\"More: Weekly cases\">More</summary>"
+    @test toggle(CaptionSpec(; title=" Weekly cases\n", long="L")) ==
+        "<summary aria-label=\"More: Weekly cases\">More</summary>"
+    @test toggle(CaptionSpec(; title="  ", short="Cases per week", long="L")) ==
+        "<summary aria-label=\"More: Cases per week\">More</summary>"
+    # With neither, the word is its whole name, as before.
+    @test toggle(CaptionSpec(; title="", short=" ", long="L")) == "<summary>More</summary>"
+
+    # Two figures on one page get two names.
+    page = html(h.div(with_caption(CaptionSpec(; title="Weekly cases", long="L"), "a"),
+                      with_caption(CaptionSpec(; title="Deaths", long="L"), "b")))
+    @test [m[1] for m in eachmatch(r"<summary aria-label=\"([^\"]*)\">", page)] ==
+        ["More: Weekly cases", "More: Deaths"]
+
+    # The word comes from the caption's texts, in any language or wording.
+    spec = CaptionSpec(; title="Kapazität", short="Plätze je Kreis", long="Stand: Oktober 2026.")
+    @test toggle(spec; texts=caption_texts(:de)) == "<summary aria-label=\"Mehr: Kapazität\">Mehr</summary>"
+    @test toggle(spec; texts=caption_texts(; more="Notes")) == "<summary aria-label=\"Notes: Kapazität\">Notes</summary>"
+
+    # A title's markup characters stay inside the attribute.
+    escaped = html(render_caption(CaptionSpec(; title="A & \"B\" <c>", long="L")))
+    @test contains(escaped, "aria-label=\"More: A &amp; &quot;B&quot; &lt;c&gt;\">More</summary>")
+
+    # A numbered figure's name is its title; the number stays in the visible caption.
+    numbered_page = html(numbered(with_caption(CaptionSpec(; title="Posterior", short="draws", long="L"), "c"; id="fig-post")))
+    @test contains(numbered_page, "<summary aria-label=\"More: Posterior\">More</summary>")
+
+    # The name is HTML only: Markdown has no toggle, and a caption with no long text none at all.
+    @test HTMXObjects.to_markdown_string(render_caption(spec)) == "**Kapazität** — Plätze je Kreis — Stand: Oktober 2026."
+    @test !contains(html(render_caption(CaptionSpec(; title="T", short="S"))), "summary")
+end
+
+@testitem "a caption's toggle is named after its figure in a real browser" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        driver = h.script(Raw(raw"""
+            window.addEventListener('load', function() {
+                const out = document.body.dataset;
+                const sum = id => document.querySelector('#' + id + ' summary');
+                const name = id => sum(id).computedName;
+                // Positive control: Chrome computes names on this page at all.
+                out.control = String(name('plain') === 'Ordinary');
+                out.names = ['cases', 'deaths', 'untitled', 'unnamed', 'german', 'table'].map(name).join('|');
+                // The name stays put when the toggle opens; <details> reports the state.
+                sum('cases').click();
+                out.open = String(sum('cases').parentElement.open && name('cases') === 'More: Weekly cases');
+                out.done = '1';
+            });
+            """))
+        fig(id, spec; texts=caption_texts()) = h.div(; id)(with_caption(spec, h.p("plot"); texts))
+        content = h.main(; class="container")(
+            h.div(; id="plain")(h.details(h.summary("Ordinary"), h.p("x"))),
+            fig("cases", CaptionSpec(; title="Weekly cases", short="per province", long="Notes.")),
+            fig("deaths", CaptionSpec(; title="Deaths", long="Notes.")),
+            fig("untitled", CaptionSpec(; title="", short="Cases per week", long="Notes.")),
+            fig("unnamed", CaptionSpec(; title="", long="Notes.")),
+            fig("german", CaptionSpec(; title="Kapazität", long="Stand."); texts=caption_texts(:de)),
+            h.div(; id="table")(render_table((name=["a"], value=[1]);
+                caption=CaptionSpec(; title="Scores", long="Notes."), download=false)),
+            driver)
+        dom = mktempdir() do directory
+            fixture = joinpath(directory, "page.html")
+            write(fixture, repr("text/html", h.html(h.head(h.meta(; charset="utf-8")), h.body(content))))
+            profile = joinpath(directory, "profile")
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --enable-blink-features=ComputedAccessibilityInfo --window-size=1200,900 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
+        end
+        @test contains(dom, "data-done=\"1\"")
+        @test contains(dom, "data-control=\"true\"")
+        @test contains(dom, "data-names=\"More: Weekly cases|More: Deaths|More: Cases per week|More|Mehr: Kapazität|More: Scores\"")
+        @test contains(dom, "data-open=\"true\"")
+    end
 end
 
 @testitem "caption actions stay one compact row under Pico" setup=[ChromeDump] tags=[:browser] begin
@@ -257,7 +345,7 @@ end
     # The markup keeps the native disclosure; only the style moves it, so an
     # app's own markup, the Markdown and the static export do not change.
     @test contains(repr("text/html", render_caption(CaptionSpec(; title="T", long="L"))),
-        "</div><details class=\"caption-long\"><summary>More</summary><div>L</div></details></figcaption>")
+        "</div><details class=\"caption-long\"><summary aria-label=\"More: T\">More</summary><div>L</div></details></figcaption>")
     css = repr("text/html", caption_style())
     @test contains(css, "figcaption.caption > details.caption-long { display: contents; }")
     # Unlayered, because Pico's and the Pico bridge's `details` rules are: a

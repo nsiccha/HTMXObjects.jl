@@ -23540,6 +23540,8 @@ Caption metadata for a figure or table. `title` is a short bold heading,
 parameter is visible), and `long` is an optional longer description shown
 behind a `<details>` toggle inside the `<figcaption>`. The toggle's word is
 not part of the spec: it comes from the renderer's `texts=` ([`caption_texts`](@ref)).
+For screen readers the toggle is named after its figure, from `title` (else
+`short`): "More: Weekly cases" (see [`render_caption`](@ref)).
 
 `long` may be a `String` or any HTMX `Node` (e.g. `h.div(h.p(...), h.p(...))`).
 In markdown the three tiers join with `" — "` into a single paragraph; a
@@ -23564,7 +23566,8 @@ CaptionSpec(; title, short="", long=nothing) = CaptionSpec(title, short, long)
     CaptionTexts
 
 The words a caption shows besides the caller's own title, summary and long
-text: `more` labels the toggle that opens the long text. Build one with
+text: `more` labels the toggle that opens the long text, and starts that
+toggle's accessible name ("More: Weekly cases", [`render_caption`](@ref)). Build one with
 [`caption_texts`](@ref) and pass it as `texts=` to [`render_caption`](@ref) or
 [`with_caption`](@ref).
 """
@@ -23712,6 +23715,13 @@ one row below the title in a narrow column (see [`caption_style`](@ref)).
 `texts` (a [`CaptionTexts`](@ref)) holds the caption's own words, such as the
 toggle that opens `long`; pass `caption_texts(:de)` on a German page.
 
+The toggle shows its word alone, but its accessible name also says which
+figure it opens, so a page of captioned figures does not list one "More" per
+figure: `aria-label="More: Weekly cases"`, the word, `": "` and the caption's
+title, else its `short` summary. A caption with neither keeps the word as its
+name. AlgebraOfVega names a captioned plot's other controls by the same rule
+("Export: Weekly cases").
+
 In a [`numbered`](@ref) document the title starts with the caption's number,
 "Figure 3:" for `kind=:figure` and "Table 1:" for `kind=:table`; `kind=nothing`
 gives it none. `id` is the id of the figure the caption labels, which
@@ -23740,7 +23750,14 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     header = h.div(; class="caption-header")(header_kids...)
     isnothing(spec.long) && return h.figcaption(; class="caption")(header)
     long = _wrap_long(spec.long)
-    body = html_only(h.details(; class="caption-long")(h.summary(texts.more), long))
+    # Every figure's toggle shows the same word, so its accessible name adds
+    # the figure's: the title, else the summary (WCAG 2.4.6, 4.1.2). The name
+    # starts with the visible word, so a voice command naming it still works
+    # (2.5.3). `<details>` reports open and closed itself.
+    name = has_title ? spec.title : has_short ? spec.short : nothing
+    toggle = isnothing(name) ? h.summary(texts.more) :
+        h.summary(texts.more; aria_label=texts.more * ": " * strip(name))
+    body = html_only(h.details(; class="caption-long")(toggle, long))
     # Markdown joins the long tier onto the header line with " — ", so its first
     # paragraph stays in the caption paragraph Quarto numbers. HTMX.jl starts
     # every block (a `<p>` in a Node long) on its own line, so the join is

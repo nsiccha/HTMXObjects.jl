@@ -33,6 +33,20 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.247
+
+- A caption's "More" toggle is named after its figure for screen readers:
+  `render_caption` (so `with_caption` and every captioned table) writes
+  `<summary aria-label="More: Weekly cases">More</summary>`, the toggle's word
+  from `texts=`, `": "` and the caption's title, else its `short` summary. A
+  page of captioned figures no longer lists one "More" per figure with nothing
+  to tell them apart (WCAG 2.4.6, 4.1.2). The visible word, the Markdown and
+  a caption with neither title nor summary are unchanged; the name starts with
+  the visible word, so voice control still finds it. AlgebraOfVega names a
+  captioned plot's other controls by the same rule ("Export: Weekly cases").
+  **Changed markup:** a test that matched `<summary>More</summary>` verbatim
+  now matches `>More</summary>`.
+
 ## 0.1.246
 
 - A static bundle can be installed as an app and keep working without a
