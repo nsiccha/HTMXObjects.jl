@@ -20,7 +20,7 @@ using TestItemRunner
             (math ? (h.span(; class="htmxo-math")("x^2"),) : ())...,
             (h.pre(h.code(; class="language-$l")("x = 1")) for l in code)...,
             h.div(; id="part", hx_get="hx/part.html", hx_trigger="load"),
-            install_button())
+            offline_status(), install_button())
         page = repr("text/html", htmx(body; assets="vendor", runtime=:linked, title="Bericht"))
         write(joinpath(dir, "index.html"), page)
         mkpath(joinpath(dir, "sub"))
@@ -69,6 +69,8 @@ end
         @test read(joinpath(dir, "workbox", "workbox-$m.prod.js")) == read(HTMXObjects._workbox_file(Symbol(m)))
     end
     @test occursin("networkTimeoutSeconds: 3", sw)
+    # It tells the page when its copy answered (offline_status).
+    @test occursin("handlerWillRespond", sw) && occursin("postMessage({ htmxoOffline: 'cached' })", sw)
 
     # Every file is cached, each with the SHA-256 prefix of its bytes; the
     # worker, its library and hidden files are not.
@@ -151,6 +153,7 @@ end
 
 @testitem "offline_site refuses a bundle that would not work offline, and reads its icons" setup=[HTMXOTestImports, OfflineFixture] tags=[:unit] begin
     import HTMXObjects: h
+    using JSON
     page(; kw...) = repr("text/html", htmx(h.main("x"); kw...))
     function bundle(html)
         dir = mktempdir()
@@ -198,6 +201,17 @@ end
     @test occursin("{\"src\":\"app.png\",\"sizes\":\"192x256\",\"type\":\"image/png\"}",
                    read(joinpath(plain, "manifest.webmanifest"), String))
     @test "app.png" in r.precache
+    # `path => purpose`: an icon a launcher may crop to its own shape, beside
+    # the one drawn as it is.
+    offline_site(plain; name="X", icon=[outside, outside => :maskable, "app.png" => (:any, :monochrome)])
+    icons = JSON.parse(read(joinpath(plain, "manifest.webmanifest"), String))["icons"]
+    @test [get(i, "purpose", nothing) for i in icons] == [nothing, "maskable", "any monochrome"]
+    @test all(i -> i["src"] == "app.png" && i["sizes"] == "192x256", icons)
+    offline_site(plain; name="X", icon="app.png" => [:maskable])
+    @test only(JSON.parse(read(joinpath(plain, "manifest.webmanifest"), String))["icons"])["purpose"] == "maskable"
+    for purpose in (:round, "maskable", (), (:any, :any))
+        @test refused(() -> offline_site(plain; name="X", icon="app.png" => purpose), "purpose of icon")
+    end
 end
 
 @testitem "export_site(...; offline) writes an installable bundle" setup=[HTMXOTestImports, ExportSiteFixture, OfflineFixture] tags=[:unit] begin
@@ -234,13 +248,57 @@ end
     @test_throws ArgumentError export_site(mktempdir(); pages=["/"], offline=(; short_name="x"))
 end
 
-@testitem "install_button is hidden until the browser offers installation" setup=[HTMXOTestImports] tags=[:unit] begin
+@testitem "install_button is hidden until the browser offers installation, with help where it never does" setup=[HTMXOTestImports] tags=[:unit] begin
+    using JSON
     s = repr("text/html", install_button("Installieren"; class="secondary"))
-    @test occursin(r"<button [^>]*hidden", s) && occursin("data-htmxo-install", s) && occursin("class=\"secondary\"", s)
+    @test occursin(r"<button [^>]*hidden", s) && occursin("data-htmxo-install=", s) && occursin("class=\"secondary\"", s)
     @test occursin(">Installieren</button>", s)
     @test occursin("beforeinstallprompt", s) && occursin("appinstalled", s)
-    @test occursin("document.currentScript.previousElementSibling", s)
+    @test occursin("document.currentScript.parentNode", s)
     @test occursin(">Install as app</button>", repr("text/html", install_button()))
+    # One help line per kind of browser, hidden until the script picks this
+    # browser's; none where it offers a prompt.
+    lines(s) = JSON.parse(HTMXObjects._site_attribute_text(match(r"data-htmxo-install-help=\"([^\"]*)\"", s)[1]))
+    @test occursin(r"<small [^>]*hidden", s)
+    @test lines(s) == Dict("ios" => "To install: tap Share, then “Add to Home Screen”.",
+        "mac_safari" => "To install: choose File › Add to Dock.",
+        "android" => "To install: open the browser's menu and choose “Install” or “Add to Home screen”.",
+        "other" => "To install as an app, open this page in Chrome, Edge or Safari.")
+    @test occursin("'BeforeInstallPromptEvent' in window", s) && occursin("(display-mode: ' + m + ')", s)
+    # The script names the attribute too; the element has it with a value.
+    @test !occursin("data-htmxo-install-help=", repr("text/html", install_button(; help=false)))
+    # Its words: the page's language, or the caller's.
+    de = HTMXObjects._with_page_meta(() -> repr("text/html", install_button()), (; HTMXObjects._NO_PAGE_META..., lang="de-AT"))
+    @test occursin(">Als App installieren</button>", de) && lines(de)["ios"] == install_texts(:de).ios
+    t = install_texts(; label="Get the app", other="")
+    @test t.label == "Get the app" && t.other == "" && t.ios == install_texts().ios
+    @test occursin(">Get the app</button>", repr("text/html", install_button(; texts=t)))
+    @test lines(repr("text/html", install_button(; texts=t)))["other"] == ""
+    @test_throws ArgumentError install_texts(:fr)
+    @test_throws ArgumentError install_texts(; help="x")
+    @test_throws ArgumentError install_texts(; ios="{browser}")
+    @test_throws ArgumentError install_button(; texts=offline_texts())
+end
+
+@testitem "offline_status says nothing until the bundle is saved" setup=[HTMXOTestImports] tags=[:unit] begin
+    using JSON
+    s = repr("text/html", offline_status(; id="st", class="muted"))
+    status = match(r"<span [^>]*role=\"status\"[^>]*>", s).match
+    @test occursin("class=\"htmxo-offline-status muted\"", status) && occursin("id=\"st\"", status)
+    # Empty until the script knows: nothing is claimed before.
+    @test occursin(r"role=\"status\"[^>]*></span>", s)
+    texts(s) = JSON.parse(HTMXObjects._site_attribute_text(match(r"data-htmxo-offline-status=\"([^\"]*)\"", s)[1]))
+    @test texts(s) == Dict("saved" => "Saved for offline use", "offline" => "Offline: showing the saved copy")
+    @test occursin("navigator.serviceWorker", s) && occursin(".ready.then(", s) && occursin("startMessages()", s)
+    @test occursin("e.data.htmxoOffline === 'cached'", s) && occursin("navigator.onLine", s)
+    @test occursin("location.protocol === 'file:'", s)
+    de = HTMXObjects._with_page_meta(() -> repr("text/html", offline_status()), (; HTMXObjects._NO_PAGE_META..., lang="de"))
+    @test texts(de)["saved"] == "Für die Offline-Nutzung gespeichert"
+    @test texts(repr("text/html", offline_status(; texts=offline_texts(:de; saved="Offline verfügbar"))))["saved"] ==
+          "Offline verfügbar"
+    @test_throws ArgumentError offline_texts(:fr)
+    @test_throws ArgumentError offline_texts(; online="x")
+    @test_throws ArgumentError offline_status(; texts=install_texts())
 end
 
 @testitem "an offline_site bundle works installed and offline, in a real browser" setup=[HTMXOTestImports, HTMXOTestPorts, TabsetBrowser, OfflineFixture] tags=[:browser] begin
@@ -284,9 +342,18 @@ end
                     HTTP.WebSockets.open(target; suppress_close_error=true) do ws
                         b = Browser(ws, Ref(0))
                         long(js) = timedwait(() -> evaluate(b, "String(Boolean($js))") == "true", 90; pollint=0.1) === :ok
+                        status = "document.querySelector('[data-htmxo-offline-status]').textContent"
+                        # While the worker still caches (the icon takes 5 s), the
+                        # status claims nothing.
+                        delay["icon.svg"] = 5.0
                         @test open_page(b, base; ready="window.htmx")
+                        @test evaluate(b, "String(navigator.serviceWorker.controller === null && $status === '')") == "true"
+                        delete!(delay, "icon.svg")
                         # Installed: the worker controls the page once every file is cached.
                         @test long("navigator.serviceWorker.controller")
+                        @test long("$status === 'Saved for offline use'")
+                        # Chrome offers a prompt: no help line.
+                        @test evaluate(b, "String(document.querySelector('[data-htmxo-install-help]').hidden)") == "true"
                         cached = evaluate(b, """(async () => {
                             const k = (await caches.keys()).find(k => k.startsWith('workbox-precache-v2-'));
                             return String((await (await caches.open(k)).keys()).length); })()""")
@@ -298,6 +365,7 @@ end
                                                                    "<p id=\"mark\">v1</p>" => "<p id=\"mark\">v2</p>"))
                         @test open_page(b, base; ready="window.htmx")
                         @test long("document.getElementById('mark').textContent === 'v2'")
+                        @test long("$status === 'Saved for offline use'")
                         # A slow answer: the cached copy answers after the timeout.
                         write(joinpath(dir, "data.json"), "{\"v\":2}")
                         delay["data.json"] = 12.0
@@ -307,6 +375,8 @@ end
                         v, ms = split(answer, ',')
                         @test v == "1"
                         @test 2500 <= parse(Int, ms) < 10000
+                        # and the page says it shows the saved copy.
+                        @test long("$status === 'Offline: showing the saved copy'")
 
                         # Offline: the page, its libraries, its fragment, its
                         # highlighted code and typeset math, all from the cache.
@@ -314,11 +384,32 @@ end
                         stopped = true
                         @test open_page(b, base; ready="window.htmx")
                         @test long("document.getElementById('mark').textContent === 'v2'")
+                        @test long("$status === 'Offline: showing the saved copy'")
                         @test long("document.getElementById('loaded') && document.getElementById('loaded').textContent === 'part v1'")
                         @test long("document.querySelector('code.language-julia .token')")
                         @test long("document.querySelector('.htmxo-math[data-htmxo-math-done]')")
                         @test open_page(b, base * "sub/deep.html"; ready="window.htmx")
                         @test long("document.getElementById('mark').textContent === 'v1'")
+
+                        # Where no prompt ever comes, one line says how to
+                        # install: an iPhone in desktop view names itself a
+                        # Mac with touch, a Mac without touch is Safari's File
+                        # menu, and a desktop Firefox cannot install. (A script
+                        # for each new document runs only with the Page domain on.)
+                        TabsetBrowser.call(b, "Page.enable")
+                        TabsetBrowser.call(b, "Page.addScriptToEvaluateOnNewDocument",
+                            "{\"source\":\"delete window.BeforeInstallPromptEvent;\"}")
+                        safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+                        firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+                        help = "document.querySelector('[data-htmxo-install-help]')"
+                        for (ua, touch, line) in ((safari, true, install_texts().ios), (safari, false, install_texts().mac_safari),
+                                                  (firefox, false, install_texts().other))
+                            TabsetBrowser.call(b, "Emulation.setUserAgentOverride", "{\"userAgent\":\"$ua\"}")
+                            TabsetBrowser.call(b, "Emulation.setTouchEmulationEnabled",
+                                "{\"enabled\":$touch,\"maxTouchPoints\":$(touch ? 5 : 1)}")
+                            @test open_page(b, base; ready="window.htmx")
+                            @test evaluate(b, "String(!$help.hidden && $help.textContent === $(repr(line)))") == "true"
+                        end
                     end
                 finally
                     kill(process)

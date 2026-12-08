@@ -33,6 +33,34 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.250
+
+- An offline bundle says what it can do. `offline_status()` is a line that
+  stays empty until the service worker has cached every file of the bundle,
+  then reads "Saved for offline use", and reads "Offline: showing the saved
+  copy" while the browser is offline or once anything on the page came from
+  the saved copy (the worker `offline_site` writes now tells the page when it
+  answers from its copy). `offline_texts(locale; saved, offline)` replaces
+  its words.
+- `install_button` shows one line of help where the browser installs apps
+  from its own menu and never offers a prompt: "To install: tap Share, then
+  “Add to Home Screen”." on an iPhone or iPad (also in desktop view), "To
+  install: choose File › Add to Dock." in Safari 17+ on a Mac, the browser's
+  menu on Android without a prompt, and "open this page in Chrome, Edge or
+  Safari" where the browser cannot install apps. Nothing shows where the page
+  already runs installed, has no manifest, or is a `file:` URL; Chrome and
+  Edge keep the button. `help=false` leaves the line out, and
+  `install_texts(locale; label, ios, mac_safari, android, other)` replaces its
+  words. Both components write in the page's language (`:en`, `:de`).
+  **Changed markup:** the button's script now reads its elements from the
+  enclosing `span.htmxo-install`.
+- `offline_site`'s `icon` takes `path => purpose` pairs beside plain paths:
+  `icon=["icon-512.png", "icon-512-maskable.png" => :maskable]` writes
+  `"purpose": "maskable"` into that icon's manifest entry, so an Android
+  launcher draws it full-bleed in its own shape. `:any`, `:maskable`,
+  `:monochrome`, or a tuple of them; an icon without one is written as
+  before.
+
 ## 0.1.249
 
 - A caption's title can be its figure's heading, so a reader who moves through

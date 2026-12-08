@@ -87,9 +87,17 @@ starts with `.` (`.nojekyll`) are left out.
 
 `icon` is one image or a collection of them, each an `.svg` (any size) or a
 `.png` (its size read from the file): a path relative to `dir` names a file
-of the bundle, an absolute path a file copied into the bundle's root.
-Browsers offer to install only an app whose manifest names an icon;
-[`install_button`](@ref) adds a button for that.
+of the bundle, an absolute path a file copied into the bundle's root. An icon
+given as `path => :maskable` is one a launcher may crop to its own shape
+(Android draws it full-bleed): its manifest entry says `"purpose":
+"maskable"`. `:any`, the default, is an icon drawn as it is, and
+`:monochrome` one the system tints; a tuple such as `(:any, :maskable)` names
+several. Browsers offer to install only an app whose manifest names
+an icon (Chrome: one of purpose `:any`);
+[`install_button`](@ref) adds a button for that, with a line of help where
+the browser installs from its own menu, and [`offline_status`](@ref) a line
+that says once the bundle is saved for offline use, and when the page shows
+the saved copy.
 
 Refused, with an `ArgumentError`: a page that loads a script or a stylesheet
 from another site (a page of `htmx(...; assets=:cdn)`; it would not work
@@ -396,11 +404,13 @@ function _offline_url(path::AbstractString)
 end
 
 # The manifest's `icons`: each an `.svg` (any size) or `.png` (its size read
-# from its header), a file of the bundle or one copied into its root.
+# from its header), a file of the bundle or one copied into its root, with the
+# `purpose` a `path => purpose` pair names.
 function _offline_icons!(written, root, icon)
     isnothing(icon) && return @NamedTuple{src::String, sizes::String, type::String}[]
-    paths = icon isa AbstractString ? [icon] : collect(icon)
-    map(paths) do p
+    items = icon isa Union{AbstractString,Pair} ? [icon] : collect(icon)
+    map(items) do item
+        p, purpose = item isa Pair ? (first(item), _offline_icon_purpose(item)) : (item, nothing)
         p isa AbstractString || throw(ArgumentError("offline_site: an icon is a path, not $(repr(p))"))
         if isabspath(p)
             isfile(p) || throw(ArgumentError("offline_site: icon $(repr(p)) is not a file"))
@@ -418,14 +428,27 @@ function _offline_icons!(written, root, icon)
                 "offline_site: icon $(repr(p)) is not a file of the bundle $(repr(root))"))
         end
         ext = lowercase(splitext(rel)[2])
-        if ext == ".svg"
+        entry = if ext == ".svg"
             (; src=_offline_url(rel), sizes="any", type="image/svg+xml")
         elseif ext == ".png"
             (; src=_offline_url(rel), sizes=_offline_png_size(joinpath(root, rel)), type="image/png")
         else
             throw(ArgumentError("offline_site: icon $(repr(p)) is not an .svg or .png file"))
         end
+        isnothing(purpose) ? entry : (; entry..., purpose)
     end
+end
+
+# The manifest's words for what an icon is for: `:any` (drawn as it is),
+# `:maskable` (the launcher may crop it to its own shape), `:monochrome`.
+const _OFFLINE_ICON_PURPOSES = (:any, :maskable, :monochrome)
+
+function _offline_icon_purpose((p, purpose)::Pair)
+    names = purpose isa Symbol ? (purpose,) : purpose isa Union{Tuple,AbstractVector} ? Tuple(purpose) : ()
+    !isempty(names) && all(in(_OFFLINE_ICON_PURPOSES), names) && allunique(names) || throw(ArgumentError(
+        "offline_site: the purpose of icon $(repr(p)) is :any, :maskable or :monochrome, or a tuple of them, " *
+        "not $(repr(purpose))"))
+    join(names, ' ')
 end
 
 # A PNG's `<width>x<height>`, from its IHDR chunk.
@@ -458,8 +481,9 @@ function _offline_worker(entries, immutable)
     $(_OFFLINE_WORKER_MARK) (Workbox $(_WORKBOX_VERSION)).
     // On install it caches the files of the bundle listed below; afterwards it
     // answers each request of the bundle from the network, and from its copy
-    // when the network fails or takes over $(_OFFLINE_NETWORK_TIMEOUT) s. An address
-    // with a version query never changes, so it is answered from the cache.
+    // when the network fails or takes over $(_OFFLINE_NETWORK_TIMEOUT) s, and then tells
+    // the page so. An address with a version query never changes, so it is
+    // answered from the cache.
     importScripts($imports);
     const PRECACHE = $precache;
     const IMMUTABLE = $(JSON.json(immutable));
@@ -482,6 +506,15 @@ function _offline_worker(entries, immutable)
       if (path.endsWith('/')) path += 'index.html';
       return byPath.has(path) ? workbox.precaching.matchPrecache(byPath.get(path)) : undefined;
     }
+    // The answers that came from the copy: the page that asked is told, so it
+    // can say it shows the saved copy (offline_status).
+    const fromCopy = new WeakSet();
+    function tell(event) {
+      const id = event.resultingClientId || event.clientId;
+      if (!id) return;
+      const told = self.clients.get(id).then((client) => client && client.postMessage({ htmxoOffline: 'cached' }));
+      try { event.waitUntil(told); } catch (e) { /* the event has settled; the message still goes */ }
+    }
 
     self.addEventListener('install', () => self.skipWaiting());
     workbox.core.clientsClaim();
@@ -497,29 +530,123 @@ function _offline_worker(entries, immutable)
       new workbox.strategies.NetworkFirst({
         cacheName: RUNTIME,
         networkTimeoutSeconds: $(_OFFLINE_NETWORK_TIMEOUT),
-        plugins: [{ cachedResponseWillBeUsed: async ({ request, cachedResponse }) =>
-          cachedResponse || (await precached(request)) || null }],
+        plugins: [{
+          cachedResponseWillBeUsed: async ({ request, cachedResponse }) => {
+            const response = cachedResponse || (await precached(request)) || null;
+            if (response) fromCopy.add(response);
+            return response;
+          },
+          handlerWillRespond: async ({ event, response }) => {
+            if (fromCopy.has(response)) tell(event);
+            return response;
+          },
+        }],
       }));
     workbox.precaching.addRoute();
     """
 end
 
-"""
-    install_button(label="Install as app"; attrs...)
+# --- What the page says about installing and the saved copy ---
 
-A button that installs the page as an app: hidden until the browser offers
-to install it (Chrome and Edge fire `beforeinstallprompt` for a page whose
-manifest and service worker [`offline_site`](@ref) wrote; Safari and
-Firefox offer installation in their own menus and never show it), then a
-click opens the browser's install prompt, and the button hides again once
-the app is installed or the prompt was answered. `attrs` go to the
-`<button>` (`class`, `id`). Any number of buttons on a page show and hide
-together.
 """
-install_button(label="Install as app"; attrs...) = h.span(; class="htmxo-install")(
-    h.button(; type="button", hidden="", data_htmxo_install="", attrs...)(label),
-    h.script(Raw(raw"""
-(function (button) {
+    InstallTexts
+
+The words of an [`install_button`](@ref): `label` is the button's, and the
+other four are the one line of help it shows where the browser installs apps
+from its own menu instead of offering a prompt. `ios` is for an iPhone or iPad
+(any browser there, also in desktop view), `mac_safari` for Safari 17 or later
+on a Mac, `android` for an Android browser without a prompt (Firefox), and
+`other` for any other browser that cannot install apps (Firefox on a desktop).
+An empty text shows no line there. Build one with [`install_texts`](@ref).
+"""
+struct InstallTexts
+    label::String       # the button
+    ios::String         # iPhone, iPad: Share, then "Add to Home Screen"
+    mac_safari::String  # Safari 17+ on a Mac: File › Add to Dock
+    android::String     # Android without a prompt: the browser's menu
+    other::String       # a browser that cannot install apps
+end
+
+const _INSTALL_TEXT_LOCALES = (
+    en = (
+        label = "Install as app",
+        ios = "To install: tap Share, then “Add to Home Screen”.",
+        mac_safari = "To install: choose File › Add to Dock.",
+        android = "To install: open the browser's menu and choose “Install” or “Add to Home screen”.",
+        other = "To install as an app, open this page in Chrome, Edge or Safari.",
+    ),
+    de = (
+        label = "Als App installieren",
+        ios = "Zum Installieren: „Teilen“ antippen, dann „Zum Home-Bildschirm“.",
+        mac_safari = "Zum Installieren: „Ablage“ › „Zum Dock hinzufügen“ wählen.",
+        android = "Zum Installieren: im Menü des Browsers „Installieren“ oder „Zum Startbildschirm hinzufügen“ wählen.",
+        other = "Als App installieren lässt sich diese Seite in Chrome, Edge oder Safari.",
+    ),
+)
+
+"""
+    install_texts(locale::Symbol=:en; texts...)
+
+The [`InstallTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
+replaced by keyword:
+
+```julia
+install_button(; texts=install_texts(:de; label="Installieren"))
+install_button(; texts=install_texts(; other=""))   # no line where no browser menu installs
+```
+
+Without `texts=`, [`install_button`](@ref) writes in the page's language
+(`HTMXObjects.page_lang`: German under `__lang__ = "de"`, English for any
+other and outside a route). An unknown locale or text name, or a placeholder
+in a text (install texts take none), throws an `ArgumentError`.
+"""
+install_texts(locale::Symbol=:en; texts...) =
+    _locale_texts(InstallTexts, :install_texts, _INSTALL_TEXT_LOCALES, (;), locale; texts...)
+
+_install_texts(::Nothing) = install_texts(_lang_locale(_INSTALL_TEXT_LOCALES, page_lang()))
+_install_texts(texts::InstallTexts) = texts
+_install_texts(texts) =
+    throw(ArgumentError("install_button: `texts` takes an InstallTexts (install_texts(…)), got $(repr(texts))"))
+
+"""
+    install_button(label=nothing; help=true, texts=nothing, attrs...)
+
+A button that installs the page as an app, and one line of help where the
+browser installs apps from its own menu instead.
+
+- **The button** is hidden until the browser offers to install the page
+  (Chrome and Edge fire `beforeinstallprompt` for a page whose manifest and
+  service worker [`offline_site`](@ref) wrote). A click opens the browser's
+  install prompt, and the button hides again once the app is installed or the
+  prompt was answered.
+- **The help line** (with `help=true`) shows where no such prompt ever comes,
+  told by the browser lacking `BeforeInstallPromptEvent` rather than by a
+  wait: on an iPhone or iPad "To install: tap Share, then “Add to Home
+  Screen”." (also in desktop view, where the phone names itself a Mac with
+  touch), in Safari 17 or later on a Mac "To install: choose File › Add to
+  Dock." (that menu item needs macOS 14, a version Safari does not name, so
+  Safari 17 or 18 on macOS 13 shows the line too), in an Android browser such as Firefox the browser's menu, and in
+  any other browser that cannot install apps (Firefox on a desktop) "To
+  install as an app, open this page in Chrome, Edge or Safari." It shows
+  nothing where the page already runs as an installed app (its display mode
+  is `standalone`, `fullscreen` or `minimal-ui`), has no web app manifest, or
+  is opened as a `file:` URL.
+
+`label` replaces the button's text; `texts` ([`install_texts`](@ref)) all of
+its words, by default in the page's language. `attrs` go to the `<button>`
+(`class`, `id`). Any number of buttons on a page show and hide together.
+"""
+function install_button(label=nothing; help::Bool=true, texts=nothing, attrs...)
+    t = _install_texts(texts)
+    lines = (; ios=t.ios, mac_safari=t.mac_safari, android=t.android, other=t.other)
+    h.span(; class="htmxo-install")(
+        h.button(; type="button", hidden="", data_htmxo_install="", attrs...)(something(label, t.label)),
+        (help ? (h.small(; class="htmxo-install-help", hidden="", data_htmxo_install_help=JSON.json(lines)),) : ())...,
+        h.script(Raw(_INSTALL_SCRIPT)))
+end
+
+const _INSTALL_SCRIPT = raw"""
+(function (root) {
   'use strict';
   var install = window.htmxoInstall;
   if (!install) {
@@ -542,7 +669,143 @@ install_button(label="Install as app"; attrs...) = h.span(; class="htmxo-install
         prompt.prompt();
       });
     };
+    // Which help line this browser takes: none where it offers a prompt
+    // (Chrome, Edge: the button), where the page runs as an installed app, or
+    // where it has no manifest to install.
+    install.kind = (function () {
+      if ('BeforeInstallPromptEvent' in window || location.protocol === 'file:' ||
+          !document.querySelector('link[rel~="manifest"]')) return null;
+      if (navigator.standalone === true || ['standalone', 'fullscreen', 'minimal-ui'].some(function (m) {
+        return window.matchMedia('(display-mode: ' + m + ')').matches; })) return null;
+      var ua = navigator.userAgent, mac = /Macintosh/.test(ua);
+      // An iPad, and an iPhone in desktop view, name themselves a Mac with touch.
+      if (/iPhone|iPad|iPod/.test(ua) || (mac && navigator.maxTouchPoints > 1)) return 'ios';
+      var safari = mac && !/Chrome|Chromium|Edg|Firefox|OPR/.test(ua) && /Version\/(\d+)[\d.]* Safari\//.exec(ua);
+      if (safari) return +safari[1] >= 17 ? 'mac_safari' : null;
+      return /Android/.test(ua) ? 'android' : 'other';
+    })();
   }
-  install.add(button);
+  install.add(root.querySelector('[data-htmxo-install]'));
+  var help = root.querySelector('[data-htmxo-install-help]');
+  var line = help && install.kind && JSON.parse(help.getAttribute('data-htmxo-install-help'))[install.kind];
+  if (line) {
+    help.textContent = line;
+    help.hidden = false;
+  }
+})(document.currentScript.parentNode);
+"""
+
+"""
+    OfflineTexts
+
+The words of an [`offline_status`](@ref): `saved` once every file of the
+bundle is cached, `offline` while the page shows the saved copy. Build one
+with [`offline_texts`](@ref).
+"""
+struct OfflineTexts
+    saved::String    # every file is cached
+    offline::String  # the saved copy is in use
+end
+
+const _OFFLINE_TEXT_LOCALES = (
+    en = (saved = "Saved for offline use", offline = "Offline: showing the saved copy"),
+    de = (saved = "Für die Offline-Nutzung gespeichert", offline = "Offline: gespeicherte Fassung"),
+)
+
+"""
+    offline_texts(locale::Symbol=:en; texts...)
+
+The [`OfflineTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
+replaced by keyword:
+
+```julia
+offline_status(; texts=offline_texts(; saved="Works offline"))
+```
+
+Without `texts=`, [`offline_status`](@ref) writes in the page's language
+(`HTMXObjects.page_lang`: German under `__lang__ = "de"`, English for any
+other and outside a route). An unknown locale or text name, or a placeholder
+in a text (offline texts take none), throws an `ArgumentError`.
+"""
+offline_texts(locale::Symbol=:en; texts...) =
+    _locale_texts(OfflineTexts, :offline_texts, _OFFLINE_TEXT_LOCALES, (;), locale; texts...)
+
+_offline_texts(::Nothing) = offline_texts(_lang_locale(_OFFLINE_TEXT_LOCALES, page_lang()))
+_offline_texts(texts::OfflineTexts) = texts
+_offline_texts(texts) =
+    throw(ArgumentError("offline_status: `texts` takes an OfflineTexts (offline_texts(…)), got $(repr(texts))"))
+
+"""
+    offline_status(; texts=nothing, attrs...)
+
+A short line that says whether the page works offline, for a bundle
+[`offline_site`](@ref) made installable:
+
+- empty while nothing is saved: on the first visit until the service worker
+  has cached every file of the bundle, and on a page without that worker
+  (a live page, a `file:` URL);
+- "Saved for offline use" once it has (the worker is active, which it
+  becomes only after caching every file), so the page opens without a
+  network;
+- "Offline: showing the saved copy" while the browser is offline, or once
+  anything on the page (the page itself, a fragment, a data file) was
+  answered from the saved copy because the network failed or was slow. The
+  worker tells the page when it answers from its copy.
+
+It is a `<span role="status">`, so a screen reader announces the change.
+`texts` ([`offline_texts`](@ref)) replaces its words, by default in the
+page's language; `attrs` go to the `<span>` (a `class` is added to its own
+`htmxo-offline-status`). Any number of them on a page read the same.
+
+```julia
+h.header(h.h1("Lagebericht"), offline_status(), install_button())
+```
+"""
+function offline_status(; texts=nothing, attrs...)
+    t = _offline_texts(texts)
+    class = strip(string("htmxo-offline-status ", get(attrs, :class, "")))
+    rest = (k => v for (k, v) in pairs(attrs) if k !== :class)
+    h.span(; class="htmxo-offline")(
+        h.span(; rest..., class, role="status",
+               data_htmxo_offline_status=JSON.json((; saved=t.saved, offline=t.offline))),
+        h.script(Raw(_OFFLINE_STATUS_SCRIPT)))
+end
+
+const _OFFLINE_STATUS_SCRIPT = raw"""
+(function (el) {
+  'use strict';
+  var worker = navigator.serviceWorker;
+  if (!worker || location.protocol === 'file:') return;
+  el.htmxoTexts = JSON.parse(el.getAttribute('data-htmxo-offline-status'));
+  var state = window.htmxoOffline;
+  if (!state) {
+    // `saved`: the worker is active, so every file is cached; `cached`:
+    // something on this page came from the saved copy.
+    state = window.htmxoOffline = { saved: false, cached: false, shown: [] };
+    state.show = function () {
+      var offline = state.cached || !navigator.onLine;
+      state.shown = state.shown.filter(function (e) { return e.isConnected; });
+      state.shown.forEach(function (e) {
+        var text = offline ? (state.saved || state.cached ? e.htmxoTexts.offline : '') :
+          state.saved ? e.htmxoTexts.saved : '';
+        if (e.textContent !== text) e.textContent = text;
+      });
+    };
+    worker.addEventListener('message', function (e) {
+      if (e.data && e.data.htmxoOffline === 'cached') {
+        state.cached = true;
+        state.show();
+      }
+    });
+    worker.startMessages();
+    worker.ready.then(function () {
+      state.saved = true;
+      state.show();
+    });
+    window.addEventListener('online', state.show);
+    window.addEventListener('offline', state.show);
+  }
+  state.shown.push(el);
+  state.show();
 })(document.currentScript.previousElementSibling);
-""")))
+"""

@@ -21,6 +21,7 @@ export route!, record!, to_response, generic_html, save_response, static_transfo
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
     export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
+    install_texts, InstallTexts, offline_status, offline_texts, OfflineTexts,
     private, Private, export_audience, with_audience, PrivateContentEscaped
 export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnavailable, SemanticProse, SemanticTable, SemanticPlot,
