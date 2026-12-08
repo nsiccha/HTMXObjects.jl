@@ -33,6 +33,22 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.249
+
+- A caption's title can be its figure's heading, so a reader who moves through
+  a page by its headings (a screen reader's usual way) reaches each figure:
+  `CaptionSpec(; title, short, long, heading=3)` writes the title as
+  `<h3 class="caption-title">` inside the `<figcaption>`, in every caption
+  path (`render_caption`, `with_caption`, the `caption=` of `render_table`,
+  `sortable_table` and `master_detail_table`, and AlgebraOfVega's
+  `with_plot_caption`, which passes the spec on). It looks as the bold title
+  did, with `" — "` and `short` after it on its line (`caption_style`), and in a
+  `numbered` document the heading starts with "Figure 1:". `heading=nothing`,
+  the default, keeps the title plain bold text; a caption without a title
+  makes no heading; a level outside 1–6 throws an `ArgumentError`. Markdown,
+  plain text and the `pdf_report` PDF are unchanged: the caption stays one
+  `**Title** — short` paragraph.
+
 ## 0.1.248
 
 - Tree tables say which row a ▸/▾ control opens, the search count says what

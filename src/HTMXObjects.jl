@@ -23533,7 +23533,7 @@ pdf_report(value, pdf_path::AbstractString; audience=:public, lang::AbstractStri
 # --- Captions ---
 
 """
-    CaptionSpec(; title, short="", long=nothing)
+    CaptionSpec(; title, short="", long=nothing, heading=nothing)
 
 Caption metadata for a figure or table. `title` is a short bold heading,
 `short` is a one-line summary (typically built from live state so every
@@ -23554,13 +23554,29 @@ A plain string works wherever a caption is taken ([`render_caption`](@ref),
 [`with_caption`](@ref) and the `caption` keyword of [`render_table`](@ref),
 [`sortable_table`](@ref) and [`master_detail_table`](@ref)). It is a caption with
 only that `title`: `caption="Scores"` is `caption=CaptionSpec(; title="Scores")`.
+
+`heading` makes the title the figure's heading, so a reader who moves through
+a page by its headings (a screen reader's usual way) reaches the figure:
+`heading=3` writes the title as `<h3 class="caption-title">` inside the
+`<figcaption>`, looking as before (bold, the text's size, `" — "` and `short`
+after it on its line). Give the level one below the heading the figure sits
+under. `nothing` keeps the title plain bold text, a caption without a title
+makes no heading, and a level outside 1–6 throws an `ArgumentError`. Markdown,
+plain text and the PDF of [`pdf_report`](@ref) are unchanged: the caption stays
+one `**Title** — short` paragraph.
 """
 struct CaptionSpec
     title::String
     short::String
     long::Any
+    heading::Union{Nothing,Int}
+    function CaptionSpec(title, short, long, heading=nothing)
+        isnothing(heading) || (heading isa Integer && !(heading isa Bool) && 1 <= heading <= 6) ||
+            throw(ArgumentError("a caption's `heading` is a heading level from 1 to 6, or `nothing` for none; got $(repr(heading))"))
+        new(title, short, long, heading)
+    end
 end
-CaptionSpec(; title, short="", long=nothing) = CaptionSpec(title, short, long)
+CaptionSpec(; title, short="", long=nothing, heading=nothing) = CaptionSpec(title, short, long, heading)
 
 """
     CaptionTexts
@@ -23616,6 +23632,9 @@ text takes the whole width below the header, in a thin frame, and the toggle
 stays where it was. The toggle moves below the header only when the header would
 keep less than `16rem` beside it.
 
+A title that is the figure's heading (`CaptionSpec(; heading)`) looks as the
+bold title without one does: inline, at the text's size and colour.
+
 The actions stay one compact row. When the title would keep less than `16rem`
 beside them, they move below it, wrapping only if the row itself is wider than
 the column. The `.caption-action` button sizing is deliberately **outside any
@@ -23644,6 +23663,11 @@ figcaption.caption > .caption-header { flex: 1 1 16rem; min-width: 0; }
 /* Caption buttons — INTENTIONALLY UNLAYERED, at (0,2,0) so they beat Pico's
    unlayered button and [type=button] rules (0,0,1)/(0,1,0) in any order. */
 .caption-actions > .caption-action { padding: 0.1rem 0.5rem; font-size: 0.85em; margin: 0; }
+/* A title that is the figure's heading (`CaptionSpec(; heading)`) looks as the
+   bold title without one does: on its line, at the text's size and colour, its
+   `<strong>` bold. INTENTIONALLY UNLAYERED, at (0,2,1) so it beats Pico's
+   unlayered heading rules and a theme's in any order. */
+figcaption.caption .caption-title { display: inline; margin: 0; font: inherit; color: inherit; }
 /* The toggle of a long text, drawn like those buttons: the one disclosure that
    is not the Pico bridge's full-width box, because it repeats on every figure
    and a row of its own would push the figure down. The `<details>` gives up its
@@ -23720,7 +23744,8 @@ figure it opens, so a page of captioned figures does not list one "More" per
 figure: `aria-label="More: Weekly cases"`, the word, `": "` and the caption's
 title, else its `short` summary. A caption with neither keeps the word as its
 name. AlgebraOfVega names a captioned plot's other controls by the same rule
-("Export: Weekly cases").
+("Export: Weekly cases"). A spec's `heading` makes the title the figure's
+heading (`<h3 class="caption-title">` for `heading=3`, see [`CaptionSpec`](@ref)).
 
 In a [`numbered`](@ref) document the title starts with the caption's number,
 "Figure 3:" for `kind=:figure` and "Table 1:" for `kind=:table`; `kind=nothing`
@@ -23741,9 +23766,15 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     has_title, has_short = !_caption_blank(spec.title), !_caption_blank(spec.short)
     number = isnothing(kind) ? nothing :
         _CaptionNumber(_caption_kind(kind), isnothing(id) ? "" : string(id), !has_title)
-    lead = has_title ? Any[h.strong((isnothing(number) ? () : (number,))..., spec.title)] :
+    # A title that is the figure's heading is that heading in HTML only
+    # (`_CaptionTitle`); a heading may not stand in a `<span>`, so its line is a
+    # `<div>`, which a caption's Markdown and plain text keep in its paragraph.
+    heading = has_title && !isnothing(spec.heading)
+    title = has_title ? h.strong((isnothing(number) ? () : (number,))..., spec.title) : nothing
+    lead = has_title ? Any[heading ? _CaptionTitle(spec.heading, title) : title] :
         isnothing(number) ? Any[""] : Any[number, ""]
-    header_kids = Any[h.span(lead..., has_title && has_short ? " — " : "", has_short ? spec.short : "")]
+    header_kids = Any[(heading ? h.div : h.span)(lead..., has_title && has_short ? " — " : "",
+                                                  has_short ? spec.short : "")]
     if !isempty(actions)
         push!(header_kids, h.span(; class="caption-actions")(actions...))
     end
@@ -23775,6 +23806,33 @@ _caption_blank(s::AbstractString) = all(isspace, s)
 _caption_name(spec::CaptionSpec) = !_caption_blank(spec.title) ? String(strip(spec.title)) :
     !_caption_blank(spec.short) ? String(strip(spec.short)) : nothing
 render_caption(title::AbstractString; kwargs...) = render_caption(CaptionSpec(; title); kwargs...)
+
+# A caption's title as its figure's heading (`CaptionSpec(; heading)`): in HTML
+# an `<hN class="caption-title">` around the bold title, which `caption_style`
+# draws as the bold title alone. Every other form writes the bold title alone,
+# as without a heading: HTMX.jl writes a heading as a Markdown block of its own,
+# which would split the caption's one `**Title** — short` paragraph (the one
+# Quarto numbers and `pdf_report` makes the figure's caption). `strong` holds
+# the caption's number slot, so the page and its Markdown number it alike, and
+# static export walks it to fix that number. Glossary linking passes it by, as
+# it passes every heading (`_TERM_SKIP`).
+struct _CaptionTitle
+    level::Int
+    strong::Any
+end
+Base.show(io::IO, m::MIME"text/html", t::_CaptionTitle) =
+    show(io, m, h(_semantic_heading_tag(t.level), t.strong; class="caption-title"))
+for mime in (MIME"application/vnd.hyperview+xml", MIME"text/markdown")
+    @eval Base.show(io::IO, m::$mime, t::_CaptionTitle) = show(io, m, t.strong)
+end
+Base.show(io::IO, m::MIME"text/plain", t::_CaptionTitle) = _semantic_show_leaf(io, m, t.strong)
+Base.show(io::IO, t::_CaptionTitle) = show(io, MIME"text/plain"(), t)
+_plain!(w::_PlainText, t::_CaptionTitle) = _plain!(w, t.strong)
+function _static_walk(t::_CaptionTitle, rules::_StaticRules)
+    walked = _static_walk(t.strong, rules)
+    walked === _STATIC_REMOVED ? walked : _CaptionTitle(t.level, walked)
+end
+_static_walk_child(t::_CaptionTitle, rules) = _static_walk(t, rules)
 
 _as_children(content) = (content,)
 _as_children(content::Tuple) = content
@@ -47339,6 +47397,7 @@ _tabset_key(x::Node, h::UInt) =
 _tabset_key_children(children) =
     any(c -> c isa _CaptionNumber, children) ? filter(c -> !(c isa _CaptionNumber), children) : children
 _tabset_key(x::_TabsetPart, h::UInt) = _tabset_key(x.node, h)
+_tabset_key(x::_CaptionTitle, h::UInt) = _tabset_key(x.strong, hash(x.level, h))
 _tabset_key(x::HtmlOnly, h::UInt) = _tabset_key(x.content, h)
 _tabset_key(x::ReportView, h::UInt) = _tabset_key(x.content, h)
 _tabset_key(x::Private, h::UInt) = _tabset_key(x.public, hash("private", h))
