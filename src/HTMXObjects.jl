@@ -14154,6 +14154,11 @@ another tab, opens that tab, and the tab of every tabset around it, as a click
 on the tab does ([`tabset_script`](@ref)). The tab's name goes into the address
 of the link's own history entry, so Back shows the tab the reader was on.
 
+Back or Forward between an entry htmx made (`hx-push-url`) and the entry the
+browser made for a link to an `#id` on it keeps the page as it is: both show
+the same content, so htmx restores nothing and the tabs their addresses name
+show. htmx restores an entry whose content the page no longer shows, as before.
+
 It scrolls after a fresh navigation and whenever the `#id` changes on the open
 page, as a fresh navigation would: a link followed on the page (one to the
 address the page already has too), a script setting `location.hash`, an address
@@ -14202,6 +14207,60 @@ url_anchor_script() = h.script(Raw(raw"""
     window.addEventListener(type, stop, { capture: true, passive: true });
   });
   window.addEventListener('popstate', stop);
+  // htmx 2 restores the page it filed for an entry it made (`hx-push-url`)
+  // whenever Back or Forward reaches that entry. An entry the browser makes
+  // for a link to an `#id` shows the content of the entry it was made on, so
+  // between the two there is nothing to restore: htmx would swap in again the
+  // page that is shown, or fetch it anew where the address it filed it under
+  // changed meanwhile (a tab picked on the link's entry), and so lose its
+  // tabs and its state. Each entry keeps in its state which content it shows
+  // (`htmxoShown`: this page and a count of htmx's history swaps), and htmx's
+  // own handler runs only for an entry that shows other content than the page.
+  var page = Math.random().toString(36).slice(2), swaps = 0;
+  function shown() { return page + ':' + swaps; }
+  function stamp() {
+    var state = history.state;
+    if (state !== null && typeof state !== 'object') return;
+    if (state && state.htmxoShown === shown()) return;
+    var next = {};
+    if (state) for (var k in state) next[k] = state[k];
+    next.htmxoShown = shown();
+    try { history.replaceState(next, '', location.href); } catch (e) {}
+  }
+  // An entry htmx made shows its own content until htmx restores another.
+  function swapped() { swaps++; stamp(); }
+  ['htmx:pushedIntoHistory', 'htmx:replacedInHistory', 'htmx:historyRestore'].forEach(function (type) {
+    document.addEventListener(type, swapped);
+  });
+  // htmx sets its handler once the page is ready; this runs before it, and
+  // htmx calls whatever `onpopstate` holds when the event reaches it.
+  function wrap() {
+    var restore = window.onpopstate;
+    if (typeof restore !== 'function' || restore.htmxoShown) return;
+    var guarded = function (e) {
+      if (e.state && e.state.htmx && e.state.htmxoShown === shown()) {
+        // The page shows this entry already: htmx files it, when it next
+        // leaves it, under the address it has now.
+        try { sessionStorage.setItem('htmx-current-path-for-history', location.pathname + location.search); } catch (err) {}
+        return;
+      }
+      return restore.call(this, e);
+    };
+    guarded.htmxoShown = true;
+    window.onpopstate = guarded;
+  }
+  window.addEventListener('popstate', function (e) {
+    wrap();
+    // An entry htmx is about to restore is stamped once it has; any other
+    // shows what the page shows.
+    if (!(e.state && e.state.htmx && e.state.htmxoShown !== shown())) stamp();
+  }, true);
+  // The entry the browser makes for a link to an `#id`.
+  window.addEventListener('hashchange', function () {
+    if (!(history.state && history.state.htmxoShown)) stamp();
+  }, true);
+  window.addEventListener('load', wrap);
+  stamp();
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
     var opened = open(target, true);
@@ -47251,8 +47310,10 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     // Back and Forward between entries of one page show the tabs their
     // addresses name (a link into a hidden panel wrote its tab on its own
     // entry); a tabset the address names no tab for shows the tab it showed
-    // when it reached the page (`initial`).
-    window.addEventListener('popstate', () => {
+    // when it reached the page (`initial`). So does a page htmx restores on
+    // Back or Forward, whether from its snapshot or fetched anew: the
+    // snapshot shows the tab it was taken on, the fetched page its default.
+    const showAddressed = () => {
         const params = new URLSearchParams(location.search);
         document.querySelectorAll('.tabset[data-tab-param]').forEach(ts => {
             if (!recording(ts)) return;
@@ -47260,7 +47321,9 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
             const a = name === null ? initial.get(ts) : links(ts).find(l => l.dataset.tabName === name);
             if (a && !a.classList.contains('contrast')) select(ts, a);
         });
-    });
+    };
+    window.addEventListener('popstate', showAddressed);
+    document.addEventListener('htmx:historyRestore', showAddressed);
 
     // The arrow keys, Home and End move the focus; Enter (a link's own click)
     // or Space opens the focused tab. Moving the focus opens nothing: it would
@@ -47596,6 +47659,9 @@ around it, as a click on the tab does; so does a page opened at such an `#id`.
 The tab is written on the link's own history entry, so Back shows the tab the
 reader was on and Forward the linked one; a reload keeps the tab its address
 names. [`url_anchor_script`](@ref) does this, which [`htmx`](@ref) pages carry.
+This holds on an entry htmx made (`hx-push-url`) as well: Back to it keeps the
+page and shows its tab. A page htmx restores on Back or Forward shows the tab
+its address names, whether htmx swaps in its snapshot or fetches it anew.
 
 `active` picks the tab shown when the URL names none, by position or by name
 (`active="sonden"`). Keeping the tab in the URL needs [`tabset_script`](@ref),

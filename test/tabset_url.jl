@@ -376,3 +376,116 @@ end
         end
     end
 end
+
+@testitem "Back from a link's #id entry to an entry htmx pushed keeps the page and its tab, in a real browser" setup=[HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    # Co-report `ed8ec5dd` on snag `glossary-link-in-762d8a63`: after an
+    # `hx-push-url` swap, a tab pick and a glossary link into another tab, Back
+    # ran htmx's history restore. htmx filed the page under the address the
+    # link's entry had (`…&tab=glossar`), missed `…&tab=methode`, fetched the
+    # page again and swapped it in on its first tab. The link's entry shows the
+    # same page content as the entry before it, so Back keeps the page and only
+    # shows the tab that entry's address names. Back to an entry htmx pushed
+    # with other content still restores it, on the tab its address names.
+    using Sockets
+    import HTMXObjects: h, Raw
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        g = Glossary(["Bezirk" => "Einer der Berliner Bezirke."]; title="Glossar")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push(ok ? name + ':true' : name + ' ' + JSON.stringify(seen) + ':false');
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const events = {restore: 0, miss: 0, hit: 0};
+            document.body.addEventListener('htmx:historyRestore', () => events.restore++);
+            document.body.addEventListener('htmx:historyCacheMiss', () => events.miss++);
+            document.body.addEventListener('htmx:historyCacheHit', () => events.hit++);
+            const tab = name => document.querySelector('#ts > nav a[data-tab-name="' + name + '"]');
+            const open = () => document.querySelector('#ts > nav a.contrast').dataset.tabName;
+            const shown = () => Array.from(document.querySelectorAll('#ts > .tab-panel'))
+                .filter(p => !p.classList.contains('u-hidden')).map(p => p.dataset.panel);
+            const region = () => document.getElementById('region').textContent;
+            const seen = () => ({tab: open(), panels: shown(), region: region(), search: location.search,
+                                 hash: location.hash, events: Object.assign({}, events)});
+            try {
+                document.querySelector('#zoom').click();
+                await tick(500);
+                check('zoom-pushes', region() === 'b' && location.search === '?region=b', seen());
+                tab('methode').click();
+                await tick(50);
+                check('tab-recorded', open() === 'methode' && location.search === '?region=b&tab=methode', seen());
+                const node = document.getElementById('ts');
+                document.querySelector('.htmxo-term > a[href="#term-bezirk"]').click();
+                await tick(300);
+                check('term-link-opens-tab', open() === 'glossar' &&
+                      location.search === '?region=b&tab=glossar' && location.hash === '#term-bezirk', seen());
+                // Back to the entry htmx pushed: the same content, so nothing is restored.
+                history.back();
+                await tick(800);
+                check('back-keeps-page', open() === 'methode' && shown().join() === open() &&
+                      location.search === '?region=b&tab=methode' && region() === 'b' &&
+                      document.getElementById('ts') === node && events.restore === 0 && events.miss === 0, seen());
+                // Back once more, to the page before the swap: htmx restores it, on its own tab.
+                history.back();
+                await tick(800);
+                check('back-restores-older-entry', region() === 'a' && location.search === '' &&
+                      open() === 'lage' && shown().join() === 'lage' && events.restore === 1, seen());
+                // Forward to the swapped page again with htmx's snapshots gone: htmx fetches the
+                // page anew, which shows its default tab, and the page shows the tab its address names.
+                localStorage.removeItem('htmx-history-cache');
+                history.forward();
+                await tick(1200);
+                check('forward-refetch-shows-tab', region() === 'b' && location.search === '?region=b&tab=methode' &&
+                      open() === 'methode' && shown().join() === 'methode' && events.miss === 1 &&
+                      events.restore === 2, seen());
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        spacer() = h.div(; style="height: 1400px")
+        content(r) = h.main(; class="container")(
+            h.h1("Seite"),
+            h.div(r; id="region"),
+            h.a("Zoom"; id="zoom", href="#", hx_get="/?region=b", hx_push_url="true", hx_select="#region",
+                hx_target="#region", hx_swap="outerHTML"),
+            tabset(
+                "Lage" => link_terms(h.p("Der Bezirk."), g),
+                "Methode" => h.p("Methode"),
+                "Glossar" => h.div(spacer(), glossary_section(g));
+                id="ts"),
+            spacer())
+        page(r) = repr("text/html", htmx(content(r), driver; assets=:vendor, hyperscript_version=nothing,
+            feedback=false, compose=false, thread=false, overlay=false, treebars_assets=false, preload_version=nothing))
+        vendorfiles()
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            uri = HTTP.URI(req.target)
+            uri.path == "/" && return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"],
+                page(get(HTTP.queryparams(uri), "region", "a")))
+            startswith(uri.path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
+            HTTP.Response(404)
+        end
+        try
+            lines = mktempdir() do profile
+                dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic --window-size=1280,900 --virtual-time-budget=20000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
+                m = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+                isnothing(m) ? String[] : split(m[1], '\n')
+            end
+            @test length(lines) == 6
+            for line in lines
+                @test endswith(line, ":true")
+                endswith(line, ":true") || println("htmx history and hash entry: ", line)
+            end
+        finally
+            close(server)
+        end
+    end
+end

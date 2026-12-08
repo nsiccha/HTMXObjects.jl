@@ -33,6 +33,18 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.253
+
+- Back from the entry a link to an `#id` made, to an entry htmx made
+  (`hx-push-url`), keeps the page as it is and shows the tab that entry's
+  address names. Before, htmx restored the page: from its snapshot, or, where
+  a tab had been picked on the link's entry since (a glossary term that opened
+  its tab), fetched anew and shown on its first tab, with every map and table
+  rebuilt. `url_anchor_script` stamps each history entry with the page content
+  it shows and lets htmx restore only an entry whose content the page no longer
+  shows. A page htmx restores on Back or Forward now shows the tab its address
+  names, from its snapshot or fetched anew (`tabset_script`).
+
 ## 0.1.252
 
 - A searchable table finds a name however its accents and joins are typed.
