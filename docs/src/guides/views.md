@@ -119,7 +119,9 @@ Base.HTML(repr(MIME"text/html"(), table))
 
 `CaptionSpec` precedes the content in `with_caption`. A caption's `short` text
 states what the reader should see. Keep essential results visible; reserve its
-optional longer disclosure for supplementary explanation.
+optional longer disclosure for supplementary explanation. That disclosure's
+toggle shows "More", and screen readers hear it named after its caption
+("More: Stored samples"), so several figures' toggles stay distinguishable.
 
 Tables accept Tables.jl-compatible inputs. Use `ColumnSpec` for column-specific
 labels and formatting, and `IntervalEstimate` when a cell represents an interval

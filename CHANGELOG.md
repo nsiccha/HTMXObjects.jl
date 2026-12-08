@@ -33,7 +33,7 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
-## 0.1.247
+## 0.1.250
 
 - A link to an element in a hidden panel of a `tabset`, such as a glossary
   term whose entry sits in a glossary on another tab, opens that tab, and the
@@ -45,6 +45,67 @@
   returns to the tab the reader was on. A reload, Back or Forward keeps the
   tab its address names. `url_anchor_script` does this through
   `window.htmxoTabReveal(element, landing)`, which `tabset_script` provides.
+
+## 0.1.249
+
+- A caption's title can be its figure's heading, so a reader who moves through
+  a page by its headings (a screen reader's usual way) reaches each figure:
+  `CaptionSpec(; title, short, long, heading=3)` writes the title as
+  `<h3 class="caption-title">` inside the `<figcaption>`, in every caption
+  path (`render_caption`, `with_caption`, the `caption=` of `render_table`,
+  `sortable_table` and `master_detail_table`, and AlgebraOfVega's
+  `with_plot_caption`, which passes the spec on). It looks as the bold title
+  did, with `" — "` and `short` after it on its line (`caption_style`), and in a
+  `numbered` document the heading starts with "Figure 1:". `heading=nothing`,
+  the default, keeps the title plain bold text; a caption without a title
+  makes no heading; a level outside 1–6 throws an `ArgumentError`. Markdown,
+  plain text and the `pdf_report` PDF are unchanged: the caption stays one
+  `**Title** — short` paragraph.
+
+## 0.1.248
+
+- Tree tables say which row a ▸/▾ control opens, the search count says what
+  it counts, and a captioned table is named by its caption.
+  - **Branch names:** a branch whose label holds a link or another control,
+    or whose first cell is a group summary, has a ▸/▾ button of its own. That
+    button is now named after its row, "Toggle child rows of Ituri" (German
+    "Unterzeilen von Ituri ein- oder ausblenden"), from the new `TableTexts`
+    text `toggle_children_of` with `{name}`; its open state stays in
+    `aria-expanded`. A row without label text keeps `toggle_children`
+    ("Toggle child rows"). Group rows the browser builds in a regroup are
+    named the same way. Before, every such button was "Toggle child rows".
+  - **Count wording:** the default count reads "{shown} of {total} rows
+    match" (German "{shown} von {total} Zeilen gefunden") instead of "rows
+    shown" / "Zeilen angezeigt", since its number counts the items the search
+    keeps, open or not. When some of them sit in collapsed groups or branches,
+    the line adds how many after " · ", from the new text `count_collapsed`
+    ("{count} in collapsed groups", German "{count} in eingeklappten
+    Gruppen"): "78 of 78 rows match · 77 in collapsed groups". An app's own
+    `count` text keeps its words and gets the note too. The
+    `htmxo:table-filtered` event's `detail` gains `collapsed`; a listener may
+    set it to 0 to leave the note out.
+  - **Table names:** a table with a `caption` carries `aria-label` with the
+    caption's title (else its short text), so a screen reader lists it by
+    name; a `<figcaption>` names only the figure around it. An `aria_label`
+    or `aria_labelledby` the caller passes wins, and `aria_label="…"` names a
+    table without a caption.
+  - **Changed markup:** a test that matched "rows shown" / "Zeilen
+    angezeigt", a branch's `aria-label="Toggle child rows"`, or a captioned
+    table's `<table …>` tag verbatim now sees the new words and `aria-label`.
+
+## 0.1.247
+
+- A caption's "More" toggle is named after its figure for screen readers:
+  `render_caption` (so `with_caption` and every captioned table) writes
+  `<summary aria-label="More: Weekly cases">More</summary>`, the toggle's word
+  from `texts=`, `": "` and the caption's title, else its `short` summary. A
+  page of captioned figures no longer lists one "More" per figure with nothing
+  to tell them apart (WCAG 2.4.6, 4.1.2). The visible word, the Markdown and
+  a caption with neither title nor summary are unchanged; the name starts with
+  the visible word, so voice control still finds it. AlgebraOfVega names a
+  captioned plot's other controls by the same rule ("Export: Weekly cases").
+  **Changed markup:** a test that matched `<summary>More</summary>` verbatim
+  now matches `>More</summary>`.
 
 ## 0.1.246
 

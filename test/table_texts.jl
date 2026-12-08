@@ -12,7 +12,7 @@
     marked() = table_texts(:en; (n => marker(n) for n in fieldnames(TableTexts))...)
 
     # Fragments of the English texts that no fixture's own content contains.
-    english_words = ["Search", "rows shown", "No matching rows", "0 selected", "Select all shown",
+    english_words = ["Search", "rows match", "No matching rows", "0 selected", "Select all shown",
         "Clear", "Expand all", "Collapse all", "Toggle child rows", "Details", "Group by",
         "grouping", "Move ", "Loading", "CSV", "More", "Sort by", "Lower bound", "Relative width"]
 
@@ -39,6 +39,10 @@
         "tree" => master_detail_table(["N", "G"], items; key=it -> it.id, master=linked,
             children=it -> it.kids, detail_url=it -> "/d/$(it.id)", expand_controls=true,
             searchable=true, selectable="s", id="m", texts),
+        # A linked label with no text: its ▸/▾ keeps the name without a row's.
+        "tree_unnamed" => master_detail_table(["N", "G"], items; key=it -> it.id,
+            master=it -> (h.td(h.a(""; href="#$(it.id)")), h.td(it.grp)),
+            children=it -> it.kids, detail_url=it -> "/d/$(it.id)", id="u", texts),
         "group_search" => grouped(; group_by=["Group"], searchable=true, texts),
         "pills_none" => grouped(; group_by=["None"], texts),
         "pills_one" => grouped(; group_by=["Group"], texts),
@@ -56,10 +60,17 @@ end
     using HTMXObjects
     en = table_texts()
     @test en isa TableTexts && en == table_texts(:en)
-    @test en.search == "Search" && en.count == "{shown} of {total} rows shown" && en.empty == "No matching rows"
+    @test en.search == "Search" && en.count == "{shown} of {total} rows match" && en.empty == "No matching rows"
     de = table_texts(:de; search="Einrichtungen filtern", count="{shown} von {total} Einrichtungen")
     @test de.search == "Einrichtungen filtern" && de.empty == "Keine passenden Zeilen"
     @test HTMXObjects._table_text(de, :count; shown=3, total=42) == "3 von 42 Einrichtungen"
+    # The collapsed note follows any count wording, an app's own included.
+    @test HTMXObjects._table_count_text(de, 42, 42, 40) == "42 von 42 Einrichtungen · 40 in eingeklappten Gruppen"
+    @test HTMXObjects._table_count_text(en, 3, 3) == HTMXObjects._table_count_text(en, 3, 3, 0) == "3 of 3 rows match"
+    # A branch's ▸/▾ names its row; a row without label text keeps the plain name.
+    @test HTMXObjects._table_text(en, :toggle_children_of; name="Ituri") == "Toggle child rows of Ituri"
+    @test HTMXObjects._table_text(table_texts(:de), :toggle_children_of; name="Ituri") == "Unterzeilen von Ituri ein- oder ausblenden"
+    @test en.toggle_children == "Toggle child rows"
     # A table's caption toggle takes the caption set's own word.
     @test en.more == caption_texts().more && table_texts(:de).more == caption_texts(:de).more == "Mehr"
     @test HTMXObjects._table_text(table_texts(:de), :group_level; level=2, name="Ort") ==
@@ -92,11 +103,11 @@ end
     end
     # Server-rendered texts, filled in where they take values.
     for marker in ["⟨search⟩", "⟨count 4 4⟩", "⟨empty⟩", "⟨selected 0⟩", "⟨select_all⟩",
-                   "⟨clear_selection⟩", "⟨expand_all⟩", "⟨collapse_all⟩", "⟨toggle_children⟩",
+                   "⟨clear_selection⟩", "⟨expand_all⟩", "⟨collapse_all⟩", "⟨toggle_children⟩", "⟨toggle_children_of Item 1⟩", "⟨count_collapsed 4⟩",
                    "⟨details⟩", "⟨group_by⟩", "⟨group_add Group⟩", "⟨group_add_inner Party⟩",
                    "⟨group_level 2 Party⟩", "⟨group_earlier Party⟩", "⟨group_later Group⟩",
                    "⟨group_stop Group⟩", "⟨group_kept Group⟩", "⟨loading⟩", "⟨csv⟩",
-                   "<summary>⟨more⟩</summary>", "⟨sort_by⟩", "⟨sort_ascending ⟨sort_estimate⟩⟩",
+                   "<summary aria-label=\"⟨more⟩: T\">⟨more⟩</summary>", "⟨sort_by⟩", "⟨sort_ascending ⟨sort_estimate⟩⟩",
                    "⟨sort_descending ⟨sort_lower⟩⟩", "⟨sort_upper⟩", "⟨sort_width⟩", "⟨sort_relative_width⟩"]
         @test contains(shown, marker)
     end
@@ -114,7 +125,7 @@ end
     for (name, h) in english
         @test !contains(h, "data-htmxo-texts")
     end
-    @test contains(english["search"], ">4 of 4 rows shown<") && contains(english["csv"], "⬇ CSV")
+    @test contains(english["search"], ">4 of 4 rows match<") && contains(english["csv"], "⬇ CSV")
     # Markdown drops these controls, so it does not change. A lazy detail's
     # placeholder is not content there either: its detail row writes nothing
     # (user pick 1mu8842, snag master-detail-ma-e63263bb).
@@ -128,9 +139,9 @@ end
     using HTMXObjects
     cap = CaptionSpec(; title="Kapazität", short="Plätze je Kreis", long="Stand: Oktober 2026.")
     table(; kw...) = repr("text/html", render_table((kreis=["Kiel"], plaetze=[3]); caption=cap, kw...))
-    @test contains(table(texts=table_texts(:de)), "<summary>Mehr</summary>")
-    @test contains(table(texts=table_texts(:de; more="Erläuterung")), "<summary>Erläuterung</summary>")
-    @test contains(table(), "<summary>More</summary>") && !contains(table(), "data-htmxo-texts")
+    @test contains(table(texts=table_texts(:de)), "<summary aria-label=\"Mehr: Kapazität\">Mehr</summary>")
+    @test contains(table(texts=table_texts(:de; more="Erläuterung")), "<summary aria-label=\"Erläuterung: Kapazität\">Erläuterung</summary>")
+    @test contains(table(), "<summary aria-label=\"More: Kapazität\">More</summary>") && !contains(table(), "data-htmxo-texts")
 end
 
 @testitem "row updates, lazy rows and pairs render their texts without the attribute" setup=[TableTextFixtures] tags=[:unit] begin
@@ -157,7 +168,7 @@ end
     @test contains(js, "var htmxoTableTextsDefault = " * HTMXObjects._table_texts_json(table_texts()) * ";")
     @test contains(repr("text/html", master_detail_js()), "function htmxoText(")
     # The runtime builds no English text of its own any more.
-    for literal in ["' rows shown'", "' selected'", "' hidden by the filter'", "' in collapsed groups'",
+    for literal in ["' rows match'", "' selected'", "' hidden by the filter'", "' in collapsed groups'",
                     "'Loading…'", "'Connection lost — retrying…'", "'Failed to load — click to retry'",
                     "'Loading rows failed"]
         @test !contains(js, literal)
@@ -218,10 +229,11 @@ end
             // A lazy group's failed rows raise a German toast.
             document.querySelector('#row-gr--group--Rest [data-htmxo-tree-toggle]').click();
             check('rows-failed', await wait(() => toasts.includes('Laden der Zeilen fehlgeschlagen (500)')));
-            check('group-count', count('gr') === '4 von 4 Zeilen angezeigt');
+            // The group that failed to load still holds its rows, folded.
+            check('group-count', count('gr') === '4 von 4 Zeilen gefunden · 4 in eingeklappten Gruppen');
             // A table without texts= keeps English on the same page.
             search('en', 'alp');
-            check('english-default', count('en') === '1 of 2 rows shown');
+            check('english-default', count('en') === '1 of 2 rows match');
             const result = document.createElement('pre'); result.id = 'checks';
             result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
             document.body.appendChild(result);
@@ -271,12 +283,12 @@ end
 
     # The search count, in every table that has one.
     @test search_count(table(; texts=de)) == "1.672 von 1.672 Messstellen"
-    @test search_count(table()) == "1,672 of 1,672 rows shown"
+    @test search_count(table()) == "1,672 of 1,672 rows match"
     rows = [h.tr(h.td("r$i")) for i in 1:1000]
     @test search_count(repr("text/html", sortable_table(["A"], rows; searchable=true, texts=de))) == "1.000 von 1.000 Messstellen"
     @test search_count(repr("text/html", render_table((; a=collect(1:1000)); searchable=true, texts=de))) == "1.000 von 1.000 Messstellen"
     # A table that asks for no separator gets none, and a short count has none to take.
-    @test search_count(table(; texts=table_texts(:de; thousands=""))) == "1672 von 1672 Zeilen angezeigt"
+    @test search_count(table(; texts=table_texts(:de; thousands=""))) == "1672 von 1672 Zeilen gefunden"
     @test search_count(repr("text/html", sortable_table(["A"], rows[1:999]; searchable=true, texts=de))) == "999 von 999 Messstellen"
 
     # A default group row's own count, as the group sums beside it are written.
@@ -341,9 +353,9 @@ end
             check('linked-note', groupRow.cells[0].dataset.htmxoLinkedNote === '↳ 1.200 darin');
             htmxoLink('items', null);
             // A table without texts= takes English's separator on the same page.
-            check('english', count('en') === '1,000 of 1,000 rows shown');
+            check('english', count('en') === '1,000 of 1,000 rows match');
             search('en', 'r10');
-            check('english-short', count('en') === '12 of 1,000 rows shown');
+            check('english-short', count('en') === '12 of 1,000 rows match');
             // A name made of digits is text, and a status has too few digits to group.
             const el = document.getElementById('de');
             check('name-stays', htmxoText(el, 'group_add', {name: '12345'}) === 'Nach 12345 gruppieren');
