@@ -206,8 +206,10 @@ card are kept in the page address, so a link opens the deck at a card.
   the current card alone, at most `--htmxo-deck-carousel-width` (default
   `46rem`) wide, with the previous and next buttons and its position
   ("3 of 49") above it, so the buttons stay where they are from card to card.
-- The search matches every word typed, in any order, ignoring case and
-  accents, against a card's text and its group. While the search or the group
+- The search matches every word typed, in any order, ignoring case,
+  accents and a hyphen or apostrophe between two letters (`nordkivu` finds
+  Nord-Kivu), against a card's text and its group, as a searchable table's
+  search does. While the search or the group
   filter leaves cards out, the count beside the search says how many are left
   ("Matches: 7 of 49"), and a note says so when none is left. A group whose
   cards are all left out drops its heading.
@@ -422,9 +424,12 @@ card_deck_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * raw"""
 (function () {
   if (window.htmxoDeck) return;
   var VIEWS = ['grid', 'carousel'];
-  // Words compared as the search compares them: no case, no accents.
+  // Words compared as the search compares them: no case, no accents, and
+  // no hyphen or apostrophe between two letters (`nordkivu` and `nord kivu`
+  // find Nord-Kivu), as a searchable table compares them.
   function fold(s) {
-    return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss').toLowerCase();
+    return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss').toLowerCase()
+      .replace(/(\p{L})[-\u2010\u2011'\u2019\u02bc]+(?=\p{L})/gu, '$1');
   }
   function element(deck) { return typeof deck === 'string' ? document.getElementById(deck) : deck; }
   function cards(deck) {

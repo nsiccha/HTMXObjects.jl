@@ -33,6 +33,26 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.252
+
+- A searchable table finds a name however its accents and joins are typed.
+  The search of `sortable_table`, `master_detail_table` and `tree_table`
+  (`searchable=true`) matches every word typed, in any order, ignoring case,
+  accents (`uele` finds Bas-Uélé, `equateur` Équateur, `strasse` Straße) and a
+  hyphen or apostrophe between two letters (`nord kivu`, `kivu nord` and
+  `nordkivu` find Nord-Kivu, `ndjili` finds N’Djili). In a tree a word may
+  stand in the row or an ancestor, so `kivu beni` finds Beni under Nord-Kivu.
+  It was one case-insensitive phrase: `uele` and `nord kivu` found nothing.
+  A hyphen before a digit is still a minus sign (`-0,42` finds `−0,42`, not
+  `0,42`). `card_deck`'s search, which already matched words ignoring accents,
+  ignores a hyphen or apostrophe inside a name too.
+  **For predicates:** an `htmxoTableFilter` predicate's `ctx` gains `words`
+  (the query's folded words) and `folded` (the row's folded search text);
+  `ctx.text` and `ctx.query` are unchanged, so a regular-expression mode that
+  tests `ctx.input` against `ctx.text` keeps matching accented text.
+  **Changed results:** a query of several words now also finds rows where the
+  words stand apart or in another order.
+
 ## 0.1.251
 
 - A link to an element in a hidden panel of a `tabset`, such as a glossary

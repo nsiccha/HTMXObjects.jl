@@ -388,3 +388,116 @@ end
         end
     end
 end
+
+@testitem "a table's search finds a name however its accents and joins are typed browser" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects, HTTP, Sockets
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        # Provinces and health zones of DR Congo, written as the data writes
+        # them: accents, hyphens, a typographic and a plain apostrophe.
+        place(k, name, kids=()) = (; key=k, name, kids)
+        roots = [place("drc", "RD Congo", [
+            place("bu", "Bas-Uélé", [place("buta", "Buta"), place("aketi", "Aketi")]),
+            place("hu", "Haut-Uélé", [place("isiro", "Isiro")]),
+            place("nk", "Nord-Kivu", [place("beni", "Beni"), place("goma", "Goma")]),
+            place("ki", "Kinshasa", [place("ndjili", "N’Djili"), place("nsele", "N'Sele")]),
+            place("eq", "Équateur", [place("mbandaka", "Mbandaka")]),
+            place("ka", "Kasaï-Central", [place("kananga", "Kananga")]),
+            place("mn", "Maï-Ndombe", [place("inongo", "Inongo")])])]
+        tree = master_detail_table(["Name"], roots; key=x -> x.key, master=x -> (h.td(x.name),),
+            children=x -> x.kids, searchable=true, id="places")
+        people = sortable_table(["Name"], [h.tr(h.td("Müller GmbH"); id="row-mueller"),
+            h.tr(h.td("Mueller AG"); id="row-mueller-ag"), h.tr(h.td("Hauptstraße 5"); id="row-street")];
+            searchable=true, id="people")
+        deck = card_deck([("nk", "Provinces", h.p("Nord-Kivu")), ("dj", "Zones", h.p("N’Djili")),
+            ("it", "Provinces", h.p("Ituri"))]; id="deck")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', function() {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
+            const table = id => document.getElementById(id);
+            const root = id => table(id).closest('.htmxo-searchable-table');
+            const filter = (id, v) => { const i = root(id).querySelector('input[type="search"]'); i.value = v; i.dispatchEvent(new Event('input', {bubbles: true})); };
+            const shown = id => Array.from(table(id).rows).filter(r => r.id.startsWith('row-') && !r.hidden).map(r => r.id.slice(4)).join(',');
+            const count = id => root(id).querySelector('[data-htmxo-table-count]').textContent;
+            const finds = (id, v, rows) => { filter(id, v); check(id + ' ' + JSON.stringify(v), shown(id) === rows, shown(id)); };
+            // Accents and case: every spelling finds both Uélé provinces and their zones.
+            for (const v of ['uele', 'Uele', 'UÉLÉ', 'uélé']) finds('places', v, 'drc,bu,buta,aketi,hu,isiro');
+            // The count's numbers, whatever its wording (`table_texts` count).
+            check('count-of-items', count('places').startsWith('6 of 18 '), count('places'));
+            // A hyphen inside a name: spaced, kept, left out, or the words in another order.
+            for (const v of ['nord kivu', 'nord-kivu', 'nordkivu', 'Kivu Nord', 'NORD   KIVU']) finds('places', v, 'drc,nk,beni,goma');
+            // A word may stand in an ancestor's text: Beni under Nord-Kivu, not Goma.
+            finds('places', 'kivu beni', 'drc,nk,beni');
+            // Words of two sibling rows match neither.
+            finds('places', 'beni goma', '');
+            // Apostrophes, typographic or plain, typed or left out.
+            for (const v of ['ndjili', "n'djili", 'n’djili', 'n djili']) finds('places', v, 'drc,ki,ndjili');
+            finds('places', 'nsele', 'drc,ki,nsele');
+            finds('places', 'equateur', 'drc,eq,mbandaka');
+            finds('places', 'kasai central', 'drc,ka,kananga');
+            finds('places', 'mai ndombe', 'drc,mn,inongo');
+            filter('places', '');
+            // ß is ss; ü is u, so `muller` finds Müller but not Mueller.
+            finds('people', 'strasse', 'street');
+            finds('people', 'muller', 'mueller');
+            finds('people', 'gmbh MÜLLER', 'mueller');
+            // A predicate sees the query and the row's text as before, and their folded forms beside them.
+            let seen = null;
+            htmxoTableFilter('#people', 'probe', (row, ctx) => {
+                if (row.id === 'row-mueller') seen = {query: ctx.query, input: ctx.input, text: ctx.text,
+                    words: ctx.words.join('|'), folded: ctx.folded, frozen: Object.isFrozen(ctx.words)};
+                return true;
+            });
+            filter('people', ' Müller  GmbH ');
+            check('ctx', seen && seen.query === 'müller gmbh' && seen.input === ' Müller  GmbH ' && seen.text === 'müller gmbh' &&
+                seen.words === 'muller|gmbh' && seen.folded === 'muller gmbh' && seen.frozen, seen);
+            htmxoTableFilter('#people', 'probe', null);
+            // A regular-expression mode on ctx.text (as Invoices' transaction review has) keeps matching accented text.
+            htmxoTableFilter('#people', 'search', (row, ctx) => !ctx.input.trim() || new RegExp(ctx.input.trim(), 'i').test(ctx.text));
+            finds('people', 'Müller', 'mueller');
+            finds('people', 'm.e?ller', 'mueller,mueller-ag');
+            htmxoTableFilter('#people', 'search', null);
+            filter('people', '');
+            // The card deck's search follows the same rule (its cards stand in their groups' order).
+            const deck = document.getElementById('deck');
+            const search = deck.querySelector('.htmxo-deck-search');
+            const cards = () => Array.from(deck.querySelectorAll('.htmxo-deck-card')).filter(c => !c.hasAttribute('data-htmxo-deck-out')).map(c => c.id).join(',');
+            for (const [v, ids] of [['nordkivu', 'nk'], ['kivu nord', 'nk'], ['ndjili', 'dj'], ["n'djili", 'dj'], ['', 'nk,it,dj']]) {
+                search.value = v; search.dispatchEvent(new Event('input', {bubbles: true}));
+                check('deck ' + JSON.stringify(v), cards() === ids, cards());
+            }
+            const result = document.createElement('pre'); result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        page = repr("text/html", htmx(tree, people, deck, driver;
+            extra_head=(sortable_table_js(), sortable_table_styles()), pico_version=nothing,
+            hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            HTTP.URI(req.target).path == "/" ?
+                HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) : HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=5000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                lines = split(checks[1], '\n')
+                for line in lines
+                    @test endswith(line, ":true")
+                end
+                @test length(lines) == 31
+            end
+        finally
+            close(server)
+        end
+    end
+end
