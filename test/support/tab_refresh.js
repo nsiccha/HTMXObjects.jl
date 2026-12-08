@@ -81,14 +81,20 @@
     input.dispatchEvent(new Event('change', {bubbles: true}));
     setTimeout(() => { edit.nextTurn = edit.requests === 1; }, 0);
   }
-  const reporter = () => region.nextElementSibling;
+  // The live refresh's reporter beside the region: on the page only while a
+  // refresh runs in it.
+  const reporter = () => {
+    const next = region.nextElementSibling;
+    return next && next.classList.contains('htmxo-live-reporter') ? next : null;
+  };
+  const idle = () => !reporter() || reporter().hidden;
   const shown = value => region.querySelector('[data-value="' + value + '"]');
   async function run(name, value, previous = value - 1) {
     begin(name);
     const previousSource = source;
     commit(value);
     if (value > 1) {
-      await until(() => reporter().querySelector('.treebar-poller-inner') &&
+      await until(() => reporter() && reporter().querySelector('.treebar-poller-inner') &&
         source && source !== previousSource, 'reporter and stream');
       if (!shown(previous)) throw Error('Previous result lost during ' + name);
       if (name === 'superseded') return; // leave this worker running across the next edit
@@ -104,7 +110,7 @@
       }
     }
     if (name === 'veto') {
-      await until(() => trial.offers && reporter().hidden, 'vetoed answer');
+      await until(() => trial.offers && idle(), 'vetoed answer');
       if (!shown(previous)) throw Error('Live target ignored the veto');
     } else if (name === 'failure') {
       await until(() => trial.errorId && region.innerHTML.includes(trial.errorId), 'recorded failure');
@@ -116,7 +122,7 @@
       if (region.textContent !== 'Edited 2') throw Error('Rewrite lost');
       source.dispatchEvent(new MessageEvent('result', {data: lastResult}));
     }
-    if (value > 1 && (!reporter().hidden || region.hasAttribute('data-htmxo-live-busy')))
+    if (value > 1 && (!idle() || region.hasAttribute('data-htmxo-live-busy')))
       throw Error('Refresh stayed busy');
     // Let the completed stream close before starting the next trial.
     if (value > 1) await until(() => source.readyState === NativeSource.CLOSED, 'stream close');

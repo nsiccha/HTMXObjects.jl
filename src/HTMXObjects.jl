@@ -24840,9 +24840,9 @@ function sortTable(col, th) {
     // `:scope > tr` keeps inner tables (e.g. a markdown table inside a
     // detail row) from being treated as primaries.
     const all = Array.from(tbody.querySelectorAll(':scope > tr'));
-    const isCompanion = r => r.id && r.id.startsWith('detail-');
+    const isCompanion = r => (r.id && r.id.startsWith('detail-')) || htmxoAside(r);
     const primaries = all.filter(r => !isCompanion(r) && htmxoCellAt(r, col));
-    const companions = htmxoTableCompanions(all);
+    const companions = htmxoTableCompanions(all), asides = htmxoAsides(all);
     const asc = th.dataset.sortDir !== 'asc';
     th.dataset.sortDir = asc ? 'asc' : 'desc';
     // `aria-sort` mirrors `data-sort-dir` on the active <th>: it is the
@@ -24858,6 +24858,7 @@ function sortTable(col, th) {
         tbody.appendChild(r);
         const c = companions.get(r.id);
         if (c) tbody.appendChild(c);
+        (asides.get(r) || []).forEach(a => tbody.appendChild(a));
     };
     if (th.closest('table').hasAttribute('data-htmxo-hierarchy')) {
         // Sort each sibling set, then emit whole subtrees in preorder. Detail
@@ -25056,6 +25057,23 @@ function htmxoTableCompanions(rows) {
     return companions;
 }
 
+// A live refresh's progress row (`live_refresh_script`): while a slow refresh
+// of a row marked `data-htmxo-live` runs, it follows that row and the row's
+// detail. It is none of the table's rows: sorting, the search, the CSV and
+// row updates leave it out, and it moves and hides with the row it reports on.
+function htmxoAside(row) { return row.classList.contains('htmxo-live-reporter'); }
+// The progress rows of `rows`, by the row each one reports on: the row before
+// it, past that row's detail.
+function htmxoAsides(rows) {
+    const asides = new Map();
+    let owner = null;
+    rows.forEach(r => {
+        if (!htmxoAside(r)) { if (!r.id.startsWith('detail-')) owner = r; }
+        else if (owner) (asides.get(owner) || asides.set(owner, []).get(owner)).push(r);
+    });
+    return asides;
+}
+
 // The searchable wrapper around a table, from an element inside it (the
 // search input, a row) or a selector/element naming the wrapper or the table.
 function htmxoSearchRoot(target) {
@@ -25154,9 +25172,9 @@ function htmxoFilterTable(target) {
     const input = root.querySelector(':scope > .htmxo-table-toolbar > label > input[type="search"]');
     const table = root.querySelector('table');
     const all = Array.from(table.tBodies[0].rows);
-    const rows = all.filter(r => !r.id.startsWith('detail-'));
+    const rows = all.filter(r => !r.id.startsWith('detail-') && !htmxoAside(r));
     const byId = new Map(rows.filter(r => r.id).map(r => [r.id, r]));
-    const companions = htmxoTableCompanions(all);
+    const companions = htmxoTableCompanions(all), asides = htmxoAsides(all);
     const state = htmxoSearchOf(root);
     // On a re-rendered table's first pass, an empty field takes the user's
     // last query; a value the field already holds (rendered by the server,
@@ -25291,6 +25309,9 @@ function htmxoFilterTable(target) {
             }
             if (!detail.hidden) htmxoLoadSlot(detail.querySelector('[data-loaded]'));
         }
+        // A row's progress row shows while the row does (its own `hidden`
+        // says whether its refresh runs).
+        (asides.get(row) || []).forEach(a => { a.style.display = row.hidden ? 'none' : ''; });
     });
     // The count is of the table's items, not its rows (`_table_item_counts`
     // on the server): a group row, or a tree grouping's row that is no leaf,
@@ -25533,7 +25554,10 @@ function htmxoUpdateRows(update, origin) {
         const saved = table.parentElement.querySelector(':scope > template[data-htmxo-export-leaves]');
         if (saved) saved.replaceWith(flatLeaves);
     }
-    const masters = () => Array.from(tbody.rows).filter(r => !isDetail(r));
+    // A live refresh's progress row (`htmxoAside`) is none of them: it goes
+    // with its row, and leaves with it.
+    const masters = () => Array.from(tbody.rows).filter(r => !isDetail(r) && !htmxoAside(r));
+    const asides = htmxoAsides(Array.from(tbody.rows));
     const byId = new Map(masters().map(r => [r.id, r]));
     const own = id => { const el = document.getElementById(id); return el && el.parentElement === tbody ? el : null; };
     const under = (r, set) => { for (let p = r; p; p = byId.get(p.dataset.htmxoParent)) if (set.has(p.id)) return true; return false; };
@@ -25595,13 +25619,14 @@ function htmxoUpdateRows(update, origin) {
         const d = own(detailId(r));
         htmxoRowDiscard(r);
         if (d) htmxoRowDiscard(d);
+        (asides.get(r) || []).forEach(htmxoRowDiscard);
         byId.delete(r.id);
     });
-    // The last row of `r` with its detail and child rows.
+    // The last row of `r` with its detail, progress and child rows.
     const end = r => {
         const self = new Set([r.id]);
         let last = r;
-        for (let n = r.nextElementSibling; n && (isDetail(n) || under(n, self)); n = n.nextElementSibling) last = n;
+        for (let n = r.nextElementSibling; n && (isDetail(n) || htmxoAside(n) || under(n, self)); n = n.nextElementSibling) last = n;
         return last;
     };
     // Where the full table has each row among its siblings: the update names
@@ -25622,7 +25647,13 @@ function htmxoUpdateRows(update, origin) {
         const parent = byId.get(parentOf(row));
         let after = sibling(prev), before = null;
         if (after) after = end(after);
-        else if (prev === '') { after = parent ? own(detailId(parent)) || parent : null; if (!after) before = tbody.firstElementChild; }
+        else if (prev === '') {
+            // First among its siblings: after its parent's detail and
+            // progress rows, before the parent's other children.
+            after = parent ? own(detailId(parent)) || parent : null;
+            while (after && after.nextElementSibling && htmxoAside(after.nextElementSibling)) after = after.nextElementSibling;
+            if (!after) before = tbody.firstElementChild;
+        }
         else if (!(before = sibling(next))) return false;
         const block = [];
         for (let n = row, last = end(row); n; n = n === last ? null : n.nextElementSibling) block.push(n);
@@ -28301,7 +28332,9 @@ function downloadTableCsv(btn, filename) {
         lines(td.querySelector(':scope > [data-htmxo-row-label]') || td).join('\n');
     const fields = (td, i) => !bounds[i] ? [text(td)] :
         td.dataset.htmxoInterval ? JSON.parse(td.dataset.htmxoInterval) : [text(td), '', ''];
-    let source = Array.from(table.tBodies).flatMap(body => Array.from(body.rows)).filter(tr => !tr.id.startsWith('detail-'));
+    let source = Array.from(table.tBodies).flatMap(body => Array.from(body.rows)).filter(tr => !tr.id.startsWith('detail-') &&
+        // A live refresh's progress row (`htmxoAside`) is no row of the table.
+        !tr.classList.contains('htmxo-live-reporter'));
     if (leafExport) {
         const wrapper = table.closest('[data-htmxo-grouped]');
         const byKey = new Map();
@@ -32180,9 +32213,12 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   per-row action: it renders the same call with `update_rows=key`. A route slow
   enough to answer first with an `:auto` poller keeps that poller in the
   element's `hx-target` until the rows land; it then leaves and the target has
-  what it held before when the final response contains only updates. A slow
-  route can also send rows ahead while it runs, each as it is ready:
-  `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
+  what it held before when the final response contains only updates. A row
+  marked live (`master_attrs = _ -> (data_htmxo_live = "",)`, the action
+  targeting `closest tr`) keeps its cells instead, the poller showing in a row
+  of its own below the row's detail (`live_refresh_script()`) until the
+  rows land. A slow route can also send rows ahead while it runs, each as it
+  is ready: `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
   [`send_ahead`](@ref)).
 - `update_groups` (with `groupings`): one group key or several. Adds each group
   row of the active grouping and all its rows to the update: rows the group no
@@ -40653,7 +40689,16 @@ re-fetch of an **already-settled** live element it keeps the content in place,
 diverts the interim poller into a dedicated, unobtrusive progress reporter
 ("behind the hairline"), and swaps the terminal result into the target only
 once it resolves. First loads are untouched, so `:auto` progress chrome still
-shows the first time. The terminal is applied with the *request's* swap style —
+shows the first time. The reporter joins the page when a refresh diverts into
+it and leaves once that refresh is over, so a page at rest holds none. It is a
+`div` after the element; a table row's (`<tr>`) is a row of its own
+(`tr.htmxo-live-reporter`), one cell spanning the row's columns, after the row
+and its `detail-<key>` row, which the table runtime keeps with its row: sorting
+moves it along, the search hides it with its row, the CSV leaves it out, and a
+row update (`master_detail_table(...; update_rows)`) places rows past it. A
+refresh whose answer is such a row update, applied by the table whatever the
+request's target, ends there: its reporter leaves as the rows land.
+The terminal is applied with the *request's* swap style —
 `morph:*` styles swap through the morph extension (via `contextElement`,
 exactly like the ajax path), so an outer morph replaces in place instead of
 nesting; without the morph engine they fall back to the matching core style.
@@ -40724,7 +40769,8 @@ live_refresh_script() = _dom_membership_script(raw"""
   st.textContent =
     '.htmxo-live-reporter{margin-top:.35rem;padding-top:.3rem;' +
     'border-top:1px solid color-mix(in srgb, currentColor 22%, transparent);' +
-    'opacity:.6;font-size:.82em}.htmxo-live-reporter[hidden]{display:none}';
+    'opacity:.6;font-size:.82em}.htmxo-live-reporter[hidden]{display:none}' +
+    'tr.htmxo-live-reporter>td{padding-top:.3rem;padding-bottom:.3rem}';
   (document.head || document.documentElement).appendChild(st);
 
   // A live element is either a periodic self-poll (an `every` trigger swapping
@@ -40784,17 +40830,64 @@ live_refresh_script() = _dom_membership_script(raw"""
       if (el.classList.contains('treebar-terminal-content')) return true;
     }, 'treebar-terminal-content');
   }
-  // The unobtrusive progress reporter that sits beside a live element.
+  // The unobtrusive progress reporter that sits beside a live element while a
+  // refresh of it runs. It joins the page when a refresh diverts into it and
+  // leaves once that refresh is over, so a page at rest holds none; what it
+  // keeps track of (the request it runs, the newest answer shown) stays with
+  // the element in between. A table row's reporter is a row of its own, one
+  // cell spanning the row's columns, after the row and its detail row
+  // (`detail-<key>` beside `row-<key>`, as `master_detail_table` pairs them),
+  // so a master and its detail stay neighbours and the progress gets the
+  // table's width; anything else's is a `div` after it.
   function reporterFor(el) {
     var rep = el.__htmxoReporter;
-    if (rep && rep.isConnected) return rep;
-    rep = document.createElement('div');
+    if (rep) return rep;
+    var row = el.tagName === 'TR';
+    rep = document.createElement(row ? 'tr' : 'div');
     rep.className = 'htmxo-live-reporter';
     rep.hidden = true;
-    if (el.parentNode) el.parentNode.insertBefore(rep, el.nextSibling);
+    if (row) rep.appendChild(document.createElement('td'));
     el.__htmxoReporter = rep;
     rep.__htmxoLiveTarget = el;
     return rep;
+  }
+  // What the reporter shows goes here: its cell, for a row's.
+  function slotOf(rep) { return rep.tagName === 'TR' ? rep.firstElementChild : rep; }
+  function showReporter(el, rep) {
+    var parent = el.parentNode;
+    if (!parent) return;
+    var after = el, row = rep.tagName === 'TR';
+    if (row) {
+      var dash = el.id ? el.id.indexOf('-') : -1, next = el.nextElementSibling;
+      if (dash >= 0 && next && next.id === 'detail-' + el.id.slice(dash + 1)) after = next;
+      // All the row's columns, those a column menu hides too: the table
+      // runtime writes the cell for the columns shown, as for any new row.
+      var cell = slotOf(rep), span = 0;
+      for (var i = 0; i < el.cells.length; i++) {
+        var c = el.cells[i];
+        span += c.dataset.htmxoSpan ? Number(c.dataset.htmxoSpan) : c.colSpan;
+      }
+      cell.colSpan = Math.max(span, 1);
+      delete cell.dataset.htmxoSpan;
+      delete rep.dataset.htmxoCols;
+      // Hidden with its row, as the table's search keeps it.
+      rep.style.display = el.hidden ? 'none' : '';
+    }
+    if (rep.parentNode !== parent || after.nextSibling !== rep) parent.insertBefore(rep, after.nextSibling);
+    rep.hidden = false;
+    var table = row && el.closest('table');
+    if (table && typeof window.htmxoColumnsShow === 'function') window.htmxoColumnsShow(table);
+  }
+  // The refresh the reporter ran is over: it empties, and it leaves the page
+  // once htmx has finished the response at hand (its poll may be the one
+  // answering). A reporter shown again meanwhile stays.
+  function rest(rep) {
+    rep.__htmxoCycleKey = null;
+    slotOf(rep).innerHTML = '';
+    rep.hidden = true;
+    Promise.resolve().then(function() {
+      if (rep.hidden && rep.parentNode) rep.parentNode.removeChild(rep);
+    });
   }
   // A marked target holds settled content when it shows something other than
   // a running poller or what stands in for a first answer: a server-rendered
@@ -40876,8 +40969,9 @@ live_refresh_script() = _dom_membership_script(raw"""
     return d.shouldSwap ? d : null;
   }
   // Stamp any settled live element in a freshly swapped subtree, and give it a
-  // reporter. A live element only ever appears carrying terminal content, so
-  // "swapped in" == "settled".
+  // reporter (kept off the page until a refresh diverts into it). A live
+  // element only ever appears carrying terminal content, so "swapped in" ==
+  // "settled".
   function stampSettled(root) {
     // A live element settles only on a real fragment swap that delivered its
     // result — never the initial page load (whose settle covers the whole body
@@ -40987,9 +41081,7 @@ live_refresh_script() = _dom_membership_script(raw"""
     if (n > (rep.__htmxoLandedSeq || 0)) rep.__htmxoLandedSeq = n;
     if (n <= (rep.__htmxoCycleSeq || 0)) return;
     rep.__htmxoCycleSeq = n;
-    rep.__htmxoCycleKey = null;
-    rep.innerHTML = '';
-    rep.hidden = true;
+    rest(rep);
     t.removeAttribute(BUSY);
     var now = t.isConnected ? t : (t.id ? document.getElementById(t.id) : null);
     if (now && now.removeAttribute) now.removeAttribute(BUSY);
@@ -41036,12 +41128,11 @@ live_refresh_script() = _dom_membership_script(raw"""
     setTimeout(function() {
       var live = rep.__htmxoLiveTarget;
       if (rep.__htmxoCycle !== cycle || rep.hidden || !live || !live.isConnected) return;
-      if (!rep.querySelector('.treebar-poller-inner[hx-trigger]')) return;
+      if (rep.tagName === 'TR' || !rep.querySelector('.treebar-poller-inner[hx-trigger]')) return;
       if (bareSwapStyle(rep.__htmxoSwapStyle || '') !== 'innerHTML') return;
       if (live.querySelector('.htmxo-sent-ahead')) return;
       live.replaceChildren.apply(live, Array.prototype.slice.call(rep.childNodes));
-      rep.hidden = true;
-      rep.__htmxoCycleKey = null;
+      rest(rep);
       live.removeAttribute(BUSY);
     }, after * 1000);
   }
@@ -41052,14 +41143,28 @@ live_refresh_script() = _dom_membership_script(raw"""
     var rep = el && el.__htmxoReporter;
     if (rep) {
       rep.__htmxoCycle = null;
-      rep.__htmxoCycleKey = null;
-      rep.innerHTML = '';
-      rep.hidden = true;
+      rest(rep);
     }
     if (el && el.removeAttribute) {
       el.removeAttribute(BUSY);
       el.removeAttribute(SETTLED);
     }
+  };
+  // A diverted refresh whose final answer the page applied itself, so that no
+  // terminal reaches the reporter: a table's row update (`update_rows`)
+  // answering a row's action lands in the table whatever the request's
+  // target (`htmxoPollerAnswered`, in `auto_terminal_script`). The refresh is
+  // over: its answer counts as shown, the reporter leaves, and the element
+  // takes the next refresh.
+  window.htmxoLiveAnswered = function(rep) {
+    var cyc = rep.__htmxoCycleSeq || 0;
+    if (cyc > (rep.__htmxoLandedSeq || 0)) rep.__htmxoLandedSeq = cyc;
+    rest(rep);
+    var live = rep.__htmxoLiveTarget;
+    if (!live) return;
+    live.removeAttribute(BUSY);
+    var now = live.id ? document.getElementById(live.id) : null;
+    if (now && now.removeAttribute) now.removeAttribute(BUSY);
   };
 
   document.addEventListener('htmx:configRequest', function(evt) {
@@ -41110,9 +41215,10 @@ live_refresh_script() = _dom_membership_script(raw"""
         // request for something else takes the reporter over below — its
         // poller replaces the running one, so the old loop stops and its
         // terminal never lands. A stalled/errored reporter (no live poller
-        // left) is recovered either way, so a transient failure cannot pause
+        // left, or one a swap of its surroundings took off the page) is
+        // recovered either way, so a transient failure cannot pause
         // refreshes for good.
-        var running = rep.querySelector && rep.querySelector('.treebar-poller-inner[hx-trigger]');
+        var running = rep.isConnected && rep.querySelector('.treebar-poller-inner[hx-trigger]');
         if (running && (n <= (rep.__htmxoCycleSeq || 0) || key === rep.__htmxoCycleKey)) return;
         target.removeAttribute(BUSY);
       }
@@ -41123,8 +41229,8 @@ live_refresh_script() = _dom_membership_script(raw"""
       rep.__htmxoSwapStyle = style;
       rep.__htmxoCycleSeq = n;
       rep.__htmxoCycleKey = key;
-      rep.hidden = false;
-      rep.innerHTML = resp;
+      showReporter(target, rep);
+      slotOf(rep).innerHTML = resp;
       if (window.htmx && window.htmx.process) window.htmx.process(rep);
       takeOverLater(target, rep);
       return;
@@ -41161,8 +41267,7 @@ live_refresh_script() = _dom_membership_script(raw"""
         var offer = offerTerminal(live, content, swap, d);
         if (offer) swapTerminal(live, offer.serverResponse, offer.swapOverride || swap);
       }
-      rep2.innerHTML = '';
-      rep2.hidden = true;
+      rest(rep2);
       var still = live.id ? document.getElementById(live.id) : live;
       if (still && still.removeAttribute) still.removeAttribute(BUSY);
       return;
@@ -41519,8 +41624,12 @@ auto_terminal_script() = h.script(Raw(raw"""
     var parent = w && w.parentNode;
     if (!w || !w.isConnected || !parent) return;
     parent.removeChild(w);
-    if (parent.classList && parent.classList.contains('htmxo-live-reporter') &&
-        !parent.firstElementChild) parent.hidden = true;
+    // A live refresh's reporter (or its cell, a row's) left empty: that
+    // refresh is over.
+    var rep = parent.closest ? parent.closest('.htmxo-live-reporter') : null;
+    if (!rep || parent.firstElementChild) return;
+    if (window.htmxoLiveAnswered) window.htmxoLiveAnswered(rep);
+    else rep.hidden = true;
   }
   document.addEventListener('htmx:beforeOnLoad', function(evt) {
     var d = (evt && evt.detail) || {}, xhr = d.xhr, poll = d.elt;
@@ -41582,12 +41691,20 @@ auto_terminal_script() = h.script(Raw(raw"""
   // answer to act on, and the poller goes once htmx has finished this response:
   // a microtask runs only when the script stack empties, after htmx's
   // `htmx:afterRequest`. A running answer leaves it, as does a poll that a morph
-  // reused and a poller a live refresh diverted, which that script clears.
+  // reused. A poller a live refresh diverted displaced nothing: its refresh is
+  // over, and its reporter leaves at the same moment (`htmxoLiveAnswered`).
   // Returns where the operation started, when that is known.
   window.htmxoPollerAnswered = function(d, content) {
     var config = d.requestConfig || {}, poll = config.elt;
     if (!content.closest('.treebar-terminal-content') || !pollRequest(poll) ||
-        stalePoll(poll, config.path) || poll.closest('.htmxo-live-reporter')) return null;
+        stalePoll(poll, config.path)) return null;
+    var rep = poll.closest('.htmxo-live-reporter');
+    if (rep) {
+      Promise.resolve().then(function() {
+        if (window.htmxoLiveAnswered) window.htmxoLiveAnswered(rep);
+      });
+      return null;
+    }
     // Its headers already send this answer elsewhere: `retire` has the poller.
     var r = d.xhr && d.xhr.__htmxoRetire;
     if (r) return r.origin;
