@@ -404,8 +404,10 @@ end
             document.body.addEventListener('htmx:historyCacheHit', () => events.hit++);
             const tab = name => document.querySelector('#ts > nav a[data-tab-name="' + name + '"]');
             const open = () => document.querySelector('#ts > nav a.contrast').dataset.tabName;
+            // The tabs whose panels show, by name: one, the open tab's.
             const shown = () => Array.from(document.querySelectorAll('#ts > .tab-panel'))
-                .filter(p => !p.classList.contains('u-hidden')).map(p => p.dataset.panel);
+                .filter(p => !p.classList.contains('u-hidden'))
+                .map(p => document.querySelector('#ts > nav a[data-panel="' + p.dataset.panel + '"]').dataset.tabName);
             const region = () => document.getElementById('region').textContent;
             const seen = () => ({tab: open(), panels: shown(), region: region(), search: location.search,
                                  hash: location.hash, events: Object.assign({}, events)});
@@ -434,7 +436,7 @@ end
                       open() === 'lage' && shown().join() === 'lage' && events.restore === 1, seen());
                 // Forward to the swapped page again with htmx's snapshots gone: htmx fetches the
                 // page anew, which shows its default tab, and the page shows the tab its address names.
-                localStorage.removeItem('htmx-history-cache');
+                sessionStorage.removeItem('htmx-history-cache');
                 history.forward();
                 await tick(1200);
                 check('forward-refetch-shows-tab', region() === 'b' && location.search === '?region=b&tab=methode' &&
