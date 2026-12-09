@@ -26057,7 +26057,8 @@ if (document.body) htmxoSearchRestore(document.body);
 // `--htmxo-table-head-h` on the table (rows scroll into view below both). A
 // `.table-wrap` is `data-htmxo-width="fits"` while its table fits it, which
 // drops the sideways scroll box so the header can stick to the window, else
-// `"wide"`: a window-tall box scrolling both ways with the header at its top.
+// `"wide"`: a window-tall box scrolling both ways with the header at its top
+// (below the line once the page scrolls past that top: `htmxoStickyBoxPlace`).
 // Measure new tables and toolbars after the swap's column sizing and before
 // paint. Later resizes run in a separate task because measuring inside the
 // observer's callback could re-notify it in the same frame. A nested table's
@@ -26098,8 +26099,57 @@ function htmxoStickyMeasure(el) {
         if (wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
         held.detail = held.width === 'wide' ? htmxoDetailBox(table, wrap) : null;
         htmxoDetailBoxSet(wrap, held.detail);
+        if (held.width === 'wide' && !wrap.parentElement.closest('td, th')) {
+            window.htmxoStickyBoxes.set(wrap, htmxoStickyScroller(wrap));
+            held.boxTop = htmxoStickyBoxPlace([wrap])[0];
+        } else {
+            window.htmxoStickyBoxes.delete(wrap);
+            if (table.tHead && table.tHead.style.getPropertyValue('--htmxo-box-top')) table.tHead.style.removeProperty('--htmxo-box-top');
+        }
     }
     window.htmxoStickyHeld.set(table, held);
+}
+// A wide table's header sticks at its box's top, and the box scrolls with the
+// page: a page scrolled past the box's top (a reader's fling, `scrollIntoView`)
+// took the header under the table's stuck line (its toolbar, or an app's sticky
+// header at `--htmxo-sticky-top`). So the box's top, from the top of what
+// scrolls it (the window, or a bounded tab result), goes into `--htmxo-box-top`
+// on the header, and the CSS sticks the header as far below the box's top as
+// the line reaches into the box. Every box is read before any is written, so a
+// scroll lays the page out once. A swap puts back the last value without
+// reading layout; the next frame reads the box again.
+window.htmxoStickyBoxes = window.htmxoStickyBoxes || new Map();
+function htmxoStickyScroller(wrap) {
+    for (let el = wrap.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (/^(auto|scroll|hidden)$/.test(style.overflowY)) return el;
+    }
+    return null;
+}
+function htmxoStickyBoxPlace(wraps) {
+    const read = wraps.map(wrap => {
+        const table = wrap.isConnected && wrap.dataset.htmxoWidth === 'wide' && wrap.querySelector(':scope > table[data-htmxo-sticky]');
+        if (!table || !table.tHead) { window.htmxoStickyBoxes.delete(wrap); return null; }
+        const scroller = window.htmxoStickyBoxes.get(wrap);
+        // Sticky offsets count from the scroller's content edge; the window's is its top.
+        const edge = scroller && scroller.isConnected ? scroller.getBoundingClientRect().top + scroller.clientTop +
+            (parseFloat(getComputedStyle(scroller).paddingTop) || 0) : 0;
+        return {table, top: wrap.getBoundingClientRect().top - edge + 'px'};
+    });
+    return read.map(r => {
+        if (!r) return null;
+        const head = r.table.tHead, held = window.htmxoStickyHeld.get(r.table);
+        if (head.style.getPropertyValue('--htmxo-box-top') !== r.top) head.style.setProperty('--htmxo-box-top', r.top);
+        if (held) held.boxTop = r.top;
+        return r.top;
+    });
+}
+function htmxoStickyBoxScroll(e) {
+    const boxes = window.htmxoStickyBoxes;
+    if (!boxes.size) return;
+    const t = e.target, page = t === document || t === document.documentElement || t === document.scrollingElement;
+    const moved = Array.from(boxes.keys()).filter(w => w !== t && (page || (t instanceof Element && t.contains(w))));
+    if (moved.length) htmxoStickyBoxPlace(moved);
 }
 // A wide table's detail rows are read in its box's visible width, not the
 // table's, and stay at the box's start while the columns scroll sideways (the
@@ -26138,6 +26188,8 @@ function htmxoStickyRestore(el) {
     const wrap = table.parentElement;
     if (held.width && wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
     if (held.width) htmxoDetailBoxSet(wrap, held.detail);
+    const head = held.boxTop && held.width === 'wide' && table.tHead;
+    if (head && head.style.getPropertyValue('--htmxo-box-top') !== held.boxTop) head.style.setProperty('--htmxo-box-top', held.boxTop);
 }
 function htmxoStickyQueue(el) {
     (window.htmxoStickyPending || (window.htmxoStickyPending = new Set())).add(el);
@@ -26181,6 +26233,12 @@ function htmxoStickyTrack(elt) {
 }
 function htmxoStickyRestoreAll() {
     window.htmxoStickyTracked.forEach(htmxoStickyRestore);
+    // A swap above a box moves it without a scroll (no scroll anchoring in Safari).
+    if (window.htmxoStickyBoxes.size && !window.htmxoStickyBoxFrame)
+        window.htmxoStickyBoxFrame = requestAnimationFrame(() => {
+            window.htmxoStickyBoxFrame = 0;
+            htmxoStickyBoxPlace(Array.from(window.htmxoStickyBoxes.keys()));
+        });
 }
 if (!window.htmxoStickyBound) {
     window.htmxoStickyBound = true;
@@ -26192,6 +26250,8 @@ if (!window.htmxoStickyBound) {
     });
     document.addEventListener('htmx:afterSettle', htmxoStickyRestoreAll);
     document.addEventListener('DOMContentLoaded', () => htmxoStickyTrack(document.body));
+    // Capturing: a bounded tab result's scroll does not bubble.
+    document.addEventListener('scroll', e => htmxoStickyBoxScroll(e), {capture: true, passive: true});
 }
 if (document.body) htmxoStickyTrack(document.body);
 
@@ -29713,9 +29773,10 @@ to by the keyboard or a `#row-…` link scroll into view below both.
 A table that fits its column scrolls with the page. A table wider than its
 column (`data-htmxo-width="wide"` on its `.table-wrap`) becomes a window-tall
 box that scrolls both ways, with its header at the box top and its sideways
-scrollbar on screen. Only the table's own width decides this: a block in a row
-that is wider than the column runs past it and the page scrolls sideways, so
-give such a block its own scroll box. In that box an open detail row's content
+scrollbar on screen; when the page scrolls past the box's top, the header stays
+just below the line instead of going under it. Only the table's own width
+decides this: a block in a row that is wider than the column runs past it and
+the page scrolls sideways, so give such a block its own scroll box. In that box an open detail row's content
 (a [`master_detail_table`](@ref)'s, eager or lazy) takes the box's visible
 width, not the table's, and stays at the box's start while the columns scroll
 sideways, so its text wraps at the box's edge; a block in it wider than that
@@ -45588,7 +45649,9 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    (`--htmxo-table-toolbar-h`) and the header (`--htmxo-table-head-h`), and
    marks a `.table-wrap` whose table fits it `data-htmxo-width="fits"` (no
    sideways scroll box, so the header sticks to the window) or `"wide"` (a
-   window-tall box scrolling both ways, its header stuck at the box top);
+   window-tall box scrolling both ways, its header stuck at the box top, or
+   as far below it as the page has scrolled the box's top under the line:
+   the runtime gives the header the box's top as `--htmxo-box-top`);
    without the runtime the wrapper keeps its sideways scroll. A table inside
    another table's cell does not stick to the window; a wide one is that box
    too, as tall as the window below the outer table's line and header, with
@@ -45631,7 +45694,7 @@ table[data-htmxo-sticky] > thead { position: sticky; top: calc(var(--htmxo-stick
 table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 .table-wrap[data-htmxo-width="fits"] { overflow: visible; }
 .table-wrap[data-htmxo-width="wide"] { overflow: auto; max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); }
-.table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { top: 0; }
+.table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { top: max(0px, calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-box-top, 100vh))); }
 .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: var(--htmxo-table-head-h, 0px); }
 /* A wide table's open detail is read where the table sits: its content takes
    the box's visible width, not the table's, and stays at the box's start while
@@ -45646,7 +45709,7 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
 }
 :is(td, th) .htmxo-table-toolbar[data-htmxo-sticky], :is(td, th) table[data-htmxo-sticky] > thead { position: static; }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] { max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); }
-:is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { position: sticky; z-index: 1; }
+:is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { position: sticky; top: 0; z-index: 1; }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead th { background-color: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 /* A `presentation=:tabs` page's result taller than its bound

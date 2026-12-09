@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A table wider than its column (a window-tall box that scrolls both ways)
+  keeps its header just below the table's sticky line (its toolbar, an app's
+  sticky header at `--htmxo-sticky-top`, or the window's top) when the page
+  itself scrolls past the box's top, as `scrollIntoView` on a row or a long
+  scroll gesture does. Before, the header stayed at the box's top and went
+  under the toolbar, which covered a `header_groups` row. The table runtime
+  gives the header the box's top as `--htmxo-box-top` on each scroll.
+
 - On a page zoomed by a pinch (a phone's desktop view), the rows scrolled
   beneath a stuck table header no longer show through it: before, they showed
   as dotted lines where two header cells meet and as a pixel row along the
