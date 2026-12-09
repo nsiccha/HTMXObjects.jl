@@ -107,6 +107,10 @@ end
     @test occursin("<meta name=\"theme-color\" content=\"#123456\">", index)
     @test occursin("new URL('sw.js', document.baseURI)", index)
     @test occursin("location.protocol === 'file:'", index)
+    # It registers once the page has loaded and its scripts have run, so the
+    # precache does not compete with the first visit.
+    @test occursin("addEventListener('load', loaded)", index)
+    @test occursin("window.htmxoReady ? htmxoReady(register) : register()", index)
     deep = read(joinpath(dir, "sub", "deep.html"), String)
     @test occursin("href=\"../manifest.webmanifest\"", deep) && occursin("new URL('../sw.js', document.baseURI)", deep)
     @test !occursin("htmxo-offline", read(joinpath(dir, "hx", "part.html"), String))

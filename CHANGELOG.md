@@ -49,6 +49,39 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.258
+
+- A page can paint before its scripts run: `htmx(...; scripts=:after_paint)`
+  (and `pico_page`, which forwards it). The head keeps its stylesheets and an
+  inline loader; every script that held the first paint (htmx and its
+  extensions, hyperscript, the runtime's script blocks, `extra_head` scripts)
+  waits in `<template id="htmxo-scripts">` and runs once the page has painted,
+  in order and as in a parsed head. A runtime script runs only once the page
+  shows what uses it (a table, a tabset, math, code, a component), then or
+  after a later swap; htmx and the blocks acting on its requests run once the
+  page shows an `hx-*` attribute; an app's own script marked
+  `data-htmxo-uses="<selector>"` likewise runs once the page shows a match.
+  Measured on a static dashboard (snag
+  `static-page-head-9be07279`) at 400 kbit/s and a 400 ms round trip: first
+  paint 16.1 s → 2.3 s, the HTML and stylesheets alone; its chart 16.1 s →
+  13.9 s; 60 → 30 requests, 694 → 551 KB.
+  The default `scripts=:blocking` is unchanged.
+- `htmxoReady(fn)` calls `fn` once every script the page's content uses has
+  run; every shell defines it, so page code reads the same in either mode (a
+  new `ready` runtime block, one more `<script>` in a default page's head).
+- A `tabset` whose script runs late opens its tabs from the start and hands
+  them to `tabset_script` when it has run, which restores the keyboard's tab
+  stop and the URL's tab unless the reader opened another one meanwhile. A
+  `card_deck` with `assets=false` likewise waits for `card_deck_script`
+  instead of warning that it is missing.
+- A static export of such a page keeps when each script runs:
+  `StaticExport()` puts a linked runtime block back inline inside the
+  template, with its marks.
+- An offline bundle (`export_site(...; offline)`, `offline_site`) registers
+  its service worker once the page has loaded and its scripts have run, not
+  while the head parses, so the precache no longer competes with the first
+  visit (co-report on the same snag: 1.0 to 3.2 s at 400 kbit/s).
+
 ## 0.1.257
 
 - A table filled through row updates in place of stand-in rows ends with the

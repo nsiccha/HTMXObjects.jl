@@ -267,7 +267,10 @@ function _offline_read_html(html::AbstractString)
 end
 
 # The page's registration of the worker (and its manifest), inserted before
-# its `</head>` or replacing the one an earlier run inserted.
+# its `</head>` or replacing the one an earlier run inserted. The worker
+# registers once the page has loaded and its scripts have run (`htmxoReady`,
+# which a page that runs them after its first paint needs): its precache then
+# does not share the link with what the first visit still has to load.
 function _offline_register!(path, up, theme_color)
     html = replace(read(path, String), _OFFLINE_BLOCK => "")
     at = _offline_read_html(html).head_end
@@ -276,8 +279,10 @@ function _offline_register!(path, up, theme_color)
         "<link rel=\"manifest\" href=\"$(up)$(_OFFLINE_MANIFEST)\">" *
         (isnothing(theme_color) || has_theme ? "" : "<meta name=\"theme-color\" content=\"$(escape_html(theme_color))\">") *
         "<script>(function () { if (!('serviceWorker' in navigator) || location.protocol === 'file:') return; " *
-        "navigator.serviceWorker.register(new URL('$(up)$(_OFFLINE_WORKER)', document.baseURI)).catch(function (e) { " *
-        "console.warn('offline: the service worker did not register: ' + e.message); }); })();</script>" *
+        "var register = function () { navigator.serviceWorker.register(new URL('$(up)$(_OFFLINE_WORKER)', document.baseURI)).catch(function (e) { " *
+        "console.warn('offline: the service worker did not register: ' + e.message); }); }; " *
+        "var loaded = function () { window.htmxoReady ? htmxoReady(register) : register(); }; " *
+        "document.readyState === 'complete' ? loaded() : addEventListener('load', loaded); })();</script>" *
         _OFFLINE_CLOSE
     write(path, SubString(html, 1, prevind(html, at)) * block * SubString(html, at))
     nothing

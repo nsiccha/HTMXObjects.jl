@@ -318,9 +318,14 @@ function card_deck(cards; id::AbstractString, view::Symbol=:grid, views::Bool=tr
 end
 
 # Runs while the deck is inserted — during parsing, or on an htmx swap — so the
-# address's view and card show from the start.
-const _DECK_INIT = "(window.htmxoDeck || (d => console.warn('card_deck: card_deck_script() is not on this page, " *
-    "so the deck has no controls')))(document.currentScript.parentElement)"
+# address's view and card show from the start. On a page whose scripts run
+# after its first paint (`htmx(...; scripts=:after_paint)`) with the deck's
+# script among them, once that script has run (`htmxoReady`).
+const _DECK_INIT = "(d => {" *
+    "const warn = () => console.warn('card_deck: card_deck_script() is not on this page, so the deck has no controls');" *
+    "window.htmxoDeck ? htmxoDeck(d) : " *
+    "window.htmxoReady ? htmxoReady(() => window.htmxoDeck ? htmxoDeck(d) : warn()) : warn();" *
+    "})(document.currentScript.parentElement)"
 
 """
     card_deck_styles()
