@@ -62,13 +62,17 @@
   access log, the runtime tracker, compression, framing and the response write,
   for requests with and without a body. Its precompile workload sends five
   requests to a loopback server on a private router and puts back everything
-  it changed. An app with its own `serve` middleware still compiles the parts
-  specific to that middleware on its first request; `prewarm_routes!` over the
-  live listener warms those.
-- Measured with a two-route app on Julia 1.10 and HTTP.jl 2.17.1, one thread,
-  warmed through `dispatch` (snag `first-http-reque-91aceff0`): the first
-  served `GET /` took 4.8 s, of which the access log showed 1.6 s; it now
-  takes 0.06 s, as a repeated request does.
+  it changed. Two things still compile on an app's first served request: its
+  own `serve` middleware, and HTMXObjects code that packages the app loads
+  after HTMXObjects invalidate. `prewarm_routes!(base, ["/"])` once the server
+  listens warms both.
+- Measured on Julia 1.10 and HTTP.jl 2.17.1, one thread, warmed through
+  `dispatch` (snag `first-http-reque-91aceff0`). A two-route app's first served
+  `GET /` took 4.8 s, of which the access log showed 1.6 s; it now takes
+  0.07 s, as a repeated request does. The reporter's Recipes app took 8.2 s
+  (3.3 s logged) and now takes 1.7 s (0.15 s logged), the rest compiling code
+  its other packages invalidate; with `prewarm_routes!(base, ["/"])` after its
+  warm-up (1.9 s at startup) it took 0.13 s.
 
 ## 0.1.258
 
