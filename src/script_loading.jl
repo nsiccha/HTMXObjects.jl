@@ -45,7 +45,12 @@ const _SCRIPT_USES = (
     redirect_history = _SCRIPT_WITH_HTMX,
     modifier_click = _SCRIPT_WITH_HTMX,
     live_region = _SCRIPT_WITH_HTMX,
-    treebars_script = _script_shown(".treebar-board, .treebar-poller"; with="htmx"),
+    # Treebars' script ticks the running clocks of any tree and keeps a
+    # reader's choices across updates, and `treebarRender` (Treebars 0.1.13)
+    # draws a Web Worker's snapshots into a `.treebar-ws-frame`: any Treebars
+    # markup uses it, so a page without htmx that shows a tree, or the frame
+    # it will draw into, has it once `htmxoReady` calls back.
+    treebars_script = _script_shown(".treebar-node, .treebar-ws-frame, .treebar-board, .treebar-poller"; with="htmx"),
     live_refresh = _SCRIPT_WITH_HTMX,
     auto_terminal = _SCRIPT_WITH_HTMX,
     mutation_poll = _SCRIPT_WITH_HTMX,

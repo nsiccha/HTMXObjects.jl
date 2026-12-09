@@ -4120,7 +4120,11 @@ other `extra_head` element stays as given. A static export
 or recording ([`static_transform`](@ref)) puts the runtime back inline, so
 exported pages stay standalone; `StaticExport(; runtime=:linked)` keeps the
 links instead, for a bundle that carries the files once
-([`copy_vendorfiles`](@ref)). Behind a
+([`copy_vendorfiles`](@ref)). Either way it leaves out the five blocks that
+drive a live server's operation pollers, which the Treebars assets bring
+(`live_refresh`, `auto_terminal`, `mutation_poll`, `operation_stream`,
+`sent_ahead`): an export answers every operation blocking, so its pages hold no
+poller. Treebars' own stylesheet and script stay. Behind a
 path-stripping proxy, pass the request mount with the prefix:
 `assets=__prefix__ * "/vendor"` in a root `__page__`. The default
 `runtime=:inline` leaves the page byte-identical.
@@ -4139,7 +4143,11 @@ they add are called after them. A script of the runtime runs only once the
 page shows what uses it, at the first paint or whenever a swap or a script
 brings it: the table runtime with a table, `tabset_script` with a tabset,
 `math_script` with math, `syntax_script` with highlighted code, a component's
-script with the component. htmx, its extensions and the blocks that act on its
+script with the component, and Treebars' script (with the Treebars extension
+loaded) with any Treebars markup: a progress tree (`.treebar-node`), a
+board, a poller, or the `.treebar-ws-frame` that `treebarRender` draws a
+browser-side snapshot into, so a page without htmx that shows a tree ticks
+its running clocks. htmx, its extensions and the blocks that act on its
 requests run once the page shows an htmx attribute (`hx-*`, `data-hx-*`,
 `sse-connect`, `ws-connect`), so a static page without one fetches no htmx.
 The browser formatters ([`master_detail_js`](@ref)) and
@@ -7711,7 +7719,11 @@ that request only:
   Treebars poller or a page-load placeholder — and
 - the static transform ([`static_transform`](@ref)) is applied to the route's
   value before serialization; for a full-page request it runs after the
-  `__page__` wrap, so the page chrome is rewritten too.
+  `__page__` wrap, so the page chrome is rewritten too. Since the page holds no
+  poller, the transform leaves out the runtime blocks that drive one
+  (`live_refresh`, `auto_terminal`, `mutation_poll`, `operation_stream`,
+  `sent_ahead`, which `htmx(...; treebars_assets=true)` adds beside Treebars'
+  stylesheet and script), inline, linked or waiting for the first paint.
 
 The caller receives the transformed `HTTP.Response` and writes it wherever it
 wants. Nothing is saved, and no `route!` registration, operation policy, or
@@ -8035,6 +8047,9 @@ Walk a Node tree and make it static-safe under `rules`:
   keeping its query
 - Put a linked page-runtime block (`htmx(...; runtime=:linked)`) back inline,
   unless the spec keeps it linked (`runtime=:linked`)
+- Leave out the runtime blocks that drive a live server's operation pollers
+  (`_STATIC_SERVER_BLOCKS`), inline, linked or after-paint: an exported page
+  never holds a poller
 
 - Leave out what [`private`](@ref Private) content does not show the spec's
   `audience`, and every element that links a page the export leaves out as
@@ -8341,8 +8356,29 @@ function _static_inline_runtime(node::Node, name::Symbol)
     isempty(kept) ? block : Node(HTMX.tag(block), kept, copy(HTMX.children(block)))
 end
 
+# The runtime blocks that drive a live server's operation pollers, which
+# `htmx(...; treebars_assets=true)` carries beside Treebars' own two
+# (`_operation_page_blocks`). A static export answers every operation
+# blocking (`_operation_execution_mode`), so no exported page holds a poller
+# and they could never act: the walk leaves them out.
+const _STATIC_SERVER_BLOCKS = (:live_refresh, :auto_terminal, :mutation_poll,
+                               :operation_stream, :sent_ahead)
+
+# Whether `node` is one of those blocks as a page carries it: linked
+# (`data-htmxo-runtime`), an entry of an after-paint page's template
+# (`data-htmxo-block`), or inline (exactly the block's text).
+function _static_server_block(node::Node)
+    HTMX.tag(node) === :script || return false
+    attrs = HTMX.attrs(node)
+    name = get(attrs, Symbol("data-htmxo-runtime"), get(attrs, Symbol("data-htmxo-block"), nothing))
+    isnothing(name) || return Symbol(name) in _STATIC_SERVER_BLOCKS
+    name = _runtime_block_name(node, _runtime_catalog().texts)
+    !isnothing(name) && name in _STATIC_SERVER_BLOCKS
+end
+
 function _static_walk(node::Node, rules::_StaticRules)
     spec = rules.spec
+    _static_server_block(node) && return _STATIC_REMOVED
     # A linked page-runtime block goes back inline, so an exported page needs
     # nothing from the live vendor mount (`htmx(...; runtime=:linked)`) —
     # unless the bundle carries the runtime files and the spec keeps the link,
@@ -9301,7 +9337,9 @@ can run inside a serving app (it renders in process with
 - **Controls** a static site cannot serve (a non-GET `hx-*`, an unmapped
   `hx-get` with a query) follow `controls`: `:remove` (default) leaves them
   out, `:disable` greys them out ([`StaticExport`](@ref)). A page's linked
-  runtime stays linked, so the bundle carries it once.
+  runtime stays linked, so the bundle carries it once. The scripts that drive
+  a live server's operation pollers are left out, since every operation is
+  answered blocking, and their files are not written.
 - **Aliases.** `aliases` links an address to something else instead of
   rendering it, wherever an answer names it. A target is either another
   address of this app (`/…`), whose file is linked instead (an address that

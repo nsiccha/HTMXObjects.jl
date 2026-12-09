@@ -357,6 +357,12 @@ end
     # The head's libraries and the linked runtime, fetched from vendorfiles.
     @test "vendor/htmx.min.js" in files && "vendor/pico.min.css" in files
     @test "vendor/htmxo/live_region.js" in files
+    # Treebars' own assets, but not the scripts that drive a live server's
+    # pollers: every operation is answered blocking, so no page holds one.
+    @test "vendor/htmxo/treebars_script.js" in files && "vendor/htmxo/treebars_styles.css" in files
+    for name in ("live_refresh", "auto_terminal", "mutation_poll", "operation_stream", "sent_ahead")
+        @test "vendor/htmxo/$name.js" ∉ files
+    end
     # The files a stylesheet loads, at the paths it names them by.
     katex = read(joinpath(dir, "vendor/katex/katex.min.css"), String)
     fonts = [m.captures[1] for m in eachmatch(r"url\(([^)]+\.woff2)\)", katex)]
