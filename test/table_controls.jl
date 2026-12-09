@@ -902,10 +902,13 @@ end
             key=a -> "$id-$(a.id)", master=a -> (h.td(a.name), timing, timing, timing, h.td("passed")),
             detail=a -> h.p(a.name), header_groups=["Mean step time" => 2:4], id)
         # The body cells are red, so red inside the stuck header is a row showing
-        # through it. Control: the same table with Pico's collapsed borders back.
+        # through it. Control: the same table with Pico's collapsed borders back
+        # and without the background its header cells lay beneath them (snag
+        # recipes-consumer-73045290), which covers that strip too.
         style = h.style(Raw("""
             table > tbody > tr > :is(td, th) { background-color: rgb(255, 0, 0) !important; }
-            table:has(> #control) { border-collapse: collapse; }"""))
+            table:has(> #control) { border-collapse: collapse; }
+            table:has(> #control) > thead > tr > th::after { content: none; }"""))
         filler = h.p(repeat("Filler text. ", 200))
         content = h.main(; class="container")(style, h.section(table("fixed")), filler,
             h.section(table("control")), filler, filler)
