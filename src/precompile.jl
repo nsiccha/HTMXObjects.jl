@@ -25,6 +25,100 @@ function _precompile_page_paths()
     nothing
 end
 
+# Requests through what `serve` runs around a route: HTTP.jl's connection task
+# for the handler `serve` builds with its default settings, the request read,
+# the access log, the runtime tracker, compression, framing and the response
+# write, for a request with and without a body and for each response body type
+# `serve` writes. None of it depends on an application, and `dispatch` runs
+# below all of it, so without this an app warmed through `dispatch` compiles it
+# on its first real request (several seconds; snag first-http-reque-91aceff0).
+# The routes live on a private router of `ROUTER`'s type, so the package's own
+# routes stay empty, and everything `serve` and the requests change in the
+# process is put back before the image is written.
+const _SERVED_WORKLOAD_REQUESTS = (
+    # A browser's page and fragment requests: compressed answers.
+    ("GET", "/page", "Accept: text/html\r\nAccept-Encoding: gzip\r\n", ""),
+    ("GET", "/small", "HX-Request: true\r\nAccept-Encoding: gzip\r\n", ""),
+    # A script's request: an uncompressed answer.
+    ("GET", "/page", "", ""),
+    # A form submission: a request with a body.
+    ("POST", "/page", "HX-Request: true\r\nAccept-Encoding: gzip\r\n" *
+        "Content-Type: application/x-www-form-urlencoded\r\n", "label=precompile"),
+    ("POST", "/small", "Content-Type: application/x-www-form-urlencoded\r\n", "label=precompile"),
+)
+
+# The process-wide settings `_serve` installs, read and put back around the
+# workload: `terminate` would reset them, and close a server `serve` started.
+_served_workload_settings() = (OPERATION_LOG[], _SERVER[], _PRESTART_APP[],
+    _OPERATION_STREAM[], _OPERATION_PUSH_APP[], _DEV_MODE[], _EAGER_REVISE_STOP[])
+function _restore_served_workload_settings!(saved)
+    OPERATION_LOG[], _SERVER[], _PRESTART_APP[], _OPERATION_STREAM[],
+        _OPERATION_PUSH_APP[], _DEV_MODE[], _EAGER_REVISE_STOP[] = saved
+    nothing
+end
+
+# One request of the workload over a fresh connection; its status code.
+function _served_workload_request(port, (method, path, headers, body), timeout)
+    head = "$method $path HTTP/1.1\r\nHost: 127.0.0.1\r\n$headers" *
+           "Content-Length: $(ncodeunits(body))\r\nConnection: close\r\n\r\n"
+    socket = Sockets.connect(Sockets.localhost, port)
+    exchange = @async try
+        write(socket, head, body)
+        read(socket, String)
+    finally
+        close(socket)
+    end
+    spent = _prewarm_await(exchange, timeout)
+    spent === nothing ||
+        error(_prewarm_overrun("no answer to $method $path", timeout, spent))
+    answer = fetch(exchange)
+    m = match(r"^HTTP/1\.1 (\d{3})", answer)
+    m === nothing && error("no HTTP answer to $method $path: $(repr(first(answer, 80)))")
+    parse(Int, m[1])
+end
+
+function _precompile_served_requests(; timeout::Float64=60.0)
+    router = HTTP.Router()
+    page = repeat("<p>precompile</p>\n", 128) # over _COMPRESS_MIN_BYTES
+    for method in ("GET", "POST"), (path, body) in (("/page", page), ("/small", "<p>ok</p>"))
+        HTTP.register!(router, method, path, _ ->
+            HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], body))
+    end
+    tracker = runtime_tracker()
+    counts = lock(() -> (tracker.next_request, tracker.total_requests), tracker.lock)
+    saved = _served_workload_settings()
+    statuses = Int[]
+    try
+        # The server's tasks inherit this logger: its access-log lines are
+        # formatted, as in a live app, but not printed into the build log.
+        Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(devnull)) do
+            server = _serve(router; workload=true, host="127.0.0.1", port=0,
+                            listenany=true, async=true, revise=nothing,
+                            parallel=:interactive)
+            finished = false
+            try
+                for request in _SERVED_WORKLOAD_REQUESTS
+                    push!(statuses, _served_workload_request(HTTP.port(server), request, timeout))
+                end
+                finished = true
+            finally
+                # After a failure a request may still be open: close at once.
+                finished ? close(server) : HTTP.forceclose(server)
+            end
+        end
+    finally
+        _restore_served_workload_settings!(saved)
+        # The workload's requests are the ones numbered after `counts`.
+        lock(tracker.lock) do
+            filter!(r -> r.id <= counts[1], tracker.history)
+            filter!(p -> p.first <= counts[1], tracker.inflight)
+            tracker.next_request, tracker.total_requests = counts
+        end
+    end
+    all(==(200), statuses) || error("served workload answered $statuses")
+    statuses
+end
+
 # A small package-owned surface exercises metadata-driven forms without
 # registering a router, starting a server, or executing an application job.
 @htmx struct _PrecompileSurface
@@ -34,6 +128,13 @@ end
 @setup_workload let rows = [(; id=i, name="row $i", amount=i / 10) for i in 1:2]
     @compile_workload begin
         _precompile_page_paths()
+        # Only an optimization: a host without a loopback network still builds
+        # the package, and its first served request compiles this instead.
+        try
+            _precompile_served_requests()
+        catch err
+            @warn "HTMXObjects could not precompile `serve`'s request path; an app's first served request compiles it" exception=(err, catch_backtrace())
+        end
         table = master_detail_table(["Name", "Amount"], rows;
             key=x -> x.id, master=x -> h.tr(h.td(x.name), number_cell(x.amount)),
             detail=x -> h.p(x.name), id="precompile-table")

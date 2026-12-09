@@ -49,6 +49,27 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.259
+
+- A warm-up through `dispatch` now covers an app's first served request.
+  `dispatch` builds the request type `serve` hands a route: on HTTP.jl 2,
+  `HTTP.Request{HTTP.EmptyBody}` for a request without a body (before, always
+  `HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}`, which `serve` builds only for a
+  request with a body). A route is compiled once per request type, so the first
+  bodyless request a server received compiled the route's whole path again.
+- HTMXObjects' package image holds `serve`'s own request path: HTTP.jl's
+  connection task for the handler `serve` builds with its default settings, the
+  access log, the runtime tracker, compression, framing and the response write,
+  for requests with and without a body. Its precompile workload sends five
+  requests to a loopback server on a private router and puts back everything
+  it changed. An app with its own `serve` middleware still compiles the parts
+  specific to that middleware on its first request; `prewarm_routes!` over the
+  live listener warms those.
+- Measured with a two-route app on Julia 1.10 and HTTP.jl 2.17.1, one thread,
+  warmed through `dispatch` (snag `first-http-reque-91aceff0`): the first
+  served `GET /` took 4.8 s, of which the access log showed 1.6 s; it now
+  takes 0.06 s, as a repeated request does.
+
 ## 0.1.258
 
 - A page can paint before its scripts run: `htmx(...; scripts=:after_paint)`

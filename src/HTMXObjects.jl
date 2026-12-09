@@ -22208,6 +22208,17 @@ _dispatch_body(other) = throw(ArgumentError(
     "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
     "got $(repr(typeof(other)))"))
 
+# The request `dispatch` runs, of the type `serve` hands the router for the
+# same request. HTTP.jl 2 reads a request without a body as
+# `HTTP.Request{HTTP.EmptyBody}` and one with a body as
+# `HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}`; the route path is compiled
+# separately for each, so a warm-up through `dispatch` must build the same
+# type for its compiled code to serve the first real request. On HTTP.jl 1.x
+# both forms are the one `HTTP.Request` type.
+_dispatch_request(method, target, headers, body::Vector{UInt8}) =
+    isempty(body) ? HTTP.Request(method, target, headers) :
+                    HTTP.Request(method, target, headers, body)
+
 """
     dispatch_parent(req::HTTP.Request)
 
@@ -22259,6 +22270,9 @@ for a loopback request.
 - `body` — request body as a `String`, `Vector{UInt8}`, or HTTP.jl 2's
   buffered `EmptyBody`/`BytesBody`. A handler can pass `body=req.body`
   directly; buffered bodies copy their unread bytes without consuming them.
+  The route receives the request type [`serve`](@ref) would hand it (on
+  HTTP.jl 2, an `EmptyBody` request when the body is empty), so a warm-up
+  through `dispatch` compiles what the first served request of a route runs.
 - `parent` — an optional Treebars progress node. The route's compute hangs
   under it instead of rooting a fresh `__status__` tree, so a caller
   assembling a larger job (a PDF export fetching embeds, a batch warmup)
@@ -22369,8 +22383,8 @@ function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
     policy = _dispatch_operation_policy(operation_policy)
     lang = _check_lang(lang, "dispatch")
     report = something(_check_report(report, "dispatch"), page_report())
-    req = HTTP.Request(_dispatch_method(method), _dispatch_target(url),
-                       _dispatch_headers(headers), _dispatch_body(body))
+    req = _dispatch_request(_dispatch_method(method), _dispatch_target(url),
+                            _dispatch_headers(headers), _dispatch_body(body))
     parent !== nothing && (req.context[:htmxo_parent_progress] = parent)
     spec !== nothing && (req.context[:htmxo_static_export] = spec)
     policy !== nothing && (req.context[:htmxo_operation_policy] = policy)

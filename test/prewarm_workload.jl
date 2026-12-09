@@ -521,3 +521,31 @@ end
         HTTP.forceclose(server)
     end
 end
+
+@testitem "the package's served-request workload answers and leaves no state behind" setup=[HTMXOTestImports] tags=[:integration, :server] begin
+    # HTMXObjects' own precompile workload sends requests through `serve`'s
+    # path (snag first-http-reque-91aceff0). Everything it changes is written
+    # into the package image, so it must put back what it found, and must not
+    # touch a server the process is already running.
+    tracker = runtime_tracker()
+    ledger() = lock(() -> (tracker.next_request, tracker.total_requests,
+        [r.id for r in tracker.history], sort!(collect(keys(tracker.inflight)))), tracker.lock)
+    @htmx struct ServedWorkloadNeighbour
+        @direct @get served_workload_neighbour() = h.p("still here")
+    end
+    route!(ServedWorkloadNeighbour())
+    running = serve(; host="127.0.0.1", port=0, listenany=true, async=true, revise=nothing)
+    try
+        before = (ledger(), HTMXObjects._served_workload_settings())
+        @test HTMXObjects._precompile_served_requests() == fill(200, length(HTMXObjects._SERVED_WORKLOAD_REQUESTS))
+        @test ledger() == before[1]
+        @test all(map(===, HTMXObjects._served_workload_settings(), before[2]))
+        @test HTMXObjects._SERVER[] === running && isopen(running)
+        # Its routes were on a private router, never on `ROUTER`.
+        @test dispatch(:GET, "/small").status == 404
+        @test HTTP.get("http://127.0.0.1:$(HTTP.port(running))/served_workload_neighbour";
+                       retry=false).status == 200
+    finally
+        terminate()
+    end
+end

@@ -71,3 +71,39 @@ end
         close(server)
     end
 end
+
+@testitem "dispatch hands a route the request type a served request has" setup=[HTMXOTestPorts] tags=[:integration, :server] begin
+    # Routes compile once per request type, so a `dispatch` warm-up covers the
+    # first served request only if both build the same one: on HTTP.jl 2, an
+    # `EmptyBody` request without a body and a `BytesBody` one with a body
+    # (snag first-http-reque-91aceff0).
+    using HTMXObjects, HTTP
+    @htmx struct DispatchRequestTypeApp
+        @get dispatch_request_type() = HTTP.Response(200, string(typeof(__req__)))
+        @post dispatch_request_type_post(; label::String="") =
+            HTTP.Response(200, string(typeof(__req__)))
+    end
+    route!(DispatchRequestTypeApp())
+    served = Dict{String,String}()
+    port = free_port()
+    server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+        served[req.method] = string(typeof(req))
+        HTTP.Response(200, "")
+    end
+    try
+        HTTP.get("http://127.0.0.1:$port/"; retry=false)
+        HTTP.post("http://127.0.0.1:$port/", ["Content-Type" => "application/x-www-form-urlencoded"],
+                  "label=x"; retry=false)
+    finally
+        close(server)
+    end
+    get_type = String(dispatch(:GET, "/dispatch_request_type").body)
+    post_type = String(dispatch(:POST, "/dispatch_request_type_post";
+        headers=["Content-Type" => "application/x-www-form-urlencoded"], body="label=x").body)
+    @test get_type == served["GET"]
+    @test post_type == served["POST"]
+    if isdefined(HTTP, :EmptyBody)
+        @test occursin("EmptyBody", get_type)
+        @test !occursin("EmptyBody", post_type)
+    end
+end
