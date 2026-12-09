@@ -200,3 +200,154 @@ end
         end
     end
 end
+
+@testitem "a stuck header lets no row show through its cells' edges on a page zoomed by a pinch" setup=[TabsetBrowser] tags=[:browser] begin
+    # Snag recipes-consumer-73045290 (reporter Recipes:nutrition): on a phone in
+    # its desktop view (412 x 915 at 2.625 device px, the page laid out 980 px
+    # wide) zoomed to 0.87, the rows scrolled beneath a stuck header showed
+    # through as dotted lines where two header cells meet and as a pixel row at
+    # the header's top: at that scale the cells fall on fractions of a screen
+    # pixel. What the screen shows is read from a real capture.
+    using HTMXObjects, HTTP
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        step = "Das Fleisch herausnehmen und warm stellen, die Sauce passieren und abschmecken."
+        long(x) = h.ol((h.li(step) for _ in 1:40)...)
+        # 30 rows and an open detail: taller than the window, so the wide box scrolls.
+        items = [(; id=i, name="Rezept $i") for i in 1:30]
+        # A table wider than its room (a window-tall box), one that fits it (its
+        # header sticks to the window) and a wide one in another table's detail.
+        wide = master_detail_table(vcat(["Rezept", ColumnSpec("Port."; help="Portionen")], ["Nährwert $j" for j in 1:13]), items;
+            key=x -> "w$(x.id)", master=x -> (h.td(x.name), (h.td("$(j * 111) kcal je Portion") for j in 1:14)...),
+            detail=long, initially_open=x -> x.id == 1, header_groups=["Nährwerte pro Portion" => 3:15], searchable=true)
+        fits = master_detail_table(["Rezept", "Zeit", "kcal"], items; key=x -> "f$(x.id)",
+            master=x -> (h.td(x.name), h.td("20 min"), h.td("450")), detail=long, initially_open=x -> x.id == 1, searchable=true)
+        sub = render_table((; (Symbol("Zutat_$j") => ["$(j * 25) g" for _ in 1:60] for j in 1:24)...); download=false)
+        nested = master_detail_table(["Gruppe", "Anzahl"], items[1:2]; key=x -> "n$(x.id)",
+            master=x -> (h.td(x.name), h.td(x.id)), detail=x -> sub, initially_open=x -> x.id == 1)
+        # Body cells are red and header text is hidden, so red inside a header is
+        # a row showing through it.
+        style = h.style(Raw("""
+            tbody :is(td, td *):not(thead, thead *) { background-color: rgb(255, 0, 0) !important; color: rgb(255, 0, 0) !important; }
+            thead th { color: transparent !important; }
+            thead th * { visibility: hidden !important; }"""))
+        filler = h.p(repeat("Platz. ", 400))
+        content = h.main(; class="container")(style, h.section(; id="s-wide")(wide), filler,
+            h.section(; id="s-fits")(fits), filler, h.section(; id="s-nested")(nested), filler, filler)
+        mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            page = joinpath(directory, "page.html")
+            html = repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing))
+            # A phone's desktop view lays the page out 980 px wide.
+            @test occursin("width=device-width, initial-scale=1", html)
+            write(page, replace(html, "width=device-width, initial-scale=1" => "width=980"))
+            profile = joinpath(directory, "profile")
+            process = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`;
+                stdout=devnull, stderr=devnull); wait=false)
+            try
+                active = joinpath(profile, "DevToolsActivePort")
+                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
+                debug_port = strip(first(readlines(active)))
+                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
+                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
+                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
+                    b = Browser(ws, Ref(0))
+                    TabsetBrowser.call(b, "Emulation.setDeviceMetricsOverride",
+                        "{\"width\":412,\"height\":915,\"deviceScaleFactor\":2.625,\"mobile\":true}")
+                    tables = ("#s-wide .table-wrap > table", "#s-fits .table-wrap > table", "#s-nested td .table-wrap > table")
+                    # `place(i)`: scroll table i's rows under its stuck header and
+                    # answer whether the header is stuck with a row crossing its
+                    # top edge. `seams(i, png)`: the red pixels of a capture inside
+                    # that header, from two device px above its top to three above
+                    # its bottom edge (which lies on the rows), and the area read.
+                    helpers = raw"""
+                        (() => {
+                            const sel = [SELECTORS];
+                            window.tableAt = i => document.querySelector(sel[i]);
+                            window.place = i => {
+                                const t = tableAt(i), w = t.parentElement;
+                                if (i === 0) { window.scrollTo(0, 0); w.scrollTop = 400; }
+                                if (i === 1) window.scrollTo(0, w.getBoundingClientRect().top + scrollY + 400);
+                                if (i === 2) {
+                                    const outer = w.parentElement.closest('table').tHead;
+                                    window.scrollTo(0, w.getBoundingClientRect().top + scrollY - outer.getBoundingClientRect().height);
+                                    w.scrollTop = 300;
+                                }
+                                const r = t.tHead.getBoundingClientRect();
+                                const edge = i === 1 ? w.closest('section').querySelector('.htmxo-table-toolbar').getBoundingClientRect().bottom : w.getBoundingClientRect().top;
+                                const under = Array.from(t.tBodies[0].rows).some(row => {
+                                    const q = row.getBoundingClientRect();
+                                    return !row.hidden && q.top < r.top - 1 && q.bottom > r.top + 1; });
+                                return String(w.dataset.htmxoWidth === (i === 1 ? 'fits' : 'wide') && Math.abs(r.top - edge) < 0.5 && under);
+                            };
+                            window.seams = (i, png) => new Promise(done => {
+                                const t = tableAt(i), v = visualViewport, k = v.scale * devicePixelRatio;
+                                const r = t.tHead.getBoundingClientRect(), img = new Image();
+                                img.onload = () => {
+                                    const c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+                                    const g = c.getContext('2d'); g.drawImage(img, 0, 0);
+                                    const x0 = Math.max(0, Math.floor((r.left - v.offsetLeft) * k)), x1 = Math.min(c.width, Math.floor((r.right - v.offsetLeft) * k));
+                                    const y0 = Math.max(0, Math.floor((r.top - v.offsetTop) * k) - 2), y1 = Math.min(c.height, Math.floor((r.bottom - v.offsetTop) * k) - 3);
+                                    const px = g.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+                                    let red = 0;
+                                    for (let j = 0; j < px.length; j += 4) {
+                                        const R = px[j], G = px[j + 1], B = px[j + 2];
+                                        if (R - Math.max(G, B) > 12 && Math.abs(G - B) <= 12) red++;
+                                    }
+                                    done([red, (x1 - x0) * (y1 - y0)].join(' '));
+                                };
+                                img.src = 'data:image/png;base64,' + png;
+                            });
+                            return 'ready';
+                        })()
+                        """
+                    helpers = replace(helpers, "[SELECTORS]" => "[" * join(("'$s'" for s in tables), ", ") * "]")
+                    function capture()
+                        reply = TabsetBrowser.call(b, "Page.captureScreenshot", "{\"format\":\"png\"}")
+                        String(match(r"\"data\":\"([^\"]+)\"", reply)[1])
+                    end
+                    # Red pixels in table i's stuck header at page scale `scale`.
+                    function shown_through(i, scale)
+                        TabsetBrowser.call(b, "Emulation.setPageScaleFactor", "{\"pageScaleFactor\":$scale}")
+                        @test wait_for(b, "Math.abs(visualViewport.scale - $scale) < 0.01")
+                        @test evaluate(b, "place($(i - 1))") == "true"
+                        sleep(0.2)
+                        red, area = parse.(Int, split(evaluate(b, "seams($(i - 1), '$(capture())')")))
+                        @test area > 10_000
+                        red
+                    end
+                    for scheme in ("light", "dark")
+                        @testset "$scheme" begin
+                            TabsetBrowser.call(b, "Emulation.setEmulatedMedia",
+                                "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"$scheme\"}]}")
+                            @test open_page(b, "file://$page"; ready="document.querySelectorAll('.table-wrap[data-htmxo-width]').length >= 4")
+                            @test evaluate(b, "String(Math.abs(innerWidth - 980) <= 1)") == "true"
+                            @test evaluate(b, helpers) == "ready"
+                            for (i, name) in enumerate(("wide", "fits", "nested")), scale in (0.87, 1.3)
+                                @testset "$name at $scale" begin
+                                    @test shown_through(i, scale) == 0
+                                end
+                            end
+                            # Control: without the background laid beneath the cells the rows show.
+                            evaluate(b, "document.head.insertAdjacentHTML('beforeend', '<style>table[data-htmxo-sticky] > thead > tr > th::after { content: none !important; }</style>'); 'control'")
+                            for (i, name) in enumerate(("wide", "fits", "nested"))
+                                @testset "control $name" begin
+                                    @test shown_through(i, 0.87) > 0
+                                end
+                            end
+                        end
+                    end
+                end
+            finally
+                kill(process)
+                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                wait(process)
+            end
+        end
+    end
+end

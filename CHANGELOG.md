@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- On a page zoomed by a pinch (a phone's desktop view), the rows scrolled
+  beneath a stuck table header no longer show through it: before, they showed
+  as dotted lines where two header cells meet and as a pixel row along the
+  header's top. Each stuck header cell lays the line's background
+  (`--htmxo-sticky-bg`) beneath itself, so the header's text and rules are
+  where they were; a `header_groups` header's text is now drawn in subpixel
+  colours, as a plain header's already was.
+
 - Error logs no longer print a request body's content as `body_params:`. A
   body that is not a form, such as a file uploaded with curl's
   `--data-binary @file` (labelled `application/x-www-form-urlencoded` by

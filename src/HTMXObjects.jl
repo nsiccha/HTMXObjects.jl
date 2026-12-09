@@ -45601,7 +45601,20 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    its leaves, and the header's bottom rule scrolled away with them. Separate
    borders with no spacing belong to their cells and stick with them; Pico's
    cells draw only a bottom border, so a table that is not stuck looks the
-   same. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
+   same. On a page zoomed by a pinch (a phone's desktop view) the header's
+   cells fall on fractions of a screen pixel, and the rows scrolled beneath
+   showed through each pixel that a cell covers only in part: as dotted lines
+   where two cells meet, along the header's edges and in the pixel row at its
+   top, which a wide table's box rounds its clip out to. So each stuck header
+   cell lays the line's background (`--htmxo-sticky-bg`) beneath it, a pixel
+   past its sides and two above its top, down to the foot of its rule (Pico's
+   `--pico-border-width`): an `::after` box under every cell of the header
+   (`z-index: -1` in the header's stacking context), so it covers no cell's
+   text or rule, only what lies behind them. The cell is `position: relative`
+   to hold it, with no specificity: a cell an app positions holds it as well.
+   A header that does not stick (in a cell, and not wide) has none. Header
+   text is then drawn in subpixel colours throughout, as a plain header's
+   already was. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
    unlayered. */
 .htmxo-table-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
 .htmxo-table-toolbar[hidden], .htmxo-table-toolbar > label[hidden] { display: none; }
@@ -45613,6 +45626,8 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
 .htmxo-table-toolbar[data-htmxo-sticky] { position: sticky; top: var(--htmxo-sticky-top, 0px); z-index: 3; padding-block: .35rem; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); }
 table[data-htmxo-sticky] { border-collapse: separate; border-spacing: 0; }
 table[data-htmxo-sticky] > thead { position: sticky; top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px)); z-index: 2; }
+:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th { position: relative; }
+:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th::after { content: ""; position: absolute; inset: -2px -1px calc(-1 * var(--pico-border-width, 0px)) -1px; z-index: -1; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); pointer-events: none; }
 table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 .table-wrap[data-htmxo-width="fits"] { overflow: visible; }
 .table-wrap[data-htmxo-width="wide"] { overflow: auto; max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); }
