@@ -4162,9 +4162,10 @@ inline `<script>` in the body, waits for them with `htmxoReady(fn)`: it calls
 default mode, where every shell defines it too). Code that inserts markup and
 then calls into the runtime calls it from `htmxoReady` after inserting, so the
 script that markup uses runs first. A library whose markup calls it while the
-page parses, such as an AlgebraOfVega figure's inline `AoV.embed`, needs the
-same wait before its pages can use this mode. The default `scripts=:blocking`
-leaves the head as it was.
+page parses needs the same wait before its pages can use this mode; an
+AlgebraOfVega figure's inline `AoV.embed` waits from AlgebraOfVega 0.2.148, so
+its figures draw in this mode. The default `scripts=:blocking` leaves the head
+as it was.
 
 Returns an [`HTMLDocument`](@ref) — the `<html>` element together with the
 `<!DOCTYPE html>` preamble, so the page renders in standards mode.
