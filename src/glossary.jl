@@ -286,22 +286,46 @@ _glossary_matches(g::Glossary, text::AbstractString) =
 _glossary_href(g::Glossary, t::GlossaryTerm) = string(g.href, "#term-", t.id)
 
 """
-    glossary_section(g::Glossary; level=nothing)
+    glossary_section(g::Glossary; level=nothing, browse=true, collapsed=(level != 1))
 
 The glossary as a section headed `g.title`: each term with its definition, at
 its address `#term-<id>`, alphabetically, or for a glossary given by topic,
-each topic as a section of its own, in the order written. An entry shows the
+each topic under its own heading, in the order written. An entry shows the
 term's other names (`also`) and ends with links to its related entries
 (`see`), labelled in the page's language (`Also:` / `See also:`, `Auch:` /
-`Siehe auch:` under `__lang__ = "de"`). A link that opens an entry highlights
-it. A private entry is marked for a private reader and left out of a public
-answer; so is a topic whose terms are all private, its heading included.
+`Siehe auch:` under `__lang__ = "de"`). A private entry is marked for a private
+reader and left out of a public answer; so is a topic whose terms are all
+private, its heading included.
 
-In HTML the entries are a definition list (`dl.htmxo-glossary`, each `dt`
-holding the term as a `dfn`); in Markdown each entry is a paragraph opening
-with the term as a span carrying its address
-(`[**Registerzelle**]{#term-registerzelle} — …`), which Pandoc reads, so links
-to it resolve in a [`pdf_report`](@ref) too. Its text links no terms.
+In HTML each entry is a card of a [`card_deck`](@ref) (`browse=true`): one
+search box finds entries by their term, other spellings (`forms`), other names
+and definition, with a count of the entries left and a note when none is; the
+topics are pills, `All (100) · Raum (12) · …`, each with its number of entries
+(while a search is typed, of the entries it leaves), on as many lines as they
+need; on a phone (a touch screen narrower than 576 px) they are one row that
+the finger swipes sideways, so the bar that stays at the top while the entries
+scroll is the search box and that row. A link to an entry (`#term-<id>`), from the page or from another page,
+opens the glossary, clears a search or topic that hides the entry, brings it
+into view and highlights it ([`glossary_script`](@ref)). The deck writes nothing
+into the address, and works as well in a static export. `browse=false` writes
+the entries as a definition list instead (`dl.htmxo-glossary`, each `dt`
+holding the term as a `dfn`), under one heading per topic.
+
+`collapsed=true` puts the glossary behind one bar, in the shared disclosure
+style ([`pico_bridge`](@ref)), that holds its heading and its size
+(`Glossary · 100 terms in 11 topics`; `Glossar · 100 Begriffe in 11 Themen`
+under `__lang__ = "de"`). That is the default where the glossary sits among
+other content (no `level=1`), such as below a CV or at the end of an article;
+a page that is the glossary alone (`level=1`) shows it open. A link to the
+glossary opens the bar as one to an entry does: to its section (in a
+`numbered` document, `#section-<n>`), or to an element of the page that begins
+with it, such as an app's `<section id="glossary">` around it that a nav links
+to.
+
+In Markdown, `?plain` and a [`pdf_report`](@ref) the glossary is the same in
+every form: each topic a section, each entry a paragraph opening with the term
+as a span carrying its address (`[**Registerzelle**]{#term-registerzelle} — …`),
+which Pandoc reads, so links to it resolve in a PDF too. Its text links no terms.
 
 `level` is the section's [`SemanticSection`](@ref) level. A page that is the
 glossary alone passes `level=1`: `g.title` is then the page's `<h1>` / `#`
@@ -309,12 +333,100 @@ and the topics `<h2>` / `##`, as on a page that writes its own title above its
 sections. Left out, the section opens where the nesting places it (`<h2>` at
 the top of a page, below the page's own title).
 """
-glossary_section(g::Glossary; level=nothing) = isempty(g.topics) ?
-    SemanticSection(g.title, _GlossaryEntries(g, g.terms); level) :
-    SemanticSection(g.title, Any[_glossary_topic_section(g, topic, terms) for (topic, terms) in g.topics]; level)
+function glossary_section(g::Glossary; level=nothing, browse::Bool=true, collapsed::Bool=level != 1)
+    section = isempty(g.topics) ? SemanticSection(g.title, _GlossaryEntries(g, g.terms); level) :
+        SemanticSection(g.title, Any[_glossary_topic_section(g, topic, terms) for (topic, terms) in g.topics]; level)
+    browse || collapsed ? _GlossarySection(section, g, browse, collapsed) : section
+end
 
 _glossary_topic_section(g, topic, terms) = let section = SemanticSection(topic, _GlossaryEntries(g, terms))
     all(t -> t.private, terms) ? private(section) : section
+end
+
+# The glossary's section in its browse form or collapsed. Every format but
+# HTML writes `section`, the glossary's section as a definition list, and so
+# does the section's numbering in a `numbered` document: only the HTML of what
+# stands below the heading differs.
+struct _GlossarySection <: SemanticNode
+    section::SemanticSection
+    glossary::Glossary
+    browse::Bool
+    collapsed::Bool
+end
+
+# Runs `f` on the section's HTML peer where it renders: built at the level it
+# opens at, with its number, and its content one level below, as a
+# `SemanticSection`'s.
+_glossary_section_peer(f, s::_GlossarySection) =
+    _semantic_heading(_semantic_opening_level(s.section)) do level
+        _numbered_section(s.section, level) do number, anchor
+            f(_glossary_section_node(s, level, number, anchor))
+        end
+    end
+
+function _glossary_section_node(s::_GlossarySection, level, number, anchor)
+    heading = h(_semantic_heading_tag(level), _section_number_nodes(number)..., s.section.title)
+    body = s.browse ? Any[_GlossaryDeck(s.glossary)] : s.section.children
+    attrs = (; class="htmxo-semantic-section htmxo-glossary-section", _semantic_anchor_attrs(anchor)...)
+    s.collapsed || return h.section(heading, body...; attrs...)
+    summary = h.summary(heading, h.span(_glossary_size_text(s.glossary); class="htmxo-glossary-size"))
+    h.section(h.details(summary, body...; class="htmxo-glossary-disclosure"); attrs...)
+end
+
+_semantic_html_node(s::_GlossarySection) = _glossary_section_peer(identity, s)
+Base.show(io::IO, mime::MIME"text/html", s::_GlossarySection) =
+    _glossary_section_peer(node -> show(io, mime, node), s)
+# A static export builds the peer for the export's reader, who decides the size
+# the bar gives, and walks it at the section's level.
+_static_walk(s::_GlossarySection, rules::_StaticRules) = _with_audience(rules.spec.audience) do
+    _glossary_section_peer(node -> _static_walk(node, rules), s)
+end
+for mime in (MIME"application/vnd.hyperview+xml", MIME"text/markdown", MIME"text/plain")
+    @eval Base.show(io::IO, m::$mime, s::_GlossarySection) = show(io, m, s.section)
+end
+_semantic_hxml_node(s::_GlossarySection) = _semantic_hxml_node(s.section)
+_strip_md_chrome(s::_GlossarySection) = _strip_md_chrome(s.section)
+
+# The glossary's size, as its reader sees it: "100 terms in 11 topics".
+function _glossary_size_text(g::Glossary)
+    audience = _ambient_audience()
+    labels = _lang_entry(_GLOSSARY_LABELS, page_lang())
+    counted(n, (one, many)) = string(n, " ", n == 1 ? one : many)
+    terms = counted(count(t -> _glossary_shown(t, audience), g.terms), labels.terms)
+    isempty(g.topics) && return terms
+    topics = counted(count(((_, ts),) -> any(t -> _glossary_shown(t, audience), ts), g.topics), labels.topics)
+    _fill_text(labels.size; terms, topics)
+end
+
+# The entries as a `card_deck`, one card per entry its reader sees, under the
+# entry's topic, at the entry's address. A related entry links as in the list.
+struct _GlossaryDeck <: SemanticNode
+    glossary::Glossary
+end
+
+function _semantic_html_node(d::_GlossaryDeck)
+    g = d.glossary
+    audience = _ambient_audience()
+    lang = page_lang()
+    labels = _lang_entry(_GLOSSARY_LABELS, lang)
+    entries = _GlossaryEntries(g, g.terms)
+    topics = isempty(g.topics) ? Pair{Union{Nothing,String},Vector{GlossaryTerm}}[nothing => g.terms] : g.topics
+    cards = [(; id="term-" * t.id, group=topic, content=_glossary_card(entries, t, audience, labels),
+                search=t.forms[2:end])
+             for (topic, terms) in topics for t in terms if _glossary_shown(t, audience)]
+    texts = card_deck_texts(_lang_locale(_GLOSSARY_LABELS, lang);
+                            label=g.title, search=labels.search, no_match=labels.no_match, groups=labels.topic)
+    card_deck(cards; id="htmxo-glossary", views=false, group_counts=true, radio_max=typemax(Int),
+              view_param=nothing, card_param=nothing, texts, class="htmxo-glossary-deck")
+end
+Base.show(io::IO, mime::MIME"text/html", d::_GlossaryDeck) = show(io, mime, _semantic_html_node(d))
+
+# An entry's card: the term, its definition, its other names and its related
+# entries; a private entry's marked as a whole.
+function _glossary_card(entries, t, audience, labels)
+    names, see = _glossary_entry_notes(entries, t, audience, labels)
+    parts = Any[h.p(h.dfn(t.term); class="htmxo-glossary-term"), h.p(t.definition), names..., see...]
+    t.private ? private(h.div(parts...)) : parts
 end
 
 # A section's list of entries, written by each format in its own form; plain
@@ -328,7 +440,13 @@ struct _GlossaryEntries <: SemanticNode
 end
 _GlossaryEntries(g::Glossary, terms) = _GlossaryEntries(g, terms, false)
 
-const _GLOSSARY_LABELS = (en = (also = "Also", see = "See also"), de = (also = "Auch", see = "Siehe auch"))
+const _GLOSSARY_LABELS = (
+    en = (also = "Also", see = "See also", terms = ("term", "terms"), topics = ("topic", "topics"),
+          size = "{terms} in {topics}", topic = "Topic", search = "Search the glossary…",
+          no_match = "No entry matches the search."),
+    de = (also = "Auch", see = "Siehe auch", terms = ("Begriff", "Begriffe"), topics = ("Thema", "Themen"),
+          size = "{terms} in {topics}", topic = "Thema", search = "Glossar durchsuchen…",
+          no_match = "Kein Eintrag passt zur Suche."))
 
 # What a reader of `audience` sees of an entry.
 _glossary_shown(t::GlossaryTerm, audience) = !t.private || audience !== :public
@@ -355,6 +473,14 @@ end
 
 # The entry's term and definition; a private entry's each carry the private mark.
 function _glossary_entry_html(entries, t, audience, labels)
+    names, see = _glossary_entry_notes(entries, t, audience, labels)
+    entry = Any[h.dt(h.dfn(t.term); id="term-" * t.id), h.dd(t.definition, names..., see...)]
+    t.private ? Any[private(entry)] : entry
+end
+
+# The lines after an entry's definition: its other names, and links to the
+# related entries its reader sees.
+function _glossary_entry_notes(entries, t, audience, labels)
     names = isempty(t.also) ? () : (h.small(labels.also, ": ", _glossary_also_text(t)),)
     related = _glossary_related(entries, t, audience)
     links = Any[]
@@ -364,8 +490,7 @@ function _glossary_entry_html(entries, t, audience, labels)
         push!(links, r.private ? private(link; mark=false) : link)
     end
     see = isempty(links) ? () : (h.small(labels.see, ": ", links...),)
-    entry = Any[h.dt(h.dfn(t.term); id="term-" * t.id), h.dd(t.definition, names..., see...)]
-    t.private ? Any[private(entry)] : entry
+    names, see
 end
 
 Base.show(io::IO, mime::MIME"text/html", entries::_GlossaryEntries) = show(io, mime, _semantic_html_node(entries))
@@ -745,6 +870,8 @@ _glossary_uses!(used, value::Private, g) = _glossary_uses!(used, _shown(value), 
 _glossary_uses!(used, value::_PrivateMark, g) = _glossary_uses!(used, value.content, g)
 _glossary_uses!(used, value::SemanticNode, g) = _glossary_uses!(used, _semantic_html_node(value), g)
 _glossary_uses!(used, value::_GlossaryEntries, g) = nothing
+_glossary_uses!(used, value::_GlossarySection, g) = _glossary_uses!(used, value.section, g)
+_glossary_uses!(used, value::_GlossaryDeck, g) = nothing
 _glossary_uses!(used, value::_LinkedProse, g) = _glossary_uses!(used, value.node, g)
 _glossary_uses!(used, value::_LabelledControl, g) = _glossary_uses!(used, value.control, g)
 _glossary_uses!(used, value::_MDCompanionRow, g) = _glossary_uses!(used, value.row, g)
@@ -845,6 +972,16 @@ the entry. The ⓘ of an explained column opens its box the same way: on hover,
 and pinned by a click or tap of any pointer; a click or tap on the ⓘ never
 sorts the column, a tap on its label still does.
 
+A link to an entry of a [`glossary_section`](@ref) in its browse form, and a
+page opened at one (`#term-<id>`), open the glossary when it is collapsed,
+clear a search or topic that hides the entry, and bring the entry into view,
+highlighted. A link to the collapsed glossary itself, and a page opened at it,
+open it as well and bring it into view as any link's target: an address naming
+the glossary's section or anything inside it, or an element that begins with
+the glossary, such as an app's own `<section id="glossary">` around it that a
+nav links to. An element that only holds the glossary further down,
+such as a page's `<main>`, leaves it closed.
+
 Without the runtime, the stylesheet ([`htmxo_utility_styles`](@ref)) still
 opens the box below the term while it is hovered or focused, and a tap follows
 the link.
@@ -942,5 +1079,60 @@ glossary_script() = h.script(Raw(raw"""
   };
   document.addEventListener('scroll', follow, true);
   window.addEventListener('resize', follow);
+
+  // A link on the page or the address that asks for a glossary opens it when
+  // it is collapsed. It asks for it when its target is the glossary's section,
+  // its bar or anything inside it, such as an entry (`#term-<id>`), or an
+  // element that begins with the glossary, such as an app's own
+  // `<section id="glossary">` around it that a nav links to. A target that
+  // only holds the glossary further down (a page's `<main>`) leaves it closed.
+  // An entry of a glossary in its browse form is also shown: a search or topic
+  // that hides it is cleared (`htmxoDeck.show`), and it is brought into view,
+  // where `:target` highlights it. A link on the page opens the glossary before
+  // the browser follows it, so the browser scrolls to the target as to any.
+  // A glossary in a hidden tab's panel opens with its tab only after that:
+  // `url_anchor_script` opens the tab (`htmxoTabReveal`) and lands on the
+  // entry, so the tab is written on the link's own history entry.
+  function targetOf(hash) {
+    var id;
+    try { id = decodeURIComponent(hash.slice(1)); } catch (_) { return null; }
+    return id ? document.getElementById(id) : null;
+  }
+  function glossaryOf(target) {
+    var box = target.closest('details.htmxo-glossary-disclosure');
+    if (box) return box;
+    for (var el = target; el; el = el.firstElementChild) {
+      if (el.matches('.htmxo-glossary-section')) return el.querySelector(':scope > details.htmxo-glossary-disclosure');
+    }
+    return null;
+  }
+  // True when it opened the glossary or showed an entry: what the browser
+  // scrolled to before then has moved or was hidden, so an address brings its
+  // target into view again, as the browser does after a link's click.
+  function reveal(target) {
+    var box = glossaryOf(target), changed = false;
+    if (box && !box.open) { box.open = true; changed = true; }
+    var deck = /^term-/.test(target.id) && target.closest('.htmxo-glossary-deck') ? target.closest('[data-htmxo-deck]') : null;
+    if (deck) {
+      if (window.htmxoDeck && window.htmxoDeck.show) window.htmxoDeck.show(deck, target.id);
+      changed = true;
+    }
+    return changed;
+  }
+  function revealHash() {
+    var target = targetOf(location.hash);
+    if (target && reveal(target)) target.scrollIntoView({block: 'start'});
+  }
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var link = e.target instanceof Element ? e.target.closest('a[href*="#"]') : null;
+    if (!(link instanceof HTMLAnchorElement) || link.origin !== location.origin ||
+        link.pathname !== location.pathname || link.search !== location.search) return;
+    var target = targetOf(link.hash);
+    if (target) reveal(target);
+  });
+  window.addEventListener('hashchange', revealHash);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', revealHash);
+  else revealHash();
 })();
 """))

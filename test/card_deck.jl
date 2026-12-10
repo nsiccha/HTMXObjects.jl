@@ -39,7 +39,11 @@ end
     @test occursin("<div class=\"htmxo-deck-groups\"><fieldset><legend>Group</legend><label><input type=\"radio\" name=\"htmxo-deck-group-karten\" value=\"\" checked=\"true\">All</label><label><input type=\"radio\" name=\"htmxo-deck-group-karten\" value=\"A · Sammlung\">A · Sammlung</label>", s)
     @test occursin(r"<button type=\"button\" data-htmxo-deck-step=\"-1\" aria-label=\"Previous card\" title=\"Previous card\" disabled[^>]*>‹</button><span class=\"htmxo-deck-position\" data-htmxo-deck-position=\"\" aria-live=\"polite\">1 of 6</span><span class=\"htmxo-deck-current-group\" data-htmxo-deck-current-group=\"\">A · Sammlung</span><button type=\"button\" data-htmxo-deck-step=\"1\" aria-label=\"Next card\" title=\"Next card\">›</button>", s)
     @test occursin("<p class=\"htmxo-deck-empty\" data-htmxo-deck-empty-note=\"\" hidden", s) && occursin(">No card matches the search.</p>", s)
-    @test endswith(s, "<script>(window.htmxoDeck || (d => console.warn('card_deck: card_deck_script() is not on this page, so the deck has no controls')))(document.currentScript.parentElement)</script></div>")
+    # The deck sets itself up as it is inserted, waiting for a script that
+    # runs after the page painted (`htmxoReady`), and says when there is none.
+    @test endswith(s, "<script>" * HTMXObjects._DECK_INIT * "</script></div>")
+    @test contains(HTMXObjects._DECK_INIT, "console.warn('card_deck: card_deck_script() is not on this page, so the deck has no controls')")
+    @test contains(HTMXObjects._DECK_INIT, "htmxoReady(")
     @test !occursin("window.htmxoDeck = init", s)                                                # assets=false
     @test !occursin("<select", s)
     # carried by default: the style and the script, inside the deck
@@ -118,6 +122,39 @@ end
     @test_throws ArgumentError card_deck(CARDS; id="d", texts=pdf_panel_texts())
     @test_throws ArgumentError card_deck(CARDS; id="d", view_param="")
     @test_throws ArgumentError card_deck(CARDS; id="d", card_param="")
+end
+
+@testitem "card_deck: a grid without the switch, counted group pills past eight, a card's search words" setup=[DeckFixtures] tags=[:unit] begin
+    # For `glossary_section`'s browse form (snag `glossary-browse-c6f89f4a`).
+    using HTMXObjects
+    import HTMXObjects: h, to_markdown_string
+    deck(cards=CARDS; kw...) = html(card_deck(cards; id="d", assets=false, kw...))
+    # `views=false`: no switch; a grid then has no carousel buttons, a carousel keeps them
+    grid = deck(; views=false)
+    @test !occursin("htmxo-deck-views", grid) && !occursin("htmxo-deck-nav", grid) && occursin("data-htmxo-deck-view=\"grid\"", grid)
+    carousel = deck(; views=false, view=:carousel)
+    @test !occursin("htmxo-deck-views", carousel) && occursin("htmxo-deck-nav", carousel)
+    @test occursin("htmxo-deck-views", deck()) && occursin("htmxo-deck-nav", deck())
+    # `group_counts`: each pill ends with its group's number of cards, "All" with every card's
+    counted = deck(; group_counts=true)
+    @test occursin("value=\"\" checked=\"true\">All<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"\">6</span></label>", counted)
+    @test occursin(">B · Lagerung<span class=\"htmxo-deck-count\" data-htmxo-deck-count=\"B · Lagerung\">3</span></label>", counted)
+    @test count("htmxo-deck-count\"", counted) == 4 && !occursin("htmxo-deck-count", deck())
+    # `radio_max`: pills up to that many choices ("All" included), the searchable list past it
+    many = [("k$i", "Group $i", "card $i") for i in 1:11]
+    @test occursin("htmxo-choice-list", deck(many))
+    pills = deck(many; radio_max=12, group_counts=true)
+    @test !occursin("htmxo-choice-list", pills) && count("<label><input type=\"radio\" name=\"htmxo-deck-group-d\"", pills) == 12 &&
+          occursin("data-htmxo-deck-count=\"\">11</span>", pills)
+    @test occursin("htmxo-choice-list", deck(many; radio_max=11, group_counts=true))   # past it: the list, without counts
+    @test !occursin("htmxo-deck-count", deck(many; radio_max=11, group_counts=true))
+    # a card's `search`: words the search finds it by, which it does not show
+    words = deck([(; id="a", group="G", content=h.p("A"), search=["Alpha", " Aleph  α "]), (; id="b", content=h.p("B"), search="")])
+    @test occursin("<article id=\"a\" class=\"htmxo-deck-card\" data-htmxo-deck-group=\"G\" data-htmxo-deck-search=\"Alpha Aleph α\"", words)
+    @test !occursin("<article id=\"b\" class=\"htmxo-deck-card\" data-htmxo-deck-search", words)
+    @test !occursin("Alpha", to_markdown_string(card_deck([(; id="a", content=h.p("A"), search="Alpha")]; id="d")))
+    @test_throws ArgumentError card_deck([(; id="a", content="x", search=42)]; id="d")
+    @test_throws ArgumentError card_deck(CARDS; id="d", radio_max=0)
 end
 
 @testitem "card_deck in a static export keeps its controls and its cards' links" setup=[DeckFixtures] tags=[:unit] begin
@@ -329,6 +366,82 @@ end
                 @test state("$page?view=carousel&card=nope") == "carousel|a1|1 of 6|carousel"  # unknown: the first card
                 @test state("$page?view=list&card=c1") == "grid|a1,a2,b1,b2,b3,c1|6 of 6|grid"  # unknown view: the default, at the card
                 @test state("$page?view=carousel#b3") == "carousel|b3|5 of 6|carousel"       # a card's #id
+            end
+        finally
+            close(server)
+        end
+    end
+end
+
+@testitem "card_deck browser: a card shown in the task that reveals its deck lands below the bar" setup=[DeckFixtures, ChromeDump] tags=[:unit, :browser] begin
+    # Snag `glossary-hash-lo-d7277b42`: a page opened at a glossary entry opens
+    # the collapsed glossary, shows the entry (`htmxoDeck.show`) and scrolls to
+    # it in one task, before the deck's ResizeObserver has reported its bar, so
+    # the card's scroll margin left the bar out and the bar covered the card.
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const box = document.getElementById('kasten');
+            const deck = document.getElementById('karten');
+            const bar = deck.querySelector('.htmxo-deck-bar');
+            const card = id => document.getElementById(id);
+            const place = id => ({top: card(id).getBoundingClientRect().top, bar: bar.getBoundingClientRect().bottom,
+                                  margin: getComputedStyle(card(id)).scrollMarginTop, scroll: scrollY});
+            const below = id => { const p = place(id); return p.bar > 20 && p.top >= p.bar - 1 && p.top < innerHeight; };
+            const margin = id => parseFloat(getComputedStyle(card(id)).scrollMarginTop);
+            // Opens the box, shows the card and scrolls to it in one task, as the glossary does.
+            const reveal = id => { box.open = true; window.htmxoDeck.show(deck, id); card(id).scrollIntoView({block: 'start'}); };
+            try {
+                await tick(100);
+                // Closed, the deck has not measured its bar yet: a card's margin leaves the bar out.
+                check('closed-unmeasured', !box.open && margin('b2') < 20, [box.open, margin('b2')]);
+                reveal('b2');
+                check('shown-below-bar', below('b2'), place('b2'));
+                await tick(300);
+                check('stays-below-bar', below('b2'), place('b2'));
+                // Closed again and back at the top, then another card.
+                box.open = false;
+                scrollTo(0, 0);
+                await tick(100);
+                reveal('a2');
+                check('again-below-bar', below('a2'), place('a2'));
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        page = repr("text/html", htmx(h.main(; class="container")(h.h1("Karten"), h.div(; style="height: 1400px"),
+                h.details(; id="kasten")(h.summary("Karten"), card_deck(CARDS; id="karten")), h.div(; style="height: 1400px")), driver;
+            pico_version="2", hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            HTTP.URI(req.target).path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) : HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --virtual-time-budget=10000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                for line in split(checks[1], '\n')
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("card_deck reveal: ", line)
+                end
+                @test count(==('\n'), checks[1]) + 1 == 4
             end
         finally
             close(server)

@@ -56,8 +56,12 @@ const _EXECUTION_HOST_LIMITS = (:wall_seconds, :memory_bytes, :tasks)
 An adapter's outcome. A signal or nonzero exit classifies an otherwise successful
 outcome as `:signaled` or `:failed`. An explicit cause such as `:timeout` takes
 precedence. Only success carries a value. After [`execute`](@ref), `stdout` and
-`stderr` hold bounded text, `stdout_truncated` and `stderr_truncated` identify
-overflow, and `elapsed` is the elapsed time in seconds.
+`stderr` hold bounded, valid display text (invalid characters become `?`).
+`stdout_raw` and `stderr_raw` hold owned byte vectors of the same diagnostics,
+bounded by the envelope before text repair; a byte limit may split a character.
+Validate these bytes when an application requires a particular encoding.
+`stdout_truncated` and `stderr_truncated` identify overflow, and `elapsed` is
+the elapsed time in seconds.
 """
 struct ExecutionResult{T,U}
     status::Symbol
@@ -70,6 +74,24 @@ struct ExecutionResult{T,U}
     stdout_truncated::Bool
     stderr_truncated::Bool
     elapsed::Float64
+    stdout_raw::Vector{UInt8}
+    stderr_raw::Vector{UInt8}
+end
+
+# Preserve the original positional constructors. Adapter text supplies its own
+# raw bytes, including invalid UTF-8; execute combines these with stream output.
+function ExecutionResult(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed)
+    ExecutionResult(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed,
+        Vector{UInt8}(codeunits(stdout)), Vector{UInt8}(codeunits(stderr)))
+end
+
+function ExecutionResult{T,U}(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed) where {T,U}
+    ExecutionResult{T,U}(status, value, exit_code, signal, usage, stdout, stderr,
+        stdout_truncated, stderr_truncated, elapsed,
+        Vector{UInt8}(codeunits(stdout)), Vector{UInt8}(codeunits(stderr)))
 end
 
 function ExecutionResult(status::Symbol=:ok; value=nothing, exit_code::Union{Int,Nothing}=nothing,
@@ -179,15 +201,18 @@ function _execution_text(buffer, suffix, limit)
         bytes = take!(combined)
     end
     overflow = length(bytes) > limit
-    raw = String(bytes)
-    isvalid(raw) && !overflow && return (raw, false)
+    # Copy the exact bounded prefix before String takes ownership of bytes.
+    # Keep the lookahead byte for the existing complete-character display.
+    raw = bytes[1:min(length(bytes), limit)]
+    text = String(bytes)
+    isvalid(text) && !overflow && return (text, raw, false)
     output = IOBuffer()
-    for char in raw
+    for char in text
         char = isvalid(char) ? char : '?'
         position(output) + ncodeunits(char) <= limit || break
         print(output, char)
     end
-    (String(take!(output)), overflow)
+    (String(take!(output)), raw, overflow)
 end
 
 """
@@ -221,8 +246,8 @@ function execute(executor::Executor, input; capability::CapabilityPolicy, contex
             ExecutionResult(:failed; stderr=String(take!(diagnostic)))
         end
         result isa ExecutionResult || throw(ArgumentError("execution adapter must return ExecutionResult"))
-        stdout, clipped_out = _execution_text(output, result.stdout, envelope.stdout_bytes)
-        stderr, clipped_err = _execution_text(errors, result.stderr, envelope.stderr_bytes)
+        stdout, stdout_raw, clipped_out = _execution_text(output, result.stdout_raw, envelope.stdout_bytes)
+        stderr, stderr_raw, clipped_err = _execution_text(errors, result.stderr_raw, envelope.stderr_bytes)
         elapsed = (time_ns() - start) / 1e9
         status = result.status
         stdout_truncated = result.stdout_truncated || clipped_out
@@ -235,13 +260,204 @@ function execute(executor::Executor, input; capability::CapabilityPolicy, contex
             end
         end
         ExecutionResult(status, status === :ok ? result.value : nothing, result.exit_code,
-            result.signal, result.usage, stdout, stderr, stdout_truncated, stderr_truncated, elapsed)
+            result.signal, result.usage, stdout, stderr, stdout_truncated, stderr_truncated,
+            elapsed, stdout_raw, stderr_raw)
     finally
         lock(executor.lock) do
             executor.running[] -= 1
         end
     end
 end
+
+"""
+    BoundedCommand(cmd, input; response_bytes, success_codes=(0,))
+
+One run of a trusted command for [`command_executor`](@ref). The child reads
+`input` on its standard input. At most `response_bytes` of its standard output
+are kept; they are the value of a successful [`ExecutionResult`](@ref).
+`success_codes` lists the exit codes that count as success, for example
+`(0, 1)` for a compiler that exits with 1 after reporting diagnostics.
+
+Take the command and its arguments from application configuration, never from
+a request. `input` remains the caller's: it is read and not changed.
+"""
+struct BoundedCommand
+    cmd::Cmd
+    input::Vector{UInt8}
+    response_bytes::Int
+    success_codes::Tuple{Vararg{Int}}
+
+    function BoundedCommand(cmd::Cmd, input::Vector{UInt8}; response_bytes::Integer, success_codes=(0,))
+        0 <= response_bytes <= typemax(Int) ||
+            throw(ArgumentError("response_bytes is outside the supported byte range"))
+        codes = Tuple(Int(code) for code in success_codes)
+        isempty(codes) && throw(ArgumentError("success_codes must name at least one exit code"))
+        new(cmd, input, response_bytes, codes)
+    end
+end
+
+# The input can be megabytes of application data; show its size instead.
+Base.show(io::IO, command::BoundedCommand) = print(io, "BoundedCommand(", command.cmd, ", ",
+    length(command.input), " input bytes; response_bytes=", command.response_bytes,
+    ", success_codes=", command.success_codes, ")")
+
+_execution_measure(command::BoundedCommand, ::Val{:input_bytes}) = length(command.input)
+
+# Seconds between asking a child to stop and forcing it, and the time its
+# streams then have to end.
+const _COMMAND_STOP_SECONDS = 1.0
+
+# A child may exit, or close its input, before reading all of it. Its exit
+# status then describes the outcome.
+function _feed_command(input::Pipe, bytes)
+    try
+        isempty(bytes) || write(input, bytes)
+    catch e
+        e isa Base.IOError || rethrow()
+    finally
+        close(input.in)
+    end
+    nothing
+end
+
+# Keep the first `limit` bytes of a child's stream and read the rest, so the
+# child never blocks on a full pipe. Returns the number of bytes read.
+function _drain_command_stream(stream::Pipe, kept, limit)
+    chunk = Vector{UInt8}(undef, 8192)
+    total = 0
+    while (n = readbytes!(stream, chunk)) > 0
+        keep = min(n, max(limit - total, 0))
+        keep > 0 && write(kept, view(chunk, 1:keep))
+        total += n
+    end
+    total
+end
+
+# A worker's failure is reported where its result is fetched.
+function _settle_command_worker(task::Task)
+    try
+        wait(task)
+    catch e
+        e isa TaskFailedException || rethrow()
+    end
+    nothing
+end
+
+# Ask the child to stop, then force it. A launcher has the interval between
+# the two signals to remove what it started.
+function _stop_command(process)
+    process_running(process) || return nothing
+    kill(process)
+    force = Timer(_ -> kill(process, Base.SIGKILL), _COMMAND_STOP_SECONDS)
+    try
+        wait(process)
+    finally
+        close(force)
+    end
+    nothing
+end
+
+_run_command(input, envelope, output, diagnostics) =
+    throw(ArgumentError("command_executor runs BoundedCommand inputs, got $(typeof(input))"))
+
+function _run_command(command::BoundedCommand, envelope::ResourceEnvelope, output, diagnostics)
+    pipes = (Pipe(), Pipe(), Pipe())
+    try
+        input, response, errors = pipes
+        process = run(pipeline(ignorestatus(command.cmd); stdin=input, stdout=response, stderr=errors);
+            wait=false)
+        _supervise_command(process, command, envelope, input, response, errors, output, diagnostics)
+    finally
+        foreach(close, pipes)
+    end
+end
+
+function _supervise_command(process, command, envelope, input, response, errors, output, diagnostics)
+    kept, done = IOBuffer(), Base.Event()
+    workers = Task[]
+    deadline = nothing
+    timed_out = false
+    try
+        feeder = Threads.@spawn _feed_command(input, command.input)
+        reader = Threads.@spawn _drain_command_stream(response, kept, command.response_bytes)
+        error_reader = Threads.@spawn _drain_command_stream(errors, diagnostics, envelope.stderr_bytes + 1)
+        finished = Threads.@spawn begin
+            wait(process)
+            _settle_command_worker(reader)
+            _settle_command_worker(error_reader)
+            notify(done)
+        end
+        append!(workers, (feeder, reader, error_reader, finished))
+        # The parent's copies of the child's pipe ends would keep its streams open.
+        close(input.out)
+        close(response.in)
+        close(errors.in)
+        isnothing(envelope.wall_seconds) || (deadline = Timer(_ -> notify(done), envelope.wall_seconds))
+        # The command is complete when the child has exited and both streams
+        # have ended. Anything less at the deadline is a timeout.
+        wait(done)
+        timed_out = !(process_exited(process) && istaskdone(reader) && istaskdone(error_reader))
+    finally
+        isnothing(deadline) || close(deadline)
+        _stop_command(process)
+        close(input)
+        # Output written before the child stopped is still read. A stream that
+        # another process holds open is abandoned.
+        abandon = Timer(_ -> (close(response); close(errors)), _COMMAND_STOP_SECONDS)
+        try
+            foreach(_settle_command_worker, workers)
+        finally
+            close(abandon)
+        end
+    end
+    feeder, reader, error_reader = workers
+    wait(feeder)
+    written, reported = fetch(reader), fetch(error_reader)
+    exit_code, signal = Int(process.exitcode), Int(process.termsignal)
+    truncated = written > command.response_bytes
+    status = timed_out ? :timeout : !iszero(signal) ? :signaled :
+        !(exit_code in command.success_codes) ? :failed : truncated ? :output_limit : :ok
+    bytes = take!(kept)
+    # A response is returned only as a successful value. Otherwise it is diagnostic text.
+    status === :ok || write(output, bytes)
+    ExecutionResult(status, status === :ok ? bytes : nothing, iszero(signal) ? exit_code : nothing,
+        iszero(signal) ? nothing : signal, (; stdout_bytes=written, stderr_bytes=reported), "", "",
+        truncated, false, 0.0)
+end
+
+"""
+    command_executor(; concurrency=1)
+
+An [`Executor`](@ref) that runs each [`BoundedCommand`](@ref) as a child
+process. Mounts that hold the same executor share its `concurrency` slots.
+
+`execute` returns the kept standard output as raw bytes in `value` when the
+exit code is one of the command's `success_codes`, with that code in
+`exit_code`. Every other outcome has no value: `:failed` for another exit
+code, `:signaled` with the terminating `signal`, `:output_limit` when the
+response or standard error exceeded its byte limit, and `:timeout`.
+Standard error, and the standard output of an unsuccessful child, are bounded
+diagnostics: `stdout`/`stderr` are display text, `stdout_raw`/`stderr_raw` preserve
+their bytes. Successful standard output lives only in `value`. `usage` holds
+`stdout_bytes` and `stderr_bytes`, the bytes read from the child.
+
+Both streams are read to their end while the child runs, so the child never
+blocks on a full pipe and memory stays within the limits. The envelope's
+`wall_seconds` is the one hard limit this executor enforces. A command is
+complete when the child has exited and both streams have ended. At the
+deadline, or when the calling task is interrupted, the child receives
+`SIGTERM` and one second later `SIGKILL` (on Windows it is terminated at
+once); a stream that another process still holds open is abandoned a second
+after that.
+
+Only the started process is signaled. The executor does not limit memory or
+tasks and does not isolate the child, so an envelope that requests
+`memory_bytes` or `tasks` is `:unavailable`. A sandbox or resource-limiting
+launcher belongs in the command. The envelope's `input_bytes` limit applies to
+the command's input.
+"""
+command_executor(; concurrency::Int=1) =
+    Executor(_run_command; concurrency, hard_limits=(:wall_seconds,))
 
 """
     ApplicationWorkload(operation, args...; kwargs=(;), expected_status=:ok, check=Returns(true))

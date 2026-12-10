@@ -1,0 +1,140 @@
+{
+  "categories": [
+    {
+      "kate_list": "specialops",
+      "tm_key": "special-operation",
+      "tm_suffix": "",
+      "ts_scope": "keyword.other",
+      "words": ["draw", "lawof", "functionof", "kernelof", "fn", "elementof",
+                "external", "valueset", "load_module", "standard_module", "load_data",
+                "jvp", "vjp", "gradient"]
+    },
+    {
+      "kate_list": "kernels",
+      "tm_key": "kernel",
+      "tm_suffix": "",
+      "ts_scope": "type",
+      "words": ["Uniform", "Normal", "GeneralizedNormal", "Cauchy", "StudentT",
+                "Logistic", "LogNormal", "Exponential", "Gamma", "Weibull", "Rayleigh",
+                "Pareto", "InverseGamma", "Beta", "ChiSquared", "VonMises", "Laplace",
+                "Bernoulli", "Categorical", "Categorical0", "Binomial", "Poisson",
+                "Geometric", "NegativeBinomial", "NegativeBinomial2", "MvNormal",
+                "Wishart", "InverseWishart", "LKJ", "LKJCholesky", "Dirichlet",
+                "Multinomial", "PoissonProcess", "BinnedPoissonProcess",
+                "Dirac", "Lebesgue", "Counting"]
+    },
+    {
+      "kate_list": "combinators",
+      "tm_key": "measure-combinator",
+      "tm_suffix": "",
+      "ts_scope": "function",
+      "words": ["weighted", "logweighted", "normalize", "tilt", "totalmass", "superpose", "ksuperpose",
+                "joint", "jointchain", "kchain", "markovchain", "kscan", "iid",
+                "truncate", "pushfwd", "locscale"]
+    },
+    {
+      "kate_list": "analysis",
+      "tm_key": "analysis-operation",
+      "tm_suffix": "",
+      "ts_scope": "function",
+      "words": ["likelihoodof", "joint_likelihood", "densityof", "logdensityof",
+                "bayesupdate", "disintegrate", "restrict"]
+    },
+    {
+      "kate_list": "higherorder",
+      "tm_key": "higher-order",
+      "tm_suffix": "",
+      "ts_scope": "function",
+      "words": ["broadcast", "broadcasted", "reduce", "scan", "fchain",
+                "bijection", "inverseof", "aggregate", "metricsum"]
+    },
+    {
+      "kate_list": "setctors",
+      "tm_key": "set-constructor",
+      "tm_suffix": "",
+      "ts_scope": "function",
+      "words": ["interval", "cartprod", "cartpow", "stdsimplex", "ordered", "zerosum",
+                "tangentset", "cotangentset"]
+    },
+    {
+      "kate_list": "builtins",
+      "tm_key": "builtin-function",
+      "tm_suffix": "(?=\\s*\\.?\\()",
+      "ts_scope": "function.builtin",
+      "words": [
+        "identity", "vector", "array", "fill", "zeros", "ones", "eye", "onehot",
+        "tangent", "cotangent", "untangent",
+        "linspace", "extlinspace", "get", "get0", "cat", "rowstack", "colstack",
+        "scatter", "scatter0",
+        "record", "table", "tuple", "partition", "reverse", "sort", "relabel", "fixed",
+        "tile", "splitblocks", "joinblocks", "addaxes", "blockdiagmat", "bandedmat",
+        "conv", "crosscorr",
+        "boolean", "integer", "real", "complex", "string", "imag",
+        "exp", "expm1", "log", "log2", "log10", "log1p", "log1mexp", "softplus", "logaddexp",
+        "pow", "sqrt",
+        "abs", "abs2", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+        "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        "min", "max", "floor", "ceil", "round", "div", "mod",
+        "conj", "cis", "gamma", "loggamma", "logit", "invlogit", "probit", "invprobit",
+        "add", "sub", "mul", "divide", "neg",
+        "equal", "unequal", "lt", "le", "gt", "ge",
+        "isfinite", "isinf", "isnan", "iszero",
+        "transpose", "adjoint", "det", "logabsdet", "inv", "trace", "linsolve",
+        "lower_cholesky", "row_gram", "col_gram", "self_outer", "cross", "diagmat",
+        "qr", "diag", "quadform",
+        "sum", "mean", "var", "std", "prod", "maximum", "minimum",
+        "median", "quantile",
+        "cumsum", "cumprod", "cummax", "cummin", "lengthof", "sizeof",
+        "indicesof", "indicesof0", "l1norm", "l2norm", "linfnorm", "l1unit", "l2unit",
+        "logsumexp", "softmax", "logsoftmax",
+        "land", "lor", "lnot", "lxor", "lany", "lall", "ifelse",
+        "filter", "selectbins", "valuemap", "bincounts",
+        "polynomial", "bernstein", "stepwise",
+        "rngstate", "rnginit", "rand",
+        "builtin_logdensityof", "builtin_sample",
+        "builtin_touniform", "builtin_fromuniform",
+        "builtin_tonormal", "builtin_fromnormal",
+        "checked"
+      ]
+    },
+    {
+      "kate_list": "constants",
+      "tm_key": "constant",
+      "tm_suffix": "",
+      "ts_scope": "constant.builtin",
+      "words": ["true", "false", "inf", "pi", "im"]
+    },
+    {
+      "kate_list": "predefsets",
+      "tm_key": "predefined-set",
+      "tm_suffix": "",
+      "ts_scope": "constant",
+      "words": ["reals", "posreals", "nonnegreals", "unitinterval",
+                "posintegers", "nonnegintegers", "integers", "booleans",
+                "complexes", "rngstates", "anything"]
+    },
+    {
+      "kate_list": "selectors",
+      "tm_key": "selector-keyword",
+      "tm_suffix": "",
+      "ts_scope": "keyword",
+      "words": ["all", "only"]
+    },
+    {
+      "kate_list": "reserved",
+      "tm_key": "reserved-name",
+      "tm_suffix": "",
+      "ts_scope": "variable.builtin",
+      "words": ["self", "base", "flatppl_compat"]
+    }
+  ],
+  "operators": [
+    "+", "-", "*", "/", "^",
+    ".+", ".-", ".*", "./", ".^",
+    "<", ">", "==", "!=", "<=", ">=",
+    ".<", ".>", ".==", ".!=", ".<=", ".>=",
+    "&&", "||", ".&&", ".||",
+    ".!",
+    "in"
+  ]
+}

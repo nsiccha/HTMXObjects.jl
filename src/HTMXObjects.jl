@@ -20,7 +20,8 @@ export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
 export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, JSONResponse,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
-    export_site, static_file_name, StaticSiteIncomplete,
+    export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
+    install_texts, InstallTexts, offline_status, offline_texts, OfflineTexts,
     private, Private, export_audience, with_audience, PrivateContentEscaped
 export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnavailable, SemanticProse, SemanticTable, SemanticPlot,
@@ -49,6 +50,7 @@ export Long, option_wire_value, ainput, sinput, sinput_custom, soption, linput, 
 export live_thread, live_thread_page, live_thread_tail, live_thread_unchanged, live_thread_refresh, live_thread_assets, live_thread_styles, live_thread_script, live_thread_texts, LiveThreadTexts
 export pdf_panel, pdf_ref, pdf_toggle, pdf_beside, pdf_overlay, pdf_panel_texts, PdfPanelTexts, pdf_panel_assets, pdf_panel_styles, pdf_panel_script
 export card_deck, card_deck_texts, CardDeckTexts, card_deck_assets, card_deck_styles, card_deck_script
+export code_editor, code_editor_assets, code_editor_styles, code_editor_script
 export htmxo_theme, pico_bridge, vitepress_bridge,
     vitepress_asset_dir, vitepress_theme_install, htmxo_embed_html,
     vitepress_theme_enhanceapp_snippet, vitepress_head_scripts, vitepress_proxy_config
@@ -72,6 +74,7 @@ export ReflectionRoutes, semantic_graph_view, application_descriptor,
 export Resource, ResourceItem, ResourcePolicy, resource_descriptor
 export Verb
 export ResourceEnvelope, CapabilityPolicy, Executor, ExecutionResult, execute, execution_availability
+export BoundedCommand, command_executor
 export ApplicationWorkload, application_workloads, run_workload
 export OperationContext, RootProvider, RootRetention, retained_roots, OperationPolicy, send_ahead
 export SSEStream, last_event_id, sse_region
@@ -90,6 +93,8 @@ using LazyArtifacts
 import Base64
 import Dates
 import Random
+import SHA
+import FileWatching.Pidfile
 import CommonMark
 import Markdown
 # Nothing here calls REPL by name: loading it is the point. `@doc` looks a
@@ -119,6 +124,7 @@ import LibGit2
 import Sockets
 
 include("world_memo.jl")
+include("dom_membership.jl")
 
 """
     ROUTER
@@ -336,7 +342,12 @@ A response whose body is held in memory (bytes or a string) is sent with a
 without content (1xx, 204, 304). The client then has the complete response as
 soon as the body is written. On HTTP.jl 1.x such a response would otherwise go
 out chunked, and its last chunk is written only when the connection task
-resumes. A streamed body (an `IO`) keeps HTTP.jl's own framing.
+resumes. A body that is not held in memory keeps HTTP.jl's own framing: an
+`HTTP.CallbackBody` on HTTP.jl 2, an `IO` on HTTP.jl 1 (HTTP.jl 2 refuses an
+`IO` body). A route that streams its answer to a reader keeps parts with
+[`send_ahead`](@ref)`(content; keep=true)` instead: a Markdown read then gets
+each part as it is kept, with content negotiation, compression and failures
+handled as for any answer.
 
 With `compress=true`, such a body of at least 1 KiB whose `Content-Type` is
 text (`text/*`, JSON, JavaScript, XML or SVG) is gzipped when the request's
@@ -346,12 +357,12 @@ one. Every such response carries `Vary: Accept-Encoding`, compressed or not,
 so a cache keeps the two forms apart. A client that sends no
 `Accept-Encoding` (plain `curl`, for example) gets the body unchanged. Left
 alone: HEAD answers, `206` and `Content-Range` answers, responses that
-already carry `Content-Encoding` or `Cache-Control: no-transform`, a streamed
-`IO` body, and WebSocket upgrades. An event stream (an `@sse` route, and the
-page's operation stream with the answers it pushes) is gzipped as one stream
-for a client that admits gzip, each write flushed through the compressor so
-an event arrives as soon as it is sent; it carries `Vary: Accept-Encoding`
-too. [`dispatch`](@ref) and static recording do not go through `serve` and
+already carry `Content-Encoding` or `Cache-Control: no-transform`, a body
+not held in memory, and WebSocket upgrades. An event stream (an `@sse` route,
+and the page's operation stream with the answers it pushes) and a Markdown
+answer streamed from kept parts are gzipped as one stream for a client that
+admits gzip, each write flushed through the compressor so an event or part
+arrives as soon as it is sent; they carry `Vary: Accept-Encoding` too. [`dispatch`](@ref) and static recording do not go through `serve` and
 always see the uncompressed body.
 
 With `prestart=true`, a response a browser receives — a page navigation
@@ -418,21 +429,39 @@ poll the page then sends is answered with the answer the stream rendered, so
 nothing is computed twice.
 
 `parallel` chooses where each request is handled:
-- `false` (default) — on HTTP.jl's own connection task. HTTP.jl 2 spawns that
-  task on the `:interactive` threadpool (Julia uses `:default` when there are no
+- `false` (default) — on the `:interactive` threadpool with HTTP.jl 2, which runs
+  each connection's task there (Julia uses `:default` when there are no
   interactive threads), so requests on different connections already run
   concurrently across a sized interactive pool. HTTP.jl 1.x handles every request
   on one thread; `serve` warns when that leaves several interactive threads unused.
 - `true` — spawned on the `:default` threadpool.
 - `:interactive` — spawned on the `:interactive` threadpool, leaving `:default`
-  free for heavy computation. With HTTP.jl 2 this is the default's placement plus
-  one extra spawn per request; with HTTP.jl 1.x it is what puts requests on the
-  interactive pool. Launch julia with e.g. `julia -t 8,4` for 8 computation
-  threads and 4 request-handling threads.
+  free for heavy computation. With HTTP.jl 2 this is the default's placement;
+  with HTTP.jl 1.x it is what puts requests on the interactive pool. Launch
+  julia with e.g. `julia -t 8,4` for 8 computation threads and 4
+  request-handling threads.
 
-With exactly one interactive thread, `false` (on HTTP.jl 2) and `:interactive`
-both handle requests one at a time; with none, `:interactive` requests run on
-`:default`. `serve` warns about both `:interactive` cases.
+**Requests stay off thread 1.** Thread 1 runs Julia's I/O loop, which delivers
+every task's timers (`sleep`, `Timer`), subprocess pipes and exits, and
+file-system completions. A request that blocked there in a file call (an
+`open`, `read` or `stat` behind a saturated disk) would hold all of those back
+for every other request until the call returned. Julia puts thread 1 in the
+`:interactive` pool whenever that pool has threads, so with two or more
+interactive threads, `false` (on HTTP.jl 2) and `:interactive` run each request
+on a task pinned to the least busy interactive thread other than thread 1. A
+route's background operation that starts on `:interactive` is placed the same
+way. A pinned task does not move to another thread later, so one slow request
+holds its thread, and thread 1 handles no requests: give requests enough
+interactive threads. `:default` (`true`, or a process without interactive
+threads) is left to Julia's scheduler, because requests there share threads
+with computations that need not yield, and a pinned request would wait behind
+one while other threads stood idle.
+
+With exactly one interactive thread, which is thread 1, `false` (on HTTP.jl 2)
+and `:interactive` both handle requests one at a time on it; with none,
+`:interactive` requests run on `:default`. `serve` warns about both
+`:interactive` cases. Julia 1.12 and later start one interactive thread by
+default, so `julia -t 8` is such a process.
 
 A route's background operation (see [`OperationPolicy`](@ref)) starts on the pool
 that handles its request, so with requests on `:interactive` pages keep answering
@@ -583,7 +612,9 @@ function _fallback_middleware(handler)
             response = handler(req)
             return response isa HTTP.Response ? response : to_response(response)
         catch err
-            err isa _WebSocketClosed && rethrow()
+            # A streamed answer cut after its first part must reach HTTP.jl,
+            # which then leaves the body unterminated (`_KeptStreamCut`).
+            err isa Union{_WebSocketClosed,_KeptStreamCut} && rethrow()
             @error "Unhandled error serving $(req.method) $(req.target)" exception=(err, catch_backtrace())
             body = "500: Internal Server Error"
             return HTTP.Response(500, ["Content-Type" => "text/plain; charset=utf-8",
@@ -665,6 +696,8 @@ _buffered_length(body) = nothing
 
 _carries_content(status::Integer) = !(100 <= status < 200 || status == 204 || status == 304)
 
+include("asset_encoding.jl")
+
 # `serve(; compress=true)`: the response to send for `response`, gzipped when
 # the client admits gzip. Runs after every middleware, before
 # `_frame_buffered!`, so the compressed length is the one that is framed. An
@@ -679,7 +712,7 @@ function _compress_buffered(req::HTTP.Request, response::HTTP.Response)
     bytes = _buffered_bytes(response.body)
     (bytes === nothing || length(bytes) < _COMPRESS_MIN_BYTES) && return response
     gzip = _accepts_gzip(HTTP.header(req, "Accept-Encoding", ""))
-    compressed = gzip ? transcode(CodecZlib.GzipCompressor, bytes) : nothing
+    compressed = gzip ? _gzip_bytes(req, bytes) : nothing
     # Highly random text can come out larger; the original is the better answer.
     compressed !== nothing && length(compressed) >= length(bytes) && (compressed = nothing)
     headers = Pair{String,String}[]
@@ -768,16 +801,19 @@ end
 
 # `serve(; parallel)`: the threadpool each request is spawned on (`nothing`: it
 # runs on HTTP.jl's own connection task) and the startup warning for a setting
-# that leaves threads unused (`nothing`: none), given the `interactive` and
-# `default` threadpool sizes and HTTP.jl's version `http`. HTTP.jl 2 spawns each
-# connection's task on `:interactive` (Julia falls back to `:default` when that
-# pool is empty); HTTP.jl 1.x serves every connection on the listener's thread.
+# that leaves threads unused or handles requests on thread 1 (`nothing`: none),
+# given the `interactive` and `default` threadpool sizes and HTTP.jl's version
+# `http`. HTTP.jl 2 spawns each connection's task on `:interactive` (Julia falls
+# back to `:default` when that pool is empty), which includes thread 1; with a
+# second interactive thread, `false` spawns each request too, so that
+# `_spawn_placed` keeps it off thread 1. HTTP.jl 1.x serves every connection on
+# the listener's thread.
 function _request_threadpool(parallel, interactive::Integer, default::Integer, http::VersionNumber)
     if parallel === :interactive
         interactive == 0 && return :interactive,
             "`parallel=:interactive` without interactive threads: requests run on the :default threadpool. Launch julia with e.g. \"julia -t 8,4\" to add interactive threads for request handling."
         interactive == 1 && return :interactive,
-            "Only 1 interactive thread available, so requests are handled one at a time. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
+            "Only 1 interactive thread available, so requests are handled one at a time, on thread 1, which also runs Julia's I/O loop: a request that blocks in a file call there delays every other request's timers and subprocesses. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
         return :interactive, nothing
     elseif parallel === true
         return :default, default <= 1 ?
@@ -786,11 +822,83 @@ function _request_threadpool(parallel, interactive::Integer, default::Integer, h
     end
     http < v"2" && interactive > 1 && return nothing,
         "HTTP.jl $http handles every request on one thread with `parallel=false`, leaving $interactive interactive threads unused. Pass `parallel=:interactive`, or use HTTP.jl 2, which runs connections across the interactive threadpool."
+    http >= v"2" && interactive > 1 && return :interactive, nothing
     return nothing, nothing
 end
 
-# `parallel=true`/`:interactive`: handle each request on a task spawned on `pool`.
-# `wait` reports the task's failure as a `TaskFailedException`; HTTP.jl gets the
+# --- Request placement off thread 1, which runs Julia's I/O loop -------------
+#
+# Only thread 1 runs libuv's event loop, which delivers every task's timers
+# (`sleep`, `Timer`), subprocess pipes and exits, and `uv_fs_*` completions. A
+# request handler that runs there and blocks in a plain syscall (an `open`,
+# `read` or `stat` behind a saturated disk) holds all of those back for every
+# other request until the call returns. Requests that only use their socket
+# keep answering: HTTP.jl 2 polls sockets on its own thread.
+#
+# Julia 1.10 to 1.13 put thread 1 in the `:interactive` pool whenever that pool
+# has threads, and run a pool's tasks on any of its threads; nothing keeps them
+# off one. So a request handler or route operation bound for `:interactive` is
+# pinned (a sticky task) to the other interactive thread with the fewest placed
+# tasks still running. The cost: a pinned task never moves to an idle thread.
+# `:default` is left to Julia's scheduler. Requests there share threads with
+# computations that need not yield, so a pinned request could wait behind one
+# while other threads idle.
+
+# The `:interactive` threads other than thread 1 that requests are pinned to
+# (none: spawn as usual), and the placed tasks still running on each thread,
+# by thread id. `_init_request_threads!` sets both when the package loads.
+const _REQUEST_THREADS = Int[]
+const _REQUEST_THREAD_LOAD = Threads.Atomic{Int}[]
+const _REQUEST_THREAD_TURN = Threads.Atomic{Int}(0)
+
+function _init_request_threads!()
+    empty!(_REQUEST_THREADS)
+    empty!(_REQUEST_THREAD_LOAD)
+    Threads.threadpool(1) === :interactive || return nothing
+    pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
+    append!(_REQUEST_THREADS,
+        (tid for tid in 2:pools if Threads.threadpool(tid) === :interactive))
+    isempty(_REQUEST_THREADS) && return nothing
+    append!(_REQUEST_THREAD_LOAD,
+        (Threads.Atomic{Int}(0) for _ in 1:maximum(_REQUEST_THREADS)))
+    return nothing
+end
+
+# The thread of `tids` with the fewest placed tasks in `load`. Ties go round
+# from `turn`, so requests that arrive together spread over idle threads.
+function _least_loaded_thread(tids, load, turn::Integer)
+    n = length(tids)
+    best, fewest = 0, typemax(Int)
+    for i in 0:n-1
+        tid = tids[mod(turn + i, n) + 1]
+        placed = load[tid][]
+        placed < fewest && ((best, fewest) = (tid, placed))
+    end
+    return best
+end
+
+# Start `f()` on `pool`, as `Threads.@spawn pool f()` does, but off thread 1:
+# see above. Literal pool symbols, since `@spawn` only takes a computed pool on
+# newer Julia.
+_spawn_placed(f, pool::Symbol) = _spawn_placed(f, Val(pool))
+_spawn_placed(f, ::Val{:default}) = Threads.@spawn :default f()
+function _spawn_placed(f, ::Val{:interactive})
+    tids = _REQUEST_THREADS
+    isempty(tids) && return Threads.@spawn :interactive f()
+    tid = _least_loaded_thread(tids, _REQUEST_THREAD_LOAD,
+                               Threads.atomic_add!(_REQUEST_THREAD_TURN, 1))
+    load = _REQUEST_THREAD_LOAD[tid]
+    Threads.atomic_add!(load, 1)
+    task = Task(() -> try f() finally Threads.atomic_sub!(load, 1) end)
+    task.sticky = true
+    Threads._spawn_set_thrpool(task, :interactive)
+    ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid - 1) == 1 ||
+        error("Julia refused to place a request task on thread $tid")
+    return schedule(task)
+end
+
+# Handle each request on a task spawned on `pool` (`_spawn_placed`), unless
+# `pool` is `nothing`. `wait` reports the task's failure as a `TaskFailedException`; HTTP.jl gets the
 # task's own error instead, as it does without the task, because that error is
 # how it tells a client that hung up (logged at Debug) from a server fault.
 # Thrown inside the `catch`, it keeps the wrapper, and with it the task's
@@ -806,7 +914,7 @@ function (handler::_PoolStreamHandler)(stream)
     pool = handler.pool
     pool === nothing && return handler.handle(stream)
     try
-        wait(Threads.@spawn pool handler.handle(stream))
+        wait(_spawn_placed(() -> handler.handle(stream), pool))
     catch err
         err isa TaskFailedException && throw(err.task.exception)
         rethrow()
@@ -1308,6 +1416,45 @@ function formparams(req::HTTP.Request)
     _parse_form_encoded(String(_request_body_bytes(req)))
 end
 
+# Whether a body read as urlencoded is a form at all. The label cannot say:
+# `curl --data-binary @file` labels every file `application/x-www-form-urlencoded`,
+# so a Markdown, CSV or binary upload arrives looking like one, and split on `&`
+# and `=` its text becomes "field names". A form encoder writes `name=value`
+# pairs joined by `&`, percent-encodes control characters (line breaks
+# included) and writes a space in a name as `+` or `%20`. So a body with a
+# control byte, a part without `=`, or a raw space in a name is not a form.
+# Readers that print or check field NAMES ask this (`_submits_named_fields`);
+# binding still reads every such body as `formparams` does
+# (snag `error-log-body-p-d870da7d`).
+function _form_encoded_shape(bytes::AbstractVector{UInt8})
+    named = false      # this part has passed its `=`
+    started = false    # this part has a byte
+    for c in bytes
+        (c < 0x20 || c == 0x7f) && return false
+        if c == UInt8('&')
+            started && !named && return false
+            named = started = false
+        else
+            started = true
+            named && continue
+            c == UInt8('=') && (named = true; continue)
+            c == UInt8(' ') && return false
+        end
+    end
+    !started || named
+end
+
+_urlencoded_label(ct) = isempty(ct) || occursin("application/x-www-form-urlencoded", ct)
+
+# Whether `req`'s body submits named fields: a JSON or multipart body, or a
+# urlencoded (or unlabelled) one shaped like a form (`_form_encoded_shape`).
+# Any other body is raw content: an upload, an image, text.
+function _submits_named_fields(req::HTTP.Request)
+    ct = lowercase(HTTP.header(req, "Content-Type", ""))
+    (_json_content_type(ct) || occursin("multipart/form-data", ct)) && return true
+    _urlencoded_label(ct) && _form_encoded_shape(_request_body_bytes(req))
+end
+
 # A multipart body's text parts in `formparams`' value shape: once is a
 # `String`, repeated is a `Vector{String}` in the order sent. Before this,
 # `formparams` returned an empty dict for every multipart body, so a route body
@@ -1541,7 +1688,7 @@ _request_input_of(obj) = _param_request_of(obj,
 # request nothing was set.
 function _query_param_set(obj)
     req = _request_input_of(obj)
-    req === nothing ? (_ -> false) : let present = queryparams(req)
+    req === nothing ? (_ -> false) : let present = _binding_queryparams(req)
         name -> haskey(present, String(name))
     end
 end
@@ -1578,6 +1725,63 @@ function _wrap_stream_bodies!(struct_expr)
         end
     end
     struct_expr
+end
+
+# The verbs whose routes answer once, with a value (`@sse` and `@ws` write
+# their own streams).
+const _ANSWER_VERBS = (:GET, :POST, :PUT, :PATCH, :DELETE)
+
+"""
+    _wrap_route_answers!(block)
+
+Run the body of every route method DynamicObjects lowered for an answering
+verb inside `_keeping_parts`, which returns the parts the computation keeps
+(`send_ahead(content; keep=true)`) together with its value, so a memoized
+route keeps them too. It wraps the method as lowered, outside DynamicObjects'
+progress scope: an inline `@progress "phase"` marker must stay a direct
+statement of the body that scope receives. A route method is recognised by
+the `__verb__::Verb{V}` argument `_inject_verb_in_route_lhs!` gave it; a
+method already wrapped (an inline child's, met again in its parent's block)
+is left alone.
+"""
+function _wrap_route_answers!(ex)
+    (ex isa Expr && ex.head !== :quote) || return ex
+    if ex.head in (:(=), :function) && length(ex.args) == 2 &&
+            _answer_route_method(ex.args[1])
+        body = ex.args[2]
+        if !_keeps_parts(body)
+            lnn = Meta.isexpr(body, :block) ?
+                findfirst(a -> a isa LineNumberNode, body.args) : nothing
+            call = Expr(:call, GlobalRef(@__MODULE__, :_keeping_parts),
+                        Expr(:->, Expr(:tuple), body))
+            ex.args[2] = lnn === nothing ? Expr(:block, call) :
+                         Expr(:block, body.args[lnn], call)
+        end
+        return ex
+    end
+    foreach(_wrap_route_answers!, ex.args)
+    ex
+end
+
+function _answer_route_method(lhs)
+    Meta.isexpr(lhs, :where) && return _answer_route_method(lhs.args[1])
+    Meta.isexpr(lhs, :call) || return false
+    f = lhs.args[1]
+    (f === :compute_property || (f isa GlobalRef && f.name === :compute_property) ||
+     (Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:compute_property))) || return false
+    any(lhs.args) do a
+        Meta.isexpr(a, :(::), 2) && a.args[1] === :__verb__ || return false
+        T = a.args[2]
+        Meta.isexpr(T, :curly, 2) && T.args[2] isa QuoteNode &&
+            T.args[2].value in _ANSWER_VERBS
+    end
+end
+
+function _keeps_parts(body)
+    stmts = Meta.isexpr(body, :block) ?
+        filter(a -> !(a isa LineNumberNode), body.args) : Any[body]
+    length(stmts) == 1 && Meta.isexpr(stmts[1], :call) &&
+        stmts[1].args[1] == GlobalRef(@__MODULE__, :_keeping_parts)
 end
 
 """
@@ -2919,6 +3123,7 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
         is_child, kwargs...)
     type_name = _struct_type_name(struct_expr)
     @assert Meta.isexpr(block, :escape)
+    _wrap_route_answers!(block)
     # Emit one `_extract_args(::Type{T}, ::Val{name}, ::Verb{V}, …)` method
     # per route entry. Keying on `Verb{V}` lets multiple routes share the
     # same property name (different verbs) without colliding.
@@ -2927,6 +3132,8 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
                                                          ri.rest_kw, param_names))
         push!(block.args[1].args, _generate_route_keywords(type_name, ri.prop_name, ri.verb,
                                                            ri.kw_params, ri.rest_kw))
+        push!(block.args[1].args, _generate_route_keyword_fills(type_name, ri.prop_name,
+            ri.verb, ri.kw_params, ri.pos_params, _struct_type_params(struct_expr)))
     end
     # Emit the child-type methods for @include externals.
     # (Inline `@struct` children are emitted by DO's macro itself, on the same
@@ -3028,7 +3235,8 @@ _route_macros() = Set([Symbol("@get"), Symbol("@post"), Symbol("@put"), Symbol("
 # Returns [(prop_name::Symbol, verb::Symbol, positional_params, kwargs_params), ...]
 # where verb is the route macro symbol (e.g. Symbol("@get")), and
 #   positional_params = [(name::Symbol, type_expr_or_nothing), ...]
-#   kwargs_params     = [(name::Symbol, type_expr_or_nothing, has_default::Bool), ...]
+#   kwargs_params     = [(name::Symbol, type_expr_or_nothing, has_default::Bool,
+#                         default_expr_or_nothing), ...]
 function _extract_route_info(struct_expr)
     body = struct_expr.args[3]
     route_macros = _route_macros()
@@ -3055,7 +3263,7 @@ function _extract_route_info(struct_expr)
         Meta.isexpr(expr, :(=)) || continue
         lhs = expr.args[1]
         pos_params = Tuple{Symbol, Any}[]
-        kw_params = Tuple{Symbol, Any, Bool}[]
+        kw_params = Tuple{Symbol, Any, Bool, Any}[]
         rest_kw = nothing
         call_lhs = _route_call_lhs(lhs)
         if call_lhs !== nothing
@@ -3074,11 +3282,11 @@ function _extract_route_info(struct_expr)
                             kw_name_expr = kw_arg.args[1]
                             kw_type = _macro_extract_type(kw_arg)
                             kw_name = first(DynamicObjects.extractnames(kw_name_expr))
-                            push!(kw_params, (kw_name, kw_type, true))
+                            push!(kw_params, (kw_name, kw_type, true, kw_arg.args[2]))
                         else
                             kw_type = _macro_extract_type(kw_arg)
                             kw_name = first(DynamicObjects.extractnames(kw_arg))
-                            push!(kw_params, (kw_name, kw_type, false))
+                            push!(kw_params, (kw_name, kw_type, false, nothing))
                         end
                     end
                 else
@@ -3197,13 +3405,13 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
         quote end
     elseif _is_query_verb
         quote
-            __src__ = $(queryparams)(__req__)
+            __src__ = $(_binding_queryparams)(__req__)
             __fallback__ = nothing
         end
     else
         quote
-            __src__ = $(bodyparams)(__req__)
-            __fallback__ = $(queryparams)(__req__)
+            __src__ = $(_binding_params)($(bodyparams)(__req__))
+            __fallback__ = $(_binding_queryparams)(__req__)
         end
     end
 
@@ -3244,6 +3452,112 @@ end
 
 # Dispatch target for the generated per-route keyword lists.
 function _route_keywords end
+
+# A request names its route's keywords by what it sends, and the keyword names
+# it sends type the whole call below the parser: the runtime job, the memo key
+# and DynamicObjects' memo machinery. Each set of query parameters a route met
+# compiled that chain again on its first request (snag
+# `route-dispatch-c-21cbba86`: 15 statements, about a second, per new set). So
+# a request fills in the keywords it omits whose default needs no instance to
+# evaluate, and a route sees one keyword set whatever its requests omit.
+#
+# `_route_keyword_fills(::Type{T}, ::Val{name}, ::Verb{V})` lists the route's
+# declared keywords in order, each with how an omitted one is filled:
+# `_KwLiteral(v)` for an immutable literal default, `_KwGlobal(mod, name)` for a
+# default naming a global, filled only when it is a constant the struct does
+# not declare as a property (DynamicObjects reads a property's name in a
+# default as `__self__.<name>`), and `nothing` for a required keyword or a
+# default only the property's own call can evaluate (one reading the instance,
+# another argument, or a fresh mutable value): that keyword stays out of the
+# call unless the request sends it, as before.
+struct _KwLiteral{T}
+    value::T
+end
+struct _KwGlobal
+    mod::Module
+    name::Symbol
+end
+
+function _route_keyword_fill_expr(default, excluded)
+    default isa Union{AbstractString,Number,Char} &&
+        return :($(_KwLiteral)($default))
+    default isa QuoteNode && default.value isa Symbol &&
+        return :($(_KwLiteral)($default))
+    default === :nothing && return :($(_KwLiteral)(nothing))
+    default === :missing && return :($(_KwLiteral)(missing))
+    if default isa Symbol && !(default in excluded) && !startswith(string(default), "__")
+        return :($(_KwGlobal)($(Expr(:macrocall, GlobalRef(Base, Symbol("@__MODULE__")),
+                                     nothing)), $(QuoteNode(default))))
+    end
+    nothing
+end
+
+# The names of a struct's type parameters: `Foo{K, T<:Real}` → `[:K, :T]`.
+function _struct_type_params(struct_expr)
+    head = struct_expr.args[2]
+    Meta.isexpr(head, :(<:)) && (head = head.args[1])
+    Meta.isexpr(head, :curly) || return Symbol[]
+    names = Symbol[]
+    for p in head.args[2:end]
+        Meta.isexpr(p, (:(<:), :(>:))) && (p = p.args[1])
+        p isa Symbol && push!(names, p)
+    end
+    names
+end
+
+function _generate_route_keyword_fills(type_name, prop_name, verb, kw_params,
+                                       pos_params, type_params)
+    # A default naming another argument or a type parameter reads that, not a
+    # global of the same name.
+    excluded = Set{Symbol}(Symbol[first.(kw_params)..., first.(pos_params)...,
+                                  type_params...])
+    fills = Expr(:tuple, (Expr(:tuple, QuoteNode(kname),
+                               has_default ? _route_keyword_fill_expr(default, excluded) :
+                                             nothing)
+                          for (kname, _, has_default, default) in kw_params)...)
+    _M = @__MODULE__
+    _fname = Expr(:., _M, QuoteNode(:_route_keyword_fills))
+    _verb_ann = Expr(:(::), Expr(:curly, GlobalRef(_M, :Verb), QuoteNode(_verb_short(verb))))
+    _call = Expr(:call, _fname,
+        :(::Type{$type_name}), :(::Val{$(QuoteNode(prop_name))}), _verb_ann)
+    Expr(:(=), _call, fills)
+end
+
+_route_keyword_fills(::Type, ::Val, ::Verb) = ()
+
+_route_keyword_fill(@nospecialize(_leaf), ::Nothing) = _NO_DEFAULT
+_route_keyword_fill(@nospecialize(_leaf), fill::_KwLiteral) = fill.value
+function _route_keyword_fill(@nospecialize(leaf), fill::_KwGlobal)
+    hasproperty(leaf, fill.name) && return _NO_DEFAULT
+    isdefined(fill.mod, fill.name) && isconst(fill.mod, fill.name) || return _NO_DEFAULT
+    getfield(fill.mod, fill.name)
+end
+
+# The keywords the route is called with for a request that sent `kw_pairs`
+# (`_extract_args`: the declared keywords it sent, in declaration order, then
+# a keyword splat's fields): every declared keyword `_route_keyword_fills` can
+# fill, sent or not, in declaration order, then the splat's fields. Validation
+# and the operation's result keep the keywords as sent.
+function _route_call_pairs(@nospecialize(leaf), @nospecialize(LeafT::Type), name::Symbol,
+                           @nospecialize(verb_inst::Verb), kw_pairs::Vector{Pair{Symbol,Any}})
+    fills = _route_keyword_fills(LeafT, Val(name), verb_inst)::Tuple
+    isempty(fills) && return kw_pairs
+    out = Pair{Symbol,Any}[]
+    sizehint!(out, length(fills) + length(kw_pairs))
+    for (kname, fill) in fills
+        i = findfirst(pair -> first(pair) === kname, kw_pairs)
+        if i === nothing
+            value = _route_keyword_fill(leaf, fill)
+            value === _NO_DEFAULT || push!(out, kname => value)
+        else
+            push!(out, kw_pairs[i])
+        end
+    end
+    for pair in kw_pairs
+        any(f -> first(f) === first(pair), fills) || push!(out, pair)
+    end
+    out
+end
 
 
 """
@@ -3511,7 +3825,7 @@ function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
     for pkg in keys(_VENDOR_ASSETS)
         version = _VENDOR_ASSETS[pkg].version
         for (file, path) in _vendor_files(pkg)
-            body = read(path)
+            body = _AssetEncoding(read(path, String))
             handler = req -> _vendor_file_response(req, path, body, version, headers)
             _register_get_route!(route(file), handler)
         end
@@ -3521,7 +3835,7 @@ function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
     for name in keys(_runtime_blocks())
         file = _runtime_file(name)
         handler = req -> let asset = _runtime_asset(name)
-            _vendor_file_response(req, file, asset.text, asset.version, headers)
+            _vendor_file_response(req, file, asset.encoding, asset.version, headers)
         end
         _register_get_route!(route("htmxo/" * file), handler)
     end
@@ -3541,6 +3855,14 @@ function _vendor_file_response(req, path, body, version, headers)
             _requested_version(req) == version ?
                 "public, max-age=31536000, immutable" : "no-cache")
     return response
+end
+
+function _vendor_file_response(req, path, asset::_AssetEncoding, version, headers)
+    response = _vendor_file_response(req, path, asset.text, version, headers)
+    # A hint only: compression still runs after middleware, which can replace
+    # or edit this response. `_gzip_bytes` checks the final bytes before reuse.
+    response.status == 200 && (req.context[:htmxo_asset_encoding] = asset)
+    response
 end
 
 _requested_version(req) = get(HTTP.queryparams(HTTP.URI(req.target)), "v", nothing)
@@ -3758,6 +4080,7 @@ end
 #
 include("page_theme.jl")
 include("runtime_assets.jl")
+include("script_loading.jl")
 
 # `runtime` → the mount the shell links its runtime from, or `nothing` to
 # inline it. Linking needs a same-origin mount, which `assets` names.
@@ -3771,7 +4094,7 @@ _runtime_mount(::Val{R}, assets) where {R} =
     error("htmx: unknown runtime mode $(repr(R)) — use :inline or :linked.")
 
 """
-    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, feedback=true, thread=true, tables=true, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
+    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
 
 Generate a full HTML page with HTMX and optionally Hyperscript/PicoCSS loaded from CDN.
 Pass `nothing` to any version kwarg to skip that library.
@@ -3906,10 +4229,60 @@ other `extra_head` element stays as given. A static export
 or recording ([`static_transform`](@ref)) puts the runtime back inline, so
 exported pages stay standalone; `StaticExport(; runtime=:linked)` keeps the
 links instead, for a bundle that carries the files once
-([`copy_vendorfiles`](@ref)). Behind a
+([`copy_vendorfiles`](@ref)). Either way it leaves out the five blocks that
+drive a live server's operation pollers, which the Treebars assets bring
+(`live_refresh`, `auto_terminal`, `mutation_poll`, `operation_stream`,
+`sent_ahead`): an export answers every operation blocking, so its pages hold no
+poller. Treebars' own stylesheet and script stay. Behind a
 path-stripping proxy, pass the request mount with the prefix:
 `assets=__prefix__ * "/vendor"` in a root `__page__`. The default
 `runtime=:inline` leaves the page byte-identical.
+
+`scripts=:after_paint` shows the page before its scripts run. Each script in
+the head — htmx and its extensions, hyperscript, the runtime above and the
+scripts in `extra_head` — otherwise holds the first paint until it has
+arrived, so on a slow link the page stays blank until all of them have: a
+static dashboard measured at 400 kbit/s painted after 16.1 s, and after 2.3 s
+in this mode. The head keeps its stylesheets, which alone hold the paint, and
+an inline loader (5 KB, 2 KB compressed). Every script that would hold the
+paint waits in the inert `<template id="htmxo-scripts">` and runs once the
+page has painted, in the same order and as in a parsed head: while they run
+`document.readyState` reads `"loading"`, and the `DOMContentLoaded` listeners
+they add are called after them. A script of the runtime runs only once the
+page shows what uses it, at the first paint or whenever a swap or a script
+brings it: the table runtime with a table, `tabset_script` with a tabset,
+`math_script` with math, `syntax_script` with highlighted code, a component's
+script with the component, and Treebars' script (with the Treebars extension
+loaded) with any Treebars markup: a progress tree (`.treebar-node`), a
+board, a poller, or the `.treebar-ws-frame` that `treebarRender` draws a
+browser-side snapshot into, so a page without htmx that shows a tree ticks
+its running clocks. htmx, its extensions and the blocks that act on its
+requests run once the page shows an htmx attribute (`hx-*`, `data-hx-*`,
+`sse-connect`, `ws-connect`), so a static page without one fetches no htmx.
+The browser formatters ([`master_detail_js`](@ref)) and
+[`toast_script`](@ref)'s `htmxoToast` always run, and so does every other
+script in `extra_head`, unless it carries its own `data-htmxo-uses` selector:
+`h.script(; src="/app/map.js", data_htmxo_uses=".app-map")` runs once the page
+shows an `.app-map`, and `data-htmxo-block` names such a script for another's
+`data-htmxo-needs` (space-separated names that run first). Modules,
+`async`/`defer` scripts and data blocks (`type="application/json"`) stay in
+place. Until the scripts have run, the page shows its content but its
+controls do not act yet; a tabset opens its tabs anyway and keeps them in the
+URL once its script has run. A static
+export keeps the mode: [`StaticExport`](@ref) puts the runtime back inline
+inside the template, and `StaticExport(; runtime=:linked)` keeps its links.
+The mode works with either `runtime` and either `assets` mode.
+
+Page code that calls htmx or the runtime while the page parses, such as an
+inline `<script>` in the body, waits for them with `htmxoReady(fn)`: it calls
+`fn` once every script the page's content uses has run (at once in the
+default mode, where every shell defines it too). Code that inserts markup and
+then calls into the runtime calls it from `htmxoReady` after inserting, so the
+script that markup uses runs first. A library whose markup calls it while the
+page parses needs the same wait before its pages can use this mode; an
+AlgebraOfVega figure's inline `AoV.embed` waits from AlgebraOfVega 0.2.148, so
+its figures draw in this mode. The default `scripts=:blocking` leaves the head
+as it was.
 
 Returns an [`HTMLDocument`](@ref) — the `<html>` element together with the
 `<!DOCTYPE html>` preamble, so the page renders in standards mode.
@@ -3930,6 +4303,7 @@ function htmx(args...;
     prism_version       = _PRISM_VERSION,
     assets              = :cdn,
     runtime             = :inline,
+    scripts             = :blocking,
     feedback             = true,
     compose              = true,
     thread               = true,
@@ -3955,16 +4329,19 @@ function htmx(args...;
         "title as `__title__` on the root struct, or pass it as `title=`."))))
     mount = _runtime_mount(runtime, assets)
     versioned = !isnothing(mount)
+    after_paint = _scripts_after_paint(scripts)
+    # A library's script, named for the loader when it runs after the paint.
+    library(pkg, node) = after_paint ? _script_entry(node, pkg) : node
     cdn = []
-    isnothing(htmx_version)        || push!(cdn, _head_asset_node(Val(:htmx), _head_asset_src(:htmx, htmx_version, "https://cdn.jsdelivr.net/npm/htmx.org@$(htmx_version)/dist/htmx.min.js", assets; versioned)))
-    isnothing(htmx_version) || isnothing(sse_version) || push!(cdn, _head_asset_node(Val(:sse), _head_asset_src(:sse, sse_version, "https://cdn.jsdelivr.net/npm/htmx-ext-sse@$(sse_version)/dist/sse.min.js", assets; versioned)))
-    isnothing(htmx_version) || isnothing(ws_version) || push!(cdn, _head_asset_node(Val(:ws), _head_asset_src(:ws, ws_version, "https://cdn.jsdelivr.net/npm/htmx-ext-ws@$(ws_version)/dist/ws.min.js", assets; versioned)))
+    isnothing(htmx_version)        || push!(cdn, library(:htmx, _head_asset_node(Val(:htmx), _head_asset_src(:htmx, htmx_version, "https://cdn.jsdelivr.net/npm/htmx.org@$(htmx_version)/dist/htmx.min.js", assets; versioned))))
+    isnothing(htmx_version) || isnothing(sse_version) || push!(cdn, library(:sse, _head_asset_node(Val(:sse), _head_asset_src(:sse, sse_version, "https://cdn.jsdelivr.net/npm/htmx-ext-sse@$(sse_version)/dist/sse.min.js", assets; versioned))))
+    isnothing(htmx_version) || isnothing(ws_version) || push!(cdn, library(:ws, _head_asset_node(Val(:ws), _head_asset_src(:ws, ws_version, "https://cdn.jsdelivr.net/npm/htmx-ext-ws@$(ws_version)/dist/ws.min.js", assets; versioned))))
     # The extension registers itself on load, so it must follow htmx.
     preload = !isnothing(htmx_version) && !isnothing(preload_version)
     preload && push!(cdn,
-        _head_asset_node(Val(:preload), _head_asset_src(:preload, preload_version, "https://cdn.jsdelivr.net/npm/htmx-ext-preload@$(preload_version)/dist/preload.min.js", assets; versioned)),
+        library(:preload, _head_asset_node(Val(:preload), _head_asset_src(:preload, preload_version, "https://cdn.jsdelivr.net/npm/htmx-ext-preload@$(preload_version)/dist/preload.min.js", assets; versioned))),
         _runtime_head(:preload_runtime, mount))
-    isnothing(hyperscript_version) || push!(cdn, _head_asset_node(Val(:hyperscript), _head_asset_src(:hyperscript, hyperscript_version, "https://unpkg.com/hyperscript.org@$(hyperscript_version)", assets; versioned)))
+    isnothing(hyperscript_version) || push!(cdn, library(:hyperscript, _head_asset_node(Val(:hyperscript), _head_asset_src(:hyperscript, hyperscript_version, "https://unpkg.com/hyperscript.org@$(hyperscript_version)", assets; versioned))))
     isnothing(pico_version) && !isnothing(pico_color) && throw(ArgumentError(string(
         "htmx: pico_color=", repr(pico_color), " picks a Pico colour build, but the page ",
         "loads no Pico (pico_version=nothing). Pass pico_version, or use pico_page.")))
@@ -3982,6 +4359,9 @@ function htmx(args...;
     # The runtime blocks the shell carries, before and after the overlay
     # bootstrap.
     shell_blocks = (
+        # `htmxoReady`, which the loader defines itself when the scripts
+        # run after the first paint.
+        (after_paint ? () : (:ready,))...,
         # Theme defaults: declared at zero specificity inside `@layer htmxo`
         # so any subsequent `:root { --htmxo-...: ... }` (host-supplied or
         # via `pico_bridge` / `vitepress_bridge`) wins automatically.
@@ -4061,22 +4441,25 @@ function htmx(args...;
         # A manual install alongside stays harmless but redundant.
         _operation_page_blocks(treebars_assets)...)
     carried = ((preload ? (:preload_runtime,) : ())..., shell_blocks..., page_blocks...)
+    assets_head = (
+        cdn...,
+        _runtime_heads(mount, shell_blocks...)...,
+        # Thin-hook bootstrap: load the relocated overlay bundle from
+        # `KB_ORIGIN/overlay/bar.js` instead of inlining `<style>`+`<script>`.
+        # The bar is `position:fixed`, so a deferred async load has no
+        # layout-shift to guard (no skeleton/placeholder needed).
+        (overlay ? (h.script(""; src = _overlay_bar_url(), defer = true),) : ())...,
+        _runtime_heads(mount, page_blocks...)...,
+        _page_theme_heads(theme, mount)...,
+        _shell_extra_head(extra_head, mount, carried)...,
+    )
     HTMLDocument(html(
         head(
             h.meta(charset="utf-8"),
             h.meta(name="viewport", content="width=device-width, initial-scale=1"),
             h.meta(name="color-scheme", content="light dark"),
             titles...,
-            cdn...,
-            _runtime_heads(mount, shell_blocks...)...,
-            # Thin-hook bootstrap: load the relocated overlay bundle from
-            # `KB_ORIGIN/overlay/bar.js` instead of inlining `<style>`+`<script>`.
-            # The bar is `position:fixed`, so a deferred async load has no
-            # layout-shift to guard (no skeleton/placeholder needed).
-            (overlay ? (h.script(""; src = _overlay_bar_url(), defer = true),) : ())...,
-            _runtime_heads(mount, page_blocks...)...,
-            _page_theme_heads(theme, mount)...,
-            _shell_extra_head(extra_head, mount, carried)...,
+            (after_paint ? _after_paint_head(assets_head) : assets_head)...,
         ),
         body(args...),
     ))
@@ -4213,8 +4596,14 @@ _with_report(f, ::Nothing) = f()
 # `<section>` or `<article>` for a Markdown reader: Pandoc reads it as a
 # horizontal rule, so a `pdf_report` PDF would draw a line the page does not
 # have. Every other Markdown keeps it, `report=false` inside a report included.
+# Reports also keep grouped headers and cell spans as Pandoc grid tables;
+# ordinary Markdown uses the flattened pipe tables that GFM understands.
 _with_report(f, report::Bool) =
-    HTMX.with_markdown_seams(() -> ScopedValues.with(f, _REPORT => report), !report)
+    HTMX.with_markdown_seams(!report) do
+        HTMX.with_markdown_grid_tables(report) do
+            ScopedValues.with(f, _REPORT => report)
+        end
+    end
 
 # `report=` of `dispatch` and `to_markdown_string`: `true`, `false`, or
 # `nothing` to keep the one of the answer it is called in.
@@ -4912,6 +5301,12 @@ _semantic_section_level(level) =
 
 An untitled run of siblings — the container to reach for when children belong
 together but the grouping itself carries no label.
+
+In HTML it is an even grid ([`htmxo_utility_styles`](@ref)): as many equal
+columns as fit at `--htmxo-semantic-group-min` (default `20rem`), a short last
+row keeping the column width, a run that fits on one row filling it, and the
+items in one row sharing its height (a disclosure keeps its own). The Markdown
+and plain-text versions are the children in order.
 """
 struct SemanticGroup <: SemanticNode
     children::Vector{Any}
@@ -5738,6 +6133,8 @@ function render_markdown(ast::CommonMark.Node; rules=nothing, context=nothing,
         rules isa MarkdownRule ? (rules,) : tuple(rules...)
     markdown_node(renderer, ast, active, context)
 end
+
+include("julia_markdown.jl")
 
 """
     decorated_link(label, href, entry; class, attrs, base=(;)) -> Node
@@ -6592,7 +6989,10 @@ when the answer it is rendered in is one, and an ordinary read's otherwise;
 writes a plain `h.section` or `h.article` without the `---` line HTMX.jl puts
 before it for a Markdown reader (`HTMX.with_markdown_seams`): Pandoc reads
 that line as a horizontal rule, so the PDF would draw a line the page does not
-have. An `h.hr()` keeps its `---`.
+have. An `h.hr()` keeps its `---`. Tables with multiple header rows or cell
+spans use Pandoc grid tables, preserving their grouped headers and spans in
+the PDF. Ordinary Markdown keeps flattened pipe tables; simple tables stay
+pipe tables in both modes.
 
 Library code that assembles a report from values it renders itself passes the
 report's audience and language, also when it runs inside a live request, which
@@ -7446,7 +7846,11 @@ that request only:
   Treebars poller or a page-load placeholder — and
 - the static transform ([`static_transform`](@ref)) is applied to the route's
   value before serialization; for a full-page request it runs after the
-  `__page__` wrap, so the page chrome is rewritten too.
+  `__page__` wrap, so the page chrome is rewritten too. Since the page holds no
+  poller, the transform leaves out the runtime blocks that drive one
+  (`live_refresh`, `auto_terminal`, `mutation_poll`, `operation_stream`,
+  `sent_ahead`, which `htmx(...; treebars_assets=true)` adds beside Treebars'
+  stylesheet and script), inline, linked or waiting for the first paint.
 
 The caller receives the transformed `HTTP.Response` and writes it wherever it
 wants. Nothing is saved, and no `route!` registration, operation policy, or
@@ -7770,6 +8174,9 @@ Walk a Node tree and make it static-safe under `rules`:
   keeping its query
 - Put a linked page-runtime block (`htmx(...; runtime=:linked)`) back inline,
   unless the spec keeps it linked (`runtime=:linked`)
+- Leave out the runtime blocks that drive a live server's operation pollers
+  (`_STATIC_SERVER_BLOCKS`), inline, linked or after-paint: an exported page
+  never holds a poller
 
 - Leave out what [`private`](@ref Private) content does not show the spec's
   `audience`, and every element that links a page the export leaves out as
@@ -8068,14 +8475,43 @@ function _static_page_url(spec::StaticExport, value::AbstractString)
 end
 _static_page_url(spec::StaticExport, value) = value
 
+# A linked runtime block's text in its place. A script the page runs after its
+# first paint (`scripts=:after_paint`) keeps what tells the loader when it runs.
+function _static_inline_runtime(node::Node, name::Symbol)
+    block = _runtime_block(name)
+    kept = filter(p -> first(p) in _SCRIPT_ENTRY_ATTRS, HTMX.attrs(node))
+    isempty(kept) ? block : Node(HTMX.tag(block), kept, copy(HTMX.children(block)))
+end
+
+# The runtime blocks that drive a live server's operation pollers, which
+# `htmx(...; treebars_assets=true)` carries beside Treebars' own two
+# (`_operation_page_blocks`). A static export answers every operation
+# blocking (`_operation_execution_mode`), so no exported page holds a poller
+# and they could never act: the walk leaves them out.
+const _STATIC_SERVER_BLOCKS = (:live_refresh, :auto_terminal, :mutation_poll,
+                               :operation_stream, :sent_ahead)
+
+# Whether `node` is one of those blocks as a page carries it: linked
+# (`data-htmxo-runtime`), an entry of an after-paint page's template
+# (`data-htmxo-block`), or inline (exactly the block's text).
+function _static_server_block(node::Node)
+    HTMX.tag(node) === :script || return false
+    attrs = HTMX.attrs(node)
+    name = get(attrs, Symbol("data-htmxo-runtime"), get(attrs, Symbol("data-htmxo-block"), nothing))
+    isnothing(name) || return Symbol(name) in _STATIC_SERVER_BLOCKS
+    name = _runtime_block_name(node, _runtime_catalog().texts)
+    !isnothing(name) && name in _STATIC_SERVER_BLOCKS
+end
+
 function _static_walk(node::Node, rules::_StaticRules)
     spec = rules.spec
+    _static_server_block(node) && return _STATIC_REMOVED
     # A linked page-runtime block goes back inline, so an exported page needs
     # nothing from the live vendor mount (`htmx(...; runtime=:linked)`) —
     # unless the bundle carries the runtime files and the spec keeps the link,
     # whose address is then rewritten below like any other.
     runtime = get(HTMX.attrs(node), Symbol("data-htmxo-runtime"), nothing)
-    isnothing(runtime) || spec.runtime === :linked || return _runtime_block(Symbol(runtime))
+    isnothing(runtime) || spec.runtime === :linked || return _static_inline_runtime(node, Symbol(runtime))
     attrs = HTMX.attrs(node)
     _static_links_private(spec, attrs) && return _STATIC_REMOVED
     new_attrs = copy(attrs)
@@ -8913,15 +9349,47 @@ end
 """
     export_site(dir; pages, file_name=static_file_name, controls=:remove,
                 aliases=Dict{String,String}(), parent=nothing, audience=:public,
-                parallel=<threads ≤ CPUs>)
+                parallel=<threads ≤ CPUs>, owner=nothing, replace=false, offline=nothing)
         -> (; files, bytes)
 
-Write the mounted app into the new or empty directory `dir` as a static site
-that any static file server shows as it is, from the bundle's root or from a
-subdirectory (`https://<user>.github.io/<repo>/`), with no server-side code.
+Write the mounted app into `dir` as a static site, creating a new snapshot or
+replacing a verified snapshot with `owner` and `replace=true`. Any static file
+server shows it from the bundle's root or from a subdirectory
+(`https://<user>.github.io/<repo>/`), with no server-side code.
 `route!` must have registered the app; no listener is needed, and the export
 can run inside a serving app (it renders in process with
 `dispatch(...; static=StaticExport(...))`, which re-registers nothing).
+
+- **Replacing a snapshot.** Pass a nonempty application label, such as
+  `owner="DBSVergleich"`, to render and check a temporary sibling directory
+  before installing it and recording its ownership. `replace=true` requires
+  `owner` and accepts a nonempty destination only when its ownership label and
+  complete file inventory still match. Added, removed or changed files are
+  refused; obsolete generated files disappear on successful replacement.
+  A new or empty destination is also accepted with `replace=true`.
+  For an older unmarked snapshot, explicitly call [`adopt_export_site`](@ref)
+  once before replacing it. The owner label prevents mistakes, not hostile
+  writes by another process with filesystem access.
+- **Filesystem safety.** Export/adoption calls to one destination are mutually
+  exclusive; a competing call fails immediately, even through different parent
+  aliases. Existing directory parents are resolved to their physical paths on
+  every platform, including macOS temporary-directory aliases. The destination
+  itself cannot be a symlink, and `..` cannot traverse out of a symlink.
+  Filesystem, home and working-directory roots (and their ancestors), and
+  directories containing repository/package metadata are refused after
+  resolution. Changed parents are refused before promotion. Owned snapshots contain
+  only regular files and directories. Rendering or checking failure leaves
+  the old snapshot unchanged; the failed staging directory is removed (also
+  when named by `StaticSiteIncomplete.dir`). A promotion failure restores the
+  old directory when possible; otherwise its error names the retained backup.
+  Directory renames briefly leave the destination absent. This is not a
+  promise of uninterrupted serving or power-loss durability. A killed process
+  may leave its sibling staging/backup directory and lock file for recovery;
+  remove a stale lock only after confirming its recorded process has stopped.
+- **Ordinary exports.** Without `owner`, the existing new/empty-directory
+  behavior remains: files are provisional until the call returns, and a
+  failed crawl can leave partial output. The result counts exported content
+  files and bytes, excluding the ownership manifest and `.nojekyll` marker.
 
 - **What is written.** Starting from `pages` (app addresses), every address
   the written answers reference, until nothing new turns up: links (`href`),
@@ -8996,7 +9464,9 @@ can run inside a serving app (it renders in process with
 - **Controls** a static site cannot serve (a non-GET `hx-*`, an unmapped
   `hx-get` with a query) follow `controls`: `:remove` (default) leaves them
   out, `:disable` greys them out ([`StaticExport`](@ref)). A page's linked
-  runtime stays linked, so the bundle carries it once.
+  runtime stays linked, so the bundle carries it once. The scripts that drive
+  a live server's operation pollers are left out, since every operation is
+  answered blocking, and their files are not written.
 - **Aliases.** `aliases` links an address to something else instead of
   rendering it, wherever an answer names it. A target is either another
   address of this app (`/…`), whose file is linked instead (an address that
@@ -9060,6 +9530,16 @@ can run inside a serving app (it renders in process with
 - A route can tell it is being exported with `static_export(__req__) !== nothing`
   (to show a snapshot notice, say), and for whom with
   [`export_audience`](@ref)`(__req__)`.
+- **Installable and offline.** `offline=(; name="Bericht", icon="/abs/icon.svg",
+  theme_color="#1b1b1b")` makes the bundle an app a browser can install and
+  that keeps working without a network: once the crawl has written and checked
+  every file, [`offline_site`](@ref) is called on the bundle with these keywords
+  (in the staging folder of an owned snapshot, so its inventory holds the
+  result). It writes `manifest.webmanifest`, the service worker `sw.js` with
+  its library in `workbox/`, and the worker's registration in every page; an
+  online visit still shows the current build. A page that loads a library
+  from another site (`assets=:cdn`) is refused there. Their files count in
+  the returned `files` and `bytes`.
 
 `.nojekyll` is written too (GitHub Pages otherwise drops `_`-prefixed files
 such as `_hyperscript.min.js`). Then every `href`, `src`, `hx-get`,
@@ -9085,13 +9565,25 @@ export_site("site"; pages = ["/", "/bericht", "/daten"])
 ```
 """
 function export_site(dir::AbstractString; pages, file_name=static_file_name, controls::Symbol=:remove,
-                     aliases=Dict{String,String}(), parent=nothing, audience=:public, parallel::Bool=_parallel_pays())
-    DynamicObjects.with_compute_scope() do
-        _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel)
+                     aliases=Dict{String,String}(), parent=nothing, audience=:public,
+                     parallel::Bool=_parallel_pays(), owner::Union{Nothing,AbstractString}=nothing,
+                     replace::Bool=false, offline::Union{Nothing,NamedTuple}=nothing)
+    replace && isnothing(owner) && throw(ArgumentError("export_site: replace=true requires owner"))
+    isnothing(owner) || _site_check_owner(owner)
+    isnothing(offline) || haskey(offline, :name) || throw(ArgumentError(
+        "export_site: offline names the app at least, as in offline=(; name=\"…\")"))
+    _with_site_destination(dir) do root, check_path
+        render = target -> DynamicObjects.with_compute_scope() do
+            _export_site(target, pages, file_name, controls, aliases, parent, audience, parallel, offline)
+        end
+        isnothing(owner) ? render(root) : _site_transaction(render, root, String(owner), replace, check_path)
     end
 end
 
-function _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel)
+include("site_destination.jl")
+include("offline_site.jl")
+
+function _export_site(dir, pages, file_name, controls, aliases, parent, audience, parallel, offline=nothing)
     # refuses a `controls` or `audience` it does not know
     audience = StaticExport(nothing, controls, "", :linked, audience).audience
     isdir(dir) && !isempty(readdir(dir)) && throw(ArgumentError(
@@ -9182,7 +9674,11 @@ function _export_site(dir, pages, file_name, controls, aliases, parent, audience
     files = length(written.paths)
     isempty(crawl.failed) && isempty(unresolved) ||
         throw(StaticSiteIncomplete(root, crawl.failed, unresolved, files, bytes))
-    (; files, bytes)
+    isnothing(offline) && return (; files, bytes)
+    added = offline_site(root; offline...).files
+    # The pages now register the worker, so their sizes changed too.
+    (; files=files + length(added),
+       bytes=sum(filesize, values(written.paths); init=0) + sum(f -> filesize(joinpath(root, f)), added; init=0))
 end
 
 # What the crawl has written, by entry: its file, the address pages link it
@@ -11185,7 +11681,8 @@ _convert_param(val::AbstractString, ::Type{Signed}) = parse(Int, val)
 _convert_param(val::AbstractString, ::Type{AbstractFloat}) = parse(Float64, val)
 _convert_param(val::AbstractString, ::Type{Real}) = parse(Float64, val)
 _convert_param(val::AbstractString, T::Type) = parse(T, val)
-_convert_param(val::AbstractVector, ::Nothing) = val  # multi-value, no type annotation → keep as vector
+_convert_param(val::AbstractVector, ::Nothing) = isempty(val) ?
+    throw(ArgumentError("an empty-collection marker requires a Vector declaration")) : val
 # A repeated value for a scalar parameter is something the request sent, so it
 # is an `ArgumentError` like any other value the type rejects (a 400 through
 # `_convert_submitted`), not a server fault.
@@ -11203,14 +11700,16 @@ _convert_param(val::AbstractVector, T::Type{<:AbstractString}) =
 # and the raw strings surfaced as a TypeError at the first typed callee.
 function _convert_param(val::AbstractVector, ::Type{V}) where {T, V<:AbstractVector{T}}
     val isa V && return val
+    isempty(val) && return convert(V, T[])
     convert(V, _convert_param.(val, T))
 end
 _convert_param(val::AbstractVector, T::Type{<:AbstractVector}) = val  # bare ::Vector / ::AbstractVector (no element type) → keep as-is
 _convert_param(val::AbstractVector, T::Type) = throw(_single_value_error(val))
 # Single (or empty) value declared as an element-typed Vector: wrap the one
-# converted element (empty → an empty `V`).
+# converted element. String elements are literal, including the empty string;
+# other element types retain the legacy blank-as-empty convention.
 _convert_param(val::AbstractString, ::Type{V}) where {T, V<:AbstractVector{T}} =
-    isempty(val) ? V() : convert(V, [_convert_param(val, T)])
+    isempty(val) && !(T <: AbstractString) ? convert(V, T[]) : convert(V, [_convert_param(val, T)])
 _convert_param(val::AbstractString, T::Type{<:AbstractVector}) = isempty(val) ? String[] : [val]  # bare ::Vector (no element type): single/empty → vector
 # Multipart Upload values flow through the same lookup path. Untyped (`::Nothing`)
 # is already covered by the `_convert_param(val, ::Nothing) = val` catch-all above.
@@ -11309,9 +11808,29 @@ end
 
 # Determine whether kwargs come from queryparams (GET/DELETE) or bodyparams (POST/PUT/PATCH).
 const _queryparams_verbs = Set(["GET", "DELETE"])
+# Decode the explicit collection protocol only when binding parameters. Raw
+# readers keep their wire values, and speculative form parsing stays lenient.
+const _EMPTY_VECTOR_PARAM = "__htmxo_empty"
+_binding_params(src::_JSONParams) = src
+function _binding_params(src::AbstractDict)
+    markers = get(src, _EMPTY_VECTOR_PARAM, nothing)
+    markers === nothing && return src
+    result = copy(src)
+    delete!(result, _EMPTY_VECTOR_PARAM)
+    for name in (markers isa AbstractVector ? markers : (markers,))
+        name isa AbstractString && !isempty(name) && !startswith(name, "__") ||
+            throw(InvalidParamValue(Symbol(_EMPTY_VECTOR_PARAM), name, String,
+                "an empty-collection marker must name a parameter"))
+        haskey(src, name) && throw(InvalidParamValue(Symbol(name), src[name], AbstractVector,
+            "send values or an empty-collection marker in one source, not both"))
+        result[String(name)] = String[]
+    end
+    result
+end
+_binding_queryparams(req) = _binding_params(queryparams(req))
 function _kwargs_source(req, method)
-    method in _queryparams_verbs && return queryparams(req)
-    bodyparams(req)
+    method in _queryparams_verbs && return _binding_queryparams(req)
+    _binding_params(bodyparams(req))
 end
 
 # Sentinel for "no default provided" / "key was absent". Distinguishes required
@@ -11331,8 +11850,8 @@ Low-level parameter lookup shared by `_extract_param` and the route-macro's
 generated `_extract_args` methods. Given a precomputed primary source dict and
 optional fallback dict (e.g. queryparams for POST), look up `name`, apply
 `_convert_submitted(value, T, name)` when present, or return the `_NO_DEFAULT`
-sentinel when the key is absent (or blank for a scalar). An explicit blank
-vector is empty; it overrides the fallback and default.
+sentinel when the key is absent (or blank for a scalar). An explicit empty
+collection overrides the fallback and default.
 """
 function _lookup_param(src, fallback, name, T)
     v = _submitted_raw(src, fallback, name; keep_empty=_vector_param(T))
@@ -11397,6 +11916,9 @@ function _collect_rest_params!(kw, src, fallback, bound)
             _reserved_param_name(key) && continue
             Symbol(key) in bound && continue
             _blank_submitted(source, value) && continue
+            !(source isa _JSONParams) && value isa AbstractVector && isempty(value) &&
+                throw(InvalidParamValue(Symbol(key), value, nothing,
+                    "an empty-collection marker requires a Vector declaration"))
             rest[key] = value
         end
     end
@@ -11473,20 +11995,35 @@ _reads_query_only(::Verb) = false
 # body as it would without the check (snag `undeclared-param-65ddfd9b`: the
 # parse error escaped the check, so a policy that only warns answered 500 before
 # a route that parses its own body could answer it).
+function _wire_param_names(source)
+    names = String[String(k) for k in keys(source)]
+    source isa _JSONParams && return names
+    markers = get(source, _EMPTY_VECTOR_PARAM, String[])
+    for name in (markers isa AbstractVector ? markers : (markers,))
+        name isa AbstractString && push!(names, String(name))
+    end
+    unique!(names)
+end
 function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
-    names = String[String(k) for k in keys(queryparams(req))]
+    names = _wire_param_names(queryparams(req))
     _reads_query_only(verb) && return names, nothing
     ct = lowercase(HTTP.header(req, "Content-Type", ""))
     form = occursin("application/x-www-form-urlencoded", ct) ||
         occursin("multipart/form-data", ct) || _json_content_type(ct) || (isempty(ct) && reads_form)
     form || return names, nothing
+    # A raw upload labelled urlencoded (curl's default) has no field names to
+    # check; its text, split on `&` and `=`, must not be reported as unknown
+    # parameters (snag `error-log-body-p-d870da7d`).
+    _urlencoded_label(ct) && !_submits_named_fields(req) &&
+        return names, UnreadableBody("application/x-www-form-urlencoded",
+            string("its ", length(_request_body_bytes(req)), " bytes are not name=value pairs"))
     fields = try
         bodyparams(req)
     catch err
         err isa UnreadableBody || rethrow()
         return names, err
     end
-    for key in keys(fields)
+    for key in _wire_param_names(fields)
         key = String(key)
         key in names || push!(names, key)
     end
@@ -11509,7 +12046,10 @@ with what the route takes: its keywords, the `@param`s of every struct in
 inputs, the policy's `allow`, and the framework's own names
 (`_framework_param_name`). Any other name is undeclared: `:warn` logs it,
 `:refuse` throws `UndeclaredParams`. A body that does not parse submits no
-names under either action: one warning says its names were not checked, and the
+names under either action, and neither does raw content labelled urlencoded
+(`_submits_named_fields`; curl's default for `--data-binary @file`), whose text
+would otherwise be reported as unknown names. One warning says its names were
+not checked, and the
 route answers it as it would without a declaration (its own reply, or the
 `UnreadableBody` 400 when it binds a field from it). A mutation's result poll
 and a semantic form refresh never get here (`_run_operation` answers them
@@ -11606,8 +12146,9 @@ end
 # only one value. Resolve its elements against the live domain before returning
 # the declared vector, including options whose objects have no string parser.
 _convert_option_value(domain, val::AbstractString, name, T::Type{<:AbstractVector}) =
-    _convert_option_value(domain, isempty(val) ? String[] : [val], name, T)
+    _convert_option_value(domain, isempty(val) && !(eltype(T) <: AbstractString) ? String[] : [val], name, T)
 function _convert_option_value(domain, vals::AbstractVector, name, ::Type{V}) where {V<:AbstractVector}
+    isempty(vals) && return convert(V, eltype(V)[])
     convert(V, [_convert_option_value(domain, val, name, eltype(V)) for val in vals])
 end
 _convert_option_value(_domain, val, name, T) = _convert_submitted(val, T, name)
@@ -11625,8 +12166,7 @@ function _lookup_option_param(options, src::_JSONParams, fallback, name, T)
     records = _declared_param_records(declared)
     # Option wire strings may represent application objects without a parser,
     # so strings resolve against the domain's wire spellings. One JSON string
-    # for a vector selects as the one-element array would (`""` included, unlike
-    # a form's blank, which selects nothing).
+    # for a vector selects as the one-element array would, including `""`.
     if records !== nothing
         vector = _vector_param(T)
         vector && val isa AbstractString && (val = [val])
@@ -11666,7 +12206,7 @@ Throws `MissingRequiredParam(name)` if no default was supplied.
 function _extract_param(req, name, T, default=_NO_DEFAULT)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     v = _lookup_param(src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
@@ -11674,7 +12214,7 @@ function _extract_option_param(options, req::Union{HTTP.Request,_ParamRequest}, 
         default=_NO_DEFAULT)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     v = _lookup_option_param(options, src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
@@ -11853,6 +12393,9 @@ function _submitted_records(src, fallback, name::Symbol, vector_fields)
             m === nothing && continue
             field = String(m[2])
             repeated = value isa AbstractVector && !(value isa AbstractString)
+            repeated && isempty(value) && !(field in vector_fields) &&
+                throw(InvalidParamValue(Symbol(key), value, nothing,
+                    "an empty-collection marker requires a Vector declaration"))
             raw = repeated && !(field in vector_fields) ? (isempty(value) ? "" : last(value)) : value
             (raw isa AbstractString || (raw isa AbstractVector && all(v -> v isa AbstractString, raw))) || continue
             get!(found, parse(Int, m[1]), Dict{String,Any}())[field] = raw
@@ -11867,7 +12410,7 @@ function _extract_records_param(obj, req, name::Symbol, _T, declared::Records)
     req === nothing && return _default_records(obj, name, declared)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     vector_fields = Set{String}()
     for field in declared.fields
         info = _reflect_local_param(typeof(obj), field)
@@ -12005,13 +12548,14 @@ end
 _request_param_pairs(::Nothing) = Pair{String,String}[]
 function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
     pairs = Pair{String,String}[]
-    form = req.method in _queryparams_verbs ? nothing : bodyparams(req)
-    for source in (queryparams(req), form)
-        source === nothing && continue
-        for (key, value) in source
-            for v in (value isa AbstractVector && !(value isa AbstractString) ? value : (value,))
-                v isa AbstractString && push!(pairs, String(key) => String(v))
-            end
+    source = Dict{String,Any}(_binding_queryparams(req))
+    if !(req.method in _queryparams_verbs)
+        merge!(source, _binding_params(bodyparams(req)))
+    end
+    for (key, value) in source
+        if value isa AbstractString ||
+                (value isa AbstractVector && all(v -> v isa AbstractString, value))
+            append!(pairs, _param_wire_pairs(key, value))
         end
     end
     pairs
@@ -12022,14 +12566,11 @@ end
 function _record_view(obj, values::AbstractDict)
     req = _request_input_of(obj)
     names = Set{String}(string(key) for key in keys(values))
-    pairs = Pair{String,String}[p for p in _request_param_pairs(req) if !(first(p) in names)]
+    pairs = Pair{String,String}[p for p in _request_param_pairs(req)
+        if !((first(p) == _EMPTY_VECTOR_PARAM ? last(p) : first(p)) in names)]
     for (field, value) in values
         value === _NO_DEFAULT && continue
-        wire_values = value isa AbstractVector && !(value isa AbstractString) ?
-            (isempty(value) ? ("",) : value) : (value,)
-        for v in wire_values
-            push!(pairs, string(field) => (v isa AbstractString ? String(v) : _option_wire_string(v)))
-        end
+        append!(pairs, _param_wire_pairs(field, value))
     end
     query = join((HTTP.URIs.escapeuri(k) * "=" * HTTP.URIs.escapeuri(v) for (k, v) in pairs), "&")
     synth = HTTP.Request("GET", "/?" * query)
@@ -12565,13 +13106,15 @@ end
 
 # A gzipped stream's trailer, written before the response ends, and zlib's
 # memory freed whether or not the client is still there to take it.
-function _end_sse_gzip!(sse::SSEStream)
+# `trailer=false` only frees it: a cut answer (`_cut_kept_stream`) ends
+# without one.
+function _end_sse_gzip!(sse::SSEStream; trailer::Bool=true)
     @lock sse.lock begin
         gz = sse.gzip
         gz === nothing && return nothing
         sse.gzip = nothing
         try
-            _gzip_write(gz, sse.stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+            trailer && _gzip_write(gz, sse.stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
         catch err
             @debug "SSE client left before the gzip trailer" exception=(err, catch_backtrace())
         finally
@@ -12960,16 +13503,66 @@ live_region_script() = h.script(Raw(raw"""
       .concat(sseNames(el.getAttribute('data-hx-trigger')));
   }
 
-  // Fragments owned by `region`: carrying a key plus an sse trigger, with
-  // `region` as their NEAREST discover region (nested regions keep theirs).
-  // Other `data-key` carriers (thread items carry no hx-trigger) select out.
-  function ownFragments(region) {
-    return Array.prototype.filter.call(
-      region.querySelectorAll(FRAG_SELECTOR),
-      function (el) {
-        return el.getAttribute('data-key') &&
-          el.closest('[' + MARK + ']') === region && triggersOf(el).length > 0;
+  // Keep membership from the changed subtrees. A progress update inside a
+  // fragment changes neither its subscription nor any other fragment's.
+  function remember(state, el) {
+    var before = state.fragments.get(el);
+    var key = el.getAttribute('data-key'), names = Array.from(new Set(triggersOf(el)));
+    if (!key || !names.length || !state.region.contains(el) ||
+        el === state.region || el.closest('[' + MARK + ']') !== state.region) key = null;
+    if (before && key === before.key && JSON.stringify(names) === JSON.stringify(before.names)) return;
+    if (!before && !key) return;
+    if (before) {
+      var count = state.keys.get(before.key) - 1;
+      if (count) state.keys.set(before.key, count); else state.keys.delete(before.key);
+      before.names.forEach(function (name) {
+        var members = state.events.get(name);
+        members.delete(el);
+        if (!members.size) state.events.delete(name);
       });
+      state.fragments.delete(el);
+    }
+    if (key) {
+      state.fragments.set(el, {key: key, names: names});
+      state.keys.set(key, (state.keys.get(key) || 0) + 1);
+      names.forEach(function (name) {
+        if (!state.events.has(name)) state.events.set(name, new Set());
+        state.events.get(name).add(el);
+      });
+    }
+    schedule(state);
+  }
+
+  function collect(state, node, changed) {
+    if (!node || node.nodeType !== 1) return;
+    if (state.fragments.has(node) || node.matches(FRAG_SELECTOR)) changed.add(node);
+    node.querySelectorAll(FRAG_SELECTOR).forEach(function (el) { changed.add(el); });
+  }
+
+  function reconcile(state, records) {
+    var changed = new Set(), roots = new Set();
+    records.forEach(function (r) {
+      if (r.type === 'attributes') changed.add(r.target);
+      else {
+        r.addedNodes.forEach(function (n) { if (n.nodeType === 1) roots.add(n); });
+        r.removedNodes.forEach(function (n) { if (n.nodeType === 1) roots.add(n); });
+      }
+    });
+    roots.forEach(function (root) {
+      for (var parent = root.parentElement; parent; parent = parent.parentElement)
+        if (roots.has(parent)) return;
+      collect(state, root, changed);
+    });
+    changed.forEach(function (el) { remember(state, el); });
+  }
+
+  function refresh(state) {
+    // Explicit resync remains a full reconciliation, including changed
+    // ownership when a caller adds a discover marker to an existing region.
+    var changed = new Set(state.fragments.keys());
+    collect(state, state.region, changed);
+    changed.forEach(function (el) { remember(state, el); });
+    sync(state);
   }
 
   function feedUrl(base, keys) {
@@ -13020,19 +13613,17 @@ live_region_script() = h.script(Raw(raw"""
     });
   }
 
-  // One listener per wire event name on the open stream. It reads the
-  // region's fragments for that name when the event arrives, never a list
-  // taken when the stream opened: a fragment's own outerHTML refresh and a
-  // fragment swapped in later on a key the stream already carries are new
-  // elements, and neither changes the key set that reopens the stream.
+  // One listener per wire name. Flush mutations before dispatch, so an
+  // outerHTML replacement is current even before the observer's callback.
   function listen(state, name) {
     if (state.names.has(name)) return;
     state.names.add(name);
     var region = state.region;
     state.source.addEventListener(name, function (evt) {
       if (!document.contains(region)) return;
-      ownFragments(region).forEach(function (f) {
-        if (triggersOf(f).indexOf(name) < 0) return;
+      reconcile(state, state.mo.takeRecords());
+      Array.from(state.events.get(name) || []).forEach(function (f) {
+        if (!region.contains(f) || f.closest('[' + MARK + ']') !== region) return;
         // The static region shape's exact dispatch: the sse extension
         // turns a wire event into `htmx.trigger(f, 'sse:NAME')`, and htmx
         // core answers through the fragment's `hx-trigger`.
@@ -13052,15 +13643,8 @@ live_region_script() = h.script(Raw(raw"""
   // backoff is pending, the reopen waits for it, whatever the key set.
   function sync(state) {
     if (!document.contains(state.region)) { teardown(state.region); return; }
-    var keys = [];
-    var names = [];
-    ownFragments(state.region).forEach(function (el) {
-      var key = el.getAttribute('data-key');
-      if (keys.indexOf(key) < 0) keys.push(key);
-      triggersOf(el).forEach(function (name) {
-        if (names.indexOf(name) < 0) names.push(name);
-      });
-    });
+    reconcile(state, state.mo.takeRecords());
+    var keys = Array.from(state.keys.keys());
     keys.sort();
     var sig = JSON.stringify(keys);
     if (sig !== state.sig) {
@@ -13069,7 +13653,7 @@ live_region_script() = h.script(Raw(raw"""
     }
     // No fragments: hold no stream until one arrives.
     if (!state.source && keys.length && !state.retry) open(state, keys);
-    if (state.source) names.forEach(function (name) { listen(state, name); });
+    if (state.source) state.events.forEach(function (_, name) { listen(state, name); });
   }
 
   function schedule(state) {
@@ -13083,15 +13667,16 @@ live_region_script() = h.script(Raw(raw"""
     var base = region.getAttribute(BASE);
     if (!base) return null;
     var state = { region: region, base: base, sig: null, source: null, names: new Set(),
-                  timer: null, mo: null, retry: null, retries: 0 };
+                  timer: null, mo: null, retry: null, retries: 0,
+                  fragments: new Map(), keys: new Map(), events: new Map() };
     region.__htmxoLive = state;
     live.push(state);
-    state.mo = new MutationObserver(function () { schedule(state); });
+    state.mo = new MutationObserver(function (records) { reconcile(state, records); });
     state.mo.observe(region, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: ['data-key', 'hx-trigger', 'data-hx-trigger']
     });
-    sync(state);
+    refresh(state);
     return state;
   }
 
@@ -13123,7 +13708,7 @@ live_region_script() = h.script(Raw(raw"""
 
   window.htmxoLiveRegion = {
     init: init,
-    resync: function () { live.slice().forEach(sync); }
+    resync: function () { live.slice().forEach(refresh); }
   };
 
   function boot() {
@@ -13148,7 +13733,7 @@ live_region_script() = h.script(Raw(raw"""
       if (!t || t.nodeType !== 1) return;
       scan(t);
       var r = t.closest('[' + MARK + ']');
-      if (r && r.__htmxoLive) schedule(r.__htmxoLive);
+      if (r && r.__htmxoLive) reconcile(r.__htmxoLive, r.__htmxoLive.mo.takeRecords());
     });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -13790,14 +14375,25 @@ opens a row's detail writes that link into the address (see
 [`master_detail_table`](@ref), *Row links*), so the address bar is the row's
 link. A row the address's search hides stays hidden.
 
+An element in a hidden panel of a [`tabset`](@ref), such as a glossary entry on
+another tab, opens that tab, and the tab of every tabset around it, as a click
+on the tab does ([`tabset_script`](@ref)). The tab's name goes into the address
+of the link's own history entry, so Back shows the tab the reader was on.
+
+Back or Forward between an entry htmx made (`hx-push-url`) and the entry the
+browser made for a link to an `#id` on it keeps the page as it is: both show
+the same content, so htmx restores nothing and the tabs their addresses name
+show. htmx restores an entry whose content the page no longer shows, as before.
+
 It scrolls after a fresh navigation and whenever the `#id` changes on the open
 page, as a fresh navigation would: a link followed on the page (one to the
 address the page already has too), a script setting `location.hash`, an address
 pasted in the same tab. A reload, Back or Forward keeps the position the browser
-restores, though what holds the target still opens (Back and Forward are told
-apart where the browser has the Navigation API). It scrolls only until the
-reader scrolls, clicks or types. A page scrolled before a swap brings the
-element it was opened at stays where it is.
+restores, though what holds the target still opens, except a tab other than the
+one the address names (Back and Forward are told apart where the browser has
+the Navigation API). It scrolls only until the reader scrolls, clicks or
+types. A page scrolled before a swap brings the element it was opened at stays
+where it is.
 
 Safe to include more than once. Auto-included by [`htmx`](@ref); include it
 yourself only on pages built without the shell.
@@ -13819,9 +14415,14 @@ url_anchor_script() = h.script(Raw(raw"""
     return document.getElementById(id) ||
       (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
   }
-  // Open the groups and details holding the target, and a row's own detail.
-  function open(target) {
-    var opened = typeof htmxoMdReveal === 'function' && htmxoMdReveal(target);
+  // Open what holds the target: the tabs whose panels hide it
+  // (`htmxoTabReveal`, `tabset_script`), the groups and details around it,
+  // and a row's own detail. `landing` (the page lands on the target) opens
+  // every tab on the way; a reload, Back or Forward keeps a tab its address
+  // names.
+  function open(target, landing) {
+    var opened = typeof htmxoTabReveal === 'function' && htmxoTabReveal(target, landing);
+    if (typeof htmxoMdReveal === 'function' && htmxoMdReveal(target)) opened = true;
     if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
@@ -13832,9 +14433,63 @@ url_anchor_script() = h.script(Raw(raw"""
     window.addEventListener(type, stop, { capture: true, passive: true });
   });
   window.addEventListener('popstate', stop);
+  // htmx 2 restores the page it filed for an entry it made (`hx-push-url`)
+  // whenever Back or Forward reaches that entry. An entry the browser makes
+  // for a link to an `#id` shows the content of the entry it was made on, so
+  // between the two there is nothing to restore: htmx would swap in again the
+  // page that is shown, or fetch it anew where the address it filed it under
+  // changed meanwhile (a tab picked on the link's entry), and so lose its
+  // tabs and its state. Each entry keeps in its state which content it shows
+  // (`htmxoShown`: this page and a count of htmx's history swaps), and htmx's
+  // own handler runs only for an entry that shows other content than the page.
+  var page = Math.random().toString(36).slice(2), swaps = 0;
+  function shown() { return page + ':' + swaps; }
+  function stamp() {
+    var state = history.state;
+    if (state !== null && typeof state !== 'object') return;
+    if (state && state.htmxoShown === shown()) return;
+    var next = {};
+    if (state) for (var k in state) next[k] = state[k];
+    next.htmxoShown = shown();
+    try { history.replaceState(next, '', location.href); } catch (e) {}
+  }
+  // An entry htmx made shows its own content until htmx restores another.
+  function swapped() { swaps++; stamp(); }
+  ['htmx:pushedIntoHistory', 'htmx:replacedInHistory', 'htmx:historyRestore'].forEach(function (type) {
+    document.addEventListener(type, swapped);
+  });
+  // htmx sets its handler once the page is ready; this runs before it, and
+  // htmx calls whatever `onpopstate` holds when the event reaches it.
+  function wrap() {
+    var restore = window.onpopstate;
+    if (typeof restore !== 'function' || restore.htmxoShown) return;
+    var guarded = function (e) {
+      if (e.state && e.state.htmx && e.state.htmxoShown === shown()) {
+        // The page shows this entry already: htmx files it, when it next
+        // leaves it, under the address it has now.
+        try { sessionStorage.setItem('htmx-current-path-for-history', location.pathname + location.search); } catch (err) {}
+        return;
+      }
+      return restore.call(this, e);
+    };
+    guarded.htmxoShown = true;
+    window.onpopstate = guarded;
+  }
+  window.addEventListener('popstate', function (e) {
+    wrap();
+    // An entry htmx is about to restore is stamped once it has; any other
+    // shows what the page shows.
+    if (!(e.state && e.state.htmx && e.state.htmxoShown !== shown())) stamp();
+  }, true);
+  // The entry the browser makes for a link to an `#id`.
+  window.addEventListener('hashchange', function () {
+    if (!(history.state && history.state.htmxoShown)) stamp();
+  }, true);
+  window.addEventListener('load', wrap);
+  stamp();
   function land(target, afterSwap) {
     if (!pending || location.hash !== hash || !target) return;
-    var opened = open(target);
+    var opened = open(target, true);
     // The browser already scrolls to a visible element of that id; a row
     // found by its key has no such id.
     if (opened || afterSwap || target.id !== id) target.scrollIntoView();
@@ -13856,13 +14511,14 @@ url_anchor_script() = h.script(Raw(raw"""
   }
   function reach() {
     var target = find();
-    if (!pending) { if (target) open(target); return; }
+    if (!pending) { if (target) open(target, false); return; }
     if (target) { reached = true; land(target, false); return; }
     // A leaf of a group whose rows load on demand: open the group's groups
     // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
     // without an htmx swap), then land on the row as after a swap.
     var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
     if (group && typeof htmxoLoadRows === 'function') {
+      if (typeof htmxoTabReveal === 'function') htmxoTabReveal(group, true);
       if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
       var followed = hash;
       Promise.resolve(htmxoLoadRows(group)).then(function () {
@@ -14807,6 +15463,13 @@ _locale_text_value(::AbstractString, v) = string(v)
 _locale_text_value(table::_StatusTexts, v) =
     _status_texts(merge!(Dict{Int,String}(table), Dict{Int,String}(Int(k) => string(x) for (k, x) in v)))
 _locale_text_value(stored, v, fname, name) = _locale_text_value(stored, v)
+# A size given by keyword (`TableTexts.compact_from`): a whole number from
+# 1.000 up, the smallest that has a unit.
+function _locale_text_value(::Int, v, fname, name)
+    v isa Integer && !(v isa Bool) && v >= 1000 || throw(ArgumentError(string(fname, ": ", name,
+        " is a whole number from 1000 up, the size from which a number is written in thousands; got ", repr(v))))
+    Int(v)
+end
 # Twelve names given by keyword (`TableTexts.months`), in any collection,
 # replace the locale's twelve, January first.
 function _locale_text_value(::NTuple{12,String}, v, fname, name)
@@ -15205,15 +15868,36 @@ function _print_req_meta(io, req::HTTP.Request)
 end
 _print_req_meta(args...) = nothing
 
-# The submitted field names, sorted; `(none)` for an empty body. A body that
-# fails to parse is named as such, so the original error is still recorded.
+# The submitted field names, sorted; `(none)` for an empty body. Never body
+# content (snag `error-log-body-p-d870da7d`): a body that submits no named
+# fields (`_submits_named_fields`: a file, an image, text, even labelled
+# urlencoded) is named by its size and type, since split on `&` and `=` its
+# content would read as field names. A body that fails to parse is named by
+# its format and size, without the parser's reason, which can quote it
+# (JSON.jl shows the bytes around the fault); the log still records the
+# original error. Each name is escaped, so a decoded line break cannot end the
+# header early.
 function _body_param_names(req::HTTP.Request)
+    _submits_named_fields(req) || return _raw_body_summary(req)
     names = try
         sort!(collect(keys(bodyparams(req))))
     catch err
-        return string("(unreadable: ", sprint(showerror, err; context=:limit => true), ")")
+        format = err isa UnreadableBody ? err.format : string(typeof(err))
+        return string("(unreadable ", format, " body, ", _body_size_text(req), ")")
     end
-    isempty(names) ? "(none)" : join(names, ", ")
+    isempty(names) ? "(none)" : join(escape_string.(names), ", ")
+end
+
+function _raw_body_summary(req::HTTP.Request)
+    isempty(_request_body_bytes(req)) && return "(none)"
+    ct = HTTP.header(req, "Content-Type", "")
+    string("(raw body, ", _body_size_text(req), ", ",
+           isempty(ct) ? "no Content-Type" : escape_string(ct), ")")
+end
+
+function _body_size_text(req::HTTP.Request)
+    n = length(_request_body_bytes(req))
+    string(n, n == 1 ? " byte" : " bytes")
 end
 
 # PropertyComputationError's 2-arg showerror prints its own filtered backtrace;
@@ -15650,6 +16334,16 @@ _save_recording(record_dir, path, resp; kwargs...) =
     save_response(record_dir, path, _check_public(resp, "the recording of $path"); kwargs...)
 
 function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing, record_base::String="")
+    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
+    # Markdown as blocks, each part and then the value's own answer, which is
+    # what a streamed read gets; otherwise as the vector they are.
+    if val isa _KeptAnswer
+        _kept_markdown_read(req) &&
+            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
+                _resolve_response(obj, req, value; record_base)
+            end
+        val = Any[_checked_kept(val)...]
+    end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
     # Pre-finalized values (a route handler returning an `HTTP.Response`
@@ -16050,7 +16744,7 @@ _operation_context_inputs(descriptor) = descriptor === nothing ? NamedTuple[] :
 function _operation_context_value(obj, req::HTTP.Request, input, fallback_value)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     name = input.name
     T = get(input, :type, nothing)
     submitted = if isdefined(DynamicObjects, :has_option_declaration) &&
@@ -16881,10 +17575,8 @@ end
 # `_PoolExecutor`), a fresh invocation, and a preload. The task inherits the
 # request contexts of the answer that starts it, so what a route body renders
 # there is for the same reader (`private`) in the same language (`page_lang`).
-# Literal pool symbols: `@spawn` only accepts a computed pool on newer Julia.
-_spawn_operation(f, pool::Symbol) = _spawn_operation(_traced_operation(f), Val(pool))
-_spawn_operation(f, ::Val{:default}) = Threads.@spawn :default f()
-_spawn_operation(f, ::Val{:interactive}) = Threads.@spawn :interactive f()
+# On `:interactive` it stays off thread 1, as requests do (`_spawn_placed`).
+_spawn_operation(f, pool::Symbol) = _spawn_placed(_traced_operation(f), pool)
 
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
@@ -16959,11 +17651,12 @@ const _SENT_AHEAD_BYTE_LIMIT = 32 * 2^20
 const _SENT_AHEAD_HEADER = "HTMXO-Sent-Ahead"
 
 """
-    send_ahead(content)
-    send_ahead(build::Function)
+    send_ahead(content; keep=false)
+    send_ahead(build::Function; keep=false)
 
 Put `content` in front of the reader while the route that calls it is still
-running. Under the default `:auto` [`OperationPolicy`](@ref) a route that takes
+running. With `keep=true` the part is also the beginning of the route's
+answer, for every reader: see "Kept parts" below. Under the default `:auto` [`OperationPolicy`](@ref) a route that takes
 longer than its grace period answers with a progress poller; each part sent
 ahead lands once, in the order sent, in a region above that poller's progress
 tree, and the route's finished answer replaces the parts together with the
@@ -16980,8 +17673,11 @@ must be able to produce its final answer even when no builder runs.
 
 A part lands the way htmx swaps an answer at the end of the region: a script in
 it runs once (AlgebraOfVega's `append_data` / `replace_data` / `update_spec`
-updates of a figure an earlier part drew), and an element marked
-`hx-swap-oob` replaces its target instead (a status line, a table row).
+updates of a figure an earlier part drew), an element marked
+`hx-swap-oob` replaces its target instead (a status line, a table row), and a
+[`master_detail_table`](@ref)`(...; update_rows=key)` row update replaces its
+rows in their table, wherever the table is on the page, so a table fills row by
+row: `send_ahead(() -> master_detail_table(...; update_rows=key))`.
 
 ```julia
 @fresh @get dose_response() = begin
@@ -16995,7 +17691,7 @@ updates of a figure an earlier part drew), and an element marked
 end
 ```
 
-Only a running poller shows parts. A Markdown or `?plain` read, a
+Only a running poller shows parts that are not kept. A Markdown or `?plain` read, a
 [`dispatch`](@ref) with `operation_policy=:blocking`, a static export
 ([`record!`](@ref)), and an answer that finishes within the grace period get
 the finished answer alone, so the route needs no branch for them: passing finished
@@ -17017,7 +17713,8 @@ When the poller sits beside a result already on the screen (a refresh of a
 `data-htmxo-live` target, such as a [`semantic_app`](@ref) tab whose inputs
 changed), the first part replaces that result, so parts for the new inputs
 never sit beside the old ones; a route that sends nothing keeps the old result
-on the screen until the new one is done, as before. When the route fails, the
+on the screen until the new one is done, as before. A part of row updates alone
+leaves that result in place and updates its rows. When the route fails, the
 parts sent so far stay above the failure.
 
 Parts reach the page on its operation stream the moment they are sent
@@ -17027,9 +17724,53 @@ $(_SENT_AHEAD_BYTE_LIMIT ÷ 2^20) MiB; past that a part is refused, the first
 refusal is recorded like a caught error ([`record_error`](@ref)), and the
 finished answer still lands. The page applies parts with the `htmx()` shell's
 `sent_ahead_script()`, installed with the Treebars assets.
+
+# Kept parts
+
+`send_ahead(content; keep=true)` makes `content` the beginning of the route's
+answer; what the route returns follows it. A Markdown or `?plain` read on a
+live connection (`curl`) gets each kept part the moment it is kept, in one
+streamed response, and the returned value's answer when the route returns:
+
+```julia
+@get retire_check() = begin
+    send_ahead(cheap_lines(id); keep=true)   # the reader has these at once
+    slow_lines(id)                            # and these once they are ready
+end
+```
+
+A part is rendered as a returned value is, in the format the request asks
+for, so the route needs no `wants_markdown` branch. In Markdown each part,
+then the returned value's own answer, is a block, and blocks are separated by
+one blank line. The status (200) and headers go out with the first part.
+Under `serve(; compress=true)` a client that admits gzip gets one gzip stream,
+flushed after every part. A failure before the first part is the route's
+ordinary error answer. A failure after it is recorded like any route error,
+its Markdown is the last block, and the response ends without its terminating
+chunk, so the reader can tell the answer is incomplete (`curl` exits with
+status 18).
+
+Every other read gets the same answer whole. A browser read under `:auto`
+shows kept parts above its poller like any part, then the parts followed by
+the returned value. An answer within the grace period, an htmx swap,
+[`dispatch`](@ref), a static export and `?error` get the parts followed by the
+returned value. A route that keeps parts must return content, not an
+`HTTP.Response`, `MIMEResponse`, `HXResponse` or `JSONResponse`.
+
+The route's value is its kept parts followed by what it returned (a vector of
+them, to Julia code that reads the route property), so a memoized route's
+later readers get its parts too, all at once. Parts are kept from the same
+places as other parts: the body, its helpers, the tasks it spawns and waits
+for, the properties it computes, a worker-bound computation. A part kept
+outside a route, or after its route returned, is an `ArgumentError`. Only the
+route the request names streams; a route that returns another route's value
+gets that route's kept parts with it, at the end. The function form builds its
+content every time.
 """
-send_ahead(content) = _send_ahead_content(content)
-function send_ahead(build::Function)
+send_ahead(content; keep::Bool=false) =
+    keep ? _keep_part(content) : _send_ahead_content(content)
+function send_ahead(build::Function; keep::Bool=false)
+    keep && return _keep_part(build())
     _has_preview_reader(_PREVIEW_READER[]) && _send_ahead_content(build())
     nothing
 end
@@ -18072,8 +18813,14 @@ _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 # here, on the request's task, has no poller to show them.
 function _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
         fetch=Base.fetch, kwargs...)
-    materialize() = _materialize_route(target, name, verb_inst, idx_vals,
-                                       kw_pairs; fetch, kwargs...)
+    # The live stream of this request's Markdown read, if it has one: the
+    # route's computation claims it (`_keeping_parts`); a route that
+    # computation computes in turn keeps its parts in its own value.
+    kept = _kept_stream_of(target)
+    materialize() = ScopedValues.with(_KEPT_STREAM => kept) do
+        _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
+                           fetch, kwargs...)
+    end
     fetch === Base.fetch && return ScopedValues.with(materialize, _PREVIEW_READER => nothing)
     _with_sent_ahead(materialize)
 end
@@ -18748,8 +19495,10 @@ function _run_operation(target, LeafT, name::Symbol, verb_inst::Verb,
                                  kw_pairs, context_values)
     page_shell = _operation_has_page_shell(target) &&
                  _operation_rich_page_request(req)
+    # One keyword set per route below this point, whatever the request omits.
+    call_pairs = _route_call_pairs(target.leaf, LeafT, name, verb_inst, kw_pairs)
     value = _execute_operation(operation_policy, descriptor, target, name,
-                               verb_inst, idx_vals, kw_pairs, req; page_shell,
+                               verb_inst, idx_vals, call_pairs, req; page_shell,
                                parent_progress=parent_progress, preload,
                                direct, queued)
     value = _as_declared(_declared_output_type(descriptor), value)
@@ -18865,6 +19614,9 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # node through the request context; real HTTP requests never
             # carry this key (context is server-side, not client-controlled).
             parent_progress = dispatch_parent(req)
+            # A Markdown read on a live connection gets the parts the route
+            # keeps (`send_ahead(…; keep=true)`) the moment it keeps them.
+            kept = _open_kept_stream!(req, record_dir)
             # The declared page language holds while the operation runs, so a
             # poller it renders writes in it (`page_lang`).
             operation = _with_page_meta(page_meta) do
@@ -18885,32 +19637,36 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
 
             # A result a numbered document fetched renders as it asked
             # (`_with_result_numbers`).
-            if is_included
-                page_chain = _collect_page_chain(root, chain, req, root_segs)
-                return _stamp_operation_headers(req, _with_page_meta(page_meta) do
-                        _with_result_numbers(req) do
-                            _resolve_response_nested(page_chain, req, val;
-                                                     root, record_dir, save_path, record_base)
-                        end
-                    end, running)
-            else
-                return _stamp_operation_headers(req, _with_page_meta(page_meta) do
-                        _with_result_numbers(req) do
-                            _resolve_response(leaf, req, val; record_dir, save_path, record_base)
-                        end
-                    end, running)
-            end
+            page_chain = is_included ?
+                _collect_page_chain(root, chain, req, root_segs) : nothing
+            answer(value) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
+                    _with_result_numbers(req) do
+                        is_included ?
+                            _resolve_response_nested(page_chain, req, value;
+                                                     root, record_dir, save_path, record_base) :
+                            _resolve_response(leaf, req, value; record_dir, save_path, record_base)
+                    end
+                end, running)
+            # The parts already went out: the returned value's answer follows them.
+            kept !== nothing && _kept_started(kept) &&
+                return _finish_kept_stream(kept, val, answer)
+            return answer(val)
         catch err
             # These are export-contract failures the caller must see at the
-            # call, not route errors to render.
-            err isa Union{_RecordDestinationCollision,StaticExportRefused,PrivateContentEscaped} && rethrow()
+            # call, not route errors to render. A cut streamed answer ends the
+            # connection (`_KeptStreamCut`).
+            err isa Union{_RecordDestinationCollision,StaticExportRefused,
+                          PrivateContentEscaped,_KeptStreamCut} && rethrow()
             bt = catch_backtrace()
             page_chain = is_included ?
                 _collect_page_chain(root, chain, req, root_segs) :
                 (_has_page(leaf) ? Any[leaf] : Any[])
-            return _with_page_meta(page_meta) do
+            response = _with_page_meta(page_meta) do
                 _route_error_response(req, err, bt; error_obj=leaf, page_chain)
             end
+            # After the first kept part the status has gone out: the failure
+            # is the answer's last block, and the answer is cut.
+            return _kept_failure(req, response)
         end
     end; resume_only, operation=!resume_only)
 end
@@ -19691,6 +20447,14 @@ _page_chain_to_apply(page_chain, req::HTTP.Request; root=nothing) =
 """Like `_resolve_response`, but applies nested page wrappers (innermost first, then outward)."""
 function _resolve_response_nested(page_chain, req, val; root=nothing,
         record_dir=nothing, save_path=nothing, record_base::String="")
+    # Kept parts, as in `_resolve_response`.
+    if val isa _KeptAnswer
+        _kept_markdown_read(req) &&
+            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
+                _resolve_response_nested(page_chain, req, value; root, record_base)
+            end
+        val = Any[_checked_kept(val)...]
+    end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
     # Same finalized-value passthrough as `_resolve_response`. Routes
@@ -19819,28 +20583,113 @@ _normalize_doc(d) = nothing  # Expr (:string with interpolation) — skip initia
 # added the `doc` field yet (degrades to doc=nothing until DO's change lands).
 _decl_doc(info) = _normalize_doc(get(info, :doc, nothing))
 
-# Parse a Julia `# Arguments` section from a docstring into a name→description
-# map. Lines matching `- \`name\`: description` under a `# Arguments` header
-# are collected; the section ends at the next `#`-header. Names not in the
-# route sig are ignored; sig args absent from the section get doc=nothing.
-function _parse_arguments_section(doc::AbstractString)
-    result = Dict{Symbol,String}()
-    in_args = false
+# A docstring's `# Arguments` section, read once for both of its uses: `docs`
+# maps each documented name to its entry's text (`reflect`'s param `doc`, so
+# also OpenAPI's param `description` and a generated control's label), and
+# `rest` is the docstring without those entries (OpenAPI's operation
+# `description`). The section runs from a `# Arguments` heading to the next
+# `#` heading. An entry is a list item that opens with code-spanned names
+# and a colon: ``- `name`: text``, ``- `a`, `b`: text`` (every name gets the
+# text) or the Julia manual's ``- `n::Integer=1`: text``. Its text runs on
+# over the lines below it, indented or not, up to a blank line, the next list
+# item or a heading, and is joined with spaces. A paragraph indented under it
+# after a blank line is its next paragraph, kept after a blank line as in a
+# `@param` docstring (a generated control's label, then its help text). Any
+# other line of the section stays in `rest` under the heading; the heading is
+# dropped only when entries are all the section holds. Names the route does
+# not take are ignored; its arguments without an entry get doc=nothing.
+const _ARGUMENTS_ITEM = r"^([ \t]*)[-*+][ \t]+(.*)$"
+const _ARGUMENTS_HEAD = r"^((?:`[^`]+`[ \t]*,[ \t]*)*`[^`]+`)[ \t]*:(?:[ \t]+(.*))?$"
+const _ARGUMENTS_NAME = r"^(\w+)(?:[ \t]*::[^=]+(?:=.*)?)?$"
+
+# The names a list item's content documents, with the text on its first line,
+# or `nothing` when the item is no entry.
+function _arguments_entry_head(content::AbstractString)
+    m = match(_ARGUMENTS_HEAD, content)
+    m === nothing && return nothing
+    names = Symbol[]
+    for span in eachmatch(r"`([^`]+)`", m.captures[1])
+        name = match(_ARGUMENTS_NAME, strip(span.captures[1]))
+        name === nothing && return nothing
+        push!(names, Symbol(name.captures[1]))
+    end
+    (names, something(m.captures[2], ""))
+end
+
+_indent_width(line::AbstractString) = length(line) - length(lstrip(line))
+
+# Record a finished entry: every name it documents gets its text, paragraphs
+# joined by a blank line. An entry with no text documents nothing.
+function _record_argument_entry!(docs, names, paragraphs)
+    text = join((join(p, ' ') for p in paragraphs if !isempty(p)), "\n\n")
+    isempty(text) || foreach(name -> docs[name] = text, names)
+    docs
+end
+
+function _arguments_section(doc::AbstractString)
+    docs = Dict{Symbol,String}()
+    rest = String[]
+    in_section = false
+    heading = 0          # length(rest) before the open section's heading
+    kept = false         # the open section keeps a line that is no entry's
+    names = Symbol[]     # the open entry's names; empty when none is open
+    paragraphs = Vector{String}[]
+    indent = 0           # the open entry's list-marker indentation
+    blanks = 0           # blank lines since the section's last non-blank line
     for line in split(doc, '\n')
         stripped = strip(line)
-        if stripped == "# Arguments"
-            in_args = true
+        if in_section && startswith(stripped, "#")
+            _record_argument_entry!(docs, names, paragraphs)
+            empty!(names)
+            empty!(paragraphs)
+            # A section of entries alone leaves no trace in `rest`.
+            kept ? append!(rest, fill("", blanks)) : resize!(rest, heading)
+            in_section = false
+        end
+        if !in_section
+            if stripped == "# Arguments"
+                in_section, heading, kept, blanks = true, length(rest), false, 0
+            end
+            push!(rest, line)
             continue
         end
-        if in_args
-            !isempty(stripped) && startswith(stripped, "#") && break
-            m = match(r"^-\s+`(\w+)`:\s+(.+)$", stripped)
-            m === nothing && continue
-            result[Symbol(m.captures[1])] = String(strip(m.captures[2]))
+        if isempty(stripped)
+            blanks += 1
+            continue
         end
+        item = match(_ARGUMENTS_ITEM, line)
+        width = _indent_width(line)
+        if !isempty(names) && (width > indent || (blanks == 0 && item === nothing))
+            # The open entry's own text: a continuation line, a nested list
+            # item, or (after a blank line) its next paragraph.
+            blanks == 0 || push!(paragraphs, String[])
+            push!(last(paragraphs), String(stripped))
+        else
+            _record_argument_entry!(docs, names, paragraphs)
+            empty!(names)
+            empty!(paragraphs)
+            head = item === nothing ? nothing : _arguments_entry_head(item.captures[2])
+            if head === nothing
+                # Not an entry: it stays in the description, under the heading.
+                append!(rest, fill("", blanks))
+                push!(rest, line)
+                kept = true
+            else
+                append!(names, head[1])
+                indent = width
+                push!(paragraphs, isempty(head[2]) ? String[] : [String(strip(head[2]))])
+            end
+        end
+        blanks = 0
     end
-    result
+    if in_section
+        _record_argument_entry!(docs, names, paragraphs)
+        kept || resize!(rest, heading)
+    end
+    (docs=docs, rest=rest)
 end
+
+_parse_arguments_section(doc::AbstractString) = _arguments_section(doc).docs
 
 _reflect_resolve_type(_mod, ::Nothing) = nothing
 function _reflect_resolve_type(mod, ty)
@@ -20036,7 +20885,10 @@ end
 Reflect the route tree of an `@htmx` app type `T` into plain data — one
 descriptor per route, with `verb`, mount-resolved `path`, `name`, `doc`, and
 `params`. Each param carries `name`, `source` (`:path`/`:query`/`:body`),
-resolved `type`, `required`, `default`, `doc`, and `inherited`. The single
+resolved `type`, `required`, `default`, `doc`, and `inherited`. A route
+argument's `doc` is its whole entry under the route docstring's
+`# Arguments` heading: ``- `name`: text`` with any continuation lines,
+``- `a`, `b`: text`` for each name, or ``- `n::Integer=1`: text``. The single
 ergonomic entry point for schema-autogen
 (the KB-MCP), docs, and tooling; mirrors the registration walk so paths/verbs
 match what `route!` registers.
@@ -21523,6 +22375,17 @@ _dispatch_body(other) = throw(ArgumentError(
     "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
     "got $(repr(typeof(other)))"))
 
+# The request `dispatch` runs, of the type `serve` hands the router for the
+# same request. HTTP.jl 2 reads a request without a body as
+# `HTTP.Request{HTTP.EmptyBody}` and one with a body as
+# `HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}`; the route path is compiled
+# separately for each, so a warm-up through `dispatch` must build the same
+# type for its compiled code to serve the first real request. On HTTP.jl 1.x
+# both forms are the one `HTTP.Request` type.
+_dispatch_request(method, target, headers, body::Vector{UInt8}) =
+    isempty(body) ? HTTP.Request(method, target, headers) :
+                    HTTP.Request(method, target, headers, body)
+
 """
     dispatch_parent(req::HTTP.Request)
 
@@ -21574,6 +22437,9 @@ for a loopback request.
 - `body` — request body as a `String`, `Vector{UInt8}`, or HTTP.jl 2's
   buffered `EmptyBody`/`BytesBody`. A handler can pass `body=req.body`
   directly; buffered bodies copy their unread bytes without consuming them.
+  The route receives the request type [`serve`](@ref) would hand it (on
+  HTTP.jl 2, an `EmptyBody` request when the body is empty), so a warm-up
+  through `dispatch` compiles what the first served request of a route runs.
 - `parent` — an optional Treebars progress node. The route's compute hangs
   under it instead of rooting a fresh `__status__` tree, so a caller
   assembling a larger job (a PDF export fetching embeds, a batch warmup)
@@ -21625,7 +22491,8 @@ for a loopback request.
   fetches Markdown for a public PDF gets the public Markdown without asking.
   An `audience` other than `static`'s is an `ArgumentError`. A public answer
   that still holds private markup rendered before the answer (a `Raw` string)
-  throws [`PrivateContentEscaped`](@ref).
+  throws [`PrivateContentEscaped`](@ref). For a streaming response, checking
+  happens as its body is read; see the streaming lifecycle below.
 - `lang` — the language of the answer, a BCP 47 tag such as `"de-DE"`, in
   place of the one the route's mount chain declares with `__lang__`: the
   route reads it as `HTMXObjects.page_lang()`, the page shell takes
@@ -21647,8 +22514,21 @@ for a loopback request.
   `nothing` is an `ArgumentError`.
 
 Unmatched targets return the router's own 404/405 responses rather than
-throwing, so `(resp.status, String(resp.body))` is the complete fetch
-contract — the same shape `HTTP.get(...; status_exception=false)` yields.
+throwing. Buffered responses can be read with `String(resp.body)`.
+
+A raw streaming response is returned without reading its source. HTTP.jl 2
+stream bodies expose `HTTP.body_read!` and `HTTP.body_close!`; HTTP.jl 1 IO
+bodies expose Julia's read/close operations. Read callbacks and cleanup retain
+the dispatch audience, even when called later from another task or audience.
+Public reads check for private opening markers across chunk boundaries and
+throw [`PrivateContentEscaped`](@ref) before exposing the marker or subsequent
+content. Earlier safe bytes may already have been delivered: a successful
+status alone does not validate future stream contents. Checking uses bounded
+buffers, including a withheld possible marker prefix, and never drains a stream
+at dispatch time. Close the returned body in a `finally` block; reaching EOF,
+rejecting private content, or a read failure also closes the source. A streaming
+response is consumed once. Buffered eager checks and static recording rules
+are unchanged.
 
 Serve-time middleware (the access log, Revise, `serve`'s `middleware`) does
 not run: `dispatch` resolves at the router, beneath the middleware stack.
@@ -21670,8 +22550,8 @@ function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
     policy = _dispatch_operation_policy(operation_policy)
     lang = _check_lang(lang, "dispatch")
     report = something(_check_report(report, "dispatch"), page_report())
-    req = HTTP.Request(_dispatch_method(method), _dispatch_target(url),
-                       _dispatch_headers(headers), _dispatch_body(body))
+    req = _dispatch_request(_dispatch_method(method), _dispatch_target(url),
+                            _dispatch_headers(headers), _dispatch_body(body))
     parent !== nothing && (req.context[:htmxo_parent_progress] = parent)
     spec !== nothing && (req.context[:htmxo_static_export] = spec)
     policy !== nothing && (req.context[:htmxo_operation_policy] = policy)
@@ -21682,8 +22562,10 @@ function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
     resp = _dispatch_result_numbers(req) do
         _with_dispatch_parent(() -> _service_dispatch(req), parent)
     end
-    audience === :public ? _check_public(resp, "the answer to $(req.method) $(req.target)") : resp
+    _dispatch_response(resp, audience, "the answer to $(req.method) $(req.target)")
 end
+
+include("dispatch_stream.jl")
 
 # The audience a dispatched request answers for: the one asked for, a static
 # export's, the calling request's, or else public.
@@ -22262,7 +23144,8 @@ _md_has_text(x) = true  # a caption number, a semantic value: they write their o
 
 Create a `text/markdown` HTTP response from a string.
 """
-markdown_response(text) = HTTP.Response(200, ["Content-Type" => "text/markdown; charset=utf-8"], body=text)
+const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
+markdown_response(text) = HTTP.Response(200, ["Content-Type" => _MARKDOWN_CONTENT_TYPE], body=text)
 
 # --- Accessible PDF export ---
 
@@ -22968,13 +23851,15 @@ pdf_report(value, pdf_path::AbstractString; audience=:public, lang::AbstractStri
 # --- Captions ---
 
 """
-    CaptionSpec(; title, short="", long=nothing)
+    CaptionSpec(; title, short="", long=nothing, heading=nothing)
 
 Caption metadata for a figure or table. `title` is a short bold heading,
 `short` is a one-line summary (typically built from live state so every
 parameter is visible), and `long` is an optional longer description shown
 behind a `<details>` toggle inside the `<figcaption>`. The toggle's word is
 not part of the spec: it comes from the renderer's `texts=` ([`caption_texts`](@ref)).
+For screen readers the toggle is named after its figure, from `title` (else
+`short`): "More: Weekly cases" (see [`render_caption`](@ref)).
 
 `long` may be a `String` or any HTMX `Node` (e.g. `h.div(h.p(...), h.p(...))`).
 In markdown the three tiers join with `" — "` into a single paragraph; a
@@ -22987,19 +23872,36 @@ A plain string works wherever a caption is taken ([`render_caption`](@ref),
 [`with_caption`](@ref) and the `caption` keyword of [`render_table`](@ref),
 [`sortable_table`](@ref) and [`master_detail_table`](@ref)). It is a caption with
 only that `title`: `caption="Scores"` is `caption=CaptionSpec(; title="Scores")`.
+
+`heading` makes the title the figure's heading, so a reader who moves through
+a page by its headings (a screen reader's usual way) reaches the figure:
+`heading=3` writes the title as `<h3 class="caption-title">` inside the
+`<figcaption>`, looking as before (bold, the text's size, `" — "` and `short`
+after it on its line). Give the level one below the heading the figure sits
+under. `nothing` keeps the title plain bold text, a caption without a title
+makes no heading, and a level outside 1–6 throws an `ArgumentError`. Markdown,
+plain text and the PDF of [`pdf_report`](@ref) are unchanged: the caption stays
+one `**Title** — short` paragraph.
 """
 struct CaptionSpec
     title::String
     short::String
     long::Any
+    heading::Union{Nothing,Int}
+    function CaptionSpec(title, short, long, heading=nothing)
+        isnothing(heading) || (heading isa Integer && !(heading isa Bool) && 1 <= heading <= 6) ||
+            throw(ArgumentError("a caption's `heading` is a heading level from 1 to 6, or `nothing` for none; got $(repr(heading))"))
+        new(title, short, long, heading)
+    end
 end
-CaptionSpec(; title, short="", long=nothing) = CaptionSpec(title, short, long)
+CaptionSpec(; title, short="", long=nothing, heading=nothing) = CaptionSpec(title, short, long, heading)
 
 """
     CaptionTexts
 
 The words a caption shows besides the caller's own title, summary and long
-text: `more` labels the toggle that opens the long text. Build one with
+text: `more` labels the toggle that opens the long text, and starts that
+toggle's accessible name ("More: Weekly cases", [`render_caption`](@ref)). Build one with
 [`caption_texts`](@ref) and pass it as `texts=` to [`render_caption`](@ref) or
 [`with_caption`](@ref).
 """
@@ -23048,11 +23950,20 @@ text takes the whole width below the header, in a thin frame, and the toggle
 stays where it was. The toggle moves below the header only when the header would
 keep less than `16rem` beside it.
 
+A title that is the figure's heading (`CaptionSpec(; heading)`) looks as the
+bold title without one does: inline, at the text's size and colour.
+
 The actions stay one compact row. When the title would keep less than `16rem`
 beside them, they move below it, wrapping only if the row itself is wider than
 the column. The `.caption-action` button sizing is deliberately **outside any
 `@layer`**: Pico styles buttons unlayered, and an unlayered rule beats any
 `@layer`-ed rule regardless of specificity, so a layered size never applied.
+
+On a touch screen (`pointer: coarse`, a phone's desktop view included) the
+caption's buttons (a table's CSV button, AlgebraOfVega's downloads and
+switches) and the toggle of a long text are at least 44 px tall, by padding,
+not larger text, as the small controls of [`htmxo_utility_styles`](@ref) are.
+A mouse keeps them compact.
 """
 caption_style() = h.style(Raw("""
 @layer htmxo {
@@ -23070,6 +23981,11 @@ figcaption.caption > .caption-header { flex: 1 1 16rem; min-width: 0; }
 /* Caption buttons — INTENTIONALLY UNLAYERED, at (0,2,0) so they beat Pico's
    unlayered button and [type=button] rules (0,0,1)/(0,1,0) in any order. */
 .caption-actions > .caption-action { padding: 0.1rem 0.5rem; font-size: 0.85em; margin: 0; }
+/* A title that is the figure's heading (`CaptionSpec(; heading)`) looks as the
+   bold title without one does: on its line, at the text's size and colour, its
+   `<strong>` bold. INTENTIONALLY UNLAYERED, at (0,2,1) so it beats Pico's
+   unlayered heading rules and a theme's in any order. */
+figcaption.caption .caption-title { display: inline; margin: 0; font: inherit; color: inherit; }
 /* The toggle of a long text, drawn like those buttons: the one disclosure that
    is not the Pico bridge's full-width box, because it repeats on every figure
    and a row of its own would push the figure down. The `<details>` gives up its
@@ -23110,6 +24026,20 @@ figcaption.caption > details.caption-long[open]::details-content {
     border-radius: var(--pico-border-radius, 0.25rem);
 }
 figcaption.caption > details.caption-long > :last-child > :last-child { margin-bottom: 0; }
+/* On a touch screen the caption's buttons and the toggle are targets a finger
+   can hit: at least 44 px tall, not larger text, as `htmxo_utility_styles`'
+   touch block makes the other small controls. A button centres its own label,
+   so it gets only the height: as a flex box it would drop the spaces between
+   its label's pieces ("⬇ Export ▾" read "⬇ Export▾"). A link (AlgebraOfVega's
+   download link: one text run) and the toggle (its chevron, then one text run)
+   become flex boxes to centre theirs. A mouse keeps them as above. UNLAYERED,
+   after the rules it enlarges. */
+@media (pointer: coarse) {
+  .caption-actions > .caption-action,
+  figcaption.caption > details.caption-long > summary { min-height: 44px; }
+  .caption-actions > a.caption-action,
+  figcaption.caption > details.caption-long > summary { display: inline-flex; align-items: center; }
+}
 """))
 
 _wrap_long(s::AbstractString) = h.div(s)
@@ -23126,6 +24056,14 @@ one row below the title in a narrow column (see [`caption_style`](@ref)).
 `<details>`, so it takes no row of its own until the reader opens it.
 `texts` (a [`CaptionTexts`](@ref)) holds the caption's own words, such as the
 toggle that opens `long`; pass `caption_texts(:de)` on a German page.
+
+The toggle shows its word alone, but its accessible name also says which
+figure it opens, so a page of captioned figures does not list one "More" per
+figure: `aria-label="More: Weekly cases"`, the word, `": "` and the caption's
+title, else its `short` summary. A caption with neither keeps the word as its
+name. AlgebraOfVega names a captioned plot's other controls by the same rule
+("Export: Weekly cases"). A spec's `heading` makes the title the figure's
+heading (`<h3 class="caption-title">` for `heading=3`, see [`CaptionSpec`](@ref)).
 
 In a [`numbered`](@ref) document the title starts with the caption's number,
 "Figure 3:" for `kind=:figure` and "Table 1:" for `kind=:table`; `kind=nothing`
@@ -23146,16 +24084,29 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     has_title, has_short = !_caption_blank(spec.title), !_caption_blank(spec.short)
     number = isnothing(kind) ? nothing :
         _CaptionNumber(_caption_kind(kind), isnothing(id) ? "" : string(id), !has_title)
-    lead = has_title ? Any[h.strong((isnothing(number) ? () : (number,))..., spec.title)] :
+    # A title that is the figure's heading is that heading in HTML only
+    # (`_CaptionTitle`); a heading may not stand in a `<span>`, so its line is a
+    # `<div>`, which a caption's Markdown and plain text keep in its paragraph.
+    heading = has_title && !isnothing(spec.heading)
+    title = has_title ? h.strong((isnothing(number) ? () : (number,))..., spec.title) : nothing
+    lead = has_title ? Any[heading ? _CaptionTitle(spec.heading, title) : title] :
         isnothing(number) ? Any[""] : Any[number, ""]
-    header_kids = Any[h.span(lead..., has_title && has_short ? " — " : "", has_short ? spec.short : "")]
+    header_kids = Any[(heading ? h.div : h.span)(lead..., has_title && has_short ? " — " : "",
+                                                  has_short ? spec.short : "")]
     if !isempty(actions)
         push!(header_kids, h.span(; class="caption-actions")(actions...))
     end
     header = h.div(; class="caption-header")(header_kids...)
     isnothing(spec.long) && return h.figcaption(; class="caption")(header)
     long = _wrap_long(spec.long)
-    body = html_only(h.details(; class="caption-long")(h.summary(texts.more), long))
+    # Every figure's toggle shows the same word, so its accessible name adds
+    # the figure's: the title, else the summary (WCAG 2.4.6, 4.1.2). The name
+    # starts with the visible word, so a voice command naming it still works
+    # (2.5.3). `<details>` reports open and closed itself.
+    name = _caption_name(spec)
+    toggle = isnothing(name) ? h.summary(texts.more) :
+        h.summary(texts.more; aria_label=texts.more * ": " * name)
+    body = html_only(h.details(; class="caption-long")(toggle, long))
     # Markdown joins the long tier onto the header line with " — ", so its first
     # paragraph stays in the caption paragraph Quarto numbers. HTMX.jl starts
     # every block (a `<p>` in a Node long) on its own line, so the join is
@@ -23167,7 +24118,39 @@ function render_caption(spec::CaptionSpec; actions=(), texts::CaptionTexts=_EN_C
     h.figcaption(; class="caption")(header, isempty(long_md) ? "" : markdown_only(sep * long_md), body)
 end
 _caption_blank(s::AbstractString) = all(isspace, s)
+# The name a caption gives what it labels, for screen readers: its title, else
+# its short summary, else `nothing`. Its "More" toggle's name ends with it, and a
+# captioned table is named by it (`_caption_name_attrs`).
+_caption_name(spec::CaptionSpec) = !_caption_blank(spec.title) ? String(strip(spec.title)) :
+    !_caption_blank(spec.short) ? String(strip(spec.short)) : nothing
 render_caption(title::AbstractString; kwargs...) = render_caption(CaptionSpec(; title); kwargs...)
+
+# A caption's title as its figure's heading (`CaptionSpec(; heading)`): in HTML
+# an `<hN class="caption-title">` around the bold title, which `caption_style`
+# draws as the bold title alone. Every other form writes the bold title alone,
+# as without a heading: HTMX.jl writes a heading as a Markdown block of its own,
+# which would split the caption's one `**Title** — short` paragraph (the one
+# Quarto numbers and `pdf_report` makes the figure's caption). `strong` holds
+# the caption's number slot, so the page and its Markdown number it alike, and
+# static export walks it to fix that number. Glossary linking passes it by, as
+# it passes every heading (`_TERM_SKIP`).
+struct _CaptionTitle
+    level::Int
+    strong::Any
+end
+Base.show(io::IO, m::MIME"text/html", t::_CaptionTitle) =
+    show(io, m, h(_semantic_heading_tag(t.level), t.strong; class="caption-title"))
+for mime in (MIME"application/vnd.hyperview+xml", MIME"text/markdown")
+    @eval Base.show(io::IO, m::$mime, t::_CaptionTitle) = show(io, m, t.strong)
+end
+Base.show(io::IO, m::MIME"text/plain", t::_CaptionTitle) = _semantic_show_leaf(io, m, t.strong)
+Base.show(io::IO, t::_CaptionTitle) = show(io, MIME"text/plain"(), t)
+_plain!(w::_PlainText, t::_CaptionTitle) = _plain!(w, t.strong)
+function _static_walk(t::_CaptionTitle, rules::_StaticRules)
+    walked = _static_walk(t.strong, rules)
+    walked === _STATIC_REMOVED ? walked : _CaptionTitle(t.level, walked)
+end
+_static_walk_child(t::_CaptionTitle, rules) = _static_walk(t, rules)
 
 _as_children(content) = (content,)
 _as_children(content::Tuple) = content
@@ -23193,6 +24176,18 @@ function with_caption(spec::Union{CaptionSpec,AbstractString}, content; actions=
 end
 
 # --- Table rendering ---
+
+# A captioned table's accessible name is its caption's (`_caption_name`): a
+# `<figcaption>` names the `<figure>` around the table, which a screen reader's
+# list of tables does not show. A name the caller gives the table
+# (`aria_label`, `aria_labelledby`) wins.
+function _caption_name_attrs(caption, kwargs)
+    isnothing(caption) && return (;)
+    given = (:aria_label, :aria_labelledby, Symbol("aria-label"), Symbol("aria-labelledby"))
+    any(in(given), keys(kwargs)) && return (;)
+    name = _caption_name(caption isa CaptionSpec ? caption : CaptionSpec(; title=string(caption)))
+    isnothing(name) ? (;) : (; aria_label=name)
+end
 
 # Normalise a `default_sort` direction to the `data-sort-dir` token.
 function _sort_dir_token(dir)
@@ -23273,15 +24268,15 @@ _label_wire_key(k) = k
 _label_wire_key(k::Real) = isinf(k) ? Dict("infinite" => (k > 0 ? 1 : -1)) : k
 
 # Labels alone are exhaustive; beside a number format they name exceptions.
-function _labels_format(labels, what, digits, sigdigits, percent, date)
+function _labels_format(labels, what, digits, sigdigits, percent, date, compact=nothing)
     isnothing(labels) && return nothing
     isnothing(date) || throw(ArgumentError(string(what, ": `labels` takes no `date`")))
-    format = digits === sigdigits === nothing && !percent ? nothing : (; digits, sigdigits, percent)
+    format = digits === sigdigits === compact === nothing && !percent ? nothing : (; digits, sigdigits, percent, compact)
     _labels(labels, what, format)
 end
 
 """
-    ColumnSpec(label; help=nothing, sort_keys=(), align=nothing, digits=nothing, sigdigits=nothing, percent=false, date=nothing, labels=nothing)
+    ColumnSpec(label; help=nothing, sort_keys=(), align=nothing, digits=nothing, sigdigits=nothing, percent=false, compact=nothing, date=nothing, labels=nothing)
 
 A table column header that carries an explanation, several sort orders, an
 alignment, how its numbers or days are written or the texts its values stand
@@ -23376,6 +24371,13 @@ render_table(rows; columns = ["share" => ColumnSpec("Share passing"; digits = 3)
                               "water" => ColumnSpec("Snow water (mm)"; digits = 0)])
 ```
 
+`compact = true` writes a column's large numbers in the unit of their size,
+as [`format_number`](@ref)`(x; compact = true)` does: `76k`, `1.7M` (`76 Tsd.`,
+`1,7 Mio.` with `texts = table_texts(:de)`); with `digits` or `sigdigits` it
+keeps their digits and moves the decimal point only. An [`IntervalEstimate`](@ref) column is compact by default (its values
+say so); `compact = false` writes it in full. A column of exact counts the
+reader compares stays in full unless it says `compact = true`.
+
 # Days: `date`
 
 `date = :long`, `:short` or `:month` writes each value of the column as a
@@ -23439,6 +24441,9 @@ struct ColumnSpec
     digits::Union{Nothing,Int}
     sigdigits::Union{Nothing,Int}
     percent::Bool
+    # `true`: its numbers in the unit of their size (`format_number(x; compact)`);
+    # `false`: an interval column in full too; `nothing`: each value's default.
+    compact::Union{Nothing,Bool}
     # `:long`, `:short` or `:month`: `render_table` writes the column's values
     # as days (`format_date`); `nothing` for none.
     date::Union{Nothing,Symbol}
@@ -23447,17 +24452,19 @@ struct ColumnSpec
     labels::Union{Nothing,_Labels}
 end
 ColumnSpec(label, help, sort_keys) = ColumnSpec(label, help, sort_keys, nothing)
-ColumnSpec(label, help, sort_keys, align) = ColumnSpec(label, help, sort_keys, align, nothing, nothing, false, nothing, nothing)
+ColumnSpec(label, help, sort_keys, align) = ColumnSpec(label, help, sort_keys, align, nothing, nothing, false, nothing, nothing, nothing)
 function ColumnSpec(label::AbstractString; help::Union{Nothing,AbstractString}=nothing, sort_keys=(), align=nothing,
                     digits::Union{Nothing,Integer}=nothing, sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false,
-                    date::Union{Nothing,Symbol}=nothing, labels=nothing)
+                    compact::Union{Nothing,Bool}=nothing, date::Union{Nothing,Symbol}=nothing, labels=nothing)
     what = string("ColumnSpec(", repr(label), ")")
-    _number_rounding(digits, sigdigits, what)
+    _number_format_rounding(digits, sigdigits, percent, something(compact, false), what)
     _date_style(date, what, digits, sigdigits, percent)
-    table = _labels_format(labels, string("ColumnSpec(", repr(label), "; labels)"), digits, sigdigits, percent, date)
+    isnothing(date) || isnothing(compact) || throw(ArgumentError(string(what, ": `date = ", repr(date),
+        "` writes days, so it takes no `compact`")))
+    table = _labels_format(labels, string("ColumnSpec(", repr(label), "; labels)"), digits, sigdigits, percent, date, compact)
     ColumnSpec(String(label), isnothing(help) || isempty(strip(help)) ? nothing : String(help),
         _column_sort_keys(label, sort_keys), _column_align(label, align),
-        isnothing(digits) ? nothing : Int(digits), isnothing(sigdigits) ? nothing : Int(sigdigits), percent, date, table)
+        isnothing(digits) ? nothing : Int(digits), isnothing(sigdigits) ? nothing : Int(sigdigits), percent, compact, date, table)
 end
 
 # How a column's or a bound value's days are written: one of `format_date`'s
@@ -23481,8 +24488,8 @@ end
 # its `ColumnSpec` gives, a `_DateColumn` for days, its `_Labels`, or
 # `nothing` when it gives none.
 _column_number_format(col::ColumnSpec) = !isnothing(col.labels) ? col.labels : !isnothing(col.date) ? _DateColumn(col.date) :
-    isnothing(col.digits) && isnothing(col.sigdigits) && !col.percent ? nothing :
-    (; digits=col.digits, sigdigits=col.sigdigits, percent=col.percent)
+    isnothing(col.digits) && isnothing(col.sigdigits) && !col.percent && isnothing(col.compact) ? nothing :
+    (; digits=col.digits, sigdigits=col.sigdigits, percent=col.percent, compact=col.compact)
 _column_number_format(_) = nothing
 # The header without what `render_table` reads to write the cells (computed
 # sort keys keep their names, the cells carry the values), as `sortable_table`
@@ -23591,14 +24598,18 @@ end
 # the HTML-only ⓘ after the label. The ⓘ is a target of its own: hovering it,
 # or a click or tap on it, opens the explanation in the box of a term's use
 # (`glossary_script`), and it never sorts the column. A finger cannot hover,
-# and touch browsers never show a `title`.
+# and touch browsers never show a `title`. The mark's text is " ⓘ", so a
+# narrow heading can break after the space; the glyph has a span of its own,
+# a box that never splits, which carries a touch screen's 44 px target
+# (`htmxo_utility_styles`).
 _header_content(hdr::AbstractString) = (String(hdr),)
 _header_content(col::ColumnSpec) = (col.label,)
 _header_help_attrs(::AbstractString) = (;)
 _header_help_attrs(col::ColumnSpec) = isnothing(col.help) ? (;) : (; title=col.help)
 _column_help(::AbstractString) = ()
 _column_help(col::ColumnSpec) = isnothing(col.help) ? () : (html_only(h.span(
-    h.span(" ⓘ"; class="htmxo-column-help-mark"), h.span(col.help; class="htmxo-term-def");
+    h.span(" ", h.span("ⓘ"; class="htmxo-column-help-glyph"); class="htmxo-column-help-mark"),
+    h.span(col.help; class="htmxo-term-def");
     class="htmxo-term htmxo-column-help", aria_hidden="true", onclick="event.stopPropagation()")),)
 # The content of a `<th>` that does not sort: the label carries the title, so
 # the ⓘ beside it shows its box alone.
@@ -24071,9 +25082,9 @@ function sortTable(col, th) {
     // `:scope > tr` keeps inner tables (e.g. a markdown table inside a
     // detail row) from being treated as primaries.
     const all = Array.from(tbody.querySelectorAll(':scope > tr'));
-    const isCompanion = r => r.id && r.id.startsWith('detail-');
+    const isCompanion = r => (r.id && r.id.startsWith('detail-')) || htmxoAside(r);
     const primaries = all.filter(r => !isCompanion(r) && htmxoCellAt(r, col));
-    const companions = htmxoTableCompanions(all);
+    const companions = htmxoTableCompanions(all), asides = htmxoAsides(all);
     const asc = th.dataset.sortDir !== 'asc';
     th.dataset.sortDir = asc ? 'asc' : 'desc';
     // `aria-sort` mirrors `data-sort-dir` on the active <th>: it is the
@@ -24089,6 +25100,7 @@ function sortTable(col, th) {
         tbody.appendChild(r);
         const c = companions.get(r.id);
         if (c) tbody.appendChild(c);
+        (asides.get(r) || []).forEach(a => tbody.appendChild(a));
     };
     if (th.closest('table').hasAttribute('data-htmxo-hierarchy')) {
         // Sort each sibling set, then emit whole subtrees in preorder. Detail
@@ -24287,6 +25299,23 @@ function htmxoTableCompanions(rows) {
     return companions;
 }
 
+// A live refresh's progress row (`live_refresh_script`): while a slow refresh
+// of a row marked `data-htmxo-live` runs, it follows that row and the row's
+// detail. It is none of the table's rows: sorting, the search, the CSV and
+// row updates leave it out, and it moves and hides with the row it reports on.
+function htmxoAside(row) { return row.classList.contains('htmxo-live-reporter'); }
+// The progress rows of `rows`, by the row each one reports on: the row before
+// it, past that row's detail.
+function htmxoAsides(rows) {
+    const asides = new Map();
+    let owner = null;
+    rows.forEach(r => {
+        if (!htmxoAside(r)) { if (!r.id.startsWith('detail-')) owner = r; }
+        else if (owner) (asides.get(owner) || asides.set(owner, []).get(owner)).push(r);
+    });
+    return asides;
+}
+
 // The searchable wrapper around a table, from an element inside it (the
 // search input, a row) or a selector/element naming the wrapper or the table.
 function htmxoSearchRoot(target) {
@@ -24340,11 +25369,14 @@ function htmxoTreeRestore(root, state) {
 
 // Register (or, with a null predicate, remove) a named row predicate on a
 // searchable table and re-filter it. A row is shown when every predicate
-// returns true; `predicate(row, ctx)` gets ctx = {query, input, text}: the
-// normalised lower-case phrase, the field's raw value, and the row's
-// lower-case search text (ancestor text included in a hierarchy). The
-// built-in phrase match is the predicate named 'search', so registering
-// 'search' replaces it (e.g. a regex mode) while other names compose with it.
+// returns true; `predicate(row, ctx)` gets ctx = {query, input, text, words,
+// folded}: the normalised lower-case query, the field's raw value, the row's
+// lower-case search text (ancestor text included in a hierarchy), the query's
+// words folded as the search compares them (no case, accents, `ß`, or hyphen
+// or apostrophe inside a name; see `htmxoFilterTable`), and the row's search
+// text folded the same way. The built-in match (every word, any order)
+// is the predicate named 'search', so registering 'search' replaces it (e.g. a
+// regex mode) while other names compose with it.
 // Registrations belong to the table's search state (see `htmxoSearchOf`), so
 // registering a name again replaces it.
 function htmxoTableFilter(target, name, predicate) {
@@ -24382,9 +25414,9 @@ function htmxoFilterTable(target) {
     const input = root.querySelector(':scope > .htmxo-table-toolbar > label > input[type="search"]');
     const table = root.querySelector('table');
     const all = Array.from(table.tBodies[0].rows);
-    const rows = all.filter(r => !r.id.startsWith('detail-'));
+    const rows = all.filter(r => !r.id.startsWith('detail-') && !htmxoAside(r));
     const byId = new Map(rows.filter(r => r.id).map(r => [r.id, r]));
-    const companions = htmxoTableCompanions(all);
+    const companions = htmxoTableCompanions(all), asides = htmxoAsides(all);
     const state = htmxoSearchOf(root);
     // On a re-rendered table's first pass, an empty field takes the user's
     // last query; a value the field already holds (rendered by the server,
@@ -24397,11 +25429,21 @@ function htmxoFilterTable(target) {
     state.input = raw;
     const query = raw.toLocaleLowerCase().trim().replace(/\s+/g, ' ');
     const registered = state.filters;
-    // A German table writes a negative number with the minus sign `−`
-    // (`TableTexts.minus`); the `-` a keyboard types finds it, and back.
-    const unsigned = t => t.replace(/\u2212/g, '-');
-    const phrase = (row, ctx) => unsigned(ctx.text).includes(unsigned(ctx.query));
-    const filters = [['search', registered.get('search') || phrase],
+    // The search compares folded text, so a name is found however its accents
+    // and joins are typed: no case, no accents (`é` is `e`, as the card deck
+    // and choice list search), `ß` is `ss`, and a hyphen or apostrophe between
+    // two letters is left out (Nord-Kivu is `nordkivu`, N'Djili `ndjili`, so
+    // `nord kivu` and `ndjili` find them). A German table writes a negative
+    // number with the minus sign `−` (`TableTexts.minus`); it folds to the `-`
+    // a keyboard types, and a hyphen before a digit stays a sign.
+    const fold = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase()
+        .replace(/ß/g, 'ss').replace(/\u2212/g, '-').replace(/\u00ad/g, '')
+        .replace(/(\p{L})[-\u2010\u2011'\u2019\u02bc]+(?=\p{L})/gu, '$1');
+    // Every word of the query, in any order, somewhere in the row's text or
+    // its ancestors'. A word holds no space, so it never spans two rows' text.
+    const words = Object.freeze(fold(query).split(' ').filter(Boolean));
+    const everyWord = (row, ctx) => ctx.words.every(w => ctx.folded.includes(w));
+    const filters = [['search', registered.get('search') || everyWord],
         ...Array.from(registered).filter(([name]) => name !== 'search')];
     const visible = new Set();
     const rejectedBy = new Map();
@@ -24412,8 +25454,8 @@ function htmxoFilterTable(target) {
     const collapsed = query.length > 0 && 'htmxoSearchCollapsed' in root.dataset;
     const direct = new Set();
     // Read each row's text at most once. Full ancestor text is only assembled
-    // when a custom predicate asks for ctx.text; ordinary phrase search carries
-    // a match flag and the short suffix that can overlap the next row's text.
+    // when a custom predicate asks for ctx.text; the built-in search carries,
+    // per word, whether the row or an ancestor holds it.
     const nodes = new Map(rows.map(row => [row, {row, parent: null}]));
     nodes.forEach(node => { node.parent = nodes.get(byId.get(node.row.dataset.htmxoParent)); });
     const order = [];
@@ -24437,22 +25479,24 @@ function htmxoFilterTable(target) {
         return path.reverse().join(' ').replace(/\s+/g, ' ');
     };
     const context = (getText) => {
-        let value, ready = false;
-        return {query, input: raw,
+        let value, ready = false, folded;
+        return {query, input: raw, words,
             get text() { if (!ready) { value = getText(); ready = true; } return value; },
-            set text(t) { value = t; ready = true; }};
+            set text(t) { value = t; ready = true; folded = undefined; },
+            get folded() { return folded ??= fold(this.text); }};
     };
-    const needle = unsigned(query);
-    const extend = (parent, own) => {
-        const joined = ((parent ? parent.suffix + ' ' : '') + unsigned(own)).replace(/\s+/g, ' ');
-        return {matches: Boolean(parent && parent.matches) || joined.includes(needle),
-            suffix: needle.length > 1 ? joined.slice(-(needle.length - 1)) : ''};
+    // Which words `own` holds, given those its ancestors hold (`before`).
+    const found = (before, own) => {
+        const t = fold(own);
+        return words.map((w, i) => Boolean(before && before[i]) || t.includes(w));
     };
     const defaultSearch = !registered.get('search');
     order.forEach(node => {
         node.ancestorsOpen = !node.parent || (node.parent.ancestorsOpen && node.parent.row.dataset.htmxoTreeOpen !== 'false');
-        if (defaultSearch && query.length) Object.assign(node, extend(node.parent, text(node)));
-        else { node.matches = true; node.suffix = ''; }
+        if (defaultSearch && query.length) {
+            node.found = found(node.parent && node.parent.found, text(node));
+            node.matches = node.found.every(Boolean);
+        } else node.matches = true;
     });
     rows.forEach(row => {
         const node = nodes.get(row);
@@ -24461,7 +25505,7 @@ function htmxoFilterTable(target) {
         if (failed) rejectedBy.set(row, failed[0]);
         else visible.add(row);
         if (collapsed && !failed) {
-            const own = {query, input: raw, text: text(node)};
+            const own = context(() => text(node));
             if (filters.every(([, keep]) => keep(row, own))) direct.add(row);
         }
     });
@@ -24507,6 +25551,9 @@ function htmxoFilterTable(target) {
             }
             if (!detail.hidden) htmxoLoadSlot(detail.querySelector('[data-loaded]'));
         }
+        // A row's progress row shows while the row does (its own `hidden`
+        // says whether its refresh runs).
+        (asides.get(row) || []).forEach(a => { a.style.display = row.hidden ? 'none' : ''; });
     });
     // The count is of the table's items, not its rows (`_table_item_counts`
     // on the server): a group row, or a tree grouping's row that is no leaf,
@@ -24514,41 +25561,50 @@ function htmxoFilterTable(target) {
     // an item is shown when the search and the predicates keep
     // it, whether or not its group or branch is open. The leaves of a group
     // that has not loaded yet count once each, shown when the group's row is
-    // kept and the 'search' predicate keeps their own text.
+    // kept and the 'search' predicate keeps their own text. A shown item
+    // none of whose rows is on screen (its group or branch is collapsed, or
+    // not loaded yet) is counted in `collapsed` too.
     const items = new Map();
-    const tally = (key, shown, by) => {
+    const tally = (key, shown, by, onScreen) => {
         const was = items.get(key);
-        if (!was || (shown && !was.shown)) items.set(key, {shown, by});
+        if (!was || (shown && !was.shown)) items.set(key, {shown, by, onScreen: onScreen || Boolean(was && was.onScreen)});
+        else if (onScreen) was.onScreen = true;
     };
     const search = filters[0][1];
     rows.forEach(row => {
         if ('htmxoBranch' in row.dataset) return;
         if (!('htmxoGroup' in row.dataset)) {
-            tally('htmxoLeaf' in row.dataset ? 'leaf:' + row.dataset.htmxoLeaf : row, visible.has(row), rejectedBy.get(row));
+            tally('htmxoLeaf' in row.dataset ? 'leaf:' + row.dataset.htmxoLeaf : row, visible.has(row), rejectedBy.get(row), !row.hidden);
             return;
         }
         const leaves = htmxoLazyLeaves(row);
         if (!leaves.length) return;
         const kept = visible.has(row), node = nodes.get(row);
-        const prefix = defaultSearch && query.length ? extend(node.parent, ownText(node)) : null;
+        const prefix = defaultSearch && query.length ? found(node.parent && node.parent.found, ownText(node)) : null;
         // The unloaded leaves this pass hides, for hover linking.
         row.htmxoLazyFiltered = new Set();
         leaves.forEach(([key, t]) => {
             const ctx = context(() => ((node.parent ? fullText(node.parent) + ' ' : '') + ownText(node) + ' ' + t.toLocaleLowerCase()).replace(/\s+/g, ' '));
-            const shown = kept && (defaultSearch ? !query.length || extend(prefix, t.toLocaleLowerCase()).matches : search(row, ctx));
+            const shown = kept && (defaultSearch ? !query.length || found(prefix, t).every(Boolean) : search(row, ctx));
             if (!shown) row.htmxoLazyFiltered.add(key);
-            tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row));
+            tally('leaf:' + key, shown, kept ? 'search' : rejectedBy.get(row), false);
         });
     });
     // hiddenBy counts the hidden items per predicate that first rejected
     // them; listeners may push short notes that the count line appends.
-    const hiddenBy = {};
-    let shown = 0;
-    items.forEach(item => { if (item.shown) shown++; else hiddenBy[item.by] = (hiddenBy[item.by] || 0) + 1; });
-    const detail = {shown, total: items.size, query, hiddenBy, notes: []};
+    // Predicate names are caller-owned keys, including Object.prototype names.
+    const hiddenBy = Object.create(null);
+    let shown = 0, folded = 0;
+    items.forEach(item => {
+        if (item.shown) { shown++; if (!item.onScreen) folded++; }
+        else hiddenBy[item.by] = (hiddenBy[item.by] || 0) + 1;
+    });
+    const detail = {shown, total: items.size, collapsed: folded, query, hiddenBy, notes: []};
     root.dispatchEvent(new CustomEvent('htmxo:table-filtered', {bubbles: true, detail}));
+    // `_table_count_text`: the count, then the collapsed note, then the notes.
     const count = root.querySelector(':scope > .htmxo-table-toolbar > label > [data-htmxo-table-count]');
     if (count) count.textContent = htmxoText(root, 'count', {shown: detail.shown, total: detail.total}) +
+        (detail.collapsed > 0 ? ' · ' + htmxoText(root, 'count_collapsed', {count: detail.collapsed}) : '') +
         detail.notes.map(note => ' · ' + note).join('');
     root.querySelector(':scope > [data-htmxo-table-empty]').hidden = visible.size !== 0;
 }
@@ -24622,6 +25678,16 @@ function htmxoResort(table) {
     sortTable(th);
 }
 
+// `_md_tree_toggle_name`: a ▸/▾ control of its own names the row it opens,
+// by a group row's group name, else the row's label. `holder` is an element
+// of the table, for its texts (a row the runtime builds is not in it yet).
+function htmxoTreeToggleName(row, holder) {
+    const toggle = row.querySelector('[data-htmxo-tree-toggle]:not([data-htmxo-tree-label])');
+    if (!toggle) return;
+    const marked = row.querySelector('[data-htmxo-group-label]') || row.querySelector('[data-htmxo-row-label]');
+    const name = marked ? htmxoShownText(marked).replace(/\s+/g, ' ').trim() : '';
+    toggle.setAttribute('aria-label', name ? htmxoText(holder, 'toggle_children_of', {name}) : htmxoText(holder, 'toggle_children'));
+}
 function htmxoTreeToggle(button) {
     const row = button.closest('tr');
     if ('htmxoLazyRows' in row.dataset) { htmxoLoadRows(row); return; }
@@ -24652,8 +25718,8 @@ function htmxoTreeRow(row, event) {
 // (`group_masters`) replace the browser's and leave the leaf rows alone. Any
 // htmx response holding such a body is applied this way, whatever the
 // requesting element's hx-target, and a poller that answer ends leaves with
-// the target as it was; `htmxoUpdateRows(html)` applies one fetched by other
-// means.
+// the target as it was; so is a part sent ahead (`htmxoPartRowUpdates`);
+// `htmxoUpdateRows(html)` applies one fetched by other means.
 function htmxoUpdateRows(update, origin) {
     if (typeof update === 'string') {
         const template = document.createElement('template');
@@ -24730,7 +25796,10 @@ function htmxoUpdateRows(update, origin) {
         const saved = table.parentElement.querySelector(':scope > template[data-htmxo-export-leaves]');
         if (saved) saved.replaceWith(flatLeaves);
     }
-    const masters = () => Array.from(tbody.rows).filter(r => !isDetail(r));
+    // A live refresh's progress row (`htmxoAside`) is none of them: it goes
+    // with its row, and leaves with it.
+    const masters = () => Array.from(tbody.rows).filter(r => !isDetail(r) && !htmxoAside(r));
+    const asides = htmxoAsides(Array.from(tbody.rows));
     const byId = new Map(masters().map(r => [r.id, r]));
     const own = id => { const el = document.getElementById(id); return el && el.parentElement === tbody ? el : null; };
     const under = (r, set) => { for (let p = r; p; p = byId.get(p.dataset.htmxoParent)) if (set.has(p.id)) return true; return false; };
@@ -24788,17 +25857,23 @@ function htmxoUpdateRows(update, origin) {
     });
     doomed.forEach(r => { if ('htmxoLeaf' in r.dataset) handOver(own(detailId(r)), arriving.get(r.dataset.htmxoLeaf)); });
     const held = htmxoPreserveHold([...claimed.keys(), ...parked.keys()]);
+    // A stand-in row (`data-htmxo-provisional`) that leaves, or gives way to
+    // a real row, has the columns sized again (below).
+    const standIn = r => 'htmxoProvisional' in r.dataset;
+    let standInsLeft = false;
     doomed.forEach(r => {
         const d = own(detailId(r));
+        if (standIn(r)) standInsLeft = true;
         htmxoRowDiscard(r);
         if (d) htmxoRowDiscard(d);
+        (asides.get(r) || []).forEach(htmxoRowDiscard);
         byId.delete(r.id);
     });
-    // The last row of `r` with its detail and child rows.
+    // The last row of `r` with its detail, progress and child rows.
     const end = r => {
         const self = new Set([r.id]);
         let last = r;
-        for (let n = r.nextElementSibling; n && (isDetail(n) || under(n, self)); n = n.nextElementSibling) last = n;
+        for (let n = r.nextElementSibling; n && (isDetail(n) || htmxoAside(n) || under(n, self)); n = n.nextElementSibling) last = n;
         return last;
     };
     // Where the full table has each row among its siblings: the update names
@@ -24819,7 +25894,13 @@ function htmxoUpdateRows(update, origin) {
         const parent = byId.get(parentOf(row));
         let after = sibling(prev), before = null;
         if (after) after = end(after);
-        else if (prev === '') { after = parent ? own(detailId(parent)) || parent : null; if (!after) before = tbody.firstElementChild; }
+        else if (prev === '') {
+            // First among its siblings: after its parent's detail and
+            // progress rows, before the parent's other children.
+            after = parent ? own(detailId(parent)) || parent : null;
+            while (after && after.nextElementSibling && htmxoAside(after.nextElementSibling)) after = after.nextElementSibling;
+            if (!after) before = tbody.firstElementChild;
+        }
         else if (!(before = sibling(next))) return false;
         const block = [];
         for (let n = row, last = end(row); n; n = n === last ? null : n.nextElementSibling) block.push(n);
@@ -24847,6 +25928,7 @@ function htmxoUpdateRows(update, origin) {
             if (handed.focus) { focusTo = row.id; focusMoved = true; }
         }
         if (old) {
+            if (standIn(old) && !standIn(row)) standInsLeft = true;
             const oldDetail = own(detailId(old));
             // So does a row that moves to another parent (in a tree).
             if (parentOf(old) !== parentOf(row)) {
@@ -24889,6 +25971,8 @@ function htmxoUpdateRows(update, origin) {
     // changed, before focus returns (moving a row drops its focus).
     if (fresh.length) htmxoResort(table);
     htmxoTallyScale(table);
+    // The columns fit the rows that replaced stand-ins; other updates keep them.
+    if (standInsLeft) htmxoColumnsSizeSoon(table);
     // A branch toggle names the child rows the branch now has.
     const kidsOf = new Map();
     if (touched.size) masters().forEach(r => {
@@ -25042,28 +26126,58 @@ function htmxoRowDiscard(el) {
     else el.remove();
 }
 
+// The row updates in the HTML of an answer, parsed into a template whose
+// content also holds the rest of the answer. The helper's template keeps
+// table tags intact even inside a div.
+function htmxoFindRowUpdates(html) {
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+    return {template, updates};
+}
+// Whether `parent` holds an element, or text other than white space.
+function htmxoHasNodes(parent) {
+    return Array.from(parent.childNodes).some(node =>
+        node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
+}
+
+// A part a running operation sends ahead (`send_ahead`) applies its row
+// updates as an htmx answer does (the listener below), wherever their table
+// is on the page, and returns the rest of the part for `sent_ahead_script`
+// to swap into its region: `null` when the part held nothing else. An update
+// that fails is logged, and the part's other updates still apply.
+function htmxoPartRowUpdates(html, origin) {
+    if (typeof html !== 'string' || !html.includes('data-htmxo-row-update')) return html;
+    const {template, updates} = htmxoFindRowUpdates(html);
+    if (!updates.length) return html;
+    updates.forEach(update => update.remove());
+    updates.forEach(update => {
+        try {
+            htmxoUpdateRows(update, origin);
+        } catch (err) {
+            console.error('htmxo: a row update sent ahead failed to apply', err);
+        }
+    });
+    return htmxoHasNodes(template.content) ? template.innerHTML : null;
+}
+
 if (!window.htmxoRowUpdateBound) {
     window.htmxoRowUpdateBound = true;
     document.addEventListener('htmx:beforeSwap', e => {
         const d = e.detail;
         if (!d.shouldSwap || typeof d.serverResponse !== 'string' || !d.serverResponse.includes('data-htmxo-row-update')) return;
-        const template = document.createElement('template');
-        template.innerHTML = d.serverResponse;
-        const updates = Array.from(template.content.querySelectorAll('tbody[data-htmxo-row-update], template[data-htmxo-row-updates]'));
+        const {template, updates} = htmxoFindRowUpdates(d.serverResponse);
         if (!updates.length) return;
         const terminal = updates[0].closest('.treebar-terminal-content');
-        // The helper's template keeps table tags intact even inside a div.
         // Remove only the transport: the rest is the ordinary htmx response.
         updates.forEach(update => update.remove());
-        const hasNodes = parent => Array.from(parent.childNodes).some(node =>
-            node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
         // An automatic terminal is only transport too. With rows alone it
         // must retire the poller and restore the target, as a bare update does.
         template.content.querySelectorAll('.treebar-terminal-content[data-htmxo-auto-terminal]').forEach(el => {
-            if (!hasNodes(el)) el.remove();
+            if (!htmxoHasNodes(el)) el.remove();
         });
         const remainder = template.innerHTML;
-        const hasContent = hasNodes(template.content);
+        const hasContent = htmxoHasNodes(template.content);
         d.shouldSwap = false;
         // A rows-only answer replaces no poller: restore what it displaced
         // before updating (it can be the row itself). A surrounding response
@@ -25185,7 +26299,8 @@ if (document.body) htmxoSearchRestore(document.body);
 // `--htmxo-table-head-h` on the table (rows scroll into view below both). A
 // `.table-wrap` is `data-htmxo-width="fits"` while its table fits it, which
 // drops the sideways scroll box so the header can stick to the window, else
-// `"wide"`: a window-tall box scrolling both ways with the header at its top.
+// `"wide"`: a window-tall box scrolling both ways with the header at its top
+// (below the line once the page scrolls past that top: `htmxoStickyBoxPlace`).
 // Measure new tables and toolbars after the swap's column sizing and before
 // paint. Later resizes run in a separate task because measuring inside the
 // observer's callback could re-notify it in the same frame. A nested table's
@@ -25204,7 +26319,8 @@ window.htmxoStickyHeld = window.htmxoStickyHeld || new WeakMap();
 function htmxoStickyMeasure(el) {
     if (!el.isConnected) return;
     if (el.classList.contains('htmxo-table-toolbar')) {
-        const height = el.offsetHeight + 'px';
+        // Keep subpixel heights: rounding up leaves a seam above the stuck header.
+        const height = el.getBoundingClientRect().height + 'px';
         window.htmxoStickyHeld.set(el, height);
         el.parentElement.style.setProperty('--htmxo-table-toolbar-h', height);
         return;
@@ -25213,7 +26329,7 @@ function htmxoStickyMeasure(el) {
     if (!table) return;
     const held = {};
     if (!table.parentElement.closest('td, th')) {
-        held.head = (table.tHead ? table.tHead.offsetHeight : 0) + 'px';
+        held.head = (table.tHead ? table.tHead.getBoundingClientRect().height : 0) + 'px';
         table.style.setProperty('--htmxo-table-head-h', held.head);
     }
     const wrap = table.parentElement;
@@ -25223,8 +26339,76 @@ function htmxoStickyMeasure(el) {
         // table, shortening the page and moving the row just clicked off screen.
         held.width = table.offsetWidth > wrap.clientWidth + 1 ? 'wide' : 'fits';
         if (wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
+        held.detail = held.width === 'wide' ? htmxoDetailBox(table, wrap) : null;
+        htmxoDetailBoxSet(wrap, held.detail);
+        if (held.width === 'wide' && !wrap.parentElement.closest('td, th')) {
+            window.htmxoStickyBoxes.set(wrap, htmxoStickyScroller(wrap));
+            held.boxTop = htmxoStickyBoxPlace([wrap])[0];
+        } else {
+            window.htmxoStickyBoxes.delete(wrap);
+            if (table.tHead && table.tHead.style.getPropertyValue('--htmxo-box-top')) table.tHead.style.removeProperty('--htmxo-box-top');
+        }
     }
     window.htmxoStickyHeld.set(table, held);
+}
+// A wide table's header sticks at its box's top, and the box scrolls with the
+// page: a page scrolled past the box's top (a reader's fling, `scrollIntoView`)
+// took the header under the table's stuck line (its toolbar, or an app's sticky
+// header at `--htmxo-sticky-top`). So the box's top, from the top of what
+// scrolls it (the window, or a bounded tab result), goes into `--htmxo-box-top`
+// on the header, and the CSS sticks the header as far below the box's top as
+// the line reaches into the box. Every box is read before any is written, so a
+// scroll lays the page out once. A swap puts back the last value without
+// reading layout; the next frame reads the box again.
+window.htmxoStickyBoxes = window.htmxoStickyBoxes || new Map();
+function htmxoStickyScroller(wrap) {
+    for (let el = wrap.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (/^(auto|scroll|hidden)$/.test(style.overflowY)) return el;
+    }
+    return null;
+}
+function htmxoStickyBoxPlace(wraps) {
+    const read = wraps.map(wrap => {
+        const table = wrap.isConnected && wrap.dataset.htmxoWidth === 'wide' && wrap.querySelector(':scope > table[data-htmxo-sticky]');
+        if (!table || !table.tHead) { window.htmxoStickyBoxes.delete(wrap); return null; }
+        const scroller = window.htmxoStickyBoxes.get(wrap);
+        // Sticky offsets count from the scroller's content edge; the window's is its top.
+        const edge = scroller && scroller.isConnected ? scroller.getBoundingClientRect().top + scroller.clientTop +
+            (parseFloat(getComputedStyle(scroller).paddingTop) || 0) : 0;
+        return {table, top: wrap.getBoundingClientRect().top - edge + 'px'};
+    });
+    return read.map(r => {
+        if (!r) return null;
+        const head = r.table.tHead, held = window.htmxoStickyHeld.get(r.table);
+        if (head.style.getPropertyValue('--htmxo-box-top') !== r.top) head.style.setProperty('--htmxo-box-top', r.top);
+        if (held) held.boxTop = r.top;
+        return r.top;
+    });
+}
+function htmxoStickyBoxScroll(e) {
+    const boxes = window.htmxoStickyBoxes;
+    if (!boxes.size) return;
+    const t = e.target, page = t === document || t === document.documentElement || t === document.scrollingElement;
+    const moved = Array.from(boxes.keys()).filter(w => w !== t && (page || (t instanceof Element && t.contains(w))));
+    if (moved.length) htmxoStickyBoxPlace(moved);
+}
+// A wide table's detail rows are read in its box's visible width, not the
+// table's, and stay at the box's start while the columns scroll sideways (the
+// CSS beside `.table-wrap[data-htmxo-width="wide"]`): that width less a detail
+// cell's inline padding, and the cell's start padding, where the content sticks.
+function htmxoDetailBox(table, wrap) {
+    const cell = table.querySelector(':scope > tbody > tr[id^="detail-"] > td');
+    const style = cell && getComputedStyle(cell);
+    const start = style ? parseFloat(style.paddingInlineStart) || 0 : 0;
+    const end = style ? parseFloat(style.paddingInlineEnd) || 0 : 0;
+    return {w: Math.max(0, wrap.clientWidth - start - end) + 'px', start: start + 'px'};
+}
+function htmxoDetailBoxSet(wrap, box) {
+    [['--htmxo-detail-box-w', box && box.w], ['--htmxo-detail-box-start', box && box.start]].forEach(([name, value]) => {
+        if (!value) { if (wrap.style.getPropertyValue(name)) wrap.style.removeProperty(name); }
+        else if (wrap.style.getPropertyValue(name) !== value) wrap.style.setProperty(name, value);
+    });
 }
 // Put back what a swap dropped from a measured element; an element not
 // measured yet is measured.
@@ -25245,6 +26429,9 @@ function htmxoStickyRestore(el) {
         table.style.setProperty('--htmxo-table-head-h', held.head);
     const wrap = table.parentElement;
     if (held.width && wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
+    if (held.width) htmxoDetailBoxSet(wrap, held.detail);
+    const head = held.boxTop && held.width === 'wide' && table.tHead;
+    if (head && head.style.getPropertyValue('--htmxo-box-top') !== held.boxTop) head.style.setProperty('--htmxo-box-top', held.boxTop);
 }
 function htmxoStickyQueue(el) {
     (window.htmxoStickyPending || (window.htmxoStickyPending = new Set())).add(el);
@@ -25267,8 +26454,9 @@ function htmxoStickyTrack(elt) {
     tracked.forEach(el => { if (!el.isConnected) { ro.unobserve(el); tracked.delete(el); } });
     // No top-level `const`: this file may run more than once per page.
     const sticky = '.htmxo-table-toolbar[data-htmxo-sticky], table[data-htmxo-sticky]';
-    const found = Array.from(elt.querySelectorAll(sticky));
-    if (elt.matches && elt.matches(sticky)) found.push(elt);
+    const found = new Set(elt.querySelectorAll(sticky));
+    for (let parent = elt.closest && elt.closest(sticky); parent;
+         parent = parent.parentElement && parent.parentElement.closest(sticky)) found.add(parent);
     const fresh = [];
     found.forEach(el => {
         if (!el.isConnected || (el.tagName !== 'TABLE' && el.parentElement.closest('td, th'))) return;
@@ -25287,14 +26475,25 @@ function htmxoStickyTrack(elt) {
 }
 function htmxoStickyRestoreAll() {
     window.htmxoStickyTracked.forEach(htmxoStickyRestore);
+    // A swap above a box moves it without a scroll (no scroll anchoring in Safari).
+    if (window.htmxoStickyBoxes.size && !window.htmxoStickyBoxFrame)
+        window.htmxoStickyBoxFrame = requestAnimationFrame(() => {
+            window.htmxoStickyBoxFrame = 0;
+            htmxoStickyBoxPlace(Array.from(window.htmxoStickyBoxes.keys()));
+        });
 }
 if (!window.htmxoStickyBound) {
     window.htmxoStickyBound = true;
     document.addEventListener('htmx:load', e => htmxoStickyTrack(e.target));
     // A morph drops the values at the swap, htmx's settle at the settle.
-    document.addEventListener('htmx:afterSwap', () => htmxoStickyTrack(document.body));
+    document.addEventListener('htmx:afterSwap', e => {
+        htmxoStickyTrack(e.target);
+        htmxoStickyRestoreAll();
+    });
     document.addEventListener('htmx:afterSettle', htmxoStickyRestoreAll);
     document.addEventListener('DOMContentLoaded', () => htmxoStickyTrack(document.body));
+    // Capturing: a bounded tab result's scroll does not bubble.
+    document.addEventListener('scroll', e => htmxoStickyBoxScroll(e), {capture: true, passive: true});
 }
 if (document.body) htmxoStickyTrack(document.body);
 
@@ -25819,6 +27018,12 @@ if (!window.htmxoRelativeBound) {
 // table already sized or not laid out yet reads none on a swap: the room's
 // observer is what notices a new width. Reading it on every swap made the
 // browser lay out the whole page there, for each update of a single cell.
+// A row marked `data-htmxo-provisional` stands in for one still on its way:
+// stand-ins take part in sizing only while the table holds nothing else
+// ("stand-ins": the CSS leaves them out), and a row update that replaces
+// any sizes the columns again (`htmxoColumnsSizeSoon`), so the columns fit
+// the rows that arrive and, once the last stand-in is gone, are those a
+// fresh load of the same rows gives.
 window.htmxoColumnsHeld = window.htmxoColumnsHeld || new WeakMap();
 window.htmxoColumnsWatched = window.htmxoColumnsWatched || new Map();
 // Tables whose room had no width when last measured (a closed tab or detail).
@@ -25868,9 +27073,11 @@ function htmxoColumnsMeasure(table, force) {
     if (!cells.length || cells.length !== cells.filter(Boolean).length) return;
     const room = table.parentElement.clientWidth;
     window.htmxoColumnsUnlaid[room ? 'delete' : 'add'](table);
-    if (!room) return;
     const held = window.htmxoColumnsHeld.get(table);
-    if (held && !force && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
+    // A table not laid out when it was due to be sized again (its stand-ins
+    // replaced, a regroup, in a closed tab) is sized again when it shows.
+    if (!room) { if (force && held) held.stale = true; return; }
+    if (held && !force && !held.stale && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
         htmxoColumnsRestore(table, cells);
         return;
     }
@@ -25881,6 +27088,10 @@ function htmxoColumnsMeasure(table, force) {
     table.style.width = own;
     table.removeAttribute('data-htmxo-columns-tight');
     table.dataset.htmxoColumns = 'sizing';
+    // Stand-in rows size the columns only while the table holds nothing else.
+    const rows = Array.from(table.querySelectorAll(':scope > tbody > tr:not([id^="detail-"])')).filter(r => !htmxoAside(r));
+    const standIns = rows.filter(r => 'htmxoProvisional' in r.dataset).length;
+    table.toggleAttribute('data-htmxo-columns-stand-ins', standIns > 0 && standIns < rows.length);
     const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
     const crowded = table.offsetWidth > room + 1;
     const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
@@ -25963,11 +27174,12 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // span) must not make the table wider than its room. A table wider than its
 // room has every column at its narrowest, its widest word, as `widths` holds.
 // A column whose widest word is longer than 16rem, or 40% of the room if that
-// is less, narrows until the table fits. Prefer that bound, but when it
-// would leave overflow, use what its cells need with words broken anywhere
-// (respecting text kept on one line and controls). Every other column keeps
-// its width, so a table wide for its number of columns still holds pixels
-// and scrolls in its box.
+// is less, narrows until the table fits. Prefer that bound. Below it, down to
+// what its cells need with words broken anywhere (respecting text kept on one
+// line and controls), it goes only when that lets the table fit: a table too
+// wide either way keeps the bound and scrolls, its words whole. Every other
+// column keeps its width, so a table wide for its number of columns still
+// holds pixels and scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
 function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -25981,8 +27193,10 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
     const target = sum(widths) - excess;
-    if (sum(floor) > target)
-        widths.forEach((w, i) => { if (w > bound) floor[i] = Math.min(w, broken[i]); });
+    if (sum(floor) > target) {
+        const loose = widths.map((w, i) => w > bound ? Math.min(w, broken[i]) : floor[i]);
+        if (sum(loose) <= target + 1) loose.forEach((f, i) => { floor[i] = f; });
+    }
     const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     let lo = 0, hi = Math.max(...widths);
     if (sum(at(lo)) < target)
@@ -26004,6 +27218,18 @@ function htmxoColumnsQueue(table, force) {
         due.forEach(([t, f]) => htmxoColumnsMeasure(t, f));
     }, 0);
 }
+// A row update replaced some of a table's stand-in rows: size its columns
+// again once the task's updates are all in (a part sent ahead or an answer
+// can carry several), before the browser paints them.
+function htmxoColumnsSizeSoon(table) {
+    const due = window.htmxoColumnsDue || (window.htmxoColumnsDue = new Set());
+    if (!due.size) queueMicrotask(() => {
+        const tables = Array.from(due);
+        due.clear();
+        tables.forEach(t => htmxoColumnsMeasure(t, true));
+    });
+    due.add(table);
+}
 // Size the tables in `elt` not seen before, put back what a swap dropped,
 // observe each table's room and forget tables that left the document.
 function htmxoColumnsTrack(elt) {
@@ -26019,8 +27245,10 @@ function htmxoColumnsTrack(elt) {
         if (ro) ro.unobserve(room);
         watched.delete(t);
     });
-    const found = Array.from(elt.querySelectorAll('table[data-htmxo-columns]'));
-    if (elt.matches && elt.matches('table[data-htmxo-columns]')) found.unshift(elt);
+    const selector = 'table[data-htmxo-columns]';
+    const found = new Set(elt.querySelectorAll(selector));
+    for (let parent = elt.closest && elt.closest(selector); parent;
+         parent = parent.parentElement && parent.parentElement.closest(selector)) found.add(parent);
     found.forEach(t => {
         if (!t.isConnected) return;
         // Rows the swap brought are written for the hidden columns first; a
@@ -26047,7 +27275,12 @@ if (!window.htmxoColumnsBound) {
     window.htmxoColumnsBound = true;
     // `htmx:afterSwap` runs before the browser paints the swap: a new table
     // is sized and a morphed one held again without a frame in between.
-    document.addEventListener('htmx:afterSwap', () => htmxoColumnsTrack(document.body));
+    document.addEventListener('htmx:afterSwap', e => {
+        htmxoColumnsTrack(e.target);
+        // Restore held attributes even when a morph announces another target,
+        // without rediscovering tables throughout the document.
+        window.htmxoColumnsWatched.forEach((room, table) => htmxoColumnsRestore(table));
+    });
     document.addEventListener('htmx:load', e => htmxoColumnsTrack(e.target));
     document.addEventListener('htmxo:regrouped', e => {
         const t = e.target.querySelector('table[data-htmxo-columns]');
@@ -26523,8 +27756,8 @@ function htmxoSummaryValue(reduce, inputs) {
 // joined by the `range` text (`range_signed` with a negative end), sorting by
 // its low end, or as one number when both ends round alike.
 function htmxoSummaryFill(cell, target, x, s, table) {
-    const decimal = htmxoText(table, 'decimal'), thousands = htmxoText(table, 'thousands'), minus = htmxoText(table, 'minus');
-    const text = v => htmxoSummaryText(v, s, decimal, thousands, false, minus), key = v => htmxoSummaryText(v, s, '.', '', true);
+    const t = htmxoTexts(table), decimal = t.decimal, thousands = t.thousands, minus = t.minus;
+    const text = v => htmxoSummaryText(v, s, decimal, thousands, false, minus, t), key = v => htmxoSummaryText(v, s, '.', '', true, '-', t);
     delete cell.dataset.sortValue;
     if (x === null) {
         target.textContent = '';
@@ -26532,12 +27765,19 @@ function htmxoSummaryFill(cell, target, x, s, table) {
         return;
     }
     if (typeof x === 'object') {
-        const lower = text(x.lo), upper = text(x.hi);
+        // `_summary_range_texts`: compact, both ends in the larger's unit, written once.
+        const c = s.compact ? htmxoCompactValues([x.lo, x.hi], s, t.compact_from) : null;
+        const plain = c ? null : htmxoCompactPlain(s);
+        const lower = c ? htmxoCompactText(c[0][0], c[1], t, false) : htmxoSummaryText(x.lo, plain, decimal, thousands, false, minus);
+        const upper = !c ? htmxoSummaryText(x.hi, plain, decimal, thousands, false, minus) :
+            htmxoCompactText(c[0][1], c[1], t, false) === lower ? lower : htmxoCompactText(c[0][1], c[1], t, true);
         if (lower !== upper) {
+            const low = c ? htmxoCompactKey(c[0][0]) : htmxoSummaryText(x.lo, plain, '.', '', true);
+            const high = c ? htmxoCompactKey(c[0][1]) : htmxoSummaryText(x.hi, plain, '.', '', true);
             const signed = minus !== '' && (lower.startsWith(minus) || upper.startsWith(minus));
             target.textContent = htmxoText(table, signed ? 'range_signed' : 'range', {lower, upper});
-            cell.dataset.sortValue = key(x.lo);
-            cell.dataset.htmxoNumber = key(x.lo) + '–' + key(x.hi);
+            cell.dataset.sortValue = low;
+            cell.dataset.htmxoNumber = low + '–' + high;
             return;
         }
         x = x.lo;
@@ -26546,9 +27786,16 @@ function htmxoSummaryFill(cell, target, x, s, table) {
     cell.dataset.htmxoNumber = key(x);
 }
 // `_md_summary_cell`: a summary `s` as the table writes it, or as the ⬇ CSV
-// does (`csv`: no power of ten, and `-` whatever `minus` is).
-function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-') {
+// does (`csv`: no power of ten, and `-` whatever `minus` is); a compact one
+// (`s.compact`) with the unit texts of `t`.
+function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-', t = null) {
     if (csv) minus = '-';
+    if (s.compact) {
+        const c = htmxoCompactValues([x], s, t.compact_from);
+        if (c) return csv ? htmxoCompactKey(c[0][0]) :
+            htmxoCompactText(c[0][0], c[1], Object.assign({}, t, {decimal, thousands, minus}), true);
+        s = htmxoCompactPlain(s);
+    }
     if (!s.sigdigits) return htmxoFixed(x, s.digits, decimal, thousands, minus);
     const [negative, ds, point] = htmxoSigDigits(x, s.sigdigits);
     return htmxoDigitsText(negative, ds, point, decimal, thousands, !csv && (point <= -4 || point >= 16), minus);
@@ -26558,7 +27805,7 @@ function htmxoSummaryText(x, s, decimal, thousands, csv, minus = '-') {
 // after them, grey), named for the screen reader as the Markdown writes it.
 // The bar takes its length from the scale of the column's rows of `level`
 // (`htmxoTallyScale`).
-function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-') {
+function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-', t = null) {
     const value = cell.querySelector('[data-htmxo-tally]');
     let total = 0;
     if (counts) counts.forEach(n => { total += n; });
@@ -26571,7 +27818,7 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
         cell.removeAttribute('data-htmxo-number');
         return;
     }
-    const num = x => htmxoSummaryText(x, s, decimal, thousands, false, minus);
+    const num = x => htmxoSummaryText(x, s, decimal, thousands, false, minus, t);
     const known = new Set(s.categories.map(c => c.key));
     const shown = [...s.categories, ...Array.from(counts.keys()).filter(k => !known.has(k))
         .map(k => ({key: k, label: k, color: 'var(--htmxo-category-other)'}))]
@@ -26590,7 +27837,7 @@ function htmxoTallyFill(cell, counts, s, decimal, thousands, level, minus = '-')
     value.append(sum, track);
     value.setAttribute('role', 'img');
     value.setAttribute('aria-label', text);
-    cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true);
+    cell.dataset.htmxoNumber = htmxoSummaryText(total, s, '.', '', true, '-', t);
 }
 // The scale :tally bars share: the table sets, for each column and level
 // (`data-htmxo-level`), the longest total among its rows, hidden ones included (so
@@ -26814,6 +28061,7 @@ function htmxoRegroup(wrapper, levels) {
         }
         if ('htmxoSearch' in row.dataset) row.dataset.htmxoSearch = name;
         row.querySelector('[data-htmxo-group-label]').textContent = name;
+        htmxoTreeToggleName(row, table);
         row.querySelector('[data-htmxo-group-count]').textContent = '(' + htmxoGrouped(String(list.length), htmxoText(table, 'thousands')) + ')';
         // `_md_summary_cell`: the shown summary, and the CSV's number.
         // A cell whose row adds controls to it (the first) keeps its value
@@ -26822,7 +28070,7 @@ function htmxoRegroup(wrapper, levels) {
             const cell = row.querySelector('[data-htmxo-group-summary="' + i + '"]');
             const x = htmxoSummaryValue(s.reduce, list.map(m => m.values[i]));
             const target = cell.querySelector('[data-htmxo-summary-value]') || cell;
-            if (s.reduce === 'tally') htmxoTallyFill(cell, x, s, htmxoText(table, 'decimal'), htmxoText(table, 'thousands'), level, htmxoText(table, 'minus'));
+            if (s.reduce === 'tally') htmxoTallyFill(cell, x, s, htmxoText(table, 'decimal'), htmxoText(table, 'thousands'), level, htmxoText(table, 'minus'), htmxoTexts(table));
             else htmxoSummaryFill(cell, target, x, s, table);
         });
         fresh.add(row);
@@ -27438,7 +28686,9 @@ function downloadTableCsv(btn, filename) {
         lines(td.querySelector(':scope > [data-htmxo-row-label]') || td).join('\n');
     const fields = (td, i) => !bounds[i] ? [text(td)] :
         td.dataset.htmxoInterval ? JSON.parse(td.dataset.htmxoInterval) : [text(td), '', ''];
-    let source = Array.from(table.tBodies).flatMap(body => Array.from(body.rows)).filter(tr => !tr.id.startsWith('detail-'));
+    let source = Array.from(table.tBodies).flatMap(body => Array.from(body.rows)).filter(tr => !tr.id.startsWith('detail-') &&
+        // A live refresh's progress row (`htmxoAside`) is no row of the table.
+        !tr.classList.contains('htmxo-live-reporter'));
     if (leafExport) {
         const wrapper = table.closest('[data-htmxo-grouped]');
         const byKey = new Map();
@@ -27493,8 +28743,12 @@ end
 """
     TableTexts
 
-The words a table's built-in controls show: the search field, its count and
-empty state, the selection bar, *Expand all* / *Collapse all*, the *Group by*
+The words a table's built-in controls show: the search field, its count (and
+its note on how many of the counted rows sit in collapsed groups,
+`count_collapsed`) and empty state, the selection bar, *Expand all* /
+*Collapse all*, the accessible name of a branch's ▸/▾ control
+(`toggle_children_of`, which names the row it opens: "Toggle child rows of
+Ituri"; `toggle_children` for a row without label text), the *Group by*
 control, lazy-detail status lines, the CSV button, the *Columns* menu
 (`columns`, and `columns_reset` for its button that brings back the columns
 the table opens with), the *Relative to* control of a table with
@@ -27528,7 +28782,11 @@ names each, January first, and the layouts `date_long`, `date_short` and
 
 A text in braces is a placeholder the table fills in, on the server and in the
 browser alike: `count` takes `{shown}` and `{total}` (items, not rows: see
-*Client-side search* in [`sortable_table`](@ref)); `selected`,
+*Client-side search* in [`sortable_table`](@ref)); `count_collapsed` takes
+`{count}`, how many of the `{shown}` items sit only in collapsed groups or
+branches, and follows the count after " · " when there are any (`"78 of 78
+rows match · 77 in collapsed groups"`); `toggle_children_of` takes `{name}`,
+the text of the row's label (a group row's group name); `selected`,
 `selected_filtered` and `selected_collapsed` take `{count}`; the `group_*`
 texts take `{name}` (the grouping), `group_level` also `{level}`;
 `rows_failed` takes `{status}`; `linked_deep` takes `{levels}`;
@@ -27541,12 +28799,13 @@ column's name) and `{reference}` (the column it is divided by);
 `{year}`, so `table_texts(; date_long = "{month} {day}, {year}")` writes
 American English. A number in a text is written with
 `thousands`, like a group row's own count: `"1.672 von 1.672 Messstellen"`
-under `table_texts(:de)`, `"1,672 of 1,672 rows shown"` under `table_texts(:en)`.
+under `table_texts(:de)`, `"1,672 of 1,672 rows match"` under `table_texts(:en)`.
 A date's day and year are digits alone: `2015`, never `2,015`.
 """
 struct TableTexts
     search::String              # search field label and accessible name
     count::String               # the search field's live count
+    count_collapsed::String     # note: counted rows in collapsed groups
     empty::String               # shown when the search matches no row
     selected::String            # the selection count
     selected_filtered::String   # note: selected rows the search hides
@@ -27555,7 +28814,8 @@ struct TableTexts
     clear_selection::String     # button: clear the selection
     expand_all::String
     collapse_all::String
-    toggle_children::String     # accessible name of a branch's ▸/▾ control
+    toggle_children::String     # accessible name of a branch's ▸/▾ control whose row has no label text
+    toggle_children_of::String  #   and of one whose row has: `{name}` is the label
     details::String             # accessible name of a row's detail control
     group_by::String            # label of the Group by pills
     group_add::String           # tooltip: an inactive pill, nothing grouped yet
@@ -27596,6 +28856,11 @@ struct TableTexts
     range::String               # a group summary's range (`ColumnSummary` over a leaf's bounds)
     range_signed::String        #   the same with a negative end
     percent::String             # a share written as a percent (`format_number(x; percent=true)`)
+    compact_thousand::String    # a number written in thousands (`compact = true`): 76 Tsd., 76k
+    compact_million::String     #   in millions: 1,7 Mio., 1.7M
+    compact_billion::String     #   in billions: 2,3 Mrd., 2.3B
+    compact_trillion::String    #   in trillions: 1,2 Bio., 1.2T
+    compact_from::Int           #   the size from which a number is written in one of them
     months::NTuple{12,String}       # the month names `format_date` writes, January first
     months_short::NTuple{12,String} #   and their abbreviations
     date_long::String           # `format_date(d; style=:long)`: 1 October 2015
@@ -27624,7 +28889,7 @@ end
 const _DATE_PLACEHOLDERS = (:day, :month, :month_short, :year)
 
 const _TABLE_TEXT_PLACEHOLDERS = (
-    count = (:shown, :total),
+    count = (:shown, :total), count_collapsed = (:count,), toggle_children_of = (:name,),
     selected = (:count,), selected_filtered = (:count,), selected_collapsed = (:count,),
     group_add = (:name,), group_add_inner = (:name,), group_level = (:level, :name),
     group_kept = (:name,), group_stop = (:name,), group_earlier = (:name,), group_later = (:name,),
@@ -27634,13 +28899,16 @@ const _TABLE_TEXT_PLACEHOLDERS = (
     interval = (:estimate, :lower, :upper), interval_signed = (:estimate, :lower, :upper),
     range = (:lower, :upper), range_signed = (:lower, :upper),
     percent = (:number,),
+    compact_thousand = (:number,), compact_million = (:number,), compact_billion = (:number,),
+    compact_trillion = (:number,),
     date_long = _DATE_PLACEHOLDERS, date_short = _DATE_PLACEHOLDERS, date_month = _DATE_PLACEHOLDERS,
 )
 
 const _TABLE_TEXT_LOCALES = (
     en = (
         search = "Search",
-        count = "{shown} of {total} rows shown",
+        count = "{shown} of {total} rows match",
+        count_collapsed = "{count} in collapsed groups",
         empty = "No matching rows",
         selected = "{count} selected",
         selected_filtered = "{count} hidden by the filter",
@@ -27650,6 +28918,7 @@ const _TABLE_TEXT_LOCALES = (
         expand_all = "Expand all",
         collapse_all = "Collapse all",
         toggle_children = "Toggle child rows",
+        toggle_children_of = "Toggle child rows of {name}",
         details = "Details",
         group_by = "Group by",
         group_add = "Group by {name}",
@@ -27690,6 +28959,11 @@ const _TABLE_TEXT_LOCALES = (
         range = "{lower}–{upper}",
         range_signed = "{lower} to {upper}",
         percent = "{number}%",
+        compact_thousand = "{number}k",
+        compact_million = "{number}M",
+        compact_billion = "{number}B",
+        compact_trillion = "{number}T",
+        compact_from = 10_000,
         months = ("January", "February", "March", "April", "May", "June", "July",
                   "August", "September", "October", "November", "December"),
         months_short = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"),
@@ -27699,7 +28973,8 @@ const _TABLE_TEXT_LOCALES = (
     ),
     de = (
         search = "Suche",
-        count = "{shown} von {total} Zeilen angezeigt",
+        count = "{shown} von {total} Zeilen gefunden",
+        count_collapsed = "{count} in eingeklappten Gruppen",
         empty = "Keine passenden Zeilen",
         selected = "{count} ausgewählt",
         selected_filtered = "{count} durch den Filter ausgeblendet",
@@ -27709,6 +28984,7 @@ const _TABLE_TEXT_LOCALES = (
         expand_all = "Alle aufklappen",
         collapse_all = "Alle zuklappen",
         toggle_children = "Unterzeilen ein- oder ausblenden",
+        toggle_children_of = "Unterzeilen von {name} ein- oder ausblenden",
         details = "Details",
         group_by = "Gruppieren nach",
         group_add = "Nach {name} gruppieren",
@@ -27750,6 +29026,13 @@ const _TABLE_TEXT_LOCALES = (
         range_signed = "{lower} bis {upper}",
         # German writes a space before the sign (DIN 5008), one that never breaks the line.
         percent = "{number}\u00a0%",
+        # Duden's abbreviations, never SI prefixes (user principle
+        # `german-compact-numbers`), after a space that never breaks the line.
+        compact_thousand = "{number}\u00a0Tsd.",
+        compact_million = "{number}\u00a0Mio.",
+        compact_billion = "{number}\u00a0Mrd.",
+        compact_trillion = "{number}\u00a0Bio.",
+        compact_from = 10_000,
         months = ("Januar", "Februar", "März", "April", "Mai", "Juni", "Juli",
                   "August", "September", "Oktober", "November", "Dezember"),
         months_short = ("Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sept.", "Okt.", "Nov.", "Dez."),
@@ -27839,6 +29122,14 @@ const _EN_TABLE_BROWSER_TEXTS = _table_browser_texts(_EN_TABLE_TEXTS)
 # The texts as the JSON object `htmxoText` reads.
 _table_texts_json(texts::TableTexts) = JSON.json(_table_browser_texts(texts))
 
+# The formatting texts (`format_number` / `format_interval`) embedded once per
+# built-in locale (`htmxoFormatLocales` / `htmxoTableTexts`).
+function _format_locales_json()
+    fields = (:decimal, :thousands, :minus, :interval, :interval_signed, :percent, _COMPACT_TEXTS...)
+    JSON.json(Dict(string(k) => NamedTuple{fields}(map(n -> getfield(table_texts(k), n), fields))
+                   for k in keys(_TABLE_TEXT_LOCALES)))
+end
+
 # The outermost element of a table carries its texts for the browser runtime,
 # which writes the count, selection and lazy-detail lines; English is the
 # runtime's own default, so an English table stays byte-identical, and so does
@@ -27847,8 +29138,10 @@ _with_table_texts(node, texts::TableTexts) = _table_browser_texts(texts) == _EN_
     Node(HTMX.tag(node), merge(copy(HTMX.attrs(node)),
         Dict{Symbol,Any}(Symbol("data-htmxo-texts") => _table_texts_json(texts))), HTMX.children(node))
 
-# One wording for the server's first paint and `htmxoFilterTable`'s updates.
-_table_count_text(texts::TableTexts, shown, total) = _table_text(texts, :count; shown, total)
+# One wording for the server's first paint and `htmxoFilterTable`'s updates:
+# the count, then how many of the shown items sit in collapsed groups.
+_table_count_text(texts::TableTexts, shown, total, collapsed=0) = string(_table_text(texts, :count; shown, total),
+    collapsed > 0 ? " · " * _table_text(texts, :count_collapsed; count=collapsed) : "")
 
 """
     render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, row_header=:auto, kwargs...)
@@ -27869,7 +29162,10 @@ so a wide table scrolls inside its own wrapper instead of widening the page.
 - `download_filename`: filename for the CSV download (default: `id * ".csv"`
   when `id` is supplied, otherwise `"table.csv"`)
 - `caption`: a [`CaptionSpec`](@ref), or a plain string for a caption with only
-  that title, to render above the table inside a `<figure>`
+  that title, to render above the table inside a `<figure>`. Its title (else
+  its short text) is also the table's accessible name, the `aria-label` a
+  screen reader lists it by; an `aria_label` you pass wins. A table without a
+  caption takes `aria_label="…"` for a name that is not shown.
 - `columns`: give columns a header other than their name, as `name => label`
   or `name => ColumnSpec(...)` pairs (a `Dict` or `NamedTuple` works too), e.g.
   an explanation or several sort orders computed from each Tables.jl row:
@@ -28092,7 +29388,11 @@ _render_table_cell(::Nothing, value, c, ri, texts, empty_align, format) = h.td(s
 _render_table_cell(cell, value, c, ri, texts, empty_align, format) = h.td(cell(value, c, ri))
 _render_number_cell(value::Bool, texts, format) = h.td(string(value))
 _render_number_cell(value::Real, texts, format) = value isa AbstractFloat || !isnothing(format) ?
-    number_cell(value; texts, something(format, (;))...) : h.td(string(value))
+    number_cell(value; texts, _number_cell_format(format)...) : h.td(string(value))
+# A column's number format as `number_cell` takes it: `compact = nothing`
+# (each value's default) is a number's default, `false`.
+_number_cell_format(::Nothing) = (;)
+_number_cell_format(f::NamedTuple) = (; f..., compact=something(get(f, :compact, nothing), false))
 
 # A cell of a column `ColumnSpec(…; date)` writes as days (`_date_cell`), of
 # a column `ColumnSpec(…; labels)` as its value's label (`_label_cell`); any
@@ -28492,7 +29792,7 @@ that fits its column drops that scroll box so its header can stay in view
   first; `key=""`, as a request carries for a column with one order, is the
   same).
 - `searchable`: add a labelled client-side search field above the table
-  (default `false`), with a live "N of M rows shown" count as its helper text
+  (default `false`), with a live "N of M rows match" count as its helper text
   and a "No matching rows" state below. See *Client-side search* below.
 - `search_param`: the page-address parameter that keeps the search, so a
   link, reload or Back shows the same rows (default `:auto`: `q.<id>`, or `q`
@@ -28540,9 +29840,14 @@ that fits its column drops that scroll box so its header can stay in view
 Other keyword arguments behave the same as in [`render_table`](@ref).
 
 # Client-side search
-The search matches a case-insensitive phrase against a row's visible cell text
-(a glossary term's use by its text, not the definition [`link_terms`](@ref)
-places beside it), or against its `data-htmxo-search` attribute when the row sets one (for
+The search matches every word typed, in any order, ignoring case and accents
+(`uele` finds Bas-Uélé, `strasse` finds Straße) and a hyphen or apostrophe
+between two letters (`nord kivu`, `kivu nord` and `nordkivu` find Nord-Kivu,
+`ndjili` finds N'Djili); a hyphen before a digit stays a minus sign, which
+also finds the `−` a German table writes. The words are looked for in a
+row's visible cell text (a glossary term's use by its text, not the definition
+[`link_terms`](@ref) places beside it), or in its `data-htmxo-search` attribute
+when the row sets one (for
 metadata absent from its cells; it does not affect sorting). A `detail-<key>`
 companion row is never matched or counted; it hides with its master and keeps
 its place through a sort, and sorting a filtered table keeps the filter. The
@@ -28566,7 +29871,7 @@ rendered (`search_query`) wins over the address. `htmxoTableSearch` does not
 write the address; only the reader's typing does. A table inside a docs embed
 (`.htmxo-embed`) leaves the address to the host page.
 
-App filters compose with the phrase search through named row predicates:
+App filters compose with the search through named row predicates:
 
 ```js
 htmxoTableFilter('#entries', 'unassigned', row => row.dataset.tac === 'Unassigned');
@@ -28576,16 +29881,25 @@ htmxoTableFilter('#entries', 'unassigned', null);   // remove it again
 `htmxoTableFilter(target, name, predicate)` takes the table, its wrapper or an
 element inside it (or a selector), registers `predicate(row, ctx)` and filters
 again. A row is shown only when every predicate returns `true`. `ctx` holds
-`query` (the normalised lower-case phrase), `input` (the field's raw value) and
-`text` (the row's lower-case search text). The built-in phrase match is the
-predicate named `'search'`; registering that name replaces it, e.g. with a
-regular-expression mode. Every predicate runs for every row on every pass,
+`query` (the normalised lower-case query), `input` (the field's raw value),
+`text` (the row's lower-case search text, accents kept), `words` (the query's
+words folded as the search compares them) and `folded` (the row's search text
+folded the same way, computed when read). The built-in match, every one of
+`words` in `folded`, is the predicate named `'search'`; registering that name
+replaces it, e.g. with a regular-expression mode that tests `input` against
+`text` (or, to ignore accents too, against `folded`). Every predicate runs for
+every row on every pass,
 including when the field is empty.
 
 The count counts the table's items, not its rows: `{total}` is every item the
 table lists and `{shown}` those the search and the predicates keep, whether or
 not their group or branch is open, so with an empty field and no predicate it
-reads "42 of 42". In a regroupable [`master_detail_table`](@ref) a group row is
+reads "42 of 42 rows match". When some of the `{shown}` items sit only in
+collapsed groups or branches (their rows hidden by a closed group, or not
+loaded yet), the line says how many after ` · ` (`count_collapsed`): "42 of 42
+rows match · 39 in collapsed groups", so a reader, or a screen reader reading
+the live line after each press of a ▸/▾ control, knows how much is folded
+away. In a regroupable [`master_detail_table`](@ref) a group row is
 not an item, a leaf listed under several groups counts once, and the leaves of
 a group that has not loaded yet count too (by the `'search'` predicate alone,
 on their own text, until they load).
@@ -28601,10 +29915,12 @@ and filters; remove a predicate with `null`. A table without an `id` keeps
 this state on its wrapper element, so a swap that replaces the table drops it.
 
 After each pass the wrapper fires a bubbling `htmxo:table-filtered` event whose
-`detail` holds `shown`, `total` (the count's numbers), `query`, `hiddenBy`
-(hidden items per predicate name that first rejected them) and `notes`, an
-array a listener may push short strings into; the count line appends them
-after ` · `:
+`detail` holds `shown`, `total` (the count's numbers), `collapsed` (how many of
+the `shown` items sit only in collapsed groups or branches; a listener may set
+it to 0 to leave out its note), `query`, `hiddenBy` (hidden items per predicate
+name that first rejected them) and `notes`, an array a listener may push short
+strings into; the count line appends them after ` · `, following the collapsed
+note:
 
 ```js
 document.addEventListener('htmxo:table-filtered', e => {
@@ -28699,9 +30015,14 @@ to by the keyboard or a `#row-…` link scroll into view below both.
 A table that fits its column scrolls with the page. A table wider than its
 column (`data-htmxo-width="wide"` on its `.table-wrap`) becomes a window-tall
 box that scrolls both ways, with its header at the box top and its sideways
-scrollbar on screen. Only the table's own width decides this: a block in a row
-that is wider than the column runs past it and the page scrolls sideways, so
-give such a block its own scroll box. A table inside another table's cell (a
+scrollbar on screen; when the page scrolls past the box's top, the header stays
+just below the line instead of going under it. Only the table's own width
+decides this: a block in a row that is wider than the column runs past it and
+the page scrolls sideways, so give such a block its own scroll box. In that box an open detail row's content
+(a [`master_detail_table`](@ref)'s, eager or lazy) takes the box's visible
+width, not the table's, and stays at the box's start while the columns scroll
+sideways, so its text wraps at the box's edge; a block in it wider than that
+needs its own scroll box too (a table gets one by itself). A table inside another table's cell (a
 detail row) does not stick to the window; wider than that cell, it becomes the
 same box, as tall as the window below the outer table's line and header, so its
 sideways scrollbar is on screen too. In a [`semantic_app`](@ref)`(…; presentation=:tabs)`
@@ -28716,7 +30037,8 @@ reaches Markdown or PDF output.
 # Columns keep their widths
 Opening a detail row, a lazy detail or lazy group rows arriving, expanding a
 group or branch, a search or filter hiding rows and a row update never move
-the columns (`data-htmxo-columns` on the `<table>`). The table runtime sizes
+the columns (`data-htmxo-columns` on the `<table>`), except an update that
+replaces stand-in rows (below). The table runtime sizes
 the columns once, with the browser's own table layout over every row the
 table holds, shown or hidden: the leaves of collapsed groups and branches and
 the rows a search hides count, detail rows do not. It then holds those widths
@@ -28726,16 +30048,33 @@ first halves its horizontal cell padding unless it uses compact density
 or inline table width; author-styled padding keeps its precedence. If the
 columns still do not fit, a column whose widest word exceeds 16rem, or 40%
 of the room if that is less, narrows until the table fits. That threshold is
-a preferred width, not a hard minimum: the column can narrow further when
-needed, but never below its minimum with words breaking anywhere, so controls
-and text kept on one line remain intact. Other columns keep the width their
-words give them. A table whose minimum widths still exceed its room scrolls
-in its own box. It sizes them again
+a preferred width, not a hard minimum: the column narrows further only when
+that lets the table fit, and never below its minimum with words breaking
+anywhere, so controls and text kept on one line remain intact. Other columns
+keep the width their words give them. A table that does not fit either way
+keeps its long columns at that threshold and scrolls in its own box. It sizes
+them again
 when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
 row's content never takes part in sizing the columns: it gets the width the
-columns give it. Nothing here reaches Markdown or PDF output.
+columns give it, or in a table wider than its column the box's visible width
+(above). Nothing here reaches Markdown or PDF output.
+
+A row marked `data-htmxo-provisional` is a stand-in for a row still on its
+way, such as one a slow route reads and sends ahead with
+[`send_ahead`](@ref)`(() -> master_detail_table(...; update_rows=key))`; in
+[`master_detail_table`](@ref),
+`master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`.
+Stand-ins take part in sizing the columns only while the table holds no other
+row: a table of nothing but stand-ins is sized over them, and a stand-in
+among other rows wraps inside the columns those give it. A row update that
+replaces stand-ins, or removes them, sizes the columns again, once for all
+the updates the browser applies together and before it paints them. So the
+columns follow the rows as they arrive, and once the last stand-in is
+replaced they are the columns a fresh load of the same rows gives, held from
+then on; an update of any other row keeps them. A table not shown at that
+moment (a closed tab) is sized when it shows.
 
 # Row selection
 With `selectable=name`, every keyed row (`data-htmxo-select-key`, else its
@@ -28963,7 +30302,8 @@ function sortable_table(headers, rows;
     role = role === :auto ? (isnothing(selectable) ? nothing : "grid") : role
     role_attrs = isnothing(role) ? (;) : (; role)
     table_node = h.table(; class=table_class, role_attrs..., density_attrs..., link_attrs..., _sticky_attrs(sticky)...,
-                         data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)..., kwargs...)(
+                         data_htmxo_columns="", column_attrs..., _relative_table_attrs(relative)...,
+                         _caption_name_attrs(caption, kwargs)..., kwargs...)(
         isempty(screen_hidden) ? thead : _head_columns_hidden(thead, screen_hidden),
         # Keep runtime-sized children as a collection. Splatting heterogeneous
         # master/detail rows creates large tuples with row-count-dependent
@@ -29605,26 +30945,31 @@ _table_toolbar(items; sticky::Bool=true, shown::Bool=true) =
 _is_master_row(row) = !(row isa Node && startswith(string(get(HTMX.attrs(row), :id, "")), "detail-"))
 _row_hidden(row) = row isa Node && get(HTMX.attrs(row), :hidden, false) ∉ (false, nothing)
 
-# The search count's (shown, total): of the table's items, not its rows, as
-# `htmxoFilterTable` counts them. A group row (`data-htmxo-group`), or a row of
-# a tree grouping that is no leaf (`data-htmxo-branch`), is none, a
+# The search count's (shown, total, collapsed): of the table's items, not its
+# rows, as `htmxoFilterTable` counts them. A group row (`data-htmxo-group`), or a
+# row of a tree grouping that is no leaf (`data-htmxo-branch`), is none, a
 # leaf listed under several groups (`data-htmxo-leaf`) is one, and a row hidden
-# only because its group or branch is collapsed (it has a parent) is shown.
+# only because its group or branch is collapsed (it has a parent) is shown;
+# `collapsed` counts the shown items none of whose rows is on screen.
 # `pending` are the keys of leaves whose group has not loaded yet: each counts
-# once, as shown, since the first paint applies no search.
+# once, as shown and collapsed, since the first paint applies no search.
 function _table_item_counts(rows, pending)
     shown = Dict{Any,Bool}()
+    on_screen = Dict{Any,Bool}()
     for (i, row) in enumerate(rows)
         _is_master_row(row) || continue
         attrs = row isa Node ? HTMX.attrs(row) : Dict{Symbol,Any}()
         (haskey(attrs, Symbol("data-htmxo-group")) || haskey(attrs, Symbol("data-htmxo-branch"))) && continue
         leaf = get(attrs, Symbol("data-htmxo-leaf"), nothing)
         item = isnothing(leaf) ? i : "leaf:" * string(leaf)
-        shown[item] = get(shown, item, false) || !_row_hidden(row) ||
+        hidden = _row_hidden(row)
+        shown[item] = get(shown, item, false) || !hidden ||
             !isempty(string(get(attrs, Symbol("data-htmxo-parent"), "")))
+        on_screen[item] = get(on_screen, item, false) || !hidden
     end
     foreach(k -> shown["leaf:" * k] = true, pending)
-    count(values(shown)), length(shown)
+    collapsed = count(k -> shown[k] && !get(on_screen, k, false), keys(shown))
+    count(values(shown)), length(shown), collapsed
 end
 
 # The page-address parameter a table's search is kept under (`search_param`),
@@ -29701,6 +31046,30 @@ _md_lazy_event() = "htmxo-md-load"
 # The disclosure triangle a row control shows: ▾ open, ▸ closed. Server render
 # and the client runtime (`htmxoMdToggle`) take the glyphs from here.
 _md_disclosure_glyph(open::Bool) = open ? "▾" : "▸"
+
+# The accessible name of a branch's ▸/▾ control: `toggle_children_of` with the
+# row's name ("Toggle child rows of Ituri"), or `toggle_children` for a row
+# without label text. Its open state is its `aria-expanded`, so the name stays
+# the same. The row's name is a group row's group name
+# (`data-htmxo-group-label`), else the text of its label; the runtime names a
+# group row it builds the same way (`htmxoTreeToggleName`).
+function _md_tree_toggle_name(texts::TableTexts, cells, label)
+    group = _md_marked(cells, "data-htmxo-group-label")
+    io = IOBuffer()
+    isnothing(group) ? foreach(x -> _text_content!(io, x), label) : _text_content!(io, group)
+    name = replace(strip(String(take!(io))), r"\s+" => " ")
+    isempty(name) ? texts.toggle_children : _table_text(texts, :toggle_children_of; name)
+end
+# The first node in `x`, depth first, carrying the attribute `attr`, or `nothing`.
+_md_marked(x::Node, attr) = isnothing(_node_attr(x, attr)) ? _md_marked(HTMX.children(x), attr) : x
+function _md_marked(xs::Union{Tuple,AbstractVector}, attr)
+    for x in xs
+        found = _md_marked(x, attr)
+        isnothing(found) || return found
+    end
+    nothing
+end
+_md_marked(_, attr) = nothing
 
 # `htmx.trigger` dispatches a bubbling custom event. A nested lazy table lives
 # inside its ancestor's loaded slot, so without `consume` the inner event also
@@ -29803,10 +31172,12 @@ if (!window.htmxoLoadOnceGuarded) {
 # native button (`_md_interactive_label`).
 const _MD_ROW_CONTROLS = (:a, :button, :input, :textarea, :select, :label, :form, :details)
 
-# How the browser writes numbers as `format_number` does (the table runtime's
-# group sums and number cells, the values a browser-computed page shows). It
-# rides the master/detail runtime, which every page shell carries
-# (`comparison`), after `htmxoGrouped` and `htmxoTableTextsDefault`.
+# How the browser writes numbers and intervals as `format_number` and
+# `format_interval` do (the table runtime's group sums and number cells,
+# browser-computed `bound` values, and the public `htmxoFormatInterval`,
+# `htmxoFormatNumber` and `htmxoTableTexts` helpers for page scripts). It rides
+# the master/detail runtime, which every page shell carries (`comparison`),
+# after `htmxoGrouped`, `htmxoTableTextsDefault` and `htmxoFormatLocales`.
 const _NUMBER_TEXT_JS = raw"""
 // `_format_fixed`; `minus` is the sign (a machine-read key keeps `-`).
 function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
@@ -29815,15 +31186,25 @@ function htmxoFixed(x, digits, decimal, thousands, minus = '-') {
     const out = (x < 0 && scaled !== 0 ? minus : '') + htmxoGrouped(s.slice(0, s.length - digits), thousands);
     return digits > 0 ? out + decimal + s.slice(s.length - digits) : out;
 }
+// `_superscript`: an exponent written with Unicode superscript digits.
+function htmxoSuperscript(n) {
+    return (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
+}
+// `_decade`: the exponent of the leading digit of a > 0, from exact powers of ten.
+function htmxoDecade(a) {
+    const pow10 = n => Number('1e' + n);
+    let e = Math.floor(Math.log10(a));
+    while (a < pow10(e)) e--;
+    while (a >= pow10(e + 1)) e++;
+    return e;
+}
 // `_round_sig`: x to k significant digits, halves away from zero, as
 // [negative, digits, point] for ±0.digits × 10^point, by the same steps.
 function htmxoSigDigits(x, k) {
     const a = Math.abs(x), pow10 = n => Number('1e' + n);
     if (!isFinite(a)) throw new RangeError('cannot round ' + x + ' to significant digits: it is not a finite number');
     if (a === 0) return [false, '', 0];
-    let e = Math.floor(Math.log10(a));
-    while (a < pow10(e)) e--;
-    while (a >= pow10(e + 1)) e++;
+    const e = htmxoDecade(a);
     const d = k - 1 - e;
     const s = String(Math.round(d > 300 ? a * 1e300 * pow10(d - 300) : d >= 0 ? a * pow10(d) : a / pow10(-d)));
     return [x < 0, s.replace(/0+$/, ''), s.length + e + 1 - k];
@@ -29831,45 +31212,362 @@ function htmxoSigDigits(x, k) {
 // `_format_digits`: ±0.ds × 10^point, as a power of ten (`sci`) or positionally.
 function htmxoDigitsText(negative, ds, point, decimal, thousands, sci, minus = '-') {
     if (!ds) return '0';
-    const sup = n => (n < 0 ? '⁻' : '') + String(Math.abs(n)).replace(/[0-9]/g, c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]);
     const out = negative ? minus : '';
-    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + sup(point - 1);
+    if (sci) return out + ds[0] + (ds.length > 1 ? decimal + ds.slice(1) : '') + '·10' + htmxoSuperscript(point - 1);
     if (point <= 0) return out + '0' + decimal + '0'.repeat(-point) + ds;
     if (point >= ds.length) return out + htmxoGrouped(ds + '0'.repeat(point - ds.length), thousands);
     return out + htmxoGrouped(ds.slice(0, point), thousands) + decimal + ds.slice(point);
 }
+// `_round_place`: x rounded at 10^p, halves away from zero, as [negative, digits, point]
+// (at most 15 significant digits, `_MAX_SIGDIGITS`).
+function htmxoRoundPlace(x, p) {
+    const a = Math.abs(x);
+    if (a === 0) return [false, '', 0];
+    const k = htmxoDecade(a) - p + 1;
+    if (k >= 1) return htmxoSigDigits(x, Math.min(k, 15));
+    return k === 0 && a >= Number('5e' + (p - 1)) ? [x < 0, '1', p + 1] : [false, '', 0];
+}
+// `_format_place`: ±0.ds × 10^point with every decimal down to 10^p, as a power
+// of ten below 10^-4 or from 10^15 up when `fixedNotation` is false.
+function htmxoPlaceText(negative, ds, point, p, decimal, thousands, minus, fixedNotation = true) {
+    if (!ds) return p < 0 ? '0' + decimal + '0'.repeat(-p) : '0';
+    const digits = ds + '0'.repeat(point - p - ds.length), out = negative ? minus : '';
+    if (!fixedNotation && (point <= -4 || point >= 16)) {
+        return out + digits[0] + (digits.length > 1 ? decimal + digits.slice(1) : '') + '·10' + htmxoSuperscript(point - 1);
+    }
+    if (p >= 0) return out + htmxoGrouped(digits + '0'.repeat(p), thousands);
+    return out + htmxoGrouped(point > 0 ? digits.slice(0, point) : '0', thousands) + decimal +
+        (point > 0 ? digits.slice(point) : '0'.repeat(-point) + digits);
+}
+// `_limit_interval_digits`: round decimal digits to k significant digits,
+// halves away from zero (`k` may be zero or negative for a coarser shared place).
+function htmxoLimitIntervalDigits(digits, point, k) {
+    if (!digits || k < 0) return ['', 0];
+    if (digits.length <= k) return [digits, point];
+    const prefix = k === 0 ? 0n : BigInt(digits.slice(0, k));
+    const rounded = prefix + (digits[k] >= '5' ? 1n : 0n);
+    if (rounded === 0n) return ['', 0];
+    const s = rounded.toString();
+    return [s.replace(/0+$/, ''), point + s.length - k];
+}
+function htmxoIsFiniteNumber(v) {
+    return typeof v === 'bigint' || (typeof v === 'number' && isFinite(v));
+}
+function htmxoAbsNumber(v) {
+    return typeof v === 'bigint' ? (v < 0n ? Number(-v) : Number(v)) : Math.abs(v);
+}
+// `_compact_power`: the unit (3, 6, 9 or 12) of ±0.d × 10^point; 0 below 1,000.
+function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.floor((point - 1) / 3), 12); }
+// `_compact_round`: v rounded for the unit 10^u as `f` says (`null`: every
+// digit; `kind`: interval rounding rules; else `{sigdigits, digits}` or two
+// significant digits that never cut a whole unit), as [negative, digits, point,
+// place] (`place` null: as they are).
+function htmxoCompactRound(v, f, u) {
+    if (f === null) return htmxoShortestDigits(v).concat([null]);
+    if (f.kind === 'capped') {
+        const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
+        const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, f.place === null ? f.k : rawPoint - f.place);
+        return [neg, ds, point, f.place];
+    }
+    const num = typeof v === 'bigint' ? Number(v) : v;
+    if (f.kind === 'sig') return htmxoSigDigits(num, f.k).concat([null]);
+    if (f.kind === 'fixed') return htmxoRoundPlace(num, -f.k).concat([-f.k]);
+    if (f.kind === 'place') return htmxoRoundPlace(num, f.p).concat([f.p]);
+    if (f.sigdigits) return htmxoSigDigits(num, f.sigdigits).concat([null]);
+    if (f.digits !== undefined && f.digits !== null) return htmxoRoundPlace(num, -f.digits).concat([-f.digits]);
+    if (num === 0) return [false, '', 0, u];
+    const e = htmxoDecade(Math.abs(num));
+    let p = Math.min(e - 1, u);
+    const r = htmxoRoundPlace(num, p);
+    if (r[2] > e + 1 && p < u) p++;
+    return r.concat([p]);
+}
+// `_compact_values`: the numbers of one text rounded for the unit of the
+// largest, [rounded, u], or null below `from` (the text takes no unit).
+function htmxoCompactValues(values, f, from) {
+    const finite = values.filter(v => htmxoIsFiniteNumber(v) && v !== 0 && v !== 0n).map(htmxoAbsNumber);
+    if (!finite.length || Math.max(...finite) >= 1e15) return null;
+    let u = htmxoCompactPower(htmxoDecade(Math.max(...finite)) + 1);
+    for (;;) {
+        const rounded = values.map(v => htmxoIsFiniteNumber(v) ? htmxoCompactRound(v, f, u) : null);
+        const shown = rounded.filter(r => r && r[1]);
+        if (!shown.length) return null;
+        const top = Math.max(...shown.map(r => r[2]));
+        if (top > 15) return null;
+        const next = htmxoCompactPower(top);
+        if (next <= u) {
+            const largest = Math.max(...shown.map(r => Number('0.' + r[1] + 'e' + r[2])));
+            return u > 0 && largest >= from ? [rounded, u] : null;
+        }
+        u = next;
+    }
+}
+// `_compact_text`: a rounded number of `htmxoCompactValues` in the unit 10^u,
+// with the unit's text of `t` when `unit`.
+function htmxoCompactText(r, u, t, unit) {
+    const [negative, ds, point, place] = r;
+    const s = place === null ? htmxoDigitsText(negative, ds, point - u, t.decimal, t.thousands, false, t.minus) :
+        htmxoPlaceText(negative, ds, point - u, place - u, t.decimal, t.thousands, t.minus);
+    if (!unit) return s;
+    return t[u === 3 ? 'compact_thousand' : u === 6 ? 'compact_million' : u === 9 ? 'compact_billion' : 'compact_trillion']
+        .replace('{number}', () => s);
+}
+// `_compact_key`: a rounded number written out for the ⬇ CSV (`29000`).
+function htmxoCompactKey(r) { return htmxoDigitsText(r[0], r[1], r[2], '.', '', false); }
+// `_compact_plain`: how a compact number below `compact_from` is rounded, as a
+// format without `compact` (its default: `below` decimals, or every digit).
+function htmxoCompactPlain(f) {
+    const plain = Object.assign({}, f);
+    delete plain.compact;
+    if (!f.sigdigits && (f.digits === undefined || f.digits === null)) plain.digits = f.below;
+    return plain;
+}
 // `_shortest_digits`: the digits of the number's shortest round-trip form,
 // which the browser's `toExponential()` writes as Julia's `string` does.
 function htmxoShortestDigits(x) {
+    if (typeof x === 'bigint') {
+        if (x === 0n) return [false, '', 0];
+        const neg = x < 0n, s = (neg ? -x : x).toString();
+        return [neg, s.replace(/0+$/, ''), s.length];
+    }
     const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(x.toExponential());
     return [m[1] === '-', (m[2] + (m[3] || '')).replace(/0+$/, ''), Number(m[4]) + 1];
 }
 // `_percent_value`: 100x, its decimal point moved by two places.
 function htmxoPercentValue(x, integer) {
+    if (typeof x === 'bigint') return x * 100n;
     if (integer) return x * 100;
     const [negative, ds, point] = htmxoShortestDigits(x);
     return ds ? Number((negative ? '-' : '') + '0.' + ds + 'e' + (point + 2)) : 0;
 }
 // `format_number`: the number `x` (`integer` when it is a Julia integer) with
-// `f.digits` or `f.sigdigits` and `f.percent`, in the language of `f.texts`
-// (`decimal`, `thousands`, `minus`, `percent`).
+// `f.digits` or `f.sigdigits`, `f.percent` and `f.compact` (`f.below`: the
+// decimals of its default below `compact_from`), in the language of `f.texts`
+// (`decimal`, `thousands`, `minus`, `percent`, the `compact_` texts).
 function htmxoNumberText(x, f, integer) {
     const t = f.texts || htmxoTableTextsDefault, minus = t.minus;
     if (x === null || x === undefined) return '–';
+    if (typeof x === 'bigint') integer = true;
     if (x !== x) return 'NaN';
     if (x === Infinity || x === -Infinity) return (x < 0 ? minus : '') + '∞';
     if (f.percent) x = htmxoPercentValue(x, integer);
+    if (f.compact) {
+        const c = htmxoCompactValues([x], f, t.compact_from);
+        if (c) return htmxoCompactText(c[0][0], c[1], t, true);
+        f = htmxoCompactPlain(f);
+    }
     let s;
     if (integer && !f.sigdigits) {
-        s = (x < 0 ? minus : '') + htmxoGrouped(String(Math.abs(x)), t.thousands);
+        const neg = typeof x === 'bigint' ? x < 0n : x < 0;
+        const abs = typeof x === 'bigint' ? (neg ? -x : x).toString() : String(Math.abs(x));
+        s = (neg ? minus : '') + htmxoGrouped(abs, t.thousands);
         if (f.digits) s += t.decimal + '0'.repeat(f.digits);
     } else if (f.digits !== undefined && f.digits !== null) {
-        s = htmxoFixed(x, f.digits, t.decimal, t.thousands, minus);
+        s = htmxoFixed(typeof x === 'bigint' ? Number(x) : x, f.digits, t.decimal, t.thousands, minus);
     } else {
-        const [negative, ds, point] = f.sigdigits ? htmxoSigDigits(x, f.sigdigits) : htmxoShortestDigits(x);
+        const [negative, ds, point] = f.sigdigits ?
+            htmxoSigDigits(typeof x === 'bigint' ? Number(x) : x, f.sigdigits) : htmxoShortestDigits(x);
         s = htmxoDigitsText(negative, ds, point, t.decimal, t.thousands, !integer && (point <= -4 || point >= 16), minus);
     }
-    return f.percent ? t.percent.replace('{number}', s) : s;
+    return f.percent ? t.percent.replace('{number}', () => s) : s;
+}
+// Public browser formatting surface (`htmxoTableTexts`, `htmxoFormatNumber`,
+// `htmxoFormatInterval`): matches Julia `table_texts`, `format_number`, and
+// `format_interval` (decision `07dvj7a`). Uses `var` (not `const`/`let`) at
+// top level so including `master_detail_js()` alongside `sortable_table_js()`
+// stays harmless.
+var _HTMXO_TEXT_PLACEHOLDERS = {
+    interval: ['estimate', 'lower', 'upper'],
+    interval_signed: ['estimate', 'lower', 'upper'],
+    percent: ['number'],
+    compact_thousand: ['number'],
+    compact_million: ['number'],
+    compact_billion: ['number'],
+    compact_trillion: ['number'],
+};
+function htmxoPageLocale() {
+    const lang = typeof document !== 'undefined' && document.documentElement ? (document.documentElement.lang || '') : '';
+    const primary = lang.trim().toLowerCase().split(/[-_]/)[0];
+    return Object.prototype.hasOwnProperty.call(htmxoFormatLocales, primary) ? primary : 'en';
+}
+function htmxoValidateFormatTexts(t) {
+    if (typeof t.compact_from !== 'number' || !Number.isInteger(t.compact_from) || t.compact_from < 1000)
+        throw new RangeError('htmxoTableTexts: compact_from must be a whole number from 1000 up; got ' + t.compact_from);
+    for (const name of Object.keys(_HTMXO_TEXT_PLACEHOLDERS)) {
+        if (typeof t[name] !== 'string')
+            throw new TypeError('htmxoTableTexts: ' + name + ' must be a string');
+        const allowed = _HTMXO_TEXT_PLACEHOLDERS[name];
+        t[name].replace(/\{([A-Za-z_]+)\}/g, (m, k) => {
+            if (!allowed.includes(k))
+                throw new RangeError('htmxoTableTexts: ' + name + ' has no placeholder {' + k + '}; it takes ' +
+                    allowed.map(p => '{' + p + '}').join(', '));
+            return m;
+        });
+    }
+    return t;
+}
+function htmxoTableTexts(source, overrides) {
+    let base;
+    if (source === undefined || source === null) {
+        base = htmxoFormatLocales[htmxoPageLocale()];
+    } else if (typeof source === 'string') {
+        const tag = source.trim().toLowerCase();
+        const key = Object.prototype.hasOwnProperty.call(htmxoFormatLocales, tag) ? tag :
+            /^[a-z]{2,3}(?:-[a-z0-9]+)*$/.test(tag) && Object.prototype.hasOwnProperty.call(htmxoFormatLocales, tag.split('-')[0]) ?
+                tag.split('-')[0] : null;
+        if (!key)
+            throw new RangeError('htmxoTableTexts: unknown locale ' + JSON.stringify(source) +
+                '; available locales are ' + Object.keys(htmxoFormatLocales).join(', '));
+        base = htmxoFormatLocales[key];
+    } else if (typeof source === 'object' && !Array.isArray(source) && typeof source.closest === 'function') {
+        base = htmxoTexts(source);
+    } else if (typeof source === 'object' && !Array.isArray(source)) {
+        base = Object.assign({}, htmxoFormatLocales[htmxoPageLocale()], source);
+    } else {
+        throw new TypeError('htmxoTableTexts: expected a locale name, DOM element, or texts object');
+    }
+    if (overrides !== undefined && overrides !== null && (typeof overrides !== 'object' || Array.isArray(overrides)))
+        throw new TypeError('htmxoTableTexts: overrides must be an object');
+    return htmxoValidateFormatTexts(Object.assign({}, base, overrides || {}));
+}
+function htmxoCheckPlainOptions(opts, allowed, who) {
+    if (opts === undefined || opts === null) return {};
+    if (typeof opts !== 'object' || Array.isArray(opts))
+        throw new TypeError(who + ': options must be an object');
+    for (const k of Object.keys(opts)) {
+        if (!allowed.includes(k))
+            throw new RangeError(who + ': unknown option ' + JSON.stringify(k) + '; options are ' + allowed.join(', '));
+    }
+    return opts;
+}
+function htmxoCheckIntRange(v, name, lo, hi, who) {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < lo || v > hi)
+        throw new RangeError(who + ': ' + name + ' must be an integer between ' + lo + ' and ' + hi + ', got ' + v);
+    return v;
+}
+function htmxoCheckBool(v, name, who) {
+    if (typeof v !== 'boolean')
+        throw new TypeError(who + ': ' + name + ' must be a boolean, got ' + typeof v);
+    return v;
+}
+function htmxoFormatNumber(x, opts) {
+    const o = htmxoCheckPlainOptions(opts, ['texts', 'digits', 'sigdigits', 'percent', 'compact'], 'htmxoFormatNumber');
+    if (x !== null && x !== undefined) {
+        if (typeof x === 'boolean') throw new TypeError('htmxoFormatNumber: ' + x + ' is a boolean, not a number');
+        if (typeof x !== 'number' && typeof x !== 'bigint')
+            throw new TypeError('htmxoFormatNumber: expected a number, null or undefined; got ' + typeof x);
+    }
+    const digits = o.digits === undefined || o.digits === null ? null : htmxoCheckIntRange(o.digits, 'digits', 0, 10, 'htmxoFormatNumber');
+    const sigdigits = o.sigdigits === undefined || o.sigdigits === null ? null : htmxoCheckIntRange(o.sigdigits, 'sigdigits', 1, 15, 'htmxoFormatNumber');
+    if (digits !== null && sigdigits !== null)
+        throw new RangeError('htmxoFormatNumber: give digits or sigdigits, not both');
+    const percent = o.percent === undefined || o.percent === null ? false : htmxoCheckBool(o.percent, 'percent', 'htmxoFormatNumber');
+    const compact = o.compact === undefined || o.compact === null ? false : htmxoCheckBool(o.compact, 'compact', 'htmxoFormatNumber');
+    if (percent && compact)
+        throw new RangeError('htmxoFormatNumber: give compact or percent, not both');
+    const texts = htmxoTableTexts(o.texts);
+    return htmxoNumberText(x, {texts, digits, sigdigits, percent, compact}, typeof x === 'bigint');
+}
+function htmxoIntervalValue(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'boolean') throw new TypeError('htmxoFormatInterval: ' + v + ' is a boolean, not a number');
+    if (typeof v === 'bigint') return v;
+    if (typeof v !== 'number')
+        throw new TypeError('htmxoFormatInterval: expected a number, null or undefined; got ' + typeof v);
+    return v !== v ? null : v;
+}
+function htmxoCapIntervalRounding(rounding, cap, values) {
+    if (rounding === null) return {kind: 'capped', k: cap, place: null, fixed_notation: false};
+    if (rounding.kind === 'sig') return cap < rounding.k ? {kind: 'capped', k: cap, place: null, fixed_notation: false} : rounding;
+    const place = rounding.kind === 'place' ? rounding.p : -rounding.k;
+    let capped = place;
+    for (const v of values) {
+        if (v === null || !htmxoIsFiniteNumber(v) || v === 0 || v === 0n) continue;
+        const [, digits, point] = htmxoShortestDigits(v);
+        const [, roundedPoint] = htmxoLimitIntervalDigits(digits, point, cap);
+        capped = Math.max(capped, roundedPoint - cap);
+    }
+    return capped > place ? {kind: 'capped', k: cap, place: capped, fixed_notation: rounding.kind === 'fixed'} : rounding;
+}
+function htmxoIntervalNumber(v, t, rounding) {
+    if (v === null || v === undefined) return '–';
+    if (typeof v === 'number' && !isFinite(v)) return htmxoNumberText(v, {texts: t}, false);
+    const integer = typeof v === 'bigint';
+    if (rounding === null) return htmxoNumberText(v, {texts: t}, integer);
+    if (rounding.kind === 'fixed') return htmxoNumberText(v, {texts: t, digits: rounding.k}, integer);
+    if (rounding.kind === 'sig') return htmxoNumberText(v, {texts: t, sigdigits: rounding.k}, integer);
+    if (rounding.kind === 'place') {
+        const [neg, ds, point] = htmxoRoundPlace(integer ? Number(v) : v, rounding.p);
+        return htmxoPlaceText(neg, ds, point, rounding.p, t.decimal, t.thousands, t.minus, false);
+    }
+    const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
+    const k = rounding.place === null ? rounding.k : rawPoint - rounding.place;
+    const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, k);
+    if (rounding.place !== null) {
+        return htmxoPlaceText(neg, ds, point, rounding.place, t.decimal, t.thousands, t.minus, rounding.fixed_notation);
+    }
+    return htmxoDigitsText(neg, ds, point, t.decimal, t.thousands, !integer && (point <= -4 || point >= 16), t.minus);
+}
+function htmxoFormatInterval(estimate, lower, upper, opts) {
+    const o = htmxoCheckPlainOptions(opts,
+        ['texts', 'width_digits', 'log', 'digits', 'sigdigits', 'max_sigdigits', 'compact'], 'htmxoFormatInterval');
+    const est = htmxoIntervalValue(estimate), lo = htmxoIntervalValue(lower), hi = htmxoIntervalValue(upper);
+    if (lo !== null && hi !== null && lo > hi)
+        throw new RangeError('htmxoFormatInterval: the lower bound ' + lo + ' is above the upper bound ' + hi);
+    const width_digits = o.width_digits === undefined || o.width_digits === null ? 2 :
+        htmxoCheckIntRange(o.width_digits, 'width_digits', 1, 15, 'htmxoFormatInterval');
+    const log = o.log === undefined || o.log === null ? false : htmxoCheckBool(o.log, 'log', 'htmxoFormatInterval');
+    const digits = o.digits === undefined || o.digits === null ? null :
+        htmxoCheckIntRange(o.digits, 'digits', 0, 10, 'htmxoFormatInterval');
+    const sigdigits = o.sigdigits === undefined || o.sigdigits === null ? null :
+        htmxoCheckIntRange(o.sigdigits, 'sigdigits', 1, 15, 'htmxoFormatInterval');
+    if (digits !== null && sigdigits !== null)
+        throw new RangeError('htmxoFormatInterval: give digits or sigdigits, not both');
+    if (log && (digits !== null || sigdigits !== null))
+        throw new RangeError('htmxoFormatInterval: give log=true or digits/sigdigits, not both');
+    const max_sigdigits = o.max_sigdigits === undefined || o.max_sigdigits === null ? null :
+        htmxoCheckIntRange(o.max_sigdigits, 'max_sigdigits', 1, 15, 'htmxoFormatInterval');
+    const compact = o.compact === undefined || o.compact === null ? true : htmxoCheckBool(o.compact, 'compact', 'htmxoFormatInterval');
+    const t = htmxoTableTexts(o.texts);
+    let rounding = null;
+    if (digits !== null) rounding = {kind: 'fixed', k: digits};
+    else if (sigdigits !== null) rounding = {kind: 'sig', k: sigdigits};
+    else if (lo !== null && hi !== null && htmxoIsFiniteNumber(lo) && htmxoIsFiniteNumber(hi) && lo !== hi && Number(lo) !== Number(hi)) {
+        const lof = Number(lo), hif = Number(hi);
+        if (!log) {
+            rounding = {kind: 'place', p: htmxoDecade(hif - lof) - (width_digits - 1)};
+        } else {
+            if (!(lof > 0))
+                throw new RangeError('htmxoFormatInterval: log=true is for positive quantities; the lower bound is ' + lo);
+            const k = Math.min(15, Math.max(1, width_digits - 1 - htmxoDecade(Math.log10(hif / lof))));
+            rounding = {kind: 'sig', k};
+        }
+    }
+    const alone = lo === null || hi === null;
+    const displayRounding = max_sigdigits === null ? rounding :
+        htmxoCapIntervalRounding(rounding, max_sigdigits, alone ? [est] : [est, lo, hi]);
+    const c = compact ?
+        htmxoCompactValues(alone ? [est] : [est, lo, hi], alone ? (displayRounding === null ? {} : displayRounding) : displayRounding, t.compact_from) :
+        null;
+    let estText, loText, hiText;
+    if (c !== null) {
+        const [rounded, u] = c, parts = [est, lo, hi];
+        const text = (i, unit) => rounded[i] === null ? htmxoIntervalNumber(parts[i], t, displayRounding) :
+            htmxoCompactText(rounded[i], u, t, unit);
+        if (alone) return text(0, true);
+        const upperUnit = rounded[2] !== null;
+        estText = text(0, true);
+        loText = text(1, !upperUnit);
+        hiText = text(2, upperUnit);
+    } else {
+        if (alone) return htmxoIntervalNumber(est, t, displayRounding);
+        estText = htmxoIntervalNumber(est, t, displayRounding);
+        loText = htmxoIntervalNumber(lo, t, displayRounding);
+        hiText = htmxoIntervalNumber(hi, t, displayRounding);
+    }
+    const signed = t.minus !== '' && (loText.startsWith(t.minus) || hiText.startsWith(t.minus));
+    const tpl = signed ? t.interval_signed : t.interval;
+    return tpl.replace(/\{(estimate|lower|upper)\}/g, (m, k) => k === 'estimate' ? estText : k === 'lower' ? loText : hiText);
 }
 // `_date_day`: the UTC day of `ms` milliseconds since 1970 (a `Date`), or
 // null for no day (no number, NaN, ±Inf, beyond ±8.64e15 ms).
@@ -29901,6 +31599,7 @@ _md_runtime_js() = _move_before_guard_js() * _load_once_guard_js() * """
 // A table text (`TableTexts`) with its {placeholders} filled in: from the
 // nearest `data-htmxo-texts` the table's `texts=` wrote, else English.
 var htmxoTableTextsDefault = $(_table_texts_json(_EN_TABLE_TEXTS));
+var htmxoFormatLocales = $(_format_locales_json());
 // `_print_grouped`: an integer's digits with `thousands` every three from the right.
 function htmxoGrouped(whole, thousands) {
     let out = '';
@@ -30664,8 +32363,10 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   controls are dropped from Markdown. Sorting, search and CSV export read the
   cell's own content, not the control.
 - `searchable`: include a labelled, client-side search field (default `false`).
-  Search matches a case-insensitive phrase against master cells and ancestor
-  text, retains matching paths, and reveals descendants of a matching group.
+  Search matches every word typed, in any order, ignoring case, accents and a
+  hyphen or apostrophe inside a name (`nord kivu` finds Nord-Kivu), against
+  master cells and ancestor text, retains matching paths, and reveals
+  descendants of a matching group.
   It temporarily reveals matching branches; clearing restores branch and
   detail state. Collapsed details stay lazy. Only master text is searched.
   The live count (of items: group rows are none, a leaf under several groups
@@ -30888,7 +32589,17 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   per-row action: it renders the same call with `update_rows=key`. A route slow
   enough to answer first with an `:auto` poller keeps that poller in the
   element's `hx-target` until the rows land; it then leaves and the target has
-  what it held before when the final response contains only updates.
+  what it held before when the final response contains only updates. A row
+  marked live (`master_attrs = _ -> (data_htmxo_live = "",)`, the action
+  targeting `closest tr`) keeps its cells instead, the poller showing in a row
+  of its own below the row's detail (`live_refresh_script()`) until the
+  rows land. A slow route can also send rows ahead while it runs, each as it
+  is ready: `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
+  [`send_ahead`](@ref)). A table first rendered with stand-ins for those rows
+  marks them `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`:
+  the rows replacing them size the columns again, so the filled table has
+  the widths a fresh load gives (*Columns keep their widths* in
+  [`sortable_table`](@ref)).
 - `update_groups` (with `groupings`): one group key or several. Adds each group
   row of the active grouping and all its rows to the update: rows the group no
   longer has leave, new ones join it, and a group that no longer exists leaves
@@ -30896,12 +32607,17 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   no longer exists; the groups on its path refresh their own rows). For a leaf
   that changed groups, name the group it left too.
 - Remaining `kwargs...` forward to [`sortable_table`](@ref) (`id`,
-  `caption`, `download`, `class`, …).
+  `caption`, `download`, `class`, …). A screen reader lists the table by its
+  `caption`'s title, or by `aria_label="…"` for a table without one.
 
 With `children`, column sorting reorders siblings and moves whole subtrees,
 keeping each detail directly after its master and preserving loaded DOM.
 All labels remain complete. Branch and detail buttons support native keyboard
 activation; tree levels and expansion state are represented by ARIA attributes.
+A branch whose label is plain text is its own ▸/▾ button; one whose label holds
+a link or another control, or whose first cell is a group summary, gets a
+separate ▸/▾ button named after its row ("Toggle child rows of Ituri",
+`TableTexts.toggle_children_of`), its open state in `aria-expanded`.
 
 **Row links.** The page address follows the row a reader opens, as it follows
 a [`tabset`](@ref)'s open tab: opening a row's detail writes `#<key>` (the
@@ -31182,6 +32898,26 @@ end
 # for not at all.
 struct _FixedDigits; k::Int; end
 struct _SigDigits; k::Int; end
+
+# How `compact = true` rounds a number when the call names no `digits` or
+# `sigdigits`: two significant digits that never cut a whole unit ("76 Tsd.",
+# "263 Tsd.", "1,7 Mio."), the default of RegionExplorer's `de_compact`
+# (decision `0okiig0`). Below `compact_from` the number is written as `below`
+# rounds it: every digit (`nothing`), or whole for a group summary.
+struct _CompactDigits
+    below::Union{Nothing,_FixedDigits}
+end
+
+# A rounding written in compact units: `nothing` (every digit), `_FixedDigits`
+# or `_SigDigits` (the digits they keep in full: `digits = 0` writes 22.430 as
+# "22,430 Tsd."), or `_CompactDigits`. `_format_finite` writes a number with it.
+struct _Compact{R}
+    rounding::R
+end
+# The rounding a number below `compact_from` is written with.
+_compact_plain(r) = r
+_compact_plain(r::_CompactDigits) = r.below
+
 # Exact powers of ten, the same literals in the browser (`htmxoFixed`).
 const _SUMMARY_POW10 = (1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10)
 # Up to 15 significant digits a rounded number's digits stay an exact Float64
@@ -31198,8 +32934,8 @@ _number_rounding(::Integer, ::Integer, who="format_number") = throw(ArgumentErro
     "$who: give digits (fixed decimals) or sigdigits (significant digits), not both"))
 
 """
-    ColumnSummary(reduce, values...; digits=0, sigdigits=nothing)
-    ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing)
+    ColumnSummary(reduce, values...; digits=0, sigdigits=nothing, compact=false)
+    ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing, compact=false)
 
 One column of a group row in a regroupable [`master_detail_table`](@ref),
 computed from the leaves under the group: pass it in `group_summary` under the
@@ -31268,19 +33004,26 @@ written with the table's `decimal` and `thousands` texts
   estimates that are each good to two digits shows no more than it supports:
   with `sigdigits=2`, 29 210 writes `29,000` (`29.000` in German) and 0.15623
   writes `0.16`. The ⬇ CSV gets the rounded number (`29000`).
+- `compact=true` writes a large sum in the unit of its size, as
+  [`format_number`](@ref)`(x; compact=true)` does: `29k` (`29 Tsd.` in
+  German) for 29 210, with two significant digits that never lose a whole
+  unit. With `digits` or `sigdigits` it keeps the digits they keep and moves
+  the decimal point only (`sigdigits=3`: `29.2k`). Below the texts'
+  `compact_from` (10,000) a sum is written as without it, whole by default. A range takes the unit of its
+  larger end once, `60–103k`. The ⬇ CSV gets the rounded number (`29000`).
 
 Give `digits` or `sigdigits`, not both.
 """
 struct ColumnSummary
     reduce::Symbol
     values::Tuple
-    rounding::Union{_FixedDigits,_SigDigits}
+    rounding::Union{_FixedDigits,_SigDigits,_Compact}
     # `:tally` only: the categories' order, names and colours.
     order::Vector{Any}
     label::Any
     color::Any
     function ColumnSummary(reduce::Symbol, values...; digits::Union{Nothing,Integer}=nothing,
-                           sigdigits::Union{Nothing,Integer}=nothing, order=nothing, label=nothing, color=nothing)
+                           sigdigits::Union{Nothing,Integer}=nothing, compact::Bool=false, order=nothing, label=nothing, color=nothing)
         arity = get(_SUMMARY_ARITY, reduce, nothing)
         isnothing(arity) && throw(ArgumentError(string("ColumnSummary: unknown reduce ", repr(reduce),
             "; use one of ", join(repr.(keys(_SUMMARY_ARITY)), ", "))))
@@ -31288,7 +33031,9 @@ struct ColumnSummary
             arity, arity == 1 ? " function" : " functions", ", got ", length(values))))
         reduce === :tally || all(isnothing, (order, label, color)) || throw(ArgumentError(string(
             "ColumnSummary: order, label and color name the categories of a :tally, not of ", repr(reduce))))
-        new(reduce, values, something(_number_rounding(digits, sigdigits, "ColumnSummary"), _FixedDigits(0)),
+        rounding = _number_rounding(digits, sigdigits, "ColumnSummary")
+        new(reduce, values, compact ? _Compact(something(rounding, _CompactDigits(_FixedDigits(0)))) :
+            something(rounding, _FixedDigits(0)),
             Any[something(order, ())...], something(label, string), color)
     end
 end
@@ -31479,15 +33224,28 @@ _md_summary_cell(s::ColumnSummary, x, texts::TableTexts, attrs; kw...) =
 _md_summary_cell(::Val, s, x, texts, attrs; wrap=false, kw...) = _md_number_cell(s, x, texts, attrs, wrap)
 _md_number_cell(s, ::Nothing, texts, attrs, wrap) = h.td(wrap ? h.span(; data_htmxo_summary_value="") : ""; attrs...)
 _md_number_cell(s, x::Float64, texts, attrs, wrap) = let text = _format_finite(x, texts, s.rounding)
-    h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_htmxo_number=_summary_key(x, s.rounding))
+    h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_htmxo_number=_summary_key(x, s.rounding, texts))
 end
 function _md_number_cell(s, r::_SummaryRange, texts, attrs, wrap)
-    lower, upper = _format_finite(r.lo, texts, s.rounding), _format_finite(r.hi, texts, s.rounding)
+    (lower, upper), (low, high) = _summary_range_texts(r.lo, r.hi, s.rounding, texts)
     lower == upper && return _md_number_cell(s, r.lo, texts, attrs, wrap)
     text = _range_text(texts, lower, upper)
-    low = _summary_key(r.lo, s.rounding)
     h.td(wrap ? h.span(text; data_htmxo_summary_value="") : text; attrs..., data_sort_value=low,
-         data_htmxo_number=string(low, "–", _summary_key(r.hi, s.rounding)))
+         data_htmxo_number=string(low, "–", high))
+end
+# A range's two written ends and their ⬇ CSV numbers. Compact, both ends take
+# the unit of the larger, written once after the upper: "60–103 Tsd.". When
+# the ends read alike, the cell writes the low end alone as a number.
+_summary_range_texts(lo, hi, rounding, texts) =
+    ((_format_finite(lo, texts, rounding), _format_finite(hi, texts, rounding)),
+     (_summary_key(lo, rounding, texts), _summary_key(hi, rounding, texts)))
+function _summary_range_texts(lo, hi, c::_Compact, texts)
+    v = _compact_values((lo, hi), c.rounding, texts)
+    isnothing(v) && return _summary_range_texts(lo, hi, _compact_plain(c.rounding), texts)
+    (l, u), unit = v
+    lower, upper = _compact_text(l, unit, texts; unit=false), _compact_text(u, unit, texts)
+    lower == _compact_text(u, unit, texts; unit=false) && (upper = lower)
+    ((lower, upper), (_compact_key(l), _compact_key(u)))
 end
 # Two written ends of a range, joined as `format_interval` joins an interval's
 # bounds: a word where an end's minus would make a dash read as a minus.
@@ -31514,7 +33272,7 @@ function _md_summary_cell(::Val{:tally}, s, t, texts, attrs; cats, scale=nothing
         string(sum_text, " (", join((string(c.label, ": ", num(n)) for (c, n) in shown), "; "), ")")
     segments = (h.span(; style="--htmxo-tally-n:$(_md_js_number(n));--htmxo-tally-color:$(c.color)", title=string(c.label, ": ", num(n)))
                 for (c, n) in shown)
-    h.td(; attrs..., data_htmxo_number=_summary_key(_md_tally_total(t), s.rounding))(
+    h.td(; attrs..., data_htmxo_number=_summary_key(_md_tally_total(t), s.rounding, texts))(
         h.span(; value..., role="img", aria_label=text)(
             html_only(h.span(sum_text; class="htmxo-tally-total")),
             html_only(h.span(; class="htmxo-tally-track")(h.span(; class="htmxo-tally-bar")(segments...)))),
@@ -31549,16 +33307,27 @@ function summary_cell(s::ColumnSummary, items; texts::TableTexts=_EN_TABLE_TEXTS
     inputs = Any[_md_summary_input(s, item) for item in items]
     _md_summary_cell(s, _md_summary_value(s, inputs), texts, (;); cats=_md_summary_categories(s, inputs))
 end
-_summary_key(x::Float64, r::_FixedDigits) = _format_fixed(x, r.k, ".", "")
-_summary_key(x::Float64, r::_SigDigits) = let (negative, ds, point) = _round_sig(x, r.k)
+_summary_key(x::Float64, r::_FixedDigits, texts) = _format_fixed(x, r.k, ".", "")
+_summary_key(x::Float64, r::_SigDigits, texts) = let (negative, ds, point) = _round_sig(x, r.k)
     _format_digits(negative, ds, point, ".", "", false)
 end
-# How the browser rounds a summary: `"digits":k` or `"sigdigits":k`.
+# Compact: the number as rounded for its unit, written out (`29000` for
+# "29 Tsd."); below `compact_from`, as its plain rounding writes it.
+function _summary_key(x::Float64, c::_Compact, texts)
+    v = _compact_values((x,), c.rounding, texts)
+    isnothing(v) ? _summary_key(x, _compact_plain(c.rounding), texts) : _compact_key(only(first(v)))
+end
+_compact_key((negative, ds, point, place)) = _format_digits(negative, ds, point, ".", "", false)
+# How the browser rounds a summary: `"digits":k` or `"sigdigits":k`; compact
+# adds `"compact":true`, and without either its default keeps `"below":k`
+# decimals under `compact_from` (no `below`: every digit).
 _summary_rounding_fields(r::_FixedDigits) = (; digits=r.k)
 _summary_rounding_fields(r::_SigDigits) = (; sigdigits=r.k)
+_summary_rounding_fields(r::_CompactDigits) = isnothing(r.below) ? (;) : (; below=r.below.k)
+_summary_rounding_fields(c::_Compact) = (; compact=true, _summary_rounding_fields(c.rounding)...)
 
 """
-    format_number(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false) -> String
+    format_number(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false) -> String
 
 Format a number using the decimal mark, grouping and rounding rules of the selected table language.
 
@@ -31589,10 +33358,36 @@ writes `0,156`, `1.234.567` and `3,81·10⁻⁵`; the default English texts writ
   `digits` or `sigdigits` round the percent: `0.4517` writes `45.2%` with
   `digits=1`. `∞`, `-∞` and `NaN` take no `%`.
 
-The group sums of [`ColumnSummary`](@ref) take the same `digits` or
-`sigdigits` and write the same text, in the browser too, and so do the values
-`bound(x; digits, sigdigits, percent, texts)` shows on a page whose results the
-browser computes.
+- `compact=true` writes a large number in the unit of its size, with the
+  words of `texts`: `76 Tsd.`, `1,7 Mio.`, `2,3 Mrd.`, `1,2 Bio.` with
+  `table_texts(:de)` (a no-break space before the unit), and `76k`, `1.7M`,
+  `2.3B`, `1.2T` in English. A number takes a unit from the texts'
+  `compact_from` on (10,000; `table_texts(:de; compact_from = 1000)` starts
+  at 1.000), counted once rounded; below it, `compact` changes nothing. Without `digits` or
+  `sigdigits` the number keeps two significant digits and never loses a whole
+  unit: `76_200` writes `76k`, `263_456` writes `263k`, `1_682_946` writes
+  `1.7M`, and `999_700` writes `1.0M`. With `digits` or `sigdigits`, the
+  number keeps the digits it keeps without `compact`, and the unit only moves
+  the decimal point: `sigdigits=3` writes 263,456 as `263k` and 1,682,946 as
+  `1.68M`, and `digits=0` writes 76,200 as `76.200k`. The exact value is still
+  the sort key and the ⬇ CSV's of a [`number_cell`](@ref). A percent takes no
+  unit: `compact` with `percent` throws. Estimates with an interval are
+  compact by default (see [`format_interval`](@ref)); a single number may be
+  an exact count, so it is written compactly only when asked.
+
+The group sums of [`ColumnSummary`](@ref) take the same `digits`,
+`sigdigits` and `compact` and write the same text, in the browser too, and so
+do the values `bound(x; digits, sigdigits, percent, compact, texts)` shows on a
+page whose results the browser computes.
+
+**In browser scripts:** every [`htmx`](@ref) page shell (and
+[`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes
+`htmxoFormatNumber(x, options)` and `htmxoTableTexts(source, overrides)` with
+the same rules and option names (`{texts, digits, sigdigits, percent, compact}`).
+When `options.texts` is omitted, the language follows the page's `<html lang>`
+(`"de"` / `"de-*"` → German, else English); pass `'en'`, `'de'`, a DOM element
+inside a table, or an overrides object (or `htmxoTableTexts('de', {...})`) to
+override it. See [`format_interval`](@ref) for `htmxoFormatInterval`.
 
 `missing` and `nothing` write `–`; `Inf`, `-Inf` and `NaN` write `∞`, `-∞` and
 `NaN`. A negative number starts with the `minus` of `texts`: `-` in English,
@@ -31605,15 +33400,15 @@ value. Unlike [`fmt_number`](@ref), which shortens a number with an English
 unit suffix (`1.5K`), `format_number` writes the number itself.
 """
 format_number(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-              sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false) =
-    _format_number(_number_value(x), texts, _number_rounding(digits, sigdigits), percent)
+              sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false) =
+    _format_number(_number_value(x), texts, _number_format_rounding(digits, sigdigits, percent, compact), percent)
 
 """
-    number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, attrs...)
+    number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false, attrs...)
 
 Render a numeric table cell with localized display text and its unformatted value for sorting and export.
 
-A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, percent)`
+A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, percent, compact)`
 (see [`format_number`](@ref)) and keeps the exact value of `x` twice (the
 share itself under `percent=true`, `0.45` for `45%`):
 
@@ -31631,8 +33426,8 @@ pass the table's `texts` to cells you build for
 [`sortable_table`](@ref).
 """
 number_cell(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-            sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, attrs...) =
-    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, percent), attrs)
+            sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false, attrs...) =
+    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, percent, compact), attrs)
 _number_cell(::Nothing, text, attrs) = h.td(; data_htmxo_number="", attrs...)(text)
 _number_cell(x, text, attrs) = let key = _number_key(x)
     h.td(; data_sort_value=key, data_htmxo_number=key, attrs...)(text)
@@ -31835,7 +33630,7 @@ _number_key(x::Integer) = string(x)
 _number_key(x::AbstractFloat) = isinf(x) ? (x > 0 ? "Infinity" : "-Infinity") : string(x)
 
 """
-    IntervalEstimate(estimate, lower, upper; width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing)
+    IntervalEstimate(estimate, lower, upper; width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true)
 
 Store an estimate and its lower and upper interval bounds as one value. Tables format the estimate together with the interval, using its width to choose display precision.
 
@@ -31863,7 +33658,8 @@ master_detail_table(["Zone", "Employees"], zones; key, detail,
 ```
 
 The keywords are the rounding options of [`format_interval`](@ref), kept on
-the value, so every table writes it with them: a positive quantity whose
+the value, so every table writes it with them (`compact = false` writes a
+large one in full, `22,400 (21,500–23,300)` rather than `22.4k (21.5–23.3k)`): a positive quantity whose
 interval spans orders of magnitude is `IntervalEstimate(0.5, 0.02, 3.1; log =
 true)`, written `0.5 (0.02–3)` (the default writes `0.5 (0.0–3.1)`). Options
 that `format_interval` refuses are refused here, when the value is made:
@@ -31876,10 +33672,12 @@ band = select(df, :sample, [:q50, :q2_5, :q97_5] => ByRow((m, l, u) -> IntervalE
 
 Each of `estimate`, `lower` and `upper` is a real number, `missing` or
 `nothing`; the fields keep them as given (`x.estimate`, `x.lower`, `x.upper`),
-beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`).
+beside the options (`x.width_digits`, `x.log`, `x.digits`, `x.sigdigits`, `x.max_sigdigits`, `x.compact`).
 `lower > upper` throws. A `NaN` is no value, as `missing` is, wherever the
 value is written (see [`format_interval`](@ref)); `Inf` and `-Inf` are bounds,
-an interval open at that end.
+an interval open at that end. For estimates computed in browser scripts (such as
+a WebAssembly fit), call `htmxoFormatInterval(est, lo, hi, options)` from the
+page shell runtime — see [`format_interval`](@ref).
 """
 struct IntervalEstimate
     estimate::Union{Real,Missing,Nothing}
@@ -31890,9 +33688,10 @@ struct IntervalEstimate
     digits::Union{Nothing,Int}
     sigdigits::Union{Nothing,Int}
     max_sigdigits::Union{Nothing,Int}
+    compact::Bool
     function IntervalEstimate(estimate, lower, upper; width_digits::Integer=2, log::Bool=false,
                               digits::Union{Nothing,Integer}=nothing, sigdigits::Union{Nothing,Integer}=nothing,
-                              max_sigdigits::Union{Nothing,Integer}=nothing)
+                              max_sigdigits::Union{Nothing,Integer}=nothing, compact::Bool=true)
         _interval_value(estimate)
         lo, hi = _interval_value(lower), _interval_value(upper)
         # Refused: an interval that ends before it starts has no width to set digits by.
@@ -31902,7 +33701,7 @@ struct IntervalEstimate
         # `format_interval` would refuse for this interval.
         _interval_rounding(lo, hi, width_digits, log, digits, sigdigits, "IntervalEstimate")
         _check_interval_cap(max_sigdigits, "IntervalEstimate")
-        new(estimate, lower, upper, width_digits, log, digits, sigdigits, max_sigdigits)
+        new(estimate, lower, upper, width_digits, log, digits, sigdigits, max_sigdigits, compact)
     end
 end
 
@@ -31912,7 +33711,8 @@ function Base.show(io::IO, x::IntervalEstimate)
     join(io, (repr(v; context=io) for v in (x.estimate, x.lower, x.upper)), ", ")
     options = [string(name, " = ", repr(value)) for (name, value, default) in
                ((:width_digits, x.width_digits, 2), (:log, x.log, false), (:digits, x.digits, nothing),
-                (:sigdigits, x.sigdigits, nothing), (:max_sigdigits, x.max_sigdigits, nothing)) if value !== default]
+                (:sigdigits, x.sigdigits, nothing), (:max_sigdigits, x.max_sigdigits, nothing),
+                (:compact, x.compact, true)) if value !== default]
     isempty(options) || print(io, "; ", join(options, ", "))
     print(io, ")")
 end
@@ -31932,7 +33732,7 @@ _interval_value(x) = throw(ArgumentError(string(
 _interval_parts(x::IntervalEstimate) = map(_interval_value, (x.estimate, x.lower, x.upper))
 
 """
-    format_interval(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing) -> String
+    format_interval(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true) -> String
     format_interval(x::IntervalEstimate; kw...)
 
 Format an estimate and its interval with language-specific separators and precision determined by the interval width or explicit rounding options.
@@ -31946,12 +33746,25 @@ away from zero, at the place of the second significant digit of the interval's
 width `upper - lower` (`width_digits = 2`), and written with every decimal of
 that place, so the last digit shown is one the uncertainty supports:
 
-| values | written |
-| --- | --- |
-| `22.3, 13.1, 34.2` | `22 (13–34)` |
-| `22_430, 21_510, 23_320` | `22,400 (21,500–23,300)` |
-| `3.214, 2.951, 3.482` | `3.21 (2.95–3.48)` |
-| `3.2, 2.95, 3.48` | `3.20 (2.95–3.48)` |
+| values | written | with `table_texts(:de)` |
+| --- | --- | --- |
+| `22.3, 13.1, 34.2` | `22 (13–34)` | `22 (13–34)` |
+| `22_300, 13_100, 34_200` | `22k (13–34k)` | `22 Tsd. (13–34 Tsd.)` |
+| `22_430, 21_510, 23_320` | `22.4k (21.5–23.3k)` | `22,4 Tsd. (21,5–23,3 Tsd.)` |
+| `2_237_982, 1_961_148, 2_547_167` | `2.24M (1.96–2.55M)` | `2,24 Mio. (1,96–2,55 Mio.)` |
+| `3.214, 2.951, 3.482` | `3.21 (2.95–3.48)` | `3,21 (2,95–3,48)` |
+| `3.2, 2.95, 3.48` | `3.20 (2.95–3.48)` | `3,20 (2,95–3,48)` |
+
+From 10,000 on (counted once rounded), the numbers are written in the unit
+of the largest (`compact`, on by default): thousands, millions, billions or
+trillions, in the words of `texts` (`k`, `M`, `B`, `T`; German `Tsd.`,
+`Mio.`, `Mrd.`, `Bio.`, see [`format_number`](@ref)). The unit is written
+once on the estimate and once on the interval, after its upper bound (the
+lower one when the upper is `∞`). It moves the decimal point only: the
+digits are those the rounding keeps. `compact = false` writes every number in
+full, `22,400 (21,500–23,300)`; `table_texts(; compact_from = 1000)` starts
+at 1,000. An estimate is an estimate, so its interval is compact by default,
+where a single [`format_number`](@ref) is written in full unless asked.
 
 - `width_digits = 1` rounds at the width's first significant digit instead
   (1 to 15).
@@ -31962,7 +33775,7 @@ that place, so the last digit shown is one the uncertainty supports:
   `0.5 (0.0–3.1)`. A lower bound of zero or below throws.
 - `digits` or `sigdigits` set one precision instead, as in
   [`format_number`](@ref): `digits = 1` writes every number of a column with
-  one decimal.
+  one decimal (in a compact interval, one decimal in its unit: `22.4k`).
 - `max_sigdigits` (1 to 15) caps the chosen precision. For example,
   `IntervalEstimate(1.0, 1.0, 1.0000011; max_sigdigits=4)` displays as
   `1.000 (1.000–1.000)`, while `1.7 (1.3–2.7)` keeps its coarser precision.
@@ -31977,8 +33790,9 @@ together, as one rule, so `format_interval(IntervalEstimate(0.5, 0.02, 3.1;
 log = true); digits = 1)` is `0.5 (0.0–3.1)`. The cap can be changed independently. Pass `max_sigdigits=nothing` to remove a stored limit for one call.
 
 A number below 10⁻⁴ or from 10¹⁶ up is written as a power of ten
-(`1.20·10⁻⁵`), as `format_number` writes it. Without both bounds the estimate
-is written alone (`format_number`'s digits, since there is no width); without
+(`1.20·10⁻⁵`), as `format_number` writes it, unless a unit writes it. Without
+both bounds the estimate is written alone (`format_number`'s digits, since
+there is no width; compact, `format_number(x; compact = true)`'s); without
 an estimate it is `–`. A `NaN` is no value, as `missing` is, the way a
 computation that returns numbers only says "none":
 `format_interval(5.0, NaN, NaN; texts = table_texts(:de))` is `5`, and a `NaN`
@@ -31988,12 +33802,26 @@ digits either. A negative number is written with the `minus` of
 `texts`, as `format_number` writes it: `-0.42` in English, `−0,42` (U+2212)
 in German. A negative bound changes the dash to a word (`-5 (-8 to -2)`,
 German `−5 (−8 bis −2)`): the `interval` and `interval_signed` texts.
+
+**In browser scripts:** every [`htmx`](@ref) page shell (and
+[`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes the same
+rule as `htmxoFormatInterval(estimate, lower, upper, options)`, with the same
+options (`{texts, width_digits, log, digits, sigdigits, max_sigdigits, compact}`;
+`compact` defaults to `true`, `width_digits` to `2`). `null`, `undefined` and
+`NaN` are no value, `±Infinity` is an open bound, and invalid bounds or options
+throw. When `options.texts` is omitted, the language follows `<html lang>`
+(`"de"` / `"de-*"` → German `TableTexts`, else English); pass `'en'`, `'de'`, a
+DOM element (resolved through `htmxoTexts(el)` to its nearest table's
+`data-htmxo-texts`), or a custom/partial overrides object (or
+`htmxoTableTexts(source, overrides)`). For single numbers, see
+`htmxoFormatNumber` under [`format_number`](@ref).
 """
 format_interval(estimate, lower, upper; kw...) = format_interval(IntervalEstimate(estimate, lower, upper); kw...)
 format_interval(x::IntervalEstimate; kw...) = _format_interval(_fill_text, x, _interval_parts(x); kw...)
 function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_TEXTS, width_digits::Union{Nothing,Integer}=nothing,
                          log::Union{Nothing,Bool}=nothing, digits::Union{Nothing,Integer}=nothing,
-                         sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits)
+                         sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits,
+                         compact::Union{Nothing,Bool}=nothing)
     rounding = _interval_rounding(lo, hi, _interval_options(x, width_digits, log, digits, sigdigits)..., "format_interval")
     display_rounding = if isnothing(max_sigdigits)
         rounding
@@ -32003,10 +33831,27 @@ function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_
         _cap_interval_rounding(rounding, Int(max_sigdigits), visible)
     end
     shown(v) = _format_interval_number(v, texts, display_rounding)
-    (isnothing(lo) || isnothing(hi)) && return shown(est)
-    lower, upper = shown(lo), shown(hi)
+    alone = isnothing(lo) || isnothing(hi)
+    # Compact (the default): the three numbers in the unit of the largest, written
+    # once on the estimate and once on the interval, "22 Tsd. (13–34 Tsd.)", at
+    # the digits the rounding above keeps. An estimate alone rounds as
+    # `format_number(x; compact = true)` does without `digits`.
+    c = something(compact, x.compact) ?
+        _compact_values(alone ? (est,) : (est, lo, hi), alone ? something(display_rounding, _CompactDigits(nothing)) : display_rounding, texts) :
+        nothing
+    if !isnothing(c)
+        rounded, u = c
+        # The interval's unit follows its upper bound, or its lower one where the upper is open (∞).
+        text(i, unit) = isnothing(rounded[i]) ? shown((est, lo, hi)[i]) : _compact_text(rounded[i], u, texts; unit)
+        alone && return text(1, true)
+        upper_unit = !isnothing(rounded[3])
+        estimate, lower, upper = text(1, true), text(2, !upper_unit), text(3, upper_unit)
+    else
+        alone && return shown(est)
+        estimate, lower, upper = shown(est), shown(lo), shown(hi)
+    end
     signed = !isempty(texts.minus) && (startswith(lower, texts.minus) || startswith(upper, texts.minus))
-    render(signed ? texts.interval_signed : texts.interval; estimate=shown(est), lower, upper)
+    render(signed ? texts.interval_signed : texts.interval; estimate, lower, upper)
 end
 
 # The rounding options `format_interval(x; …)` writes `x` with, in
@@ -32124,8 +33969,108 @@ function _format_place((negative, ds, point)::Tuple, p::Int, texts; fixed_notati
     String(take!(io))
 end
 
+# --- Compact numbers: 76 Tsd., 2,24 Mio. (1,96–2,55 Mio.), 76k ---------------
+#
+# A number from the texts' `compact_from` on (10.000) is written in the unit
+# of its size, thousands to trillions, with the unit's text of the table's
+# language ("76 Tsd.", "76k"): user decision `028wwxo` on todo `0d6os6z`
+# (principle `german-compact-numbers`). The digits shown are those the
+# rounding keeps; the unit only moves the decimal point. Sort keys and the ⬇ CSV
+# keep the exact value. `htmxoCompactValues` / `htmxoCompactText` write the same
+# in the browser: keep them in step.
+
+# `format_number`'s rounding with `compact` and `percent`: `who` names the
+# caller in what it refuses.
+function _number_format_rounding(digits, sigdigits, percent::Bool, compact::Bool, who="format_number")
+    rounding = _number_rounding(digits, sigdigits, who)
+    compact || return rounding
+    percent && throw(ArgumentError(string(who, ": compact writes a large number in thousands or ",
+        "millions and a percent is a share; give compact or percent, not both")))
+    _Compact(something(rounding, _CompactDigits(nothing)))
+end
+
+# The power of ten (3, 6, 9 or 12) of the unit of ±0.d × 10^point: thousands
+# from 1.000 (point 4) on, at most trillions; 0 below 1.000.
+_compact_power(point::Int) = point <= 3 ? 0 : min(3 * fld(point - 1, 3), 12)
+
+# `v` (finite) rounded as `rounding` says when it is written in the unit
+# 10^u, as `(negative, digits, point, place)`: written with every decimal
+# down to 10^place, or with its digits as they are for `place = nothing`.
+_compact_round(v, ::Nothing, u) = (_shortest_digits(v)..., nothing)
+_compact_round(v, r::_SigDigits, u) = (_round_sig(Float64(v), r.k)..., nothing)
+_compact_round(v, r::_PlaceDigits, u) = (_round_place(Float64(v), r.p)..., r.p)
+_compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), -r.k)..., -r.k)
+function _compact_round(v, ::_CompactDigits, u)
+    iszero(v) && return (false, "", 0, u)
+    e = _decade(abs(Float64(v)))
+    p = min(e - 1, u)
+    negative, ds, point = _round_place(Float64(v), p)
+    # A carry (9.960 → 10.000) adds a digit, so the two digits end one place up.
+    point > e + 1 && p < u && (p += 1)
+    (negative, ds, point, p)
+end
+function _compact_round(v, cap::_CappedDigits, u)
+    negative, ds, point = _shortest_digits(v)
+    ds, point = _limit_interval_digits(ds, point, isnothing(cap.place) ? cap.k : point - cap.place)
+    (negative, ds, point, cap.place)
+end
+
+# The value of the digits `_compact_round` keeps, ±0.ds × 10^point, unsigned.
+_digits_value(ds::AbstractString, point::Int) = isempty(ds) ? 0.0 : parse(Float64, string("0.", ds, "e", point))
+
+# The numbers of one text (a number alone, or an estimate with its bounds)
+# rounded for the unit of the largest of them once rounded: `(rounded, u)`,
+# with `rounded[i]` as `_compact_round` gives it (`nothing` for no value or
+# ±∞) and `u` the unit's power. `nothing` when the largest is below the
+# texts' `compact_from`: the text takes no unit. A rounding that reaches the
+# next unit takes it, rounded again for it (999.700 is "1,0 Mio.").
+function _compact_values(values, rounding, texts::TableTexts)
+    finite = [abs(v) for v in values if !isnothing(v) && isfinite(v) && !iszero(v)]
+    isempty(finite) && return nothing
+    # From 10¹⁵ up a float is written as a power of ten (`_float_sci`), which
+    # stays: the units end at "999 Bio.".
+    largest = maximum(finite)
+    largest < 1e15 || return nothing
+    u = _compact_power(_decade(Float64(largest)) + 1)
+    while true
+        rounded = map(v -> isnothing(v) || !isfinite(v) ? nothing : _compact_round(v, rounding, u), values)
+        shown = [r for r in rounded if !isnothing(r) && !isempty(r[2])]
+        isempty(shown) && return nothing
+        top = maximum(r[3] for r in shown)
+        top <= 15 || return nothing
+        next = _compact_power(top)
+        if next <= u
+            largest = maximum(_digits_value(r[2], r[3]) for r in shown)
+            return u > 0 && largest >= texts.compact_from ? (rounded, u) : nothing
+        end
+        u = next
+    end
+end
+
+# One rounded number of `_compact_values` in the unit 10^u, and with `unit`
+# the unit's text around it ("76 Tsd.", "76k").
+function _compact_text((negative, ds, point, place), u::Int, texts::TableTexts; unit::Bool=true)
+    number = isnothing(place) ?
+        _format_digits(negative, ds, point - u, texts.decimal, texts.thousands, false; texts.minus) :
+        _format_place((negative, ds, point - u), place - u, texts; fixed_notation=true)
+    unit ? _fill_text(_compact_unit(texts, u); number) : number
+end
+_compact_unit(texts::TableTexts, u::Int) = u == 3 ? texts.compact_thousand : u == 6 ? texts.compact_million :
+    u == 9 ? texts.compact_billion : texts.compact_trillion
+# The texts a compact number is written with (`htmxoCompactText` reads them).
+const _COMPACT_TEXTS = (:compact_thousand, :compact_million, :compact_billion, :compact_trillion, :compact_from)
+
+# A finite number written compactly, or as its plain rounding writes it below
+# `compact_from`.
+function _format_compact(x::Real, texts::TableTexts, rounding)
+    c = _compact_values((x,), rounding, texts)
+    isnothing(c) ? _format_finite(x, texts, _compact_plain(rounding)) : _compact_text(only(first(c)), last(c), texts)
+end
+_format_finite(x::Integer, texts, c::_Compact) = _format_compact(x, texts, c.rounding)
+_format_finite(x::AbstractFloat, texts, c::_Compact) = _format_compact(x, texts, c.rounding)
+
 """
-    interval_cell(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, attrs...)
+    interval_cell(estimate, lower, upper; texts=table_texts(), width_digits=2, log=false, digits=nothing, sigdigits=nothing, max_sigdigits=nothing, compact=true, attrs...)
     interval_cell(x::IntervalEstimate; kw...)
 
 Render an estimate and its interval in a table cell while retaining the underlying numbers for sorting and export.
@@ -32164,9 +34109,10 @@ sortable_table(["Zone", "Employees"],
 interval_cell(estimate, lower, upper; kw...) = interval_cell(IntervalEstimate(estimate, lower, upper); kw...)
 function interval_cell(x::IntervalEstimate; texts::TableTexts=_EN_TABLE_TEXTS, width_digits::Union{Nothing,Integer}=nothing,
                        log::Union{Nothing,Bool}=nothing, digits::Union{Nothing,Integer}=nothing,
-                       sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits, attrs...)
+                       sigdigits::Union{Nothing,Integer}=nothing, max_sigdigits::Union{Nothing,Integer}=x.max_sigdigits,
+                       compact::Union{Nothing,Bool}=nothing, attrs...)
     est, lo, hi = _interval_parts(x)
-    content = _format_interval(_interval_cell_content, x, (est, lo, hi); texts, width_digits, log, digits, sigdigits, max_sigdigits)
+    content = _format_interval(_interval_cell_content, x, (est, lo, hi); texts, width_digits, log, digits, sigdigits, max_sigdigits, compact)
     key = isnothing(est) ? (;) : (; data_sort_value=_number_key(est))
     h.td(; key..., data_htmxo_number=isnothing(est) ? "" : _number_key(est), interval_sort_values(est, lo, hi)...,
          data_htmxo_interval=_interval_csv_json(est, lo, hi), attrs...)(content)
@@ -32190,7 +34136,8 @@ _interval_csv_json(values...) = JSON.json(map(v -> isnothing(v) ? "" : _number_k
 # An `IntervalEstimate` is its cell wherever a table makes a float a
 # `number_cell`: a `render_table` column, a bare `master` cell, and the text
 # in a `SemanticTable`'s Markdown.
-_render_table_cell(::Nothing, value::IntervalEstimate, c, ri, texts, empty_align, format) = interval_cell(value; texts)
+_render_table_cell(::Nothing, value::IntervalEstimate, c, ri, texts, empty_align, format) =
+    interval_cell(value; texts, compact=format isa NamedTuple ? format.compact : nothing)
 _render_shows_text(::IntervalEstimate) = false
 _md_master_cell(x::IntervalEstimate, texts) = interval_cell(x; texts)
 _semantic_table_cell(x::IntervalEstimate) = format_interval(x)
@@ -32860,6 +34807,7 @@ include("routes/test_routes.jl")
 include("routes/structure_routes.jl")
 
 include("json_response.jl")
+include("kept_answers.jl")
 
 include("routes/openapi_routes.jl")
 
@@ -32879,10 +34827,13 @@ include("runtime_panels.jl")
 
 include("routes/runtime_routes.jl")
 
+# One representation for form fields, generated URLs and record values.
+_param_wire_pairs(k, v) = (string(k) => _option_wire_string(v),)
+_param_wire_pairs(k, v::AbstractVector) = isempty(v) ?
+    (_EMPTY_VECTOR_PARAM => string(k),) :
+    (string(k) => _option_wire_string(x) for x in v)
 _hidden_input(k, v) =
-    [h.input(; type="hidden", name=string(k), value=_option_wire_string(v))]
-_hidden_input(k, v::AbstractVector) =
-    [h.input(; type="hidden", name=string(k), value=_option_wire_string(x)) for x in v]
+    [h.input(; type="hidden", name=key, value=value) for (key, value) in _param_wire_pairs(k, v)]
 
 """
     hidden_inputs(; kwargs...) -> Vector{Node}
@@ -32897,7 +34848,8 @@ to pass parameters to `@post` routes via `formdata`:
         h.button(; class="btn", type="submit")("Go"),
     )
 
-Vector values produce repeated inputs (one `<input>` per element).
+Vector values produce repeated inputs (one `<input>` per element). An empty
+vector produces the explicit `__htmxo_empty=<name>` collection marker.
 """
 hidden_inputs(; kwargs...) = mapreduce(((k, v),) -> _hidden_input(k, v), vcat, kwargs; init=[])
 
@@ -33076,7 +35028,8 @@ lazy(url, content...; tag=h.div, swap="outerHTML", kwargs...) =
     query_url(path; kwargs...) -> String
 
 Build a URL with properly escaped query parameters. Parameters with `nothing`
-values are omitted. Vector values produce repeated keys (`a=1&a=2`).
+values are omitted. Vector values produce repeated keys (`a=1&a=2`); empty
+vectors produce `__htmxo_empty=<name>`. An empty string item stays `name=`.
 
 New parameters are always **appended** — existing query parameters in `path`
 are preserved as-is (no deduplication or override).
@@ -33086,10 +35039,11 @@ are preserved as-is (no deduplication or override).
 """
 # Append URL-encoded query-param entries: `Vector` values produce repeated keys,
 # everything else produces one `key=value` pair.
-_push_qparam!(parts, k, v::AbstractVector) =
-    for item in v; push!(parts, HTTP.URIs.escapeuri(string(k)) * "=" * HTTP.URIs.escapeuri(_option_wire_string(item))); end
-_push_qparam!(parts, k, v) =
-    push!(parts, HTTP.URIs.escapeuri(string(k)) * "=" * HTTP.URIs.escapeuri(_option_wire_string(v)))
+function _push_qparam!(parts, k, v)
+    for (key, value) in _param_wire_pairs(k, v)
+        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
+    end
+end
 
 query_url(path; kwargs...) = begin
     filtered = filter(p -> !isnothing(p.second), pairs(kwargs))
@@ -33958,8 +35912,8 @@ With `multiple=true`, `value` is a vector and the options are checkboxes.
 Enter or a click toggles one without closing the popover; Tab and Space also
 operate the native checkboxes. The closed field shows the selected count and
 all selected labels, wrapping them. `required=true` means at least one enabled
-option, not every checkbox. Clearing all choices submits `name=` as an empty
-vector; omitting the parameter still uses its default. Nonempty selections
+option, not every checkbox. Clearing all choices submits `__htmxo_empty=name`
+as an empty vector; omitting the parameter still uses its default. Nonempty selections
 submit repeated values under the same name. Filtering never drops a selection,
 and `?plain` shows every chosen label.
 
@@ -34112,7 +36066,7 @@ function _semantic_request_value(obj, param)
     # and then falls through to the descriptor default.
     req === nothing && return _NO_DEFAULT
     src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     _semantic_lookup_value(src, fallback, param)
 end
 
@@ -34236,13 +36190,13 @@ _computed_default(param) = !param.required && param.default isa Union{Expr,Symbo
     !get(param, :literal_default, false) &&
     param.source !== :path && !(param.type isa Type && param.type <: Records)
 
-# Whether the request names this input. A vector’s explicit blank counts as
+# Whether the request names this input. An explicit empty collection counts as
 # supplied, while a scalar blank takes its default, as `_lookup_param` reads it.
 function _semantic_request_names(obj, name, T)
     req = _req_of(obj)
     req isa HTTP.Request || return false
     src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     _submitted_raw(src, fallback, name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
@@ -34652,9 +36606,9 @@ _choice_loader(url::AbstractString, texts::ErrorTexts) =
 _choice_summary(chosen, texts) = replace(texts.choice_selected, "{count}" => string(length(chosen))) *
     (isempty(chosen) ? "" : ": " * join((string(option.label) for option in chosen), ", "))
 
-# An empty selection must submit an explicit blank; an omitted vector takes
-# its default. The runtime disables this sentinel whenever a box is checked.
-_choice_empty(name, empty) = h.input(; type="hidden", name=string(name), value="",
+# An omitted vector takes its default. The runtime disables this explicit
+# empty-collection marker whenever a box (including an empty string) is checked.
+_choice_empty(name, empty) = h.input(; type="hidden", name=_EMPTY_VECTOR_PARAM, value=string(name),
     data_htmxo_choice_empty="", (empty ? (;) : (; disabled="true"))...)
 
 function _semantic_checkboxes(name, label, domain, selected; required=false)
@@ -34898,6 +36852,8 @@ function _record_scoped(node::Node, name, i, fields, kept=(); error_id=nothing)
         attrs[Symbol("aria-invalid")] = "true"
     end
     rename(v) = string(v) in field_names ? string(name, ".", i, ".", v) : v
+    get(attrs, :name, "") == _EMPTY_VECTOR_PARAM &&
+        (attrs[:value] = rename(attrs[:value]))
     for key in (:name, Symbol("data-htmxo-relevant"))
         haskey(attrs, key) && (attrs[key] = rename(attrs[key]))
     end
@@ -34964,9 +36920,7 @@ function _records_wire_pairs(name, records::Records)
         for field in records.fields
             value = _record_input(getfield(entry, field))
             value === _NO_DEFAULT && continue
-            for v in (value isa AbstractVector ? (isempty(value) ? ("",) : value) : (value,))
-                push!(pairs, prefix * string(field) => _option_wire_string(v))
-            end
+            append!(pairs, _param_wire_pairs(prefix * string(field), value))
         end
     end
     pairs
@@ -35753,8 +37707,7 @@ function _semantic_hidden_values(route, values)
 end
 
 _semantic_hidden_inputs(hidden) =
-    Any[node for (name, value) in hidden for node in
-        _hidden_input(name, value isa AbstractVector && isempty(value) ? "" : value)]
+    Any[node for (name, value) in hidden for node in _hidden_input(name, value)]
 
 function _semantic_context_inputs(route, values)
     params = Dict(param.name => param for param in route.params)
@@ -36041,6 +37994,7 @@ _with_field_attr(node::HtmlOnly, name, key, value) =
 function _with_field_attr(node::Node, name, key, value)
     attrs = copy(HTMX.attrs(node))
     field = string(get(attrs, :name, ""))
+    field == _EMPTY_VECTOR_PARAM && (field = string(get(attrs, :value, "")))
     if Symbol(lowercase(string(HTMX.tag(node)))) in (:input, :select, :textarea) &&
             (field == string(name) || (key === :form && startswith(field, string(name, "."))))
         attrs[key] = value
@@ -36056,7 +38010,7 @@ _semantic_context_refreshable(route, param) =
 function _operation_form_setting(req, name, default=nothing)
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     value = _lookup_param(src, fallback, name, String)
     value === _NO_DEFAULT ? default : value
 end
@@ -36072,7 +38026,7 @@ function _operation_refresh_values(req, route, base::Int, n_params::Int)
     path_index = 0
     method = req.method
     src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : queryparams(req)
+    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     for param in route.params
         if param.source === :path
             path_index += 1
@@ -37218,10 +39172,13 @@ function _semantic_follow_url(target, obj, route, current, names)
         param.name in _semantic_follows(current) && continue
         value = get(current, param.name, nothing)
         value === nothing && continue
-        for v in (value isa AbstractVector ? (isempty(value) ? ("",) : value) : (value,))
-            v isa Upload && continue
-            push!(query, HTTP.URIs.escapeuri(string(param.name)) * "=" *
-                         HTTP.URIs.escapeuri(_option_wire_string(v)))
+        value isa Upload && continue
+        if value isa AbstractVector && any(v -> v isa Upload, value)
+            value = filter(v -> !(v isa Upload), value)
+            isempty(value) && continue
+        end
+        for (key, wire) in _param_wire_pairs(param.name, value)
+            push!(query, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(wire))
         end
     end
     isempty(query) ? string(target) : string(target, '?', join(query, '&'))
@@ -37256,16 +39213,20 @@ function _semantic_scoped_target(target::AbstractString, scope::AbstractString)
     unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     prefix = scope * "."
     parts = split(target[nextind(target, at):end], '&'; keepempty=false)
-    names = [unescape(first(split(part, '='; limit=2))) for part in parts]
+    fields = [split(part, '='; limit=2) for part in parts]
+    markers = [unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
+    names = [unescape(marker && length(field) == 2 ? field[2] : first(field))
+             for (field, marker) in zip(fields, markers)]
     own = Set{String}(first(split(name[ncodeunits(prefix)+1:end], '.'; limit=2))
                       for name in names if startswith(name, prefix))
     isempty(own) && return nothing
     query = String[]
-    for (part, key) in zip(parts, names)
+    for (part, key, marker) in zip(parts, names, markers)
         if startswith(key, prefix)
             value = split(part, '='; limit=2)
-            push!(query, HTTP.URIs.escapeuri(key[ncodeunits(prefix)+1:end]) *
-                         (length(value) == 2 ? "=" * value[2] : ""))
+            localkey = HTTP.URIs.escapeuri(key[ncodeunits(prefix)+1:end])
+            push!(query, marker ? _EMPTY_VECTOR_PARAM * "=" * localkey :
+                localkey * (length(value) == 2 ? "=" * value[2] : ""))
         elseif !(first(split(key, '.'; limit=2)) in own)
             push!(query, part)
         end
@@ -37341,7 +39302,7 @@ end
 function _semantic_address_value(obj, param)
     req = _req_of(obj)
     req isa HTTP.Request || return _NO_DEFAULT
-    query = queryparams(req)
+    query = _binding_queryparams(req)
     _submitted_raw(query, nothing, param.name; keep_empty=_vector_param(param.type)) === _NO_DEFAULT &&
         return _NO_DEFAULT
     get(param, :context_source, nothing) isa NamedTuple &&
@@ -37443,7 +39404,7 @@ function _semantic_input_default(obj, param, bare)
 end
 _semantic_address_wire(::Nothing) = String[]
 _semantic_address_wire(value::AbstractVector) =
-    isempty(value) ? [""] : String[_option_wire_string(v) for v in value]
+    String[_option_wire_string(v) for v in value]
 _semantic_address_wire(value) = String[_option_wire_string(value)]
 
 # A form's inputs the page's address keeps, with their defaults
@@ -37457,6 +39418,8 @@ function _semantic_address_attrs(defaults, params; key::Symbol=:data_htmxo_addre
                             for param in params if haskey(defaults, param.name))
     isempty(kept) && return (;)
     attrs = NamedTuple{(key,)}((_schema_json(kept),))
+    vectors = [string(p.name) for p in params if haskey(kept, string(p.name)) && _vector_param(p.type)]
+    isempty(vectors) || (attrs = merge(attrs, (; data_htmxo_vectors=join(vectors, ' '))))
     key === :data_htmxo_address ? merge(attrs, (; data_htmxo_url_scope=scope)) : attrs
 end
 
@@ -38345,10 +40308,12 @@ listener, so every radio of a group counts, and controls swapped in later need
 no binding), and after every htmx swap settles, since a swap can replace either
 the element or the control it reads.
 """
-show_when_script() = h.script(Raw(raw"""
+show_when_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoShowWhen) return;
   window.__htmxoShowWhen = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   // Controls that carry a value only when pressed never count.
   var PRESSED = /^(submit|reset|button|image)$/;
   function scopeOf(el) {
@@ -38361,8 +40326,9 @@ show_when_script() = h.script(Raw(raw"""
                  : scope.querySelectorAll('input, select, textarea');
     var found = false, values = [];
     Array.prototype.forEach.call(controls, function(c) {
-      if (c.name !== name || c.disabled || typeof c.value !== 'string' || PRESSED.test(c.type)) return;
+      if (fieldName(c) !== name || c.disabled || typeof c.value !== 'string' || PRESSED.test(c.type)) return;
       found = true;
+      if (emptyMarker(c)) return;
       if (c.type === 'radio' || c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
       } else if (c.type === 'select-multiple') {
@@ -38442,23 +40408,25 @@ show_when_script() = h.script(Raw(raw"""
     try { r = holds(JSON.parse(el.dataset.showWhen), el); } catch (e) { return; }
     if (r !== null) el.hidden = !r;
   }
+  var showFields = window.__htmxoDomMembers('[data-show-when-field]', ['data-show-when-field']);
+  var showConditions = window.__htmxoDomMembers('[data-show-when]', ['data-show-when']);
   function evalAll() {
-    document.querySelectorAll('[data-show-when-field]').forEach(evalShowWhen);
-    document.querySelectorAll('[data-show-when]').forEach(evalCondition);
+    showFields().forEach(evalShowWhen);
+    showConditions().forEach(evalCondition);
   }
   document.addEventListener('change', function(e) {
     var name = e.target && e.target.name;
     if (!name) return;
-    document.querySelectorAll('[data-show-when-field]').forEach(function(el) {
+    showFields().forEach(function(el) {
       if (el.dataset.showWhenField === name) evalShowWhen(el);
     });
-    document.querySelectorAll('[data-show-when]').forEach(evalCondition);
+    showConditions().forEach(evalCondition);
   });
   document.addEventListener('htmx:afterSettle', evalAll);
   evalAll();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', evalAll);
 })();
-"""))
+""")
 
 """
     choice_list_script()
@@ -38494,7 +40462,7 @@ it copies the rows in when it first opens, giving them its name, its kind
 them when they arrive. If they cannot load, every list naming the address
 says so in place of the rows, and the next one to open asks again.
 """
-choice_list_script() = h.script(Raw(raw"""
+choice_list_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoChoiceList) return;
   window.__htmxoChoiceList = true;
@@ -38837,9 +40805,11 @@ choice_list_script() = h.script(Raw(raw"""
     if (list) open(partsOf(list));
   }, true);
   // A page restored from the back/forward cache keeps its checked radios.
+  var multipleChoices = window.__htmxoDomMembers('[data-htmxo-multiple]', ['data-htmxo-multiple']);
+  var choiceLists = window.__htmxoDomMembers('.htmxo-choice-list', ['class']);
   function syncAll() {
-    document.querySelectorAll('[data-htmxo-multiple]').forEach(syncMultiple);
-    document.querySelectorAll('.htmxo-choice-list').forEach(sync);
+    multipleChoices().forEach(syncMultiple);
+    choiceLists().forEach(sync);
   }
   window.addEventListener('pageshow', syncAll);
   document.addEventListener('htmx:afterSettle', syncAll);
@@ -38865,7 +40835,7 @@ choice_list_script() = h.script(Raw(raw"""
     chooseRow(t);
   });
 })();
-"""))
+""")
 
 """
     number_control_script()
@@ -39099,7 +41069,16 @@ re-fetch of an **already-settled** live element it keeps the content in place,
 diverts the interim poller into a dedicated, unobtrusive progress reporter
 ("behind the hairline"), and swaps the terminal result into the target only
 once it resolves. First loads are untouched, so `:auto` progress chrome still
-shows the first time. The terminal is applied with the *request's* swap style —
+shows the first time. The reporter joins the page when a refresh diverts into
+it and leaves once that refresh is over, so a page at rest holds none. It is a
+`div` after the element; a table row's (`<tr>`) is a row of its own
+(`tr.htmxo-live-reporter`), one cell spanning the row's columns, after the row
+and its `detail-<key>` row, which the table runtime keeps with its row: sorting
+moves it along, the search hides it with its row, the CSV leaves it out, and a
+row update (`master_detail_table(...; update_rows)`) places rows past it. A
+refresh whose answer is such a row update, applied by the table whatever the
+request's target, ends there: its reporter leaves as the rows land.
+The terminal is applied with the *request's* swap style —
 `morph:*` styles swap through the morph extension (via `contextElement`,
 exactly like the ajax path), so an outer morph replaces in place instead of
 nesting; without the morph engine they fall back to the matching core style.
@@ -39154,7 +41133,7 @@ anyway, such as a 204 or an error status, changes nothing. The same request
 re-fired while it runs — a periodic tick, a repeated event — still waits for
 the running refresh instead of restarting it.
 """
-live_refresh_script() = h.script(Raw(raw"""
+live_refresh_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoLiveRefresh) return;
   window.__htmxoLiveRefresh = true;
@@ -39170,7 +41149,8 @@ live_refresh_script() = h.script(Raw(raw"""
   st.textContent =
     '.htmxo-live-reporter{margin-top:.35rem;padding-top:.3rem;' +
     'border-top:1px solid color-mix(in srgb, currentColor 22%, transparent);' +
-    'opacity:.6;font-size:.82em}.htmxo-live-reporter[hidden]{display:none}';
+    'opacity:.6;font-size:.82em}.htmxo-live-reporter[hidden]{display:none}' +
+    'tr.htmxo-live-reporter>td{padding-top:.3rem;padding-bottom:.3rem}';
   (document.head || document.documentElement).appendChild(st);
 
   // A live element is either a periodic self-poll (an `every` trigger swapping
@@ -39230,17 +41210,64 @@ live_refresh_script() = h.script(Raw(raw"""
       if (el.classList.contains('treebar-terminal-content')) return true;
     }, 'treebar-terminal-content');
   }
-  // The unobtrusive progress reporter that sits beside a live element.
+  // The unobtrusive progress reporter that sits beside a live element while a
+  // refresh of it runs. It joins the page when a refresh diverts into it and
+  // leaves once that refresh is over, so a page at rest holds none; what it
+  // keeps track of (the request it runs, the newest answer shown) stays with
+  // the element in between. A table row's reporter is a row of its own, one
+  // cell spanning the row's columns, after the row and its detail row
+  // (`detail-<key>` beside `row-<key>`, as `master_detail_table` pairs them),
+  // so a master and its detail stay neighbours and the progress gets the
+  // table's width; anything else's is a `div` after it.
   function reporterFor(el) {
     var rep = el.__htmxoReporter;
-    if (rep && rep.isConnected) return rep;
-    rep = document.createElement('div');
+    if (rep) return rep;
+    var row = el.tagName === 'TR';
+    rep = document.createElement(row ? 'tr' : 'div');
     rep.className = 'htmxo-live-reporter';
     rep.hidden = true;
-    if (el.parentNode) el.parentNode.insertBefore(rep, el.nextSibling);
+    if (row) rep.appendChild(document.createElement('td'));
     el.__htmxoReporter = rep;
     rep.__htmxoLiveTarget = el;
     return rep;
+  }
+  // What the reporter shows goes here: its cell, for a row's.
+  function slotOf(rep) { return rep.tagName === 'TR' ? rep.firstElementChild : rep; }
+  function showReporter(el, rep) {
+    var parent = el.parentNode;
+    if (!parent) return;
+    var after = el, row = rep.tagName === 'TR';
+    if (row) {
+      var dash = el.id ? el.id.indexOf('-') : -1, next = el.nextElementSibling;
+      if (dash >= 0 && next && next.id === 'detail-' + el.id.slice(dash + 1)) after = next;
+      // All the row's columns, those a column menu hides too: the table
+      // runtime writes the cell for the columns shown, as for any new row.
+      var cell = slotOf(rep), span = 0;
+      for (var i = 0; i < el.cells.length; i++) {
+        var c = el.cells[i];
+        span += c.dataset.htmxoSpan ? Number(c.dataset.htmxoSpan) : c.colSpan;
+      }
+      cell.colSpan = Math.max(span, 1);
+      delete cell.dataset.htmxoSpan;
+      delete rep.dataset.htmxoCols;
+      // Hidden with its row, as the table's search keeps it.
+      rep.style.display = el.hidden ? 'none' : '';
+    }
+    if (rep.parentNode !== parent || after.nextSibling !== rep) parent.insertBefore(rep, after.nextSibling);
+    rep.hidden = false;
+    var table = row && el.closest('table');
+    if (table && typeof window.htmxoColumnsShow === 'function') window.htmxoColumnsShow(table);
+  }
+  // The refresh the reporter ran is over: it empties, and it leaves the page
+  // once htmx has finished the response at hand (its poll may be the one
+  // answering). A reporter shown again meanwhile stays.
+  function rest(rep) {
+    rep.__htmxoCycleKey = null;
+    slotOf(rep).innerHTML = '';
+    rep.hidden = true;
+    Promise.resolve().then(function() {
+      if (rep.hidden && rep.parentNode) rep.parentNode.removeChild(rep);
+    });
   }
   // A marked target holds settled content when it shows something other than
   // a running poller or what stands in for a first answer: a server-rendered
@@ -39258,8 +41285,10 @@ live_refresh_script() = h.script(Raw(raw"""
     }
     return false;
   }
+  var liveMarkers = window.__htmxoDomMembers('[' + MARKER + ']', [MARKER]);
   function stampLiveMarkers() {
-    document.querySelectorAll('[' + MARKER + ']:not([' + SETTLED + '])').forEach(function(el) {
+    liveMarkers().forEach(function(el) {
+      if (el.hasAttribute(SETTLED)) return;
       if (!isLive(el) || !holdsSettledContent(el)) return;
       el.setAttribute(SETTLED, '1');
       reporterFor(el);
@@ -39320,8 +41349,9 @@ live_refresh_script() = h.script(Raw(raw"""
     return d.shouldSwap ? d : null;
   }
   // Stamp any settled live element in a freshly swapped subtree, and give it a
-  // reporter. A live element only ever appears carrying terminal content, so
-  // "swapped in" == "settled".
+  // reporter (kept off the page until a refresh diverts into it). A live
+  // element only ever appears carrying terminal content, so "swapped in" ==
+  // "settled".
   function stampSettled(root) {
     // A live element settles only on a real fragment swap that delivered its
     // result — never the initial page load (whose settle covers the whole body
@@ -39431,9 +41461,7 @@ live_refresh_script() = h.script(Raw(raw"""
     if (n > (rep.__htmxoLandedSeq || 0)) rep.__htmxoLandedSeq = n;
     if (n <= (rep.__htmxoCycleSeq || 0)) return;
     rep.__htmxoCycleSeq = n;
-    rep.__htmxoCycleKey = null;
-    rep.innerHTML = '';
-    rep.hidden = true;
+    rest(rep);
     t.removeAttribute(BUSY);
     var now = t.isConnected ? t : (t.id ? document.getElementById(t.id) : null);
     if (now && now.removeAttribute) now.removeAttribute(BUSY);
@@ -39480,12 +41508,11 @@ live_refresh_script() = h.script(Raw(raw"""
     setTimeout(function() {
       var live = rep.__htmxoLiveTarget;
       if (rep.__htmxoCycle !== cycle || rep.hidden || !live || !live.isConnected) return;
-      if (!rep.querySelector('.treebar-poller-inner[hx-trigger]')) return;
+      if (rep.tagName === 'TR' || !rep.querySelector('.treebar-poller-inner[hx-trigger]')) return;
       if (bareSwapStyle(rep.__htmxoSwapStyle || '') !== 'innerHTML') return;
       if (live.querySelector('.htmxo-sent-ahead')) return;
       live.replaceChildren.apply(live, Array.prototype.slice.call(rep.childNodes));
-      rep.hidden = true;
-      rep.__htmxoCycleKey = null;
+      rest(rep);
       live.removeAttribute(BUSY);
     }, after * 1000);
   }
@@ -39496,14 +41523,28 @@ live_refresh_script() = h.script(Raw(raw"""
     var rep = el && el.__htmxoReporter;
     if (rep) {
       rep.__htmxoCycle = null;
-      rep.__htmxoCycleKey = null;
-      rep.innerHTML = '';
-      rep.hidden = true;
+      rest(rep);
     }
     if (el && el.removeAttribute) {
       el.removeAttribute(BUSY);
       el.removeAttribute(SETTLED);
     }
+  };
+  // A diverted refresh whose final answer the page applied itself, so that no
+  // terminal reaches the reporter: a table's row update (`update_rows`)
+  // answering a row's action lands in the table whatever the request's
+  // target (`htmxoPollerAnswered`, in `auto_terminal_script`). The refresh is
+  // over: its answer counts as shown, the reporter leaves, and the element
+  // takes the next refresh.
+  window.htmxoLiveAnswered = function(rep) {
+    var cyc = rep.__htmxoCycleSeq || 0;
+    if (cyc > (rep.__htmxoLandedSeq || 0)) rep.__htmxoLandedSeq = cyc;
+    rest(rep);
+    var live = rep.__htmxoLiveTarget;
+    if (!live) return;
+    live.removeAttribute(BUSY);
+    var now = live.id ? document.getElementById(live.id) : null;
+    if (now && now.removeAttribute) now.removeAttribute(BUSY);
   };
 
   document.addEventListener('htmx:configRequest', function(evt) {
@@ -39554,9 +41595,10 @@ live_refresh_script() = h.script(Raw(raw"""
         // request for something else takes the reporter over below — its
         // poller replaces the running one, so the old loop stops and its
         // terminal never lands. A stalled/errored reporter (no live poller
-        // left) is recovered either way, so a transient failure cannot pause
+        // left, or one a swap of its surroundings took off the page) is
+        // recovered either way, so a transient failure cannot pause
         // refreshes for good.
-        var running = rep.querySelector && rep.querySelector('.treebar-poller-inner[hx-trigger]');
+        var running = rep.isConnected && rep.querySelector('.treebar-poller-inner[hx-trigger]');
         if (running && (n <= (rep.__htmxoCycleSeq || 0) || key === rep.__htmxoCycleKey)) return;
         target.removeAttribute(BUSY);
       }
@@ -39567,8 +41609,8 @@ live_refresh_script() = h.script(Raw(raw"""
       rep.__htmxoSwapStyle = style;
       rep.__htmxoCycleSeq = n;
       rep.__htmxoCycleKey = key;
-      rep.hidden = false;
-      rep.innerHTML = resp;
+      showReporter(target, rep);
+      slotOf(rep).innerHTML = resp;
       if (window.htmx && window.htmx.process) window.htmx.process(rep);
       takeOverLater(target, rep);
       return;
@@ -39605,15 +41647,14 @@ live_refresh_script() = h.script(Raw(raw"""
         var offer = offerTerminal(live, content, swap, d);
         if (offer) swapTerminal(live, offer.serverResponse, offer.swapOverride || swap);
       }
-      rep2.innerHTML = '';
-      rep2.hidden = true;
+      rest(rep2);
       var still = live.id ? document.getElementById(live.id) : live;
       if (still && still.removeAttribute) still.removeAttribute(BUSY);
       return;
     }
   });
 })();
-"""))
+""")
 
 """
     auto_terminal_script()
@@ -39963,8 +42004,12 @@ auto_terminal_script() = h.script(Raw(raw"""
     var parent = w && w.parentNode;
     if (!w || !w.isConnected || !parent) return;
     parent.removeChild(w);
-    if (parent.classList && parent.classList.contains('htmxo-live-reporter') &&
-        !parent.firstElementChild) parent.hidden = true;
+    // A live refresh's reporter (or its cell, a row's) left empty: that
+    // refresh is over.
+    var rep = parent.closest ? parent.closest('.htmxo-live-reporter') : null;
+    if (!rep || parent.firstElementChild) return;
+    if (window.htmxoLiveAnswered) window.htmxoLiveAnswered(rep);
+    else rep.hidden = true;
   }
   document.addEventListener('htmx:beforeOnLoad', function(evt) {
     var d = (evt && evt.detail) || {}, xhr = d.xhr, poll = d.elt;
@@ -40026,12 +42071,20 @@ auto_terminal_script() = h.script(Raw(raw"""
   // answer to act on, and the poller goes once htmx has finished this response:
   // a microtask runs only when the script stack empties, after htmx's
   // `htmx:afterRequest`. A running answer leaves it, as does a poll that a morph
-  // reused and a poller a live refresh diverted, which that script clears.
+  // reused. A poller a live refresh diverted displaced nothing: its refresh is
+  // over, and its reporter leaves at the same moment (`htmxoLiveAnswered`).
   // Returns where the operation started, when that is known.
   window.htmxoPollerAnswered = function(d, content) {
     var config = d.requestConfig || {}, poll = config.elt;
     if (!content.closest('.treebar-terminal-content') || !pollRequest(poll) ||
-        stalePoll(poll, config.path) || poll.closest('.htmxo-live-reporter')) return null;
+        stalePoll(poll, config.path)) return null;
+    var rep = poll.closest('.htmxo-live-reporter');
+    if (rep) {
+      Promise.resolve().then(function() {
+        if (window.htmxoLiveAnswered) window.htmxoLiveAnswered(rep);
+      });
+      return null;
+    }
     // Its headers already send this answer elsewhere: `retire` has the poller.
     var r = d.xhr && d.xhr.__htmxoRetire;
     if (r) return r.origin;
@@ -40134,7 +42187,7 @@ stream closes itself once every operation it covers has ended.
 Automatic — no consumer wiring. The `htmx()` shell installs it alongside the
 Treebars assets; include it once per page when building a `<head>` by hand.
 """
-operation_stream_script() = h.script(Raw(raw"""
+operation_stream_script() = _dom_membership_script(raw"""
 (function() {
   if (window.__htmxoOperationStream) return;
   window.__htmxoOperationStream = true;
@@ -40160,9 +42213,11 @@ operation_stream_script() = h.script(Raw(raw"""
   function pollToken(url) {
     return /[?&]__htmxo_poll=1(&|#|$)/.test(url || '') ? operationToken(url) : null;
   }
+  var operationPollers = window.__htmxoDomMembers(
+    '.treebar-poller-inner[data-htmxo-operation-stream][hx-get]',
+    ['class', 'data-htmxo-operation-stream', 'hx-get']);
   function pollers(token) {
-    return Array.prototype.slice.call(document.querySelectorAll(
-      '.treebar-poller-inner[data-htmxo-operation-stream][hx-get]')).filter(function(el) {
+    return operationPollers().filter(function(el) {
         return token === undefined || pollToken(el.getAttribute('hx-get')) === token;
       });
   }
@@ -40357,7 +42412,7 @@ operation_stream_script() = h.script(Raw(raw"""
     schedule();
   }
 })();
-"""))
+""")
 
 """
     sent_ahead_script()
@@ -40371,13 +42426,19 @@ running poller's answers (`[data-htmxo-part]`): a first paint holds every part
 so far, and each poll sends the count the page has applied
 (`HTMXO-Sent-Ahead`) so its answer carries only newer ones. A part lands
 through `htmx.swap` at the region's end, so its scripts run once and an
-`hx-swap-oob` element in it replaces its target.
+`hx-swap-oob` element in it replaces its target. A table's row updates in a
+part ([`master_detail_table`](@ref)`(...; update_rows)`) replace their rows
+wherever the table is, as they do in an htmx answer, and only the rest of the
+part lands in the region; the table runtime ([`sortable_table_js`](@ref))
+applies them.
 
 A poller that a live refresh diverted beside a result already on the screen
 (`data-htmxo-live`, `live_refresh_script()`) moves its region into that
 element at its first part, replacing the old result, so new parts never sit
 beside old figures or rows with the same ids; a table row, table section or
-list keeps its content and the parts stay with the poller. The finished answer
+list keeps its content and the parts stay with the poller. A part of row
+updates alone does not count as that first part: it updates rows on the
+screen, which may be the old result's. The finished answer
 replaces the parts: a bare `:auto` terminal replaces the whole poller, and a
 kept progress tree's terminal removes the region. A failure keeps them above
 the error.
@@ -40389,6 +42450,7 @@ sent_ahead_script() = h.script(Raw(raw"""
 (function() {
   if (window.htmxoSentAhead) return;
   var APPLIED = 'data-htmxo-sent-ahead-applied';
+  var PLACED = 'data-htmxo-sent-ahead-placed';
   var POLL = /[?&]__htmxo_poll=1(&|#|$)/;
   function count(r) { return +(r.getAttribute(APPLIED) || 0); }
   // The region of the running poller `el` is in, made for its first part. It
@@ -40417,7 +42479,11 @@ sent_ahead_script() = h.script(Raw(raw"""
     live.replaceChildren(r);
   }
   // Part `n` of the operation whose poller `el` is in: parts land in order,
-  // once each; one that arrives early waits for those before it.
+  // once each; one that arrives early waits for those before it. A table's
+  // row updates in a part (`master_detail_table(...; update_rows)`) replace
+  // their rows where the table is, as in an htmx answer, and the rest of the
+  // part lands in the region. A part of row updates alone adds nothing to the
+  // region, so it does not replace a live result, whose rows it may update.
   function land(el, n, html) {
     var p = el && el.closest && el.closest('.treebar-poller');
     if (!p || !(n >= 1) || typeof html !== 'string') return;
@@ -40428,9 +42494,14 @@ sent_ahead_script() = h.script(Raw(raw"""
     for (var k = count(r) + 1; waiting[k] !== undefined; k++) {
       var part = waiting[k];
       delete waiting[k];
-      if (k === 1) placeLive(r, p);
       r.setAttribute(APPLIED, String(k));
       try {
+        if (typeof window.htmxoPartRowUpdates === 'function') part = window.htmxoPartRowUpdates(part, r);
+        if (part === null) continue;
+        if (!r.hasAttribute(PLACED)) {
+          r.setAttribute(PLACED, '');
+          placeLive(r, p);
+        }
         if (window.htmx && htmx.swap) {
           htmx.swap(r, part, { swapStyle: 'beforeend' }, { contextElement: r });
         } else {
@@ -40530,6 +42601,8 @@ semantic_refresh_script() = h.script(Raw(raw"""
 (function() {
   if (window.__htmxoSemanticRefresh) return;
   window.__htmxoSemanticRefresh = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   // A region swapped in moments ago gets its trigger listener when htmx
   // settles it; processing it first (idempotent) keeps a change made during
   // that settle from being dropped.
@@ -40553,7 +42626,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // `semantic_follow_script`); a field it returned to its default follows it.
     if (e.htmxoReset || !t || !t.hasAttribute || !t.hasAttribute(FOLLOWS)) return;
     Array.prototype.forEach.call(t.form ? t.form.elements : [t], function(c) {
-      if (c.name === t.name) c.removeAttribute(FOLLOWS);
+      if (fieldName(c) === fieldName(t)) c.removeAttribute(FOLLOWS);
     });
     t.removeAttribute(FOLLOWS);
   }
@@ -40586,8 +42659,10 @@ semantic_refresh_script() = h.script(Raw(raw"""
     Array.prototype.forEach.call(form.elements || form.querySelectorAll('input, select, textarea'), function(c) {
       if (!c.name || c.disabled || /^(submit|reset|button|image|file)$/.test(c.type)) return;
       if (submitted && c.hasAttribute(FOLLOWS)) return;
-      if (!values.has(c.name)) values.set(c.name, []);
-      var v = values.get(c.name);
+      var name = fieldName(c);
+      if (!values.has(name)) values.set(name, []);
+      if (emptyMarker(c)) return;
+      var v = values.get(name);
       if (c.type === 'radio') { if (c.checked) v.push(c.value); }
       else if (c.type === 'checkbox') {
         if (c.checked) v.push(c.value);
@@ -40604,7 +42679,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     function remember(c) {
       if (!c.form || !c.name) return;
       if (!forms.has(c.form)) forms.set(c.form, new Set());
-      forms.get(c.form).add(c.name);
+      forms.get(c.form).add(fieldName(c));
     }
     if (root.matches && root.matches('input, select, textarea')) remember(root);
     root.querySelectorAll('input, select, textarea').forEach(remember);
@@ -40622,15 +42697,15 @@ semantic_refresh_script() = h.script(Raw(raw"""
   document.addEventListener('change', function(e) {
     var t = e.target, form = t && t.form;
     if (!form || !t.name) return;
-    var old = snapshots.get(form), values = inputValues(form), value = values.get(t.name);
+    var old = snapshots.get(form), values = inputValues(form), value = values.get(fieldName(t));
     if (!old) { snapshots.set(form, values); return; }
-    var previous = old.get(t.name);
-    old.set(t.name, value);
+    var previous = old.get(fieldName(t));
+    old.set(fieldName(t), value);
     if (previous === value) return;
     // Clear overrides before htmx's change listener collects any parameters.
     // Includes form-associated placed controls and operation forms that read
     // a shared sidebar; an unrelated form with the same names stays untouched.
-    document.querySelectorAll('[data-htmxo-resets~=' + quoted(t.name) + ']').forEach(function(c) {
+    document.querySelectorAll('[data-htmxo-resets~=' + quoted(fieldName(t)) + ']').forEach(function(c) {
       if (sentForms(c).indexOf(form) >= 0) c.setAttribute(FOLLOWS, '');
     });
   }, true);
@@ -40641,12 +42716,20 @@ semantic_refresh_script() = h.script(Raw(raw"""
     sentForms(elt).forEach(function(root) {
       var fields = root.elements || root.querySelectorAll('input, select, textarea');
       Array.prototype.forEach.call(fields, function(c) {
-        if (c.name) (c.hasAttribute(FOLLOWS) ? follows : set)[c.name] = true;
+        if (c.name) (c.hasAttribute(FOLLOWS) ? follows : set)[fieldName(c)] = true;
       });
     });
     Object.keys(follows).forEach(function(name) {
       if (!set[name]) delete d.parameters[name];
     });
+    var markers = d.parameters.__htmxo_empty;
+    if (markers != null) {
+      markers = (Array.isArray(markers) ? markers : [markers]).filter(function(name) {
+        return !follows[name] || set[name];
+      });
+      if (markers.length) d.parameters.__htmxo_empty = markers;
+      else delete d.parameters.__htmxo_empty;
+    }
   });
   // An edit made while a reset refresh is in flight is newer than its
   // answer. Ask again with that edit before replacing the controls. Compare
@@ -40871,8 +42954,10 @@ url_state=true)`, the default). Each form marked `data-htmxo-address` names
 the inputs it keeps, with what each shows when the address names nothing.
 After the reader changes an input, each kept input whose value differs from
 that is written into the address (`history.replaceState`, no new history
-entry); one back at it, an empty one, one that does not apply (its
-control is hidden) and one that shows its computed default are left out. Other parameters, such as the tab's `?tab=`,
+entry); one back at it, a blank scalar, one that does not apply (its
+control is hidden) and one that shows its computed default are left out.
+An empty collection that differs from its default uses `__htmxo_empty=name`;
+an empty string item stays `name=`. Other parameters, such as the tab's `?tab=`,
 stay. The page shows the values its address names, so a reload or a shared
 link reopens the same inputs and results: the server applies them to a page
 it renders, and the script applies them to the controls when the page loads,
@@ -40905,6 +42990,8 @@ semantic_follow_script() = h.script(Raw(raw"""
 (function() {
   if (window.__htmxoSemanticFollow) return;
   window.__htmxoSemanticFollow = true;
+  function emptyMarker(c) { return c.name === '__htmxo_empty'; }
+  function fieldName(c) { return emptyMarker(c) ? c.value : c.name; }
   var PRESSED = /^(submit|reset|button|image|file)$/;
   var DELAY = 300;
   function regions() {
@@ -40940,6 +43027,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         }
         if (c.type === 'select-multiple') {
           Array.prototype.forEach.call(c.selectedOptions, function(o) { pairs.push([c.name, o.value]); });
+          if (!c.selectedOptions.length) pairs.push(['__htmxo_empty', c.name]);
           return;
         }
         pairs.push([c.name, c.value]);
@@ -40958,9 +43046,14 @@ semantic_follow_script() = h.script(Raw(raw"""
   function keyOf(region, pairs) {
     var reads = region.getAttribute('data-htmxo-reads');
     var wanted = reads === null ? null : reads.split(' ');
-    return JSON.stringify(pairs.filter(function(p) {
-      return wanted === null || readsName(wanted, p[0]);
-    }).sort());
+    var fields = new Map();
+    pairs.forEach(function(p) {
+      var marker = p[0] === '__htmxo_empty', name = marker ? p[1] : p[0];
+      if (wanted !== null && !readsName(wanted, name)) return;
+      if (!fields.has(name)) fields.set(name, []);
+      if (!marker) fields.get(name).push(p[1]);
+    });
+    return JSON.stringify(Array.from(fields).sort(function(a, b) { return a[0].localeCompare(b[0]); }));
   }
   function valid(region) {
     return formsOf(region).every(function(f) { return !f.checkValidity || f.checkValidity(); });
@@ -41081,15 +43174,16 @@ semantic_follow_script() = h.script(Raw(raw"""
   // The page's address keeps the inputs the reader set. Each form marked
   // `data-htmxo-address` names the inputs it keeps and what each shows when
   // the address names nothing. After the reader changes one, every kept input
-  // that differs from that is written into the address; one at it, an empty
-  // one and one that does not apply (hidden) are left out. Other parameters
+  // that differs from that is written into the address; one at it, a blank
+  // scalar and one that does not apply (hidden) are left out. Other parameters
   // (`tab`) stay. The entry is replaced, keeping htmx's history state.
   function valuesOf(form, name) {
     var values = null;
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (c.name !== name || c.disabled || PRESSED.test(c.type) || c.closest('[hidden]')) return;
+      if (fieldName(c) !== name || c.disabled || PRESSED.test(c.type) || c.closest('[hidden]')) return;
       if (c.hasAttribute(FOLLOWS)) return;
       values = values || [];
+      if (emptyMarker(c)) return;
       if (c.type === 'radio') { if (c.checked) values.push(c.value); return; }
       if (c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
@@ -41100,9 +43194,27 @@ semantic_follow_script() = h.script(Raw(raw"""
         Array.prototype.forEach.call(c.selectedOptions, function(o) { values.push(o.value); });
         return;
       }
-      if (c.value !== '' || c.hasAttribute('data-htmxo-choice-empty')) values.push(c.value);
+      if (c.value !== '' || c.type === 'hidden' || listed(form, name)) values.push(c.value);
     });
     return values;
+  }
+  function addressParams(search) {
+    var params = new Map(), empty = [];
+    new URLSearchParams(search).forEach(function(v, k) {
+      if (k === '__htmxo_empty') { empty.push(v); return; }
+      if (!params.has(k)) params.set(k, []);
+      params.get(k).push(v);
+    });
+    empty.forEach(function(k) { if (!params.has(k)) params.set(k, []); });
+    return params;
+  }
+  function addressQuery(params) {
+    var query = new URLSearchParams();
+    params.forEach(function(values, name) {
+      if (!values.length) query.append('__htmxo_empty', name);
+      else values.forEach(function(v) { query.append(name, v); });
+    });
+    return query.toString();
   }
   function numeric(form, name) {
     var c = form.elements.namedItem(name);
@@ -41110,39 +43222,40 @@ semantic_follow_script() = h.script(Raw(raw"""
   }
   function same(a, b, number) {
     if (!b || a.length !== b.length) return false;
-    var x = a.slice().sort(), y = b.slice().sort();
-    return x.every(function(v, i) {
-      return number ? Number(v) === Number(y[i]) : v === y[i];
+    return a.every(function(v, i) {
+      return number ? Number(v) === Number(b[i]) : v === b[i];
     });
   }
   // A list of records is kept as `name.<i>.label`, `name.<i>.on` (only when
   // off) and its fields. A changed preset list is self-contained: an explicit
   // request starts with field defaults, never the preset at the same index.
   // `key` is its name in the address (`addressName`).
-  function dropRecords(url, key) {
-    Array.from(url.searchParams.keys()).forEach(function(k) {
-      if (k.indexOf(key + '.') === 0) url.searchParams.delete(k);
+  function dropRecords(params, key) {
+    Array.from(params.keys()).forEach(function(k) {
+      if (k.indexOf(key + '.') === 0) params.delete(k);
     });
   }
-  function hasRecords(url, key) {
-    return Array.from(url.searchParams.keys()).some(function(k) { return k.indexOf(key + '.') === 0; });
+  function hasRecords(params, key) {
+    return Array.from(params.keys()).some(function(k) { return k.indexOf(key + '.') === 0; });
   }
   function recordDefaults(spec) {
     // Single-card address data from previously generated forms.
     return spec.entries || [{label: spec.label + ' 1', on: true, fields: spec.fields}];
   }
-  function writeRecords(url, form, name, spec, key, pinned) {
+  function writeRecords(params, form, name, spec, key, pinned) {
     var prefix = name + '.';
-    dropRecords(url, key);
+    dropRecords(params, key);
     var records = [];
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (!c.name || c.disabled || c.name.indexOf(prefix) !== 0 || PRESSED.test(c.type)) return;
-      var m = /^(\d+)\.(.+)$/.exec(c.name.slice(prefix.length));
+      var name = fieldName(c);
+      if (!name || c.disabled || name.indexOf(prefix) !== 0 || PRESSED.test(c.type)) return;
+      var m = /^(\d+)\.(.+)$/.exec(name.slice(prefix.length));
       if (!m) return;
       var i = Number(m[1]), key = m[2], rec = records[i] = records[i] || {fields: {}};
       if (key === 'on') { if (c.type === 'checkbox') rec.on = c.checked; return; }
       if (key === 'label') { rec.label = c.value; return; }
       if (c.closest('[hidden]')) return;
+      if (emptyMarker(c)) { rec.fields[key] = []; return; }
       if (c.type === 'radio') { if (c.checked) rec.fields[key] = [c.value]; return; }
       if (c.type === 'checkbox') {
         if (c.closest('[data-htmxo-multiple]')) {
@@ -41152,10 +43265,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       }
       if (c.type === 'select-multiple') {
         rec.fields[key] = Array.from(c.selectedOptions, function(o) { return o.value; });
-        if (!rec.fields[key].length) rec.fields[key].push('');
         return;
       }
-      rec.fields[key] = [c.value];
+      (rec.fields[key] = rec.fields[key] || []).push(c.value);
       rec.numeric = rec.numeric || {};
       if (c.type === 'number') rec.numeric[key] = true;
     });
@@ -41171,11 +43283,11 @@ semantic_follow_script() = h.script(Raw(raw"""
     })) return;
     records.forEach(function(rec, j) {
       var p = key + '.' + (j + 1) + '.';
-      url.searchParams.append(p + 'label', rec.label || '');
-      if (rec.on === false) url.searchParams.append(p + 'on', 'false');
+      params.set(p + 'label', [rec.label || '']);
+      if (rec.on === false) params.set(p + 'on', ['false']);
       Object.keys(rec.fields).forEach(function(k) {
         if (!spec.presets && atDefault(rec, defaults[0], k)) return;
-        rec.fields[k].forEach(function(v) { url.searchParams.append(p + k, v); });
+        params.set(p + k, rec.fields[k]);
       });
     });
   }
@@ -41204,8 +43316,9 @@ semantic_follow_script() = h.script(Raw(raw"""
   // Whether `name` is a list of values (checkboxes, a multiple select), whose
   // empty value is an empty selection.
   function listed(form, name) {
+    if ((form.getAttribute('data-htmxo-vectors') || '').split(' ').indexOf(name) >= 0) return true;
     return Array.prototype.some.call(form.elements, function(c) {
-      return c.name === name && (c.type === 'select-multiple' ||
+      return fieldName(c) === name && (emptyMarker(c) || c.type === 'select-multiple' ||
         (c.type === 'checkbox' && !!c.closest('[data-htmxo-multiple]')));
     });
   }
@@ -41215,7 +43328,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (!forms.length || forms.some(busy)) return;
     // The changed form last, so its value wins a name two forms keep.
     if (last && forms.indexOf(last) >= 0) forms.splice(forms.indexOf(last), 1), forms.push(last);
-    var url = new URL(location.href), apart = several();
+    var url = new URL(location.href), params = addressParams(url.search), apart = several();
     // The spelling of an app's input that the page does not write now goes
     // first: the plain one on a page of several apps (an app without a name
     // that keeps it writes it again below), the app's own on a page of one.
@@ -41224,8 +43337,8 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (!defaults || !scopeOf(form)) return;
       Object.keys(defaults).forEach(function(name) {
         var other = apart ? name : scopeOf(form) + '.' + name;
-        if (defaults[name] && defaults[name].records) dropRecords(url, other);
-        else url.searchParams.delete(other);
+        if (defaults[name] && defaults[name].records) dropRecords(params, other);
+        else params.delete(other);
       });
     });
     forms.forEach(function(form) {
@@ -41234,13 +43347,14 @@ semantic_follow_script() = h.script(Raw(raw"""
       Object.keys(defaults).forEach(function(name) {
         var key = addressName(form, name, apart);
         if (defaults[name] && defaults[name].records) {
-          writeRecords(url, form, name, defaults[name].records, key, false);
+          writeRecords(params, form, name, defaults[name].records, key, false);
           return;
         }
-        url.searchParams.delete(key);
+        params.delete(key);
         var values = valuesOf(form, name);
-        if (!values || !values.length || same(values, defaults[name], numeric(form, name))) return;
-        values.forEach(function(v) { url.searchParams.append(key, v); });
+        if (!values || same(values, defaults[name], numeric(form, name))) return;
+        if (!values.length && !listed(form, name)) return;
+        params.set(key, values);
       });
     });
     // An app's input the address leaves out reads the plain name when the page
@@ -41254,15 +43368,16 @@ semantic_follow_script() = h.script(Raw(raw"""
       Object.keys(defaults).forEach(function(name) {
         var key = addressName(form, name, apart);
         if (defaults[name] && defaults[name].records) {
-          if (hasRecords(url, name) && !hasRecords(url, key))
-            writeRecords(url, form, name, defaults[name].records, key, true);
+          if (hasRecords(params, name) && !hasRecords(params, key))
+            writeRecords(params, form, name, defaults[name].records, key, true);
           return;
         }
-        if (!url.searchParams.has(name) || url.searchParams.has(key)) return;
+        if (!params.has(name) || params.has(key)) return;
         var values = valuesOf(form, name);
-        (values && values.length ? values : ['']).forEach(function(v) { url.searchParams.append(key, v); });
+        params.set(key, values && (values.length || listed(form, name)) ? values : ['']);
       });
     });
+    url.search = addressQuery(params);
     if (url.href === location.href) return;
     history.replaceState(history.state, '', url);
     try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
@@ -41276,9 +43391,9 @@ semantic_follow_script() = h.script(Raw(raw"""
   function setControls(owner, name, wanted, changed) {
     var controls = owner.elements || owner.querySelectorAll('input, select, textarea');
     Array.prototype.forEach.call(controls, function(c) {
-      if (c.name !== name || PRESSED.test(c.type)) return;
-      if (c.hasAttribute('data-htmxo-choice-empty')) {
-        c.disabled = wanted.some(function(v) { return v !== ''; });
+      if (fieldName(c) !== name || PRESSED.test(c.type)) return;
+      if (emptyMarker(c)) {
+        c.disabled = wanted.length > 0;
         return;
       }
       var toggle = c.type === 'radio' || c.type === 'checkbox';
@@ -41289,7 +43404,7 @@ semantic_follow_script() = h.script(Raw(raw"""
           wanted[0] === 'true' : wanted.indexOf(c.value) >= 0;
       else if (c.type === 'select-multiple')
         Array.prototype.forEach.call(c.options, function(o) { o.selected = wanted.indexOf(o.value) >= 0; });
-      else c.value = wanted[0];
+      else c.value = wanted[0] === undefined ? '' : wanted[0];
       if ((toggle ? c.checked : c.value) !== before) changed.push(c);
     });
   }
@@ -41318,9 +43433,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       else if (number !== null && number === choiceNumber(value, kind)) equivalent = value;
     }
     Array.prototype.forEach.call(form.elements, function(c) {
-      if (c.name !== name || PRESSED.test(c.type)) return;
+      if (fieldName(c) !== name || PRESSED.test(c.type)) return;
       if (c.hasAttribute('data-htmxo-choice-empty')) {
-        offered = offered || wanted.every(function(v) { return v === ''; });
+        offered = offered || wanted.length === 0;
         return;
       }
       if (c.type !== 'radio' && c.type !== 'select-one') return;
@@ -41333,7 +43448,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     return equivalent === null ? null : [equivalent];
   }
   function applyAddress() {
-    var params = new URLSearchParams(location.search), changed = [];
+    var params = addressParams(location.search), changed = [];
     document.querySelectorAll('form[data-htmxo-address]').forEach(function(form) {
       var defaults = addressOf(form);
       if (!defaults) return;
@@ -41346,13 +43461,13 @@ semantic_follow_script() = h.script(Raw(raw"""
         var own = scopeOf(form) ? scopeOf(form) + '.' + name : null;
         var key = own && params.has(own) ? own : name;
         var notice = choiceNotice(form, name);
-        var wanted = params.getAll(key);
+        var wanted = params.get(key);
+        if (!wanted) return;
         // The live page already resolved this exact input, including typed
         // wire spellings such as "03" for the integer option 3.
         if (notice && wanted.length === 1 && notice.dataset.htmxoRequested === wanted[0]) return;
         if (notice) notice.hidden = true;
-        if (!wanted.length) return;
-        if (notice && wanted.length === 1 && wanted[0] === '') return;
+        if (notice && !listed(form, name) && wanted.length === 1 && wanted[0] === '') return;
         // Its own name with no value: the app shows its default.
         if (key === own && !listed(form, name) &&
             wanted.every(function(v) { return v === ''; })) return;
@@ -41498,7 +43613,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var found = [];
     formsOf(region).forEach(function(form) {
       Array.prototype.forEach.call(form.elements, function(c) {
-        if (c.name === name && !PRESSED.test(c.type)) found.push(c);
+        if (fieldName(c) === name && !PRESSED.test(c.type)) found.push(c);
       });
     });
     return found;
@@ -41567,7 +43682,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var invalid = [];
     formsOf(region).forEach(function(form) {
       Array.from(form.elements).forEach(function(c) {
-        if (c.hasAttribute('data-htmxo-invalid') && (names === null || readsName(names, c.name)))
+        if (c.hasAttribute('data-htmxo-invalid') && (names === null || readsName(names, fieldName(c))))
           invalid.push(c);
       });
     });
@@ -41589,6 +43704,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         var v = el.getAttribute(a);
         if (v && at.test(v)) el.setAttribute(a, v.replace(at, fresh));
       });
+      if (emptyMarker(el) && at.test(el.value)) el.value = el.value.replace(at, fresh);
       if (el.id && id.test(el.id)) el.id = el.id.replace(id, suffix);
       ['for', 'aria-describedby', 'aria-controls', 'aria-labelledby', 'popovertarget', 'list'].forEach(function(a) {
         var v = el.getAttribute(a);
@@ -41608,7 +43724,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var own = scopeOf(form) + '.' + name + '.', prefix = name + '.';
     if (Array.from(params.keys()).some(function(k) { return k.startsWith(own); })) prefix = own;
     var rows = new Map();
-    params.forEach(function(v, k) {
+    params.forEach(function(values, k) {
       if (!k.startsWith(prefix)) return;
       var match = /^(\d+)\.(.+)$/.exec(k.slice(prefix.length));
       if (!match) return;
@@ -41616,7 +43732,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (!rows.has(i)) rows.set(i, new Map());
       var row = rows.get(i);
       if (!row.has(key)) row.set(key, []);
-      row.get(key).push(v);
+      Array.prototype.push.apply(row.get(key), values);
     });
     if (!rows.size) return;
     rememberPresets(group);
@@ -41910,7 +44026,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     Array.prototype.forEach.call(document.forms, function(form) {
       if (!form.matches('.htmxo-semantic-context, .htmxo-semantic-inputs, [data-htmxo-address]')) return;
       Array.prototype.forEach.call(form.elements, function(c) {
-        if (c.name === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
+        if (fieldName(c) === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
       });
     });
     return found;
@@ -41924,7 +44040,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var group = first.closest('[data-htmxo-multiple]');
     if (group) {
       var boxes = Array.from(group.querySelectorAll('input[type="checkbox"]:not(:disabled)'));
-      var desired = new Set(values.length === 1 && values[0] === '' ? [] : values);
+      var desired = new Set(values);
       var available = new Set(boxes.map(function(c) { return c.value; }));
       if (Array.from(desired).some(function(v) { return !available.has(v); })) return false;
       chosen();
@@ -41936,6 +44052,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (changed) boxes[0].dispatchEvent(new Event('change', {bubbles: true}));
       return true;
     }
+    if (emptyMarker(first)) return false;
     if (first.type === 'radio') {
       var radio = controls.find(function(c) { return c.value === value && !c.matches(':disabled'); });
       if (!radio) return false;
@@ -41952,7 +44069,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     }
     if (first.tagName === 'SELECT') {
       var options = Array.prototype.slice.call(first.options);
-      var selection = first.multiple && values.length === 1 && value === '' ? [] : values;
+      var selection = values;
       if ((!first.multiple && selection.length !== 1) || !selection.every(function(v) {
         return options.some(function(o) { return o.value === v && !o.matches(':disabled'); });
       })) return false;
@@ -42084,7 +44201,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   function redrawn(holder, changed) {
     var reads = (holder.getAttribute('data-htmxo-depends') || '').split(' ');
     return changed.some(function(c) {
-      return (c.name && reads.indexOf(c.name) >= 0) ||
+      return (c.name && reads.indexOf(fieldName(c)) >= 0) ||
         (holder.getAttribute('hx-trigger') === 'change' && holder.contains(c));
     });
   }
@@ -42110,7 +44227,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         if (d && d.records) { resetRecords(form, name, d.records, changed); return; }
         if (follows.indexOf(name) >= 0) {
           var fields = Array.prototype.filter.call(form.elements, function(c) {
-            return c.name === name && !PRESSED.test(c.type) && !c.hasAttribute(FOLLOWS);
+            return fieldName(c) === name && !PRESSED.test(c.type) && !c.hasAttribute(FOLLOWS);
           });
           if (!fields.length) return;
           // Marked before any change is announced, so no request sends it.
@@ -42736,6 +44853,14 @@ line the section's number in a column of its own and its title as a link,
 deeper levels indented, no list markers, although Pico lays out every `nav` as
 a horizontal menu.
 
+On a touch screen (`pointer: coarse`, a phone's desktop view included) the
+small controls are at least 44 px tall: a pinned term box's link to the
+glossary, a table's "Columns" button with its rows and Reset, the contents
+links. A column's ⓘ keeps its size and place in the heading, and a 44 × 44 px
+target is laid over it, so a heading is as high and as wide as with a mouse. A
+mouse leaves them as they are. [`caption_style`](@ref) does the same for a
+caption's buttons.
+
 Class prefixes:
 - `u-`            general utilities (display, layout, typography, spacing)
 - `u-text-*`      semantic text colors mapped to `--htmxo-*` tokens
@@ -42989,32 +45114,39 @@ htmxo_utility_styles() = h.style(Raw("""
    `a` would read as one more link, and its download-button look is in
    `pico_bridge()`, because only an unlayered rule restyles Pico's links). A group
    falls to a bare `div`, so without this rule it renders as nothing at all and
-   its children merely stack. Laid out as a row that WRAPS: siblings share the
-   width and each keeps a minimum before the row breaks, so a pair of figures
-   sits side by side on a wide viewport and stacks on a narrow one with no
-   consumer input — which is what a "run" reads like. `min-width: 0` lets a wide
-   child (a table, a `pre`) scroll inside its own box instead of blowing the row
-   out. Each sibling is also a size container, so what it holds can lay out by
-   its width: a definition list in a narrow card stacks (the `@container` rule
-   below the `dl` rules). Its width comes from the row, not its content, so the
-   container changes nothing in an ordinary layout; in a parent that sizes to
-   its content (an inline-block, an auto-width table cell) a container's
-   content would count as zero width, so it counts as one basis instead. Apps
-   that want a different run width set the variables in their own scoped
-   stylesheet — never inline:
+   its children merely stack. Laid out as an even GRID: as many equal columns
+   as fit at the minimum width, so a row of cards wraps onto as many rows as
+   it needs and a short last row keeps the column width of the rows above
+   (a flex row let a lone last card stretch across the whole row; user pick on
+   decision 0isvs55). `auto-fit` drops the columns no item fills, so a run that
+   fits on one row still fills it: a pair of figures sits side by side on a
+   wide viewport and stacks on a narrow one, with no consumer input.
+   `min(…, 100%)` makes one column of a container narrower than the minimum.
+   Items in one row share its height, so cards in a row end on one line; a
+   disclosure keeps its own, since it is drawn as a bordered box and a closed
+   one beside an open one would show a tall empty frame. `min-width: 0` lets a
+   wide child (a table, a `pre`) scroll inside its own box instead of blowing
+   the row out. Each sibling is also a size container, so what it holds can lay
+   out by its width: a definition list in a narrow card stacks (the
+   `@container` rule below the `dl` rules). Its width comes from the column,
+   not its content, so the container changes nothing in an ordinary layout; in
+   a parent that sizes to its content (an inline-block, an auto-width table
+   cell) the group is one column, and a container's content would count as
+   zero width, so it counts as one minimum instead. Apps that want a different
+   run width set the variables in their own scoped stylesheet — never inline:
        .my-app-wide-run { --htmxo-semantic-group-min: 30rem; } */
 .htmxo-semantic-group {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: start;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(var(--htmxo-semantic-group-min, 20rem), 100%), 1fr));
+    align-items: stretch;
     gap: var(--htmxo-semantic-group-gap, 1rem);
 }
 .htmxo-semantic-group > * {
-    flex: 1 1 var(--htmxo-semantic-group-min, 20rem);
     min-width: 0;
     container-type: inline-size;
     contain-intrinsic-inline-size: var(--htmxo-semantic-group-min, 20rem);
 }
+.htmxo-semantic-group > details { align-self: start; }
 
 /* `SemanticMetric` is the OTHER element with no HTML counterpart (see the group
    comment above): a label/value pair lowers to a `span` next to a `strong`, and
@@ -43385,6 +45517,23 @@ div.htmxo-private::before { display: table; margin-block-end: .35rem; }
 .htmxo-term > a:hover,
 .htmxo-term > a:focus-visible { text-decoration-style: solid; }
 
+/* A glossary in its browse form (`glossary_section`). Collapsed, its bar holds
+   its heading, in the line of the chevron, and its size after a dot. Its
+   entries are cards: the term first, in bold; the one a link opens is
+   highlighted as the list's entry is. Unlayered, because Pico's headings and
+   the deck's cards are. */
+.htmxo-glossary-disclosure > summary > :is(h1, h2, h3, h4, h5, h6) { display: inline; margin: 0; }
+.htmxo-glossary-size { color: var(--htmxo-muted, GrayText); font-size: .875rem; font-weight: normal; white-space: nowrap; }
+.htmxo-glossary-size::before { content: "·" / ""; margin-inline: .5em; }
+.htmxo-glossary-deck .htmxo-glossary-term { margin-bottom: .25rem; font-weight: bold; }
+.htmxo-glossary-deck .htmxo-glossary-term > dfn { font-style: normal; }
+.htmxo-glossary-deck .htmxo-deck-card p:not(:last-child) { margin-bottom: .5rem; }
+.htmxo-glossary-deck .htmxo-deck-card small { display: block; }
+.htmxo-glossary-deck .htmxo-deck-card:target {
+    background: var(--pico-mark-background-color, Mark);
+    border-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+
 /* While its request is in flight, htmx itself adds `htmx-request` to the
    triggering element (core `requestClass` — no HTMXObjects JS needed), so
    this rule fires on every page carrying this block, including hand-built
@@ -43742,7 +45891,9 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    (`--htmxo-table-toolbar-h`) and the header (`--htmxo-table-head-h`), and
    marks a `.table-wrap` whose table fits it `data-htmxo-width="fits"` (no
    sideways scroll box, so the header sticks to the window) or `"wide"` (a
-   window-tall box scrolling both ways, its header stuck at the box top);
+   window-tall box scrolling both ways, its header stuck at the box top, or
+   as far below it as the page has scrolled the box's top under the line:
+   the runtime gives the header the box's top as `--htmxo-box-top`);
    without the runtime the wrapper keeps its sideways scroll. A table inside
    another table's cell does not stick to the window; a wide one is that box
    too, as tall as the window below the outer table's line and header, with
@@ -43755,7 +45906,20 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    its leaves, and the header's bottom rule scrolled away with them. Separate
    borders with no spacing belong to their cells and stick with them; Pico's
    cells draw only a bottom border, so a table that is not stuck looks the
-   same. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
+   same. On a page zoomed by a pinch (a phone's desktop view) the header's
+   cells fall on fractions of a screen pixel, and the rows scrolled beneath
+   showed through each pixel that a cell covers only in part: as dotted lines
+   where two cells meet, along the header's edges and in the pixel row at its
+   top, which a wide table's box rounds its clip out to. So each stuck header
+   cell lays the line's background (`--htmxo-sticky-bg`) beneath it, a pixel
+   past its sides and two above its top, down to the foot of its rule (Pico's
+   `--pico-border-width`): an `::after` box under every cell of the header
+   (`z-index: -1` in the header's stacking context), so it covers no cell's
+   text or rule, only what lies behind them. The cell is `position: relative`
+   to hold it, with no specificity: a cell an app positions holds it as well.
+   A header that does not stick (in a cell, and not wide) has none. Header
+   text is then drawn in subpixel colours throughout, as a plain header's
+   already was. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
    unlayered. */
 .htmxo-table-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
 .htmxo-table-toolbar[hidden], .htmxo-table-toolbar > label[hidden] { display: none; }
@@ -43767,14 +45931,27 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
 .htmxo-table-toolbar[data-htmxo-sticky] { position: sticky; top: var(--htmxo-sticky-top, 0px); z-index: 3; padding-block: .35rem; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); }
 table[data-htmxo-sticky] { border-collapse: separate; border-spacing: 0; }
 table[data-htmxo-sticky] > thead { position: sticky; top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px)); z-index: 2; }
+:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th { position: relative; }
+:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th::after { content: ""; position: absolute; inset: -2px -1px calc(-1 * var(--pico-border-width, 0px)) -1px; z-index: -1; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); pointer-events: none; }
 table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 .table-wrap[data-htmxo-width="fits"] { overflow: visible; }
 .table-wrap[data-htmxo-width="wide"] { overflow: auto; max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); }
-.table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { top: 0; }
+.table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { top: max(0px, calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-box-top, 100vh))); }
 .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: var(--htmxo-table-head-h, 0px); }
+/* A wide table's open detail is read where the table sits: its content takes
+   the box's visible width, not the table's, and stays at the box's start while
+   the columns scroll sideways, so its text wraps at the box's edge. The table
+   runtime measures that width less the detail cell's inline padding
+   (`--htmxo-detail-box-w`) and the cell's start padding (`-start`). A table in
+   the detail wider than that is a box of its own; any other block that wide
+   needs one from its app (`overflow-x: auto`), as in a row: the detail itself
+   is no scroll box, so it clips no field help or menu. */
+.table-wrap[data-htmxo-width="wide"] > table > tbody > tr[id^="detail-"] > td > :is(.htmxo-md-detail, .htmxo-md-detail-slot) {
+    position: sticky; inset-inline-start: var(--htmxo-detail-box-start, 0px); max-inline-size: var(--htmxo-detail-box-w, none);
+}
 :is(td, th) .htmxo-table-toolbar[data-htmxo-sticky], :is(td, th) table[data-htmxo-sticky] > thead { position: static; }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] { max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px) - var(--htmxo-table-head-h, 0px)); }
-:is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { position: sticky; z-index: 1; }
+:is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead { position: sticky; top: 0; z-index: 1; }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > thead th { background-color: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); }
 :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 /* A `presentation=:tabs` page's result taller than its bound
@@ -43802,15 +45979,19 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    column breaks inside its cell instead of running into the next one; in a
    row's own cells that includes a word in an inline block, such as Pico's
    `code`. A detail row's content never sizes the columns, held or not: it
-   fills the width they give it, and its words break only where they must
+   fills the width they give it (a wide table's: its box's visible width, see
+   above), and its words break only where they must
    (`break-word`), so a table inside it keeps the widths its words give it.
-   `!important` beats Pico's `[hidden] { display: none !important }`. */
+   `!important` beats Pico's `[hidden] { display: none !important }`. Stand-in
+   rows (`data-htmxo-provisional`) stay out of the sizing of a table that also
+   holds other rows (`data-htmxo-columns-stand-ins`), hidden or not. */
 .htmxo-interval-bounds { display: inline-block; max-inline-size: 100%; }
 :where(table[data-htmxo-columns-tight] > thead > tr, table[data-htmxo-columns-tight] > tbody > tr:not([id^="detail-"])) > :is(td, th) {
     padding-inline: calc(var(--pico-spacing) / 2);
 }
 table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-interval-bounds { white-space: nowrap; }
 table[data-htmxo-columns^="sizing"] > tbody > tr[hidden]:not([id^="detail-"]) { display: table-row !important; visibility: collapse; }
+table[data-htmxo-columns^="sizing"][data-htmxo-columns-stand-ins] > tbody > tr[data-htmxo-provisional]:not([id^="detail-"]) { display: none !important; }
 table[data-htmxo-columns^="sizing"][data-htmxo-columns-break] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
 table[data-htmxo-columns="held"] { table-layout: fixed; }
 table[data-htmxo-columns="held"] > tbody > tr > :is(td, th) { overflow-wrap: break-word; }
@@ -43864,6 +46045,30 @@ nav.htmxo-contents li > a:hover > span:last-child { text-decoration: underline; 
 nav.htmxo-contents .htmxo-section-number { flex: 0 0 2.25em; font-variant-numeric: tabular-nums; }
 nav.htmxo-contents ol ol .htmxo-section-number { flex-basis: 2.75em; }
 nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
+
+/* On a touch screen (a phone, a tablet, a phone's desktop view) the small
+   controls are targets a finger can hit: at least 44 px tall, by padding, not
+   larger text (Apple's guideline; WCAG 2.5.5). A pinned term box's link to the
+   glossary, a table's column menu button, its rows and Reset, and the contents
+   links. A column's ⓘ keeps its size and place, so a heading is as high and
+   as wide as with a mouse: a 44 px square centred on its glyph, which takes
+   no room, is the target. The glyph's own span carries it, because the mark
+   can break after its leading space and a split box would anchor it at the
+   space. The square is the glyph's `::before`, kept on the glyph's line by
+   `nowrap`: Chromium may break a line at an out-of-flow box, and at the
+   glyph's start that is just after the space, where a line may break anyway.
+   As an `::after` it let the mark's right padding wrap alone, so the glyph
+   stayed on a line a mouse wraps it from. A mouse leaves them as above.
+   UNLAYERED, beside the rules it enlarges. */
+@media (pointer: coarse) {
+  .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
+  .htmxo-column-menu-holder > .htmxo-column-menu-toggle,
+  .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
+  .htmxo-column-menu label { min-height: 44px; margin: 0; }
+  nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
+  .htmxo-column-help-glyph { position: relative; white-space: nowrap; }
+  .htmxo-column-help-glyph::before { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+}
 """))
 
 # --- Request feedback ---
@@ -45341,7 +47546,9 @@ end
 include("live_thread.jl")
 include("pdf_text_layer.jl")
 include("pdf_panel.jl")
+include("swipe_row.jl")
 include("card_deck.jl")
+include("code_editor.jl")
 
 """
     loading_indicator_script()
@@ -45381,6 +47588,14 @@ spaces `nav li` and `nav a` unlayered, and an unlayered declaration beats
 every `@layer htmxo` one regardless of specificity, so layered rules left the
 open tab floating above its rule. Auto-included by `htmx()`; inject manually
 via `extra_head` if you're building your own `<head>`.
+
+On a phone (a touch screen narrower than 576 px, `_SWIPE_ROW_MEDIA`) a tab bar
+too wide for the screen stays one row that the finger swipes sideways, as a
+gallery's tag chips do, instead of wrapping onto rows that push the panel down.
+With [`tabset_script`](@ref) the open tab is scrolled into view, and the edge
+with more tabs beyond it fades and shows a 44 px › or ‹ button that scrolls
+the bar (`data-htmxo-swipe-cut`, the swipe-row runtime's own style). A
+phone's desktop view, a tablet and a mouse keep the wrapping bar.
 """
 tabset_styles() = h.style(Raw("""
 .tabset > nav {
@@ -45428,6 +47643,17 @@ tabset_styles() = h.style(Raw("""
 .tabset > .tab-panel {
     padding: 1rem 0 0;
 }
+@media $(_SWIPE_ROW_MEDIA) {
+    .tabset > nav > ul {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-width: none;
+    }
+    .tabset > nav > ul::-webkit-scrollbar { display: none; }
+    .tabset > nav > ul > li { flex: none; }
+    .tabset > nav > ul > li > a { white-space: nowrap; }
+}
 """))
 
 # How a tab opens, in the browser: tab `a` of the tabset `ts` reads as the open
@@ -45452,13 +47678,24 @@ JS that opens a [`tabset`](@ref)'s tabs, keeps the open tab in the page URL and
 operates the tabs from the keyboard. A tab click shows the tab's panel and
 replaces the tabset's URL parameter with the tab's name, and a page opened with
 that parameter — reloaded, reached with Back, or a shared link — shows the
-named tab. The arrow keys, Home and End move the focus along the tabs, and
-Enter or Space opens the focused one. It needs no other library: a page that
+named tab. A link or an address that names an element in a hidden panel, such
+as a glossary entry on another tab, opens that panel's tab, and the tab of each
+tabset around it, with a click on the tab, once the browser has followed the
+link ([`url_anchor_script`](@ref) calls `window.htmxoTabReveal`): the tab is
+written on the link's own history entry, and Back and Forward between the
+page's entries show the tabs their addresses name. The arrow keys, Home and
+End move the focus along the tabs, and Enter or Space opens the focused one.
+On a phone, where a too-wide tab bar is
+one row that swipes sideways ([`tabset_styles`](@ref)), it keeps the open tab
+in view and fades the edge with more tabs beyond it, with a button there that
+scrolls the bar: it carries the swipe-row
+runtime (`window.htmxoSwipeRow`) that a gallery's chips and a deck's pills use,
+and hands it each tab bar. It needs no other library: a page that
 loads neither htmx nor hyperscript opens its tabs too, and htmx only fetches a
 lazy tab. Auto-included by `htmx()`; inject manually via `extra_head` (next to
 [`tabset_styles`](@ref)) if you're building your own `<head>`.
 """
-tabset_script() = h.script(Raw("""
+tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
 (() => {
     if (window.htmxoTabset) return;
     const links = ts => Array.from(ts.querySelectorAll(':scope > nav a[data-tab-name]'));
@@ -45467,10 +47704,19 @@ tabset_script() = h.script(Raw("""
     const panelOf = (ts, a) => ts.querySelector(':scope > .tab-panel[data-panel="' + a.dataset.panel + '"]');
     const recording = ts => Boolean(ts.dataset.tabParam) && !ts.closest('.htmxo-embed');
     const show = $(_TABSET_SHOW);
+
+    // On a phone a too-wide tab bar is one row that swipes sideways
+    // (`tabset_styles`): the swipe-row runtime keeps the open tab in view,
+    // sideways only, so the page never moves, and fades the edge the row is
+    // cut at, with a button there. It watches the row's size, so a tab bar in a panel that opens
+    // is fitted as it shows.
+    const swipe = ts => window.htmxoSwipeRow(ts.querySelector(':scope > nav > ul'), '[role=tab][aria-selected="true"]');
+
     // Opens tab `a` and makes it the tabset's one stop in the page's Tab order.
     const select = (ts, a) => {
         show(ts, a);
         tabs(ts).forEach(t => t.setAttribute('tabindex', t === a ? '0' : '-1'));
+        swipe(ts);
     };
     const stop = e => e.stopPropagation();
     // A tabset of an app (`url_scope`, its address name) keeps its tab under
@@ -45542,14 +47788,28 @@ tabset_script() = h.script(Raw("""
     // Called by the script each tabset renders as its last child, so it runs
     // while the tabset is inserted: during parsing, or on an htmx swap before
     // htmx's settle-time processing. The URL's tab shows from the start.
-    const warned = new Set();
+    // `initial` keeps the tab it showed before that: the tab Back and Forward
+    // show for an address that names none.
+    const warned = new Set(), initial = new WeakMap();
     window.htmxoTabset = ts => {
+        // Taken over from the tabset's own opener (`_TABSET_INSERTED`), which
+        // made every tab a stop in the Tab order: the open one is again the one.
+        const all = tabs(ts);
+        if (all.length && !all.some(t => t.hasAttribute('tabindex'))) {
+            const on = all.find(t => t.getAttribute('aria-selected') === 'true') || all[0];
+            all.forEach(t => t.setAttribute('tabindex', t === on ? '0' : '-1'));
+        }
+        swipe(ts);
         const aside = ts.querySelector(':scope > aside[data-htmxo-fold-below]');
         if (aside) {
             placeSidebar(aside);
             window.addEventListener('resize', resizeSidebars);
         }
         if (!recording(ts)) return;
+        if (!initial.has(ts)) initial.set(ts, links(ts).find(l => l.classList.contains('contrast')));
+        // A tab the reader opened before the script ran stays open (and is the
+        // one Back and Forward show for an address that names none).
+        if (ts.htmxoTabPicked) return;
         const params = new URLSearchParams(location.search);
         const key = readKey(ts, params);
         const name = params.get(key);
@@ -45614,6 +47874,48 @@ tabset_script() = h.script(Raw("""
         history.replaceState(history.state, '', url);
         if (window.htmx) try { sessionStorage.setItem('htmx-current-path-for-history', url.pathname + url.search); } catch (_) {}
     }, true);
+
+    // A link or an address that names an element in a hidden panel (a
+    // glossary entry on another tab) opens the panel's tab, and the tab of
+    // every tabset around it, outermost first, with a click on the tab: the
+    // tab opens as the reader's click opens it, a lazy one loads, and its
+    // name goes into the address. `url_anchor_script` calls it once the
+    // browser has followed the link, so the name is written on the link's
+    // own history entry and Back shows the tab the reader was on. Without
+    // `landing` (a reload, Back or Forward) a tabset whose tab the address
+    // names keeps that tab. True when a tab opened.
+    const HIDDEN = '.tabset > .tab-panel.u-hidden';
+    window.htmxoTabReveal = (target, landing) => {
+        const panels = [], params = new URLSearchParams(location.search);
+        for (let p = target.closest(HIDDEN); p; p = p.parentElement.closest(HIDDEN)) panels.unshift(p);
+        let opened = false;
+        for (const p of panels) {
+            const ts = p.parentElement;
+            const a = ts.querySelector(':scope > nav [role=tab][data-panel="' + p.dataset.panel + '"]');
+            if (!a || (!landing && recording(ts) && params.get(readKey(ts, params)) !== null)) break;
+            a.click();
+            opened = true;
+        }
+        return opened;
+    };
+
+    // Back and Forward between entries of one page show the tabs their
+    // addresses name (a link into a hidden panel wrote its tab on its own
+    // entry); a tabset the address names no tab for shows the tab it showed
+    // when it reached the page (`initial`). So does a page htmx restores on
+    // Back or Forward, whether from its snapshot or fetched anew: the
+    // snapshot shows the tab it was taken on, the fetched page its default.
+    const showAddressed = () => {
+        const params = new URLSearchParams(location.search);
+        document.querySelectorAll('.tabset[data-tab-param]').forEach(ts => {
+            if (!recording(ts)) return;
+            const name = params.get(readKey(ts, params));
+            const a = name === null ? initial.get(ts) : links(ts).find(l => l.dataset.tabName === name);
+            if (a && !a.classList.contains('contrast')) select(ts, a);
+        });
+    };
+    window.addEventListener('popstate', showAddressed);
+    document.addEventListener('htmx:historyRestore', showAddressed);
 
     // The arrow keys, Home and End move the focus; Enter (a link's own click)
     // or Space opens the focused tab. Moving the focus opens nothing: it would
@@ -45737,19 +48039,25 @@ _tabset_name_attrs(url_param, names, i) = (; data_tab_name=names[i])
 # its markup lands and needs no library for it. Such a page cannot move the
 # focus along the tabs, so there every tab stays a stop in the page's Tab
 # order, opened with Enter. The click goes no further up than the tabset, as
-# with the script (`tabset_script`'s click listener).
-const _TABSET_INSERTED = "(window.htmxoTabset || (ts => {" *
+# with the script (`tabset_script`'s click listener). A page whose scripts run
+# after its first paint (`htmx(...; scripts=:after_paint)`) opens its tabs so
+# until the script has run, which then takes the tabset over (`htmxoReady`):
+# its click listener stops the click before this one sees it.
+const _TABSET_INSERTED = "(ts => {" *
+    "if (window.htmxoTabset) return htmxoTabset(ts);" *
     "ts.querySelectorAll(':scope > nav [tabindex]').forEach(a => a.removeAttribute('tabindex'));" *
     "ts.addEventListener('click', e => {" *
     "const a = e.target instanceof Element ? e.target.closest('.tabset > nav [role=tab]') : null;" *
     "if (!a || a.closest('.tabset') !== ts) return;" *
     "e.preventDefault();" *
     "e.stopPropagation();" *
+    "ts.htmxoTabPicked = true;" *
     "(" * _TABSET_SHOW * ")(ts, a);" *
     "});" *
-    "ts.dataset.tabParam && !ts.closest('.htmxo-embed') && " *
+    "const warn = () => ts.dataset.tabParam && !ts.closest('.htmxo-embed') && " *
     "console.warn('tabset: tabset_script() is not on this page, so the open tab is not kept in the URL');" *
-    "}))(document.currentScript.parentElement)"
+    "window.htmxoReady ? htmxoReady(() => window.htmxoTabset ? htmxoTabset(ts) : warn()) : warn();" *
+    "})(document.currentScript.parentElement)"
 
 # The tab bar or one panel of a `tabset`, in every format. HTML and HXML write
 # the node as the browser shows it. Markdown, which a `?plain` reader or a PDF
@@ -45836,6 +48144,7 @@ _tabset_key(x::Node, h::UInt) =
 _tabset_key_children(children) =
     any(c -> c isa _CaptionNumber, children) ? filter(c -> !(c isa _CaptionNumber), children) : children
 _tabset_key(x::_TabsetPart, h::UInt) = _tabset_key(x.node, h)
+_tabset_key(x::_CaptionTitle, h::UInt) = _tabset_key(x.strong, hash(x.level, h))
 _tabset_key(x::HtmlOnly, h::UInt) = _tabset_key(x.content, h)
 _tabset_key(x::ReportView, h::UInt) = _tabset_key(x.content, h)
 _tabset_key(x::Private, h::UInt) = _tabset_key(x.public, hash("private", h))
@@ -45941,6 +48250,16 @@ that should land on the tab names the tabset's `id` too, `?tab=trends#sample-tab
 the browser scrolls to it, and an `htmx()` page keeps it there while lazy parts
 load after the page, and scrolls to a tabset that arrives in a fragment
 ([`url_anchor_script`](@ref)).
+
+A link to an element in a hidden panel, such as a glossary entry on another tab,
+a heading or a table row, opens that panel's tab, and the tab of each tabset
+around it, as a click on the tab does; so does a page opened at such an `#id`.
+The tab is written on the link's own history entry, so Back shows the tab the
+reader was on and Forward the linked one; a reload keeps the tab its address
+names. [`url_anchor_script`](@ref) does this, which [`htmx`](@ref) pages carry.
+This holds on an entry htmx made (`hx-push-url`) as well: Back to it keeps the
+page and shows its tab. A page htmx restores on Back or Forward shows the tab
+its address names, whether htmx swaps in its snapshot or fetches it anew.
 
 `active` picks the tab shown when the URL names none, by position or by name
 (`active="sonden"`). Keeping the tab in the URL needs [`tabset_script`](@ref),
@@ -46536,6 +48855,14 @@ chip narrows, and a chip that would leave no card is disabled; with
 box (a card must pass both), and a section with no card left is hidden,
 as with search. A section without tags gets no chips.
 
+On a phone (a touch screen narrower than 576 px) the toolbar keeps its place
+at the top but is slimmer, about 52 px, and a section's chips are one row
+that the finger swipes sideways, each chip a 44 px target, instead of rows
+that push the first card off the screen. The controller keeps a pressed chip
+in view and fades the edge where more chips lie beyond, with a 44 px › or ‹
+button there that scrolls the row. A phone's desktop
+view, a tablet and a mouse keep the layout as it is.
+
 Each section carries `id` = its section key (`<section id="2-software"
 data-section="2-software">`), as each card carries its card id, so a page's
 nav links reach it with `href="#2-software"`. A section key equal to a card
@@ -46693,9 +49020,11 @@ The inline JS that wires up the gallery toolbar. Returned as a string
 so it can be embedded as `h.script(gallery_controls_script())`. Idempotent:
 running it multiple times against the same root is harmless (each run
 re-binds listeners on the same elements; classes are re-derived from
-the current input/select state).
+the current input/select state). It carries the swipe-row runtime
+(`window.htmxoSwipeRow`), which on a phone keeps a section's one-row tag
+chips scrolled to a pressed chip.
 """
-gallery_controls_script() = """
+gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
 (() => {
     // Initialize every uninitialized `.htmxo-gallery-root` on the page,
     // not just the closest one to the current script. htmx may execute
@@ -46732,6 +49061,9 @@ gallery_controls_script() = """
             chipsOf(group).forEach(b => b.setAttribute('aria-pressed',
                 String(wanted.includes(b.dataset.tag))));
         });
+        // On a phone a section's chips are one row that swipes sideways
+        // (the sheet); its first pressed chip is kept in view.
+        chipGroups().forEach(group => window.htmxoSwipeRow(group, '[aria-pressed="true"]'));
 
         const haystack = c => (c.dataset.searchText
             || (c.textContent || '').toLowerCase().replace(/\\s+/g, ' ').trim());
@@ -47277,6 +49609,8 @@ include("routes/service_topology_view.jl")
 function __init__()
     # Per-process error log dir for caught route exceptions.
     ERROR_DIR[] = get(ENV, "HTMXO_ERROR_DIR", joinpath(tempdir(), "htmxo_errors"))
+    # The interactive threads requests run on, away from thread 1.
+    _init_request_threads!()
     _clear_operation_polls!()
     _RUNTIME_SESSION_SALT[] = rand(Random.RandomDevice(), UInt)
     isassigned(_managed_root_release_handler) ||
@@ -47286,6 +49620,9 @@ function __init__()
     # A part a worker-bound body sends ahead comes back as a requester message.
     _has_requester_messages() &&
         DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
+    # So does a part it keeps (`send_ahead(…; keep=true)`).
+    _has_requester_messages() &&
+        DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
     # The answer's page language, audience and report flag reach a
     # worker-bound body: the worker binds these scopes to the requester's
     # values around its computation (DynamicObjects 0.5.8, `carry_to_worker!`).
@@ -47298,6 +49635,10 @@ function __init__()
         DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
         DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
         DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
+        # A worker-bound computation keeps parts for the route here, and
+        # streams them to this request's reader.
+        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
+        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
     end
 end
 

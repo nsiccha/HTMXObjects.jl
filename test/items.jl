@@ -932,9 +932,10 @@ function live_gate_driver()
             if (s.__gateIdentity === 'original') mark('identity');
             if (text.indexOf('rows n=1') !== -1) mark('text');
             if (s.getAttribute('data-client') === 'kept') mark('client');
-            var rep = s.nextElementSibling;
-            if (rep && rep.classList.contains('htmxo-live-reporter') &&
-                rep.hidden && !rep.firstChild) mark('reporter');
+            // The reporter emptied and left the page with its refresh.
+            var rep = s.__htmxoReporter;
+            if (rep && !rep.isConnected && rep.hidden && !rep.firstChild &&
+                !document.querySelector('.htmxo-live-reporter')) mark('reporter');
             fire(3);
             phase = 4;
           } else if (phase === 4 && text.indexOf('rows n=3') !== -1) {
@@ -4479,12 +4480,11 @@ end
             # Exactly one live section: the diverted terminals morphed in
             # place instead of nesting (pre-fix: 2, a duplicate id).
             @test length(collect(eachmatch(r"id=\"live-morph\"", dom))) == 1
-            # Exactly one reporter, hidden and empty, sitting after the
-            # section as a true sibling — never stranded inside it.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "rows n=3</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left: it was a true sibling of the section while
+            # a refresh ran (never stranded inside it), and left the page
+            # with the refresh (snag `live-reporter-br-4331f0a6`).
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "rows n=3</section>")
         finally
             close(server)
             _clear_operation_polls!()
@@ -4540,19 +4540,13 @@ end
             # keeps replace semantics via core `outerHTML` — one section,
             # current content, no nesting.
             @test length(collect(eachmatch(r"id=\"live-morph\"", dom))) == 1
-            # Every reporter is hidden, empty, and outside the section. (A
-            # stale hidden sibling survives the replace — the re-stamp mints
-            # a fresh reporter for the new node — pre-existing outerHTML
-            # behavior, not nesting.)
+            # No reporter is left, in the section or beside it: each left
+            # the page with its refresh, the one beside the replaced node
+            # too (snag `live-reporter-br-4331f0a6`).
             sec = match(r"<section id=\"live-morph\".*?</section>"s, dom)
             @test !isnothing(sec)
             @test !contains(sec.match, "htmxo-live-reporter")
-            opens = length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom)))
-            @test opens >= 1
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\" hidden=\"\"></div>",
-                dom))) == opens
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
         finally
             close(server)
             _clear_operation_polls!()
@@ -4705,13 +4699,10 @@ end
             # Exactly one marked section: both diverted terminals morphed in
             # place instead of nesting or evicting.
             @test length(collect(eachmatch(r"id=\"event-morph\"", dom))) == 1
-            # Exactly one reporter, hidden and empty, sitting after the
-            # marked section as a true sibling — the control (unmarked) mints
-            # none.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "rows n=2</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left: the marked section's left the page with its
+            # refreshes, and the control (unmarked) minted none.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "rows n=2</section>")
             # The cycle completed cleanly: no liveness flag left behind. (The
             # bare name appears in the page's own scripts, so match the
             # attribute form.)
@@ -4791,11 +4782,9 @@ end
             @test contains(dom, "data-race-third=\"h\"")
             @test contains(dom, "data-race-busy-left=\"0\"")
             @test length(collect(eachmatch(r"id=\"race\"", dom))) == 1
-            # One reporter, hidden and empty, after the section.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "view=h</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left beside the section.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "view=h</section>")
         finally
             close(server)
             _clear_operation_polls!()
@@ -4866,11 +4855,9 @@ end
             @test contains(dom, "data-veto-second=\"e\"")
             @test contains(dom, "data-veto-busy-left=\"0\"")
             @test length(collect(eachmatch(r"id=\"veto\"", dom))) == 1
-            # One reporter, hidden and empty, after the section.
-            @test length(collect(eachmatch(
-                r"<div class=\"htmxo-live-reporter\"", dom))) == 1
-            @test contains(dom, "view=e</section>" *
-                "<div class=\"htmxo-live-reporter\" hidden=\"\"></div>")
+            # No reporter left beside the section.
+            @test !occursin(r"<(div|tr) class=\"htmxo-live-reporter\"", dom)
+            @test contains(dom, "view=e</section>")
         finally
             close(server)
             _clear_operation_polls!()
@@ -5263,18 +5250,19 @@ end
     @test !contains(page, "https://")
 end
 
-@testitem "vendor artifacts stay lazy: install selects none, vendor load selects all eight" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
+@testitem "vendor artifacts stay lazy: install selects none, vendor load selects all of them" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     using Artifacts, TOML
     toml = joinpath(pkgdir(HTMXObjects), "Artifacts.toml")
     meta = TOML.parsefile(toml)
-    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs")
+    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs",
+             "workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching")
     # Every table carries the flag: one unflagged entry downloads at install.
     @test Set(keys(meta)) == Set(names)
     for n in names
         @test get(meta[n], "lazy", false) === true
     end
     # Ordinary installation (what Pkg resolves) fetches nothing; explicit
-    # vendor loading resolves the same eight with identical metadata.
+    # vendor loading resolves the same ones with identical metadata.
     @test isempty(Artifacts.select_downloadable_artifacts(toml))
     explicit = Artifacts.select_downloadable_artifacts(toml; include_lazy=true)
     @test Set(keys(explicit)) == Set(names)
@@ -6211,7 +6199,7 @@ into a scalar parameter.
     @test cp(v, nothing) === v
     @test cp(v, Vector{String}) === v
     @test cp("only", Vector{String}) == ["only"]
-    @test isempty(cp("", Vector{String}))
+    @test cp("", Vector{String}) == [""]
     # refused: a repeated value cannot collapse into a scalar; an
     # `ArgumentError`, so `_convert_submitted` answers it as a 400 caller fault
     @test_throws ArgumentError cp(["first", "second"], String)
@@ -8686,7 +8674,7 @@ end
     @test SemanticAction(:run, "/run").label == "run"
 end
 
-@testitem "a semantic group lays out as a wrapping row, and only in HTML" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+@testitem "a semantic group lays out as an even grid, and only in HTML" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     # The reporting measurement, inverted. `.htmxo-semantic-group` used to have
     # NO rule at all, so a group was an unstyled block and its children stacked
     # — the one element in the vocabulary whose HTML peer rendered as nothing,
@@ -8694,9 +8682,14 @@ end
     css = repr("text/html", HTMXObjects.htmxo_utility_styles())
     @test contains(css, ".htmxo-semantic-group {")
     @test contains(css, ".htmxo-semantic-group > * {")
-    # A row that WRAPS, not a fixed column count: a narrow viewport stacks with
-    # no media query and nothing passed at the call site.
-    @test contains(css, "flex-wrap: wrap")
+    # As many equal columns as fit, not a fixed column count: a narrow viewport
+    # stacks with no media query and nothing passed at the call site, and a
+    # short last row keeps the column width (snag semanticgroup-la-391da51c;
+    # the browser measurement is in test/semantic_group.jl).
+    @test contains(css, "grid-template-columns: repeat(auto-fit, minmax(min(var(--htmxo-semantic-group-min, 20rem), 100%), 1fr));")
+    @test contains(css, "align-items: stretch;")
+    @test contains(css, ".htmxo-semantic-group > details { align-self: start; }")
+    @test !contains(css, "flex: 1 1 var(--htmxo-semantic-group-min")
     # Both knobs are CSS variables with defaults, so an app retunes the run in
     # its own scoped stylesheet instead of inline (`htmxo-semantic-styling` §1).
     @test contains(css, "var(--htmxo-semantic-group-gap, 1rem)")

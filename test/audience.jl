@@ -215,7 +215,7 @@ end
     # on its line (HTMX.markdown_div): a heading, list item, link or table cell
     # stays whole.
     @test md(h.h2(private(h.div("SECRET")))) == "## [*not public:* SECRET]{.htmxo-private}\n"
-    @test md(h.ul(h.li(private(h.p("SECRET"))))) == "- [*not public:* \\\nSECRET]{.htmxo-private}\n"
+    @test md(h.ul(h.li(private(h.p("SECRET"))))) == "- [*not public:* \\\n  SECRET]{.htmxo-private}\n"
     @test md(h.a(private(h.p("SECRET")); href="/x")) == "[[*not public:* \\\nSECRET]{.htmxo-private}](/x)"
     @test occursin("| [*not public:* <br>cell]{.htmxo-private} |",
                    md(h.table(h.thead(h.tr(h.th("A"))), h.tbody(h.tr(h.td(private(h.p("cell"))))))))

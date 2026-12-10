@@ -8,11 +8,11 @@
     @test f(22.3, 13.1, 34.2) == "22 (13–34)" && f(52, 31, 78) == "52 (31–78)"
     @test f(3.214, 2.951, 3.482) == "3.21 (2.95–3.48)" && f(3.2, 2.95, 3.48) == "3.20 (2.95–3.48)"
     @test f(0.523, 0.361, 0.712) == "0.52 (0.36–0.71)" && f(450, 120, 1800) == "500 (100–1,800)"
-    @test f(22_430, 21_510, 23_320) == "22,400 (21,500–23,300)"
+    @test f(22_430, 21_510, 23_320; compact=false) == "22,400 (21,500–23,300)"
     # An estimate outside its interval is rounded at the same place.
     @test f(9.96, 9.1, 9.6) == "9.96 (9.10–9.60)"
     # In the table's language.
-    @test f(22_430, 21_510, 23_320; texts=de) == "22.400 (21.500–23.300)" && f(3.2, 2.95, 3.48; texts=de) == "3,20 (2,95–3,48)"
+    @test f(22_430, 21_510, 23_320; texts=de, compact=false) == "22.400 (21.500–23.300)" && f(3.2, 2.95, 3.48; texts=de) == "3,20 (2,95–3,48)"
     # A power of ten where format_number writes one, its digits kept.
     @test f(1.23e-5, 1.05e-5, 1.41e-5) == "1.23·10⁻⁵ (1.05·10⁻⁵–1.41·10⁻⁵)"
     @test f(2.2e16, 1.0e16, 3.0e16; texts=de) == "2,2·10¹⁶ (1,0·10¹⁶–3,0·10¹⁶)"
@@ -92,7 +92,7 @@ end
     # A carry across a power of ten, and an estimate outside its bounds.
     @test f(-9.99999, -9.999999, -9.99998) == "-10.00 (-10.00 to -10.00)"
     @test f(12.34567, 1.234501, 1.234509) == "12.35 (1.23–1.23)"
-    @test f(12890, 0.4, 5.0) == "12,890 (0–10)"
+    @test f(12890, 0.4, 5.0; compact=false) == "12,890 (0–10)"
     @test f(1.234499, 1.234498, 1.234501) == "1.234 (1.234–1.235)"
     @test format_interval(x; digits=7) == format_interval(x)
     @test format_interval(x; digits=1) == "1.0 (1.0–1.0)"
@@ -107,8 +107,8 @@ end
     @test f(0.1f0, nothing, nothing; max_sigdigits=15) == "0.1"
     @test f(1.23456, missing, 1e6; digits=5) == "1.235"
     @test f(1.23456, 1.0, Inf) == "1.235 (1–∞)" && f(1.23456, NaN, Inf) == "1.235"
-    @test f(missing, 123456, Inf) == "– (123,500–∞)"
-    @test f(99995, nothing, nothing) == "100,000"
+    @test f(missing, 123456, Inf; compact=false) == "– (123,500–∞)"
+    @test f(99995, nothing, nothing; compact=false) == "100,000"
     @test f(1.23456e-5, nothing, nothing; digits=10) == "0.00001235"
     huge = big(12345) * big(10)^396
     @test f(huge, nothing, nothing; digits=3) == format_number(big(1235) * big(10)^397)
@@ -294,13 +294,14 @@ end
                  Median=[IntervalEstimate(22.3, 13.1, 34.2; max_sigdigits=1), IntervalEstimate(3.2, 2.95, 3.48),
                          IntervalEstimate(40.0, 39.0, 41.0), IntervalEstimate(missing, 1.0, 2.0), missing, nothing])
         t = render_table(table; texts=de, id="iv", download=false)
-        cells = [interval_cell(9_800, 7_400, 12_800; digits=0) for _ in 1:3]
+        # Long text on purpose: written in full, not in thousands.
+        cells = [interval_cell(9_800, 7_400, 12_800; digits=0, compact=false) for _ in 1:3]
         layout = h.div(sortable_table(["A", "B", "C"], [h.tr(cells...)]; sortable=false, column_menu=false);
                        id="layout")
         # One unusually wide range competes with fourteen ordinary ranges
         # and a multi-word label. Count actual text lines in the held table.
         ordinary = first(cells)
-        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0)
+        wide = interval_cell(9_800_000, 7_400_000, 12_800_000; digits=0, compact=false)
         rows = [h.tr(h.td("Minimum over the last measurement of this quantity"),
                      ordinary, ordinary, i == 1 ? wide : ordinary) for i in 1:5]
         crowded = h.div(sortable_table(["Quantity", "A", "B", "C"], rows; sortable=false, column_menu=false);
@@ -380,5 +381,286 @@ end
         csv = split(unescape(something(attr("csv"), "")), '\n')
         @test csv[1] == "Name,Median,Median / Untergrenze,Median / Obergrenze"
         @test csv[2:end] == ["b,3.2,2.95,3.48", "d,,1.0,2.0", "c,40.0,39.0,41.0", "a,22.3,13.1,34.2", "e,,,", "f,,,"]
+    end
+end
+
+@testitem "page shell and table runtime expose htmxoFormatInterval, htmxoFormatNumber and htmxoTableTexts" tags=[:unit] begin
+    using HTMXObjects, JSON
+    import HTMXObjects: h
+    for runtime in (repr("text/html", master_detail_js()),
+                    repr("text/html", comparison_js()),
+                    repr("text/html", sortable_table_js()),
+                    repr("text/html", htmx(h.p("x"); tables=false, htmx_version=nothing,
+                        hyperscript_version=nothing, katex_version=nothing, prism_version=nothing)))
+        @test contains(runtime, "function htmxoFormatInterval(")
+        @test contains(runtime, "function htmxoFormatNumber(")
+        @test contains(runtime, "function htmxoTableTexts(")
+        @test contains(runtime, "var htmxoFormatLocales = ")
+    end
+    # Including `master_detail_js()` beside `sortable_table_js()` runs
+    # `_md_runtime_js()` twice in one global scope: keep top-level bindings `var`/`function`.
+    @test !occursin(r"^(?:const|let)\s"m, HTMXObjects._md_runtime_js())
+    locales = JSON.parse(HTMXObjects._format_locales_json())
+    @test Set(keys(locales)) == Set(["en", "de"])
+    @test locales["de"]["decimal"] == "," && locales["de"]["minus"] == "\u2212"
+    @test locales["de"]["interval_signed"] == "{estimate} ({lower} bis {upper})"
+    @test locales["de"]["compact_thousand"] == "{number}\u00a0Tsd."
+    @test locales["en"]["compact_thousand"] == "{number}k" && locales["en"]["compact_from"] == 10_000
+end
+
+@testitem "htmxoFormatInterval and htmxoFormatNumber match Julia in a browser" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects, JSON, Random
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        de = table_texts(:de)
+        en = table_texts(:en)
+        jsv(::Nothing) = "null"
+        jsv(::Missing) = "undefined"
+        jsv(x::BigInt) = string(x, "n")
+        jsv(x::Integer) = string(x)
+        jsv(x::AbstractFloat) = isnan(x) ? "NaN" : isinf(x) ? (x > 0 ? "Infinity" : "-Infinity") : HTMXObjects._js_number_text(Float64(x))
+
+        # Curated interval cases covering every format_interval rule in both :en and :de.
+        interval_cases = String[]
+        function add_iv(est, lo, hi, locale_name, texts; kw...)
+            opts = Dict{String,Any}("texts" => locale_name)
+            for (k, v) in pairs(kw)
+                opts[string(k)] = v
+            end
+            want = format_interval(est, lo, hi; texts, kw...)
+            push!(interval_cases, string("[", jsv(est), ",", jsv(lo), ",", jsv(hi), ",", JSON.json(opts), ",", JSON.json(want), "]"))
+        end
+        curated = [
+            (22.3, 13.1, 34.2, (;)),
+            (52.0, 31.0, 78.0, (;)),
+            (3.214, 2.951, 3.482, (;)),
+            (3.2, 2.95, 3.48, (;)),
+            (0.523, 0.361, 0.712, (;)),
+            (450.0, 120.0, 1800.0, (;)),
+            (9.96, 9.1, 9.6, (;)),
+            (22_300, 13_100, 34_200, (;)),
+            (22_430, 21_510, 23_320, (;)),
+            (22_430, 21_510, 23_320, (; compact=false)),
+            (2_237_982, 1_961_148, 2_547_167, (;)),
+            (9_870, 8_100, 11_900, (;)),
+            (4_200, 3_100, 5_600, (;)),
+            (1_397_680, 1_366_534, 1_428_887, (;)),
+            (1_397_680, 1_397_600, 1_397_760, (;)),
+            (450_000, 8_000, 1_800_000, (;)),
+            (999_000, 998_500, 999_700, (;)),
+            (1.23e9, 1.05e9, 1.41e9, (;)),
+            (1.23e12, 1.05e12, 1.41e12, (;)),
+            (1.23e-5, 1.05e-5, 1.41e-5, (;)),
+            (2.2e16, 1.0e16, 3.0e16, (;)),
+            (-5.2, -8.1, -2.3, (;)),
+            (0.004, -0.01, 0.02, (;)),
+            (-0.42, -0.61, -0.25, (;)),
+            (-0.12, -0.30, 0.05, (;)),
+            (-0.12, 0.01, 0.05, (;)),
+            (-1.2e-5, -1.41e-5, -1.05e-5, (;)),
+            (-22_300, -34_200, -13_100, (;)),
+            (-0.0, -1.0, 1.0, (;)),
+            (52, 31, 78, (; width_digits=1)),
+            (52_000, 31_000, 78_000, (; width_digits=1)),
+            (0.5, 0.02, 3.1, (;)),
+            (0.5, 0.02, 3.1, (; log=true)),
+            (0.5, 0.02, 3.1, (; width_digits=3, log=true)),
+            (22.3, 13.1, 34.2, (; log=true)),
+            (500_000, 20_000, 3_100_000, (; log=true)),
+            (52, 31, 78, (; digits=1)),
+            (22_430, 21_510, 23_320, (; digits=0)),
+            (9_800, 7_400, 12_800, (; digits=0)),
+            (0.523, 0.361, 0.712, (; sigdigits=1)),
+            (22_430, 21_510, 23_320, (; sigdigits=3)),
+            (1.0, 1.0, 1.0000011, (; max_sigdigits=4)),
+            (1.0, 1.0, 1.0000011, (; max_sigdigits=3)),
+            (1.73126, 1.34286, 2.71234, (; max_sigdigits=4)),
+            (1000.004, 1000.0039, 1000.0041, (; max_sigdigits=4)),
+            (1.23456e-6, 1.23455e-6, 1.23458e-6, (; max_sigdigits=4)),
+            (-9.99999, -9.999999, -9.99998, (; max_sigdigits=4)),
+            (12.34567, 1.234501, 1.234509, (; max_sigdigits=4)),
+            (12890, 0.4, 5.0, (; compact=false, max_sigdigits=4)),
+            (1.234499, 1.234498, 1.234501, (; max_sigdigits=4)),
+            (123_456, 123_455, 123_457, (; max_sigdigits=4)),
+            (1.23456, 1.23455, 1.23457, (; log=true, max_sigdigits=4)),
+            (0.5, 0.02, 3.1, (; log=true, max_sigdigits=4)),
+            (1.23456, 1.23455, 1.23457, (; sigdigits=3, max_sigdigits=4)),
+            (1.23456, 1.23455, 1.23457, (; sigdigits=7, max_sigdigits=4)),
+            (1.23456, 1.23456, 1.23456, (; max_sigdigits=4)),
+            (0.0, 0.0, 0.0, (; max_sigdigits=4)),
+            (1.23456, missing, 1e6, (; digits=5, max_sigdigits=4)),
+            (1.23456, 1.0, Inf, (; max_sigdigits=4)),
+            (1.23456, NaN, Inf, (; max_sigdigits=4)),
+            (missing, 123_456, Inf, (; compact=false, max_sigdigits=4)),
+            (missing, 123_456, Inf, (; max_sigdigits=4)),
+            (99_995, nothing, nothing, (; compact=false, max_sigdigits=4)),
+            (99_995, nothing, nothing, (; max_sigdigits=4)),
+            (1.23456e-5, nothing, nothing, (; digits=10, max_sigdigits=4)),
+            (5.0, 5.0, 5.0, (;)),
+            (76_200.0, 76_200.0, 76_200.0, (;)),
+            (22.3, missing, 34.2, (;)),
+            (22.3, nothing, nothing, (;)),
+            (76_200.0, missing, missing, (;)),
+            (1_682_946.0, nothing, nothing, (;)),
+            (missing, 13.1, 34.2, (;)),
+            (missing, 13_100, 34_200, (;)),
+            (missing, missing, missing, (;)),
+            (5.0, NaN, NaN, (;)),
+            (5.0, 3.0, NaN, (;)),
+            (5.0, NaN, 9.0, (; log=true)),
+            (NaN, 13.1, 34.2, (;)),
+            (NaN, NaN, NaN, (;)),
+            (1.5, 1.0, Inf, (;)),
+            (120_000.0, 80_000.0, Inf, (;)),
+            (-1.5, -Inf, 2.0, (;)),
+            (120_000.0, -Inf, 150_000.0, (;)),
+            (120_000.0, -Inf, Inf, (;)),
+            (Inf, 1.0, 2.0, (;)),
+            (big(12345) * big(10)^396, nothing, nothing, (; digits=3, max_sigdigits=4)),
+        ]
+        for (est, lo, hi, kw) in curated, (name, texts) in (("en", en), ("de", de))
+            add_iv(est, lo, hi, name, texts; kw...)
+        end
+        # Randomized stress sweep across orders of magnitude, signs and caps.
+        rng = Xoshiro(77)
+        for _ in 1:80
+            scale = 10.0^rand(rng, -6:16)
+            center = (rand(rng) - 0.35) * scale
+            half = abs(rand(rng)) * scale * 10.0^rand(rng, -4:0)
+            lo, hi = center - half, center + half
+            est = center + (rand(rng) - 0.5) * half
+            for (name, texts) in (("en", en), ("de", de)), kw in ((;), (; compact=false), (; max_sigdigits=4))
+                add_iv(est, lo, hi, name, texts; kw...)
+            end
+        end
+
+        # Curated format_number cases.
+        number_cases = String[]
+        function add_num(x, locale_name, texts; kw...)
+            opts = Dict{String,Any}("texts" => locale_name)
+            for (k, v) in pairs(kw)
+                opts[string(k)] = v
+            end
+            want = format_number(x; texts, kw...)
+            push!(number_cases, string("[", jsv(x), ",", JSON.json(opts), ",", JSON.json(want), "]"))
+        end
+        num_xs = Any[0.0, -0.0, 0.15623, 2.0, -1234.5, 1234567.0, 3.81e-5, 2.2e16, 76_200.0, 263_412.0,
+                     1_682_946.0, 999_700.0, 9_996.0, 4_200.0, 0.45, 0.145, NaN, Inf, -Inf, nothing, missing,
+                     big(10)^16, big(76_200)]
+        num_opts = [(;), (; digits=0), (; digits=2), (; sigdigits=2), (; sigdigits=3),
+                    (; percent=true), (; percent=true, digits=0), (; percent=true, digits=1),
+                    (; compact=true), (; compact=true, digits=0), (; compact=true, sigdigits=3)]
+        for x in num_xs, kw in num_opts, (name, texts) in (("en", en), ("de", de))
+            x isa BigInt && haskey(kw, :percent) && continue
+            add_num(x, name, texts; kw...)
+        end
+
+        # A table with custom German texts to verify DOM-element `texts` lookup.
+        custom_de = table_texts(:de; compact_thousand="{number} T€", interval="{estimate} [{lower}, {upper}]")
+        tbl = render_table([(; a="x", v=76_200.0)]; texts=custom_de, id="custom-tbl", download=false)
+
+        driver = h.script(Raw(string(
+            "const INTERVALS = [", join(interval_cases, ","), "];\n",
+            "const NUMBERS = [", join(number_cases, ","), "];\n",
+            "const WANT_CUSTOM = ", JSON.json(format_interval(22_430, 21_510, 23_320; texts=custom_de)), ";\n",
+            raw"""
+            window.addEventListener('error', e => { document.body.dataset.error = String(e.error && e.error.stack || e.message); });
+            window.addEventListener('load', function() {
+                const wrong = [];
+                for (const [est, lo, hi, opts, want] of INTERVALS) {
+                    const got = htmxoFormatInterval(est, lo, hi, opts);
+                    if (got !== want) wrong.push(['iv', String(est), String(lo), String(hi), opts, got, want]);
+                }
+                for (const [x, opts, want] of NUMBERS) {
+                    const got = htmxoFormatNumber(x, opts);
+                    if (got !== want) wrong.push(['num', String(x), opts, got, want]);
+                }
+                // Default locale follows <html lang> (`de` / `de-*` → German, else English).
+                const checks = [];
+                document.documentElement.lang = 'de';
+                checks.push(htmxoFormatInterval(0.523, 0.361, 0.712) === '0,52 (0,36–0,71)');
+                checks.push(htmxoFormatInterval(22300, 13100, 34200) === '22\u00a0Tsd. (13–34\u00a0Tsd.)');
+                checks.push(htmxoFormatNumber(0.45, {percent: true}) === '45\u00a0%');
+                checks.push(htmxoFormatInterval(0.523, 0.361, 0.712, {texts: 'en'}) === '0.52 (0.36–0.71)');
+                document.documentElement.lang = 'de-AT';
+                checks.push(htmxoFormatInterval(-5.2, -8.1, -2.3) === '−5,2 (−8,1 bis −2,3)');
+                document.documentElement.lang = 'en-GB';
+                checks.push(htmxoFormatInterval(22300, 13100, 34200) === '22k (13–34k)');
+                document.documentElement.lang = '';
+                checks.push(htmxoFormatInterval(0.523, 0.361, 0.712) === '0.52 (0.36–0.71)');
+                document.documentElement.lang = 'fr';
+                checks.push(htmxoFormatInterval(0.523, 0.361, 0.712) === '0.52 (0.36–0.71)');
+                // DOM element lookup picks up the table's custom data-htmxo-texts.
+                const cell = document.querySelector('#custom-tbl td');
+                checks.push(htmxoFormatInterval(22430, 21510, 23320, {texts: cell}) === WANT_CUSTOM);
+                // Partial overrides merge onto the base locale and never mutate shared presets.
+                document.documentElement.lang = 'de';
+                checks.push(htmxoFormatInterval(4200, 3100, 5600, {texts: {compact_from: 1000}}) === '4,2\u00a0Tsd. (3,1–5,6\u00a0Tsd.)');
+                const copy = htmxoTableTexts('de', {minus: '-'});
+                checks.push(htmxoFormatInterval(-5.2, -8.1, -2.3, {texts: copy}) === '-5,2 (-8,1 bis -2,3)');
+                copy.decimal = '?';
+                checks.push(htmxoFormatInterval(0.523, 0.361, 0.712, {texts: 'de'}) === '0,52 (0,36–0,71)');
+                checks.push(htmxoFormatInterval(22.3, 13.1, 34.2, {texts: htmxoTableTexts('en', {interval: '{estimate} [{lower}, {upper}]'})}) === '22 [13, 34]');
+                // Loud refusals for invalid bounds, types, options and locales.
+                const throws = fn => { try { fn(); return false; } catch (e) { return true; } };
+                checks.push(throws(() => htmxoFormatInterval(1, 3, 2)));
+                checks.push(throws(() => htmxoFormatInterval(true, 1, 2)));
+                checks.push(throws(() => htmxoFormatInterval('1', 1, 2)));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {log: true})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0.5, 2, {log: true, digits: 1})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {digits: 1, sigdigits: 1})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {width_digits: 0})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {width_digits: 16})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {max_sigdigits: 0})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {max_sigdigits: 16})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {digits: 11})));
+                checks.push(throws(() => htmxoFormatInterval(1, 0, 2, {maxSigdigits: 4})));
+                checks.push(throws(() => htmxoFormatNumber(0.45, {percent: true, compact: true})));
+                checks.push(throws(() => htmxoFormatNumber(1, {digits: 1, sigdigits: 2})));
+                checks.push(throws(() => htmxoFormatNumber(1, {bogus: 1})));
+                checks.push(throws(() => htmxoFormatNumber(true)));
+                checks.push(throws(() => htmxoFormatNumber('1')));
+                checks.push(throws(() => htmxoTableTexts('fr')));
+                checks.push(throws(() => htmxoTableTexts('de', {compact_from: 999})));
+                checks.push(throws(() => htmxoTableTexts('de', {interval: '{estimate} ({low}–{upper})'})));
+                checks.push(throws(() => htmxoTableTexts('de', {compact_million: '{num} Mio.'})));
+                document.body.dataset.checks = checks.map((ok, i) => ok ? '' : String(i)).filter(Boolean).join(',');
+                const out = document.createElement('pre'); out.id = 'wrong';
+                out.textContent = JSON.stringify(wrong.slice(0, 20)) + '|' + wrong.length + '|' + INTERVALS.length + '|' + NUMBERS.length;
+                document.body.appendChild(out);
+                document.body.dataset.done = '1';
+            });
+            """)))
+        esm = h.script(Raw("""
+            document.body.dataset.esm = htmxoFormatInterval(22430, 21510, 23320, {texts: 'en'}) + '|' +
+                htmxoFormatNumber(76200, {compact: true, texts: 'de'});
+        """); type="module")
+        page = repr("text/html", htmx(tbl, driver, esm; tables=false, lang="de",
+            htmx_version=nothing, hyperscript_version=nothing, katex_version=nothing, prism_version=nothing))
+        dom = mktempdir() do directory
+            fixture = joinpath(directory, "page.html")
+            write(fixture, page)
+            profile = joinpath(directory, "profile")
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=5000 --dump-dom --user-data-dir=$profile file://$fixture`)
+        end
+        @test contains(dom, "data-done=\"1\"")
+        e = match(r"data-error=\"([^\"]*)\"", dom)
+        isnothing(e) || @info "the page threw" e[1]
+        @test isnothing(e)
+        m = match(r"<pre id=\"wrong\">(.*?)</pre>"s, dom)
+        @test !isnothing(m)
+        if !isnothing(m)
+            parts = split(m[1], '|')
+            @test parts[2] == "0"
+            parts[2] == "0" || @info "browser and server differ" m[1]
+        end
+        c = match(r"data-checks=\"([^\"]*)\"", dom)
+        @test !isnothing(c) && isempty(c[1])
+        @test contains(dom, "data-esm=\"22.4k (21.5–23.3k)|76&nbsp;Tsd.\"") ||
+              contains(dom, "data-esm=\"22.4k (21.5–23.3k)|76\u00a0Tsd.\"")
     end
 end

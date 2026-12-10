@@ -233,3 +233,261 @@ end
         end
     end
 end
+
+@testitem "a link to an element in a hidden tab's panel opens the tab, and Back returns to the tab before, in a real browser" setup=[HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    # Snag `glossary-link-in-762d8a63`: a glossary term linked on one tab, its
+    # entry in the glossary on another tab, did nothing when clicked: the
+    # entry stayed in its hidden panel. A link (or an address) that names an
+    # element inside a hidden panel opens that panel's tab, each enclosing
+    # tabset's, as a tab click does, and records it on the link's own history
+    # entry, so Back shows the tab the reader was on.
+    using Sockets
+    import HTMXObjects: h, Raw
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        g = Glossary(["Bezirk" => "Einer der Berliner Bezirke.", "Schätzwert" => "Der Mittelwert der Ziehungen."];
+            title="Glossar")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push(ok ? name + ':true' : name + ' ' + JSON.stringify(seen) + ':false');
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const tab = (ts, name) => document.querySelector('#' + ts + ' > nav a[data-tab-name="' + name + '"]');
+            const open = ts => document.querySelector('#' + ts + ' > nav a.contrast').dataset.tabName;
+            const el = id => document.getElementById(id);
+            const visible = e => e.getClientRects().length > 0;
+            const inView = e => { const r = e.getBoundingClientRect(); return visible(e) && r.bottom > 0 && r.top < innerHeight; };
+            const term = id => document.querySelector('.htmxo-term > a[href="#term-' + id + '"]');
+            const link = id => document.querySelector('a[href="#' + id + '"]:not(.htmxo-term > a)');
+            const box = () => document.querySelector('details.htmxo-glossary-disclosure');
+            const seen = id => ({tab: open('ts'), teil: open('teil'), search: location.search, hash: location.hash,
+                                 visible: visible(el(id)), top: el(id).getBoundingClientRect().top, scroll: scrollY,
+                                 target: el(id).matches(':target'), history: history.length, glossary: box().open});
+            const landed = (id, name) => open('ts') === name && inView(el(id)) && el(id).matches(':target') && scrollY > 0;
+            try {
+                if (location.hash === '#term-bezirk') {
+                    // An address that names an entry on a hidden tab opens it, whatever tab the address names.
+                    await tick(300);
+                    check('address-opens-tab', landed('term-bezirk', 'glossar') && box().open &&
+                          location.search === '?tab=glossar', seen('term-bezirk'));
+                } else {
+                    const start = history.length;
+                    check('default-tab', open('ts') === 'lage' && !visible(el('term-bezirk')), seen('term-bezirk'));
+                    // A glossary term on the first tab, its entry on the last: the tab opens, the
+                    // glossary opens, the entry is in view and highlighted, and the address names the
+                    // tab on the link's own history entry (one entry, the link's).
+                    term('bezirk').click();
+                    await tick(300);
+                    check('term-link-opens-tab', landed('term-bezirk', 'glossar') && box().open &&
+                          location.search === '?tab=glossar' && location.hash === '#term-bezirk' &&
+                          history.length === start + 1, seen('term-bezirk'));
+                    // Back shows the tab the reader was on, Forward the entry's tab again.
+                    history.back();
+                    await tick(300);
+                    check('back-returns-to-tab', open('ts') === 'lage' && location.search === '' && location.hash === '',
+                          seen('term-bezirk'));
+                    history.forward();
+                    await tick(300);
+                    check('forward-reopens-tab', open('ts') === 'glossar' && location.search === '?tab=glossar' &&
+                          visible(el('term-bezirk')), seen('term-bezirk'));
+                    // The same link again after the reader went back to the first tab: the
+                    // address does not change, so the browser fires no hashchange.
+                    tab('ts', 'lage').click();
+                    scrollTo(0, 0);
+                    await tick(50);
+                    const before = history.length;
+                    term('bezirk').click();
+                    await tick(300);
+                    check('same-link-again', landed('term-bezirk', 'glossar') && location.search === '?tab=glossar' &&
+                          history.length === before, seen('term-bezirk'));
+                    // Any element, not only a glossary entry: a heading on another tab.
+                    tab('ts', 'lage').click();
+                    scrollTo(0, 0);
+                    await tick(50);
+                    link('methode').click();
+                    await tick(300);
+                    check('heading-link-opens-tab', landed('methode', 'methode') && location.search === '?tab=methode',
+                          seen('methode'));
+                    // An element in a hidden tab of a tabset in a hidden tab: both open.
+                    tab('ts', 'lage').click();
+                    scrollTo(0, 0);
+                    await tick(50);
+                    link('schritt').click();
+                    await tick(300);
+                    check('nested-tabs-open', landed('schritt', 'methode') && open('teil') === 'teil-b' &&
+                          location.search === '?tab=methode&teil=teil-b', seen('schritt'));
+                    // The address changed by a script.
+                    tab('ts', 'lage').click();
+                    scrollTo(0, 0);
+                    await tick(50);
+                    location.hash = '#term-schaetzwert';
+                    await tick(300);
+                    check('script-hash-opens-tab', landed('term-schaetzwert', 'glossar'), seen('term-schaetzwert'));
+                }
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        spacer() = h.div(; style="height: 1400px")
+        inner = tabset("Teil A" => h.p("a"), "Teil B" => h.h3("Schritt"; id="schritt"); id="teil", url_param="teil")
+        content = h.main(; class="container")(
+            h.h1("Seite"),
+            tabset(
+                "Lage" => link_terms(h.div(h.p("Der Bezirk und der Schätzwert."),
+                    h.p(h.a("Zur Methode"; href="#methode"), " ", h.a("Zum Schritt"; href="#schritt"))), g),
+                "Methode" => h.div(spacer(), h.h2("Methode"; id="methode"), spacer(), inner),
+                "Glossar" => h.div(spacer(), glossary_section(g));
+                id="ts"),
+            spacer())
+        page = repr("text/html", htmx(content, driver; assets=:vendor, hyperscript_version=nothing,
+            feedback=false, compose=false, thread=false, overlay=false, treebars_assets=false, preload_version=nothing))
+        vendorfiles()
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.URI(req.target).path
+            path == "/" && return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page)
+            startswith(path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
+            HTTP.Response(404)
+        end
+        checks(target) = mktempdir() do profile
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic --window-size=1280,900 --virtual-time-budget=20000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port$target`; timeout=120)
+            m = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            isnothing(m) ? String[] : split(m[1], '\n')
+        end
+        try
+            for (target, n) in ("/" => 8, "/#term-bezirk" => 1, "/?tab=lage#term-bezirk" => 1)
+                lines = checks(target)
+                @test length(lines) == n
+                for line in lines
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("hidden tab link ($target): ", line)
+                end
+            end
+        finally
+            close(server)
+        end
+    end
+end
+
+@testitem "Back from a link's #id entry to an entry htmx pushed keeps the page and its tab, in a real browser" setup=[HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    # Co-report `ed8ec5dd` on snag `glossary-link-in-762d8a63`: after an
+    # `hx-push-url` swap, a tab pick and a glossary link into another tab, Back
+    # ran htmx's history restore. htmx filed the page under the address the
+    # link's entry had (`…&tab=glossar`), missed `…&tab=methode`, fetched the
+    # page again and swapped it in on its first tab. The link's entry shows the
+    # same page content as the entry before it, so Back keeps the page and only
+    # shows the tab that entry's address names. Back to an entry htmx pushed
+    # with other content still restores it, on the tab its address names.
+    using Sockets
+    import HTMXObjects: h, Raw
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        g = Glossary(["Bezirk" => "Einer der Berliner Bezirke."]; title="Glossar")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push(ok ? name + ':true' : name + ' ' + JSON.stringify(seen) + ':false');
+            const tick = ms => new Promise(r => setTimeout(r, ms));
+            const events = {restore: 0, miss: 0, hit: 0};
+            document.body.addEventListener('htmx:historyRestore', () => events.restore++);
+            document.body.addEventListener('htmx:historyCacheMiss', () => events.miss++);
+            document.body.addEventListener('htmx:historyCacheHit', () => events.hit++);
+            const tab = name => document.querySelector('#ts > nav a[data-tab-name="' + name + '"]');
+            const open = () => document.querySelector('#ts > nav a.contrast').dataset.tabName;
+            // The tabs whose panels show, by name: one, the open tab's.
+            const shown = () => Array.from(document.querySelectorAll('#ts > .tab-panel'))
+                .filter(p => !p.classList.contains('u-hidden'))
+                .map(p => document.querySelector('#ts > nav a[data-panel="' + p.dataset.panel + '"]').dataset.tabName);
+            const region = () => document.getElementById('region').textContent;
+            const seen = () => ({tab: open(), panels: shown(), region: region(), search: location.search,
+                                 hash: location.hash, events: Object.assign({}, events)});
+            try {
+                document.querySelector('#zoom').click();
+                await tick(500);
+                check('zoom-pushes', region() === 'b' && location.search === '?region=b', seen());
+                tab('methode').click();
+                await tick(50);
+                check('tab-recorded', open() === 'methode' && location.search === '?region=b&tab=methode', seen());
+                const node = document.getElementById('ts');
+                document.querySelector('.htmxo-term > a[href="#term-bezirk"]').click();
+                await tick(300);
+                check('term-link-opens-tab', open() === 'glossar' &&
+                      location.search === '?region=b&tab=glossar' && location.hash === '#term-bezirk', seen());
+                // Back to the entry htmx pushed: the same content, so nothing is restored.
+                history.back();
+                await tick(800);
+                check('back-keeps-page', open() === 'methode' && shown().join() === open() &&
+                      location.search === '?region=b&tab=methode' && region() === 'b' &&
+                      document.getElementById('ts') === node && events.restore === 0 && events.miss === 0, seen());
+                // Back once more, to the page before the swap: htmx restores it, on its own tab.
+                history.back();
+                await tick(800);
+                check('back-restores-older-entry', region() === 'a' && location.search === '' &&
+                      open() === 'lage' && shown().join() === 'lage' && events.restore === 1, seen());
+                // Forward to the swapped page again with htmx's snapshots gone: htmx fetches the
+                // page anew, which shows its default tab, and the page shows the tab its address names.
+                sessionStorage.removeItem('htmx-history-cache');
+                history.forward();
+                await tick(1200);
+                check('forward-refetch-shows-tab', region() === 'b' && location.search === '?region=b&tab=methode' &&
+                      open() === 'methode' && shown().join() === 'methode' && events.miss === 1 &&
+                      events.restore === 2, seen());
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        spacer() = h.div(; style="height: 1400px")
+        content(r) = h.main(; class="container")(
+            h.h1("Seite"),
+            h.div(r; id="region"),
+            h.a("Zoom"; id="zoom", href="#", hx_get="/?region=b", hx_push_url="true", hx_select="#region",
+                hx_target="#region", hx_swap="outerHTML"),
+            tabset(
+                "Lage" => link_terms(h.p("Der Bezirk."), g),
+                "Methode" => h.p("Methode"),
+                "Glossar" => h.div(spacer(), glossary_section(g));
+                id="ts"),
+            spacer())
+        page(r) = repr("text/html", htmx(content(r), driver; assets=:vendor, hyperscript_version=nothing,
+            feedback=false, compose=false, thread=false, overlay=false, treebars_assets=false, preload_version=nothing))
+        vendorfiles()
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            uri = HTTP.URI(req.target)
+            uri.path == "/" && return HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"],
+                page(get(HTTP.queryparams(uri), "region", "a")))
+            startswith(uri.path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
+            HTTP.Response(404)
+        end
+        try
+            lines = mktempdir() do profile
+                dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic --window-size=1280,900 --virtual-time-budget=20000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
+                m = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+                isnothing(m) ? String[] : split(m[1], '\n')
+            end
+            @test length(lines) == 6
+            for line in lines
+                @test endswith(line, ":true")
+                endswith(line, ":true") || println("htmx history and hash entry: ", line)
+            end
+        finally
+            close(server)
+        end
+    end
+end

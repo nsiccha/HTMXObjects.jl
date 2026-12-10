@@ -19,7 +19,7 @@
     @test contains(html, "data-htmxo-tree-open=\"true\"")
     @test contains(html, "onclick=\"htmxoTreeRow(this,event)\"")
     @test contains(html, "data-htmxo-tree-label=\"\"")
-    @test !contains(html, "aria-label=\"Toggle child rows\"")
+    @test !contains(html, "aria-label=\"Toggle child rows")
     @test contains(html, "data-htmxo-detail-open=\"false\"")
     @test contains(html, "aria-controls=\"row-leaf--a\"")
     @test contains(html, "aria-controls=\"detail-leaf--a\"")
@@ -36,9 +36,20 @@
     linked = repr("text/html", master_detail_table(["Name"], [linked_group];
         key=x -> x.key, master=x -> (h.td(x.key == "linked" ? h.a(x.name; href="/group") : x.name),),
         children=x -> x.children, detail_url=x -> isempty(x.children) ? "/detail/$(x.key)" : nothing))
-    @test contains(linked, "aria-label=\"Toggle child rows\"")
+    # A label holding a link keeps the link; the ▸/▾ beside it names its row.
+    @test contains(linked, "aria-label=\"Toggle child rows of Group link\"")
     @test !contains(linked, "data-htmxo-tree-label=\"\"")
     @test contains(linked, "onclick=\"htmxoTreeRow(this,event)\"")
+    # In the table's language, and the plain name for a label with no text.
+    linked_master = x -> (h.td(x.key == "linked" ? h.a(x.name; href="/group") : x.name),)
+    german = repr("text/html", master_detail_table(["Name"], [linked_group];
+        key=x -> x.key, master=linked_master, children=x -> x.children, texts=table_texts(:de),
+        detail_url=x -> isempty(x.children) ? "/detail/$(x.key)" : nothing))
+    @test contains(german, "aria-label=\"Unterzeilen von Group link ein- oder ausblenden\"")
+    blank = repr("text/html", master_detail_table(["Name"], [(; key="icon", name="", children=(leaf,))];
+        key=x -> x.key, master=x -> (h.td(x.key == "icon" ? h.a(""; href="/icon") : x.name),),
+        children=x -> x.children, detail_url=x -> isempty(x.children) ? "/detail/$(x.key)" : nothing))
+    @test contains(blank, "aria-label=\"Toggle child rows\"")
     pure = master_detail_table(["Name"], [group];
         key=x -> x.key, master=x -> (h.td(x.name),), children=x -> x.children)
     @test contains(repr("text/html", pure), "A long complete leaf label")
@@ -284,7 +295,10 @@ end
             check('numeric-siblings', row('leaf-a').nextElementSibling.nextElementSibling === row('leaf-z'));
             sort(1);
             check('descending-siblings', row('leaf-z').nextElementSibling.nextElementSibling === row('leaf-a'));
-            filter('B LEAF');
+            // Every typed word counts anywhere along the row's path, so 'B LEAF'
+            // alone also finds A leaf (its parent is "Z builder"); the score
+            // 8 is B leaf's own.
+            filter('B LEAF 8');
             check('search-ancestors', !row('root-z').hidden && !row('builder-a').hidden && !row('leaf-b').hidden);
             check('search-omits-other', row('leaf-a').hidden && row('root-a').hidden);
             check('search-hides-detail', document.getElementById('detail-leaf-a').hidden);
@@ -383,7 +397,7 @@ end
             plain.closest('table').tHead.rows[0].cells[0].querySelector('.htmxo-sort-control').click();
             check('plain-sort-keeps-companion', row('plain-leaf-a').nextElementSibling.id==='detail-plain-leaf-a' && document.getElementById('loaded-plain-leaf-a')===loaded);
             const plainInput = plain.closest('.htmxo-searchable-table').querySelector('input');
-            plainInput.value='B leaf'; plainInput.dispatchEvent(new Event('input'));
+            plainInput.value='B leaf 8'; plainInput.dispatchEvent(new Event('input'));
             check('plain-search-hides-detail', row('plain-leaf-a').hidden && document.getElementById('detail-plain-leaf-a').hidden && !row('plain-leaf-b').hidden);
             plainInput.value=''; plainInput.dispatchEvent(new Event('input'));
             check('plain-clear-restores-all', masters.every(r=>!r.hidden) && !document.getElementById('detail-plain-leaf-a').hidden && document.getElementById('loaded-plain-leaf-a')===loaded);

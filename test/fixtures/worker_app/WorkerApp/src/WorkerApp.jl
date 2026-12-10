@@ -81,6 +81,14 @@ seen() = "lang=$(something(HTMXObjects.page_lang(), "none")) audience=$(HTMXObje
         end
         h.p("ahead-done pid=$(getpid()) built=$(built[])"; id="done")
     end
+    "Heavy read that keeps a part of its answer, then waits for a gate file"
+    @queued @get kept(; gate::String="") = begin
+        send_ahead("kept-part pid=$(getpid())"; keep=true)
+        while !isempty(gate) && !isfile(gate)
+            sleep(0.05)
+        end
+        "kept-done pid=$(getpid())"
+    end
     "Light read, always here"
     @get light() = h.p("light pid=$(getpid()) $(seen())"; id="light")
 end

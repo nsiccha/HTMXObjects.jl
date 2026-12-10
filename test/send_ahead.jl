@@ -8,9 +8,9 @@ using TestItemRunner
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h, Raw
 
-    export AheadApp, AheadSharedApp, AheadBrowserApp, reset_ahead!, release!, runs,
-        poll_url, stream_token, open_stream, events_until, frames, carriers, BEACONS,
-        beacon, seen, ahead_frames, aheads_until
+    export AheadApp, AheadSharedApp, AheadBrowserApp, AheadRowsApp, reset_ahead!, reset_cells!,
+        release!, runs, poll_url, stream_token, open_stream, events_until, frames, carriers,
+        BEACONS, beacon, seen, outcome, ahead_frames, aheads_until
 
     const ahead_lock = ReentrantLock()
     const gates = Dict{String,Base.Event}()
@@ -95,6 +95,9 @@ using TestItemRunner
         i = findfirst(b -> startswith(b[2], prefix), BEACONS)
         i === nothing ? nothing : BEACONS[i][2]
     end
+    # That beacon, or the one the driver sent when it gave up waiting for it
+    # (`no-` before the prefix), which says what it saw instead.
+    outcome(prefix) = something(seen(prefix), seen("no-" * prefix), Some(nothing))
 
     # The browser item's route: a typed-empty "figure" (a list), a script part
     # that adds one row and counts how often it ran, then an out-of-band part
@@ -151,6 +154,96 @@ using TestItemRunner
         @fresh @get ahead_browser_part(; key::String) = browser_staged(key)
         "Where the driver reports"
         @get ahead_beacon(; text::String="") =
+            (lock(() -> push!(BEACONS, (time(), text)), ahead_lock); h.p("ok"))
+    end
+
+    # A table's rows sent ahead (snag `sent-ahead-row-u-7508d28c`): a read
+    # beside the table sends each row as it is ready; the refresh of a live
+    # element holding a table sends one of that table's rows.
+    const cells = Dict{String,String}()
+    reset_cells!() = lock(ahead_lock) do
+        merge!(empty!(cells), Dict("a" => "unread-a", "b" => "unread-b", "c" => "unread-c",
+                                   "x" => "old-x", "y" => "old-y"))
+    end
+    cell(k) = lock(() -> cells[k], ahead_lock)
+    set_cell!(k, v) = lock(() -> (cells[k] = v), ahead_lock)
+    cells_table(keys, id; kw...) = master_detail_table(["Recipe"], keys; key=identity,
+        master=k -> (h.td(h.span(cell(k); id="cell-$k")),), detail=k -> h.p("about $k"), id, kw...)
+    recipes(; kw...) = cells_table(["a", "b", "c"], "recipes"; kw...)
+    live_recipes(; kw...) = cells_table(["x", "y"], "live-recipes"; kw...)
+
+    function read_rows()
+        for (stage, k) in enumerate(("a", "b"))
+            wait(gate("rows-$stage"))
+            set_cell!(k, "read-$k")
+            send_ahead(() -> recipes(; update_rows=k))
+        end
+        wait(gate("rows-3"))
+        h.p("done"; id="rows-done")
+    end
+
+    function refresh_live()
+        wait(gate("live-1"))
+        set_cell!("x", "new-x")
+        send_ahead(() -> live_recipes(; update_rows="x"))
+        wait(gate("live-2"))
+        set_cell!("x", "final-x")
+        live_recipes()
+    end
+
+    # Reports each row as it changes, with whether the poller still runs,
+    # the next row, and how many updates sit inert in a parts region; then the
+    # live refresh's row, whether its table is still there, and what is left.
+    const ROWS_DRIVER = h.script(Raw(raw"""
+    (function () {
+    const errors = [];
+    const error = console.error;
+    console.error = function () {
+      errors.push(Array.from(arguments).map(String).join(' '));
+      return error.apply(console, arguments);
+    };
+    window.addEventListener('error', e => errors.push(String(e.message)));
+    window.addEventListener('load', async function () {
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const beacon = text => fetch('/ahead_rows_beacon?text=' + encodeURIComponent(text));
+      const until = async (test, n) => { for (let i = 0; i < n; i++) { if (test()) return true; await sleep(25); } return false; };
+      const text = id => { const el = document.getElementById(id); return el ? el.textContent : null; };
+      const polling = () => document.querySelectorAll('.treebar-poller').length > 0;
+      const inert = () => document.querySelectorAll('.htmxo-sent-ahead template[data-htmxo-row-updates]').length;
+      const regions = sel => document.querySelectorAll(sel + ' .htmxo-sent-ahead').length;
+      await beacon((await until(polling, 2400) ? '' : 'no-') + 'rows-polling');
+      await beacon((await until(() => text('cell-a') === 'read-a', 2400) ? '' : 'no-') +
+        'row-a:' + polling() + ':' + text('cell-a') + ':' + text('cell-b') + ':' + inert());
+      await beacon((await until(() => text('cell-b') === 'read-b', 2400) ? '' : 'no-') +
+        'row-b:' + polling() + ':' + text('cell-b') + ':' + text('cell-c') + ':' + inert());
+      await beacon((await until(() => document.getElementById('rows-done'), 2400) ? '' : 'no-') +
+        'rows-done:' + regions('body') + ':' + text('cell-a') + ':' + text('cell-b'));
+      htmx.ajax('GET', '/ahead_rows_live', { target: '#live', swap: 'innerHTML' });
+      await beacon((await until(polling, 2400) ? '' : 'no-') + 'live-polling');
+      await beacon((await until(() => text('cell-x') === 'new-x', 2400) ? '' : 'no-') +
+        'live-row:' + polling() + ':' + text('cell-x') + ':' + text('cell-y') + ':' +
+        !!document.querySelector('#live table') + ':' + regions('#live'));
+      await beacon((await until(() => text('cell-x') === 'final-x', 2400) ? '' : 'no-') +
+        'live-final:' + text('cell-x') + ':' + regions('body') + ':' + JSON.stringify(errors));
+    });
+    })();
+    """))
+
+    @htmx struct AheadRowsApp
+        __page__(body) = htmx(h.main(body); assets=:vendor, pico_version=nothing,
+            hyperscript_version=nothing, feedback=false, compose=false, overlay=false)
+        "The page: a table, the read that fills it, and a live element holding another"
+        @get ahead_rows() = h.section(
+            h.div(recipes(); id="rows-wrap"),
+            lazy("/ahead_rows_read"; id="read"),
+            h.div(; id="live", data_htmxo_live="")(live_recipes()),
+            ROWS_DRIVER)
+        "Reads the rows, sending each ahead"
+        @fresh @get ahead_rows_read() = read_rows()
+        "Refreshes the live table, sending one row ahead"
+        @fresh @get ahead_rows_live() = refresh_live()
+        "Where the driver reports"
+        @get ahead_rows_beacon(; text::String="") =
             (lock(() -> push!(BEACONS, (time(), text)), ahead_lock); h.p("ok"))
     end
 
@@ -564,6 +657,62 @@ end
             end
         finally
             foreach(release!, ("browser-1", "browser-2", "live-1", "live-2"))
+            terminate()
+            HTMXObjects.OPERATION_LOG[] = operation_log
+        end
+    end
+end
+
+@testitem "a part's table rows fill the table while the read runs, and leave a live result in place" setup=[SentAheadFixtures, HTMXOTestPorts] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP, Test
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        reset_ahead!()
+        reset_cells!()
+        route!(AheadRowsApp())
+        vendorfiles()
+        port = free_port()
+        operation_log = HTMXObjects.OPERATION_LOG[]
+        serve(; port, async=true, access_log=nothing, operation_log=nothing)
+        wait_for(prefix; timeout=90) =
+            timedwait(() -> outcome(prefix) !== nothing, timeout; pollint=0.02) === :ok
+        try
+            mktempdir() do profile
+                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=$profile http://127.0.0.1:$port/ahead_rows`
+                proc = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
+                try
+                    @test wait_for("rows-polling")
+                    @test outcome("rows-polling") == "rows-polling"
+                    # Each row changes as it is sent, while the poller still
+                    # runs, and no update is left in the parts region.
+                    release!("rows-1")
+                    @test wait_for("row-a:")
+                    @test outcome("row-a:") == "row-a:true:read-a:unread-b:0"
+                    release!("rows-2")
+                    @test wait_for("row-b:")
+                    @test outcome("row-b:") == "row-b:true:read-b:unread-c:0"
+                    release!("rows-3")
+                    @test wait_for("rows-done:")
+                    @test outcome("rows-done:") == "rows-done:0:read-a:read-b"
+                    # A rows-only part of a live refresh updates the live
+                    # table's row and leaves that table in place.
+                    @test wait_for("live-polling")
+                    @test outcome("live-polling") == "live-polling"
+                    release!("live-1")
+                    @test wait_for("live-row:")
+                    @test outcome("live-row:") == "live-row:true:new-x:old-y:true:0"
+                    release!("live-2")
+                    @test wait_for("live-final:")
+                    @test outcome("live-final:") == "live-final:final-x:0:[]"
+                finally
+                    process_exited(proc) || kill(proc)
+                    wait(proc)
+                end
+            end
+        finally
+            foreach(release!, ("rows-1", "rows-2", "rows-3", "live-1", "live-2"))
             terminate()
             HTMXObjects.OPERATION_LOG[] = operation_log
         end

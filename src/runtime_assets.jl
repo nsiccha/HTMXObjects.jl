@@ -6,6 +6,8 @@
 # which blocks a page carries; this table only names them. Producers resolve
 # at call time, so the file may name functions defined further down.
 _runtime_blocks() = (
+    # `htmxoReady` for a page whose scripts the head runs (`_ready_script`).
+    ready = (:js, _ready_script),
     preload_runtime = (:js, preload_runtime_js),
     theme = (:css, htmxo_theme),
     juliabayes = (:css, _juliabayes_styles),
@@ -69,6 +71,8 @@ _runtime_blocks() = (
     pdf_panel_script = (:js, pdf_panel_script),
     card_deck_styles = (:css, card_deck_styles),
     card_deck_script = (:js, card_deck_script),
+    code_editor_styles = (:css, code_editor_styles),
+    code_editor_script = (:js, code_editor_script),
 )
 
 # The blocks whose text exists in this process: the Treebars poll assets only
@@ -92,7 +96,7 @@ function _build_runtime_asset(name::Symbol)
         all(child -> child isa Raw, HTMX.children(node)) || throw(ArgumentError(
             "page runtime block $(repr(name)) must be an attribute-free <$expected> of Raw text; got $(repr(MIME"text/html"(), node))"))
     text = join(String(child) for child in HTMX.children(node))
-    _RuntimeAsset(ext, _runtime_file(name), text, _runtime_version(text))
+    _RuntimeAsset(ext, _runtime_file(name), text, _runtime_version(text), _AssetEncoding(text))
 end
 
 # Content-addressed: any change to a block's text changes its URL.
@@ -105,6 +109,7 @@ struct _RuntimeAsset
     file::String
     text::String
     version::String
+    encoding::_AssetEncoding
 end
 
 struct _RuntimeCatalog
@@ -130,7 +135,8 @@ function _runtime_catalog()
     # the method world. Keying on it also notices assets loaded after a page
     # or vendor route was first constructed. World changes cover source edits.
     _world_memo!(_runtime_catalog_memo, _polling_page_assets_impl[]) do
-        Base.invokelatest(_build_runtime_catalog)
+        # Keep the latest-world build from erasing the cached value's type.
+        Base.invokelatest(_build_runtime_catalog)::_RuntimeCatalog
     end
 end
 

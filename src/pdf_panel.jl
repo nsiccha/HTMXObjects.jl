@@ -170,7 +170,7 @@ _pdf_document(d) = throw(ArgumentError(
     "pdf_panel: a document is its address, `title => address` or `(; url, title, kind)`, got $(repr(d))"))
 
 """
-    pdf_panel(documents=(); id, link=id, texts=nothing, pdfjs, class="", assets=true)
+    pdf_panel(documents=(); id, link=id, texts=nothing, pdfjs, pdfjs_resources=:auto, class="", assets=true)
 
 A side panel that shows a document beside the content that quotes it, with
 the passage of every [`pdf_ref`](@ref) to it marked in the reference's colour.
@@ -199,7 +199,16 @@ between those placements, and the panel's inner edge resizes it.
   marks and any table rows showing the same items; defaults to `id`.
 - `texts`: a [`pdf_panel_texts`](@ref); by default those of the page's
   language.
-- `pdfjs`: the base address of PDF.js's `build/` directory.
+- `pdfjs`: the base address of PDF.js's `build/` directory, including a
+  self-hosted or custom version. Relative addresses resolve against the page.
+- `pdfjs_resources=:auto`: load `wasm/`, `standard_fonts/` and packed `cmaps/`
+  from that distribution's root when `pdfjs` ends in `/build/` or
+  `/legacy/build/`. For another layout, supply that root explicitly, e.g.
+  `pdfjs="/assets/pdf/", pdfjs_resources="/assets/pdf-support/"`. Keep the
+  resources from the same PDF.js distribution as the build. `nothing` leaves
+  resource loading to PDF.js; an unrecognized layout in `:auto` does too.
+  Relative roots resolve against the page. Documents loaded with different
+  resource settings have separate cache entries.
 - `assets=false` leaves out the panel's style and script, for a page that
   carries [`pdf_panel_assets`](@ref) itself.
 
@@ -286,9 +295,13 @@ not rewritten.
 ```
 """
 function pdf_panel(documents=(); id::AbstractString, link::AbstractString=id, texts=nothing,
-                   pdfjs::AbstractString=_PDFJS_URL, class::AbstractString="", assets::Bool=true)
+                   pdfjs::AbstractString=_PDFJS_URL, pdfjs_resources=:auto,
+                   class::AbstractString="", assets::Bool=true)
     isempty(id) && throw(ArgumentError("pdf_panel: `id` must not be empty"))
     isempty(link) && throw(ArgumentError("pdf_panel: `link` must not be empty"))
+    (pdfjs_resources === :auto || pdfjs_resources === nothing ||
+     (pdfjs_resources isa AbstractString && !isempty(pdfjs_resources))) || throw(ArgumentError(
+        "pdf_panel: `pdfjs_resources` must be :auto, nothing or a nonempty resource-root address"))
     t = _pdf_texts(texts)
     docs = [_pdf_document(d) for d in (documents isa Union{AbstractString,Pair,NamedTuple} ? (documents,) : documents)]
     urls = [url for (_, url, _) in docs]
@@ -298,6 +311,8 @@ function pdf_panel(documents=(); id::AbstractString, link::AbstractString=id, te
     panel = h.aside(; id, class=isempty(class) ? "htmxo-pdf-panel" : "htmxo-pdf-panel " * class,
                     hidden=true, aria_label=t.label, data_htmxo_pdf_viewer="", data_htmxo_pdf_link=link,
                     data_htmxo_pdfjs=endswith(pdfjs, '/') ? pdfjs : pdfjs * "/",
+                    data_htmxo_pdfjs_resources=pdfjs_resources isa AbstractString ? pdfjs_resources : nothing,
+                    data_htmxo_pdfjs_resources_auto=pdfjs_resources === :auto ? "" : nothing,
                     data_htmxo_pdf_hues="on",
                     data_text_page=t.page, data_text_loading=t.loading, data_text_failed=t.failed,
                     data_text_not_found=t.not_found, data_text_not_in_document=t.not_in_document, data_text_empty=t.empty,
@@ -845,10 +860,13 @@ every panel and reference however it reaches the page (page load, htmx swap,
 a [`live_thread`](@ref) item), and `window.htmxoPdf`. Safe to include more than
 once.
 """
-pdf_panel_script() = h.script(Raw(raw"""
+pdf_panel_script() = _dom_membership_script(raw"""
 (function () {
   if (window.htmxoPdf) return;
   var libraries = {}, files = {};
+  var panels = window.__htmxoDomMembers('[data-htmxo-pdf-viewer]', ['data-htmxo-pdf-viewer']);
+  var references = window.__htmxoDomMembers('[data-htmxo-pdf-ref][data-htmxo-pdf-panel]',
+    ['data-htmxo-pdf-ref', 'data-htmxo-pdf-panel']);
   function pdfjs(base) {
     if (!libraries[base]) {
       libraries[base] = import(base + 'pdf.min.mjs').then(function (lib) {
@@ -859,11 +877,33 @@ pdf_panel_script() = h.script(Raw(raw"""
     }
     return libraries[base];
   }
-  function load(base, url) {
-    var id = base + '\n' + url;
+  function resourceRoot(aside, base) {
+    var root = aside.dataset.htmxoPdfjsResources;
+    if (root !== undefined) {
+      var explicit = new URL(root, document.baseURI);
+      if (!explicit.pathname.endsWith('/')) explicit.pathname += '/';
+      return explicit.href;
+    }
+    if (!aside.hasAttribute('data-htmxo-pdfjs-resources-auto')) return null;
+    var directory = new URL(base), path = directory.pathname;
+    if (!/(?:^|\/)build\/$/.test(path)) return null;
+    directory.pathname = path.replace(/(?:\/legacy)?\/build\/$/, '/');
+    directory.search = directory.hash = '';
+    return directory.href;
+  }
+  function load(aside, url) {
+    var base = new URL(aside.dataset.htmxoPdfjs, document.baseURI).href;
+    var root = resourceRoot(aside, base), options = {url: url};
+    if (root !== null) {
+      options.wasmUrl = new URL('wasm/', root).href;
+      options.standardFontDataUrl = new URL('standard_fonts/', root).href;
+      options.cMapUrl = new URL('cmaps/', root).href;
+      options.cMapPacked = true;
+    }
+    var id = JSON.stringify([base, url, root]);
     if (!files[id]) {
       files[id] = pdfjs(base).then(function (lib) {
-        return lib.getDocument({url: url}).promise.then(function (doc) { return {lib: lib, doc: doc}; });
+        return lib.getDocument(options).promise.then(function (doc) { return {lib: lib, doc: doc}; });
       });
       files[id].catch(function () { delete files[id]; });
     }
@@ -877,8 +917,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   }
   function group(aside) { return aside.dataset.htmxoPdfLink || aside.id; }
   function refs(aside) {
-    return Array.prototype.slice.call(document.querySelectorAll(
-      '[data-htmxo-pdf-ref][data-htmxo-pdf-panel="' + CSS.escape(aside.id) + '"]'));
+    return references().filter(function (ref) { return ref.dataset.htmxoPdfPanel === aside.id; });
   }
   // The panel's cell (the panel, or the private wrapper around it), and the
   // wrapper that places it: pdf_beside's, pdf_overlay's, or the carrier a
@@ -924,7 +963,7 @@ pdf_panel_script() = h.script(Raw(raw"""
     var g = String(d.group);
     var keys = Array.isArray(d.keys) ? d.keys.map(String) : d.key == null ? [] : [String(d.key)];
     shown[g] = {keys: keys, source: d.source || null};
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       if (group(aside) !== g) return;
       aside.htmxoPdfLit = keys;
       light(aside);
@@ -1526,7 +1565,7 @@ pdf_panel_script() = h.script(Raw(raw"""
     else if (file && file.observer) file.observer.disconnect();
     file = {url: url, kind: 'pdf', width: width, boxes: [], spans: new WeakMap()};
     aside.htmxoPdfFile = file;
-    file.ready = load(aside.dataset.htmxoPdfjs, url).then(function (loaded) {
+    file.ready = load(aside, url).then(function (loaded) {
       file.lib = loaded.lib;
       var pages = [];
       for (var n = 1; n <= loaded.doc.numPages; n++) pages.push(loaded.doc.getPage(n));
@@ -2135,7 +2174,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   // mark their passages on the pages drawn (in the HTML document shown), and
   // show them lit or gone to.
   function renew() {
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       var file = aside.htmxoPdfFile;
       if (file && !aside.hidden && file.kind === 'html') placeAll(aside, file);
       else if (file && !aside.hidden) file.boxes.forEach(function (entry, i) {
@@ -2152,7 +2191,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   window.addEventListener('resize', function () {
     clearTimeout(pending);
     pending = setTimeout(function () {
-      document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+      panels().forEach(function (aside) {
         if (!aside.hidden && wrapOf(aside)) { resize(aside, null); room(aside); }
         refresh(aside);
       });
@@ -2160,7 +2199,7 @@ pdf_panel_script() = h.script(Raw(raw"""
   });
   // A narrow screen shows every placement below; a wide one, the reader's.
   if (narrow && typeof narrow.addEventListener === 'function') narrow.addEventListener('change', function () {
-    document.querySelectorAll('[data-htmxo-pdf-viewer]').forEach(function (aside) {
+    panels().forEach(function (aside) {
       if (!aside.hidden && wrapOf(aside)) { place(aside, aside.htmxoPdfPlace); refresh(aside); }
     });
   });
@@ -2170,7 +2209,7 @@ pdf_panel_script() = h.script(Raw(raw"""
     place: function (panel, placement) { var aside = element(panel); if (aside && wrapOf(aside)) choose(aside, placement); }
   };
 })();
-"""))
+""")
 
 """
     pdf_panel_assets()

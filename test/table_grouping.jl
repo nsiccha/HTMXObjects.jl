@@ -239,7 +239,7 @@ end
     # "Acme" (3 rows) loads lazily; "Bakery" (2 rows) is eager.
     @test contains(page, "data-htmxo-lazy-rows=\"/rows?key=Acme\"")
     # The count is of items: 4 eager leaves + 3 not loaded yet; group rows are none.
-    @test contains(page, "7 of 7 rows shown")
+    @test contains(page, "7 of 7 rows match")
     @test !contains(page, "id=\"row-group--Acme--p1\"") && contains(page, "id=\"row-group--Bakery--p4\"")
     @test contains(page, "data-htmxo-lazy-leaves=\"[[&quot;p1&quot;,&quot;Acme DE01 -10.0&quot;],[&quot;p2&quot;,&quot;Acme DE02 -20.0&quot;],[&quot;p7&quot;,&quot;Acme DE01 -70.0&quot;]]\"")
     @test contains(page, "data-htmxo-select-members=\"{&quot;p1&quot;:&quot;p1&quot;,&quot;p2&quot;:&quot;p2&quot;,&quot;p7&quot;:null}\"")
@@ -271,16 +271,19 @@ end
     # "rule" lists p3 under Shops and under Media: 2 group rows and 8 leaf rows are 7 items.
     rule = html(grouped(group_by="rule", searchable=true))
     @test count("data-htmxo-leaf=\"p3\"", table_rows(rule)) == 2
-    @test count_line(rule) == "7 of 7 rows shown"
-    # Collapsed groups hide their leaves; the leaves still count as shown.
+    # Groups open collapsed: p3, in two of them, is one item in collapsed groups.
+    @test count_line(rule) == "7 of 7 rows match · 7 in collapsed groups"
+    # Collapsed groups hide their leaves; the leaves still count, and the note
+    # says how many of them the collapsed groups hold.
     party = html(grouped(group_by="party", searchable=true))
     @test occursin(r" hidden(=\"true\")?[ >]", match(r"<tr[^>]*data-htmxo-leaf=\"p1\"[^>]*>", table_rows(party)).match)
-    @test count_line(party) == "7 of 7 rows shown"
+    @test count_line(party) == "7 of 7 rows match · 7 in collapsed groups"
+    @test count_line(html(grouped(group_by="party", searchable=true, initially_open=true))) == "7 of 7 rows match"
     # An item-named count, as htmxo-master-detail recommends, reads the items
     # at every level.
     de = table_texts(:de; count="{shown} von {total} Zahlungen")
-    @test count_line(html(grouped(group_by=["rule", "party"], searchable=true, texts=de))) == "7 von 7 Zahlungen"
-    @test count_line(html(grouped(group_by="none", searchable=true))) == "7 of 7 rows shown"
+    @test count_line(html(grouped(group_by=["rule", "party"], searchable=true, texts=de))) == "7 von 7 Zahlungen · 7 in eingeklappten Gruppen"
+    @test count_line(html(grouped(group_by="none", searchable=true))) == "7 of 7 rows match"
 end
 
 @testitem "initially_open_detail: a grouped table opens leaf details apart from groups" setup=[GroupingFixtures] tags=[:unit] begin
@@ -608,7 +611,7 @@ end
     # "Shops" (6) loads lazily; its leaves count as if loaded, each once:
     # p3 is in Shops and in Media, so the 8 listings are 7 items.
     shops = row(page, group_row(page, "Shops"))
-    @test contains(page, "7 of 7 rows shown")
+    @test contains(page, "7 of 7 rows match")
     @test contains(shops, "data-htmxo-lazy-rows=\"/rows?key=%5B%22Shops%22%5D\"")
     # Search reaches the unloaded leaves, each with its keys at the levels below.
     @test contains(shops, "data-htmxo-lazy-leaves=\"[[&quot;p1&quot;,&quot;Acme Acme DE01 -10.0&quot;],[&quot;p2&quot;,&quot;Acme Acme DE02 -20.0&quot;],[&quot;p3&quot;,&quot;Acme Prime Acme Prime DE01 -30.0&quot;],[&quot;p4&quot;,&quot;Bakery Bakery DE03 -40.0&quot;],[&quot;p6&quot;,&quot;Bakery Bakery DE03 -60.0&quot;],[&quot;p7&quot;,&quot;Acme Acme DE01 -70.0&quot;]]\"")
@@ -702,18 +705,19 @@ end
                 await new Promise(r => setTimeout(r, 50));
             };
             const total = () => g().querySelector('[data-htmxo-table-count]').textContent;
-            check('initial', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows shown');
+            check('initial', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
             check('lazy-placeholder', row('g--group--Acme').dataset.htmxoLazyRows && !row('group--Acme--p1'));
-            // The count reaches the leaves of a group that has not loaded: only p2 is DE02.
+            // The count reaches the leaves of a group that has not loaded: only p2 is DE02,
+            // and the note counts it as folded until its rows load.
             search('DE02');
-            check('lazy-search-count', total() === '1 of 7 rows shown' && !row('group--Acme--p2'));
+            check('lazy-search-count', total() === '1 of 7 rows match · 1 in collapsed groups' && !row('group--Acme--p2'));
             search('');
             // Expanding a lazy group fetches its rows once and opens it.
             toggle('g--group--Acme');
             await wait(() => row('group--Acme--p1'));
             check('lazy-loaded', shown() === 'g--group--Acme,group--Acme--p1,group--Acme--p2,group--Acme--p7,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' &&
                 row('g--group--Acme').getAttribute('aria-expanded') === 'true' && !('htmxoLazyRows' in row('g--group--Acme').dataset));
-            check('lazy-count', total() === '7 of 7 rows shown');
+            check('lazy-count', total() === '7 of 7 rows match · 4 in collapsed groups');
             check('lazy-aria-controls', row('g--group--Acme').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-controls') === 'row-group--Acme--p1 row-group--Acme--p2 row-group--Acme--p7');
             click(row('group--Acme--p1').cells[2]);
             click(row('group--Acme--p2').cells[2], {ctrlKey: true});
@@ -728,7 +732,7 @@ end
             check('regroup-keeps-selection', count() === '2 selected (2 in collapsed groups)' && inputs() === 'p1,p2');
             check('rule-groups', shown() === 'g--group--Shops,g--group--Media');
             // p3 is listed in Shops (not loaded) and in Media: one item.
-            check('rule-count-once', total() === '7 of 7 rows shown');
+            check('rule-count-once', total() === '7 of 7 rows match · 7 in collapsed groups');
             // Selecting a whole group submits it under tx_group, with its grouping.
             click(row('g--group--Media').cells[2], {ctrlKey: true});
             check('group-selection', groups() === '["Media"]' && new FormData(document.getElementById('bulk')).get('group_by') === 'rule' &&
@@ -740,10 +744,10 @@ end
             // Search reaches the rows of a group that has not loaded yet.
             search('bakery');
             check('search-lazy-members', shown() === 'g--group--Shops' && !row('g--group--Shops').querySelector('[data-htmxo-tree-toggle]').disabled);
-            check('search-lazy-count', total() === '2 of 7 rows shown');
+            check('search-lazy-count', total() === '2 of 7 rows match · 2 in collapsed groups');
             toggle('g--group--Shops');
             await wait(() => row('group--Shops--p4'));
-            check('search-after-load', shown() === 'g--group--Shops,group--Shops--p4,group--Shops--p6' && total() === '2 of 7 rows shown');
+            check('search-after-load', shown() === 'g--group--Shops,group--Shops--p4,group--Shops--p6' && total() === '2 of 7 rows match');
             check('both-copies-selected', row('group--Shops--p3').getAttribute('aria-selected') === 'true' &&
                 row('group--Media--p3').getAttribute('aria-selected') === 'true');
             check('filter-wording', count() === '4 selected (4 hidden by the filter)' && inputs() === 'p1,p2,p3');
@@ -764,7 +768,7 @@ end
             g().querySelector('.htmxo-tree-controls > button').click();
             await wait(() => !rows().some(r => 'htmxoLazyRows' in r.dataset));
             check('expand-all-loads', rows().filter(r => !r.hidden).length === rows().length && rows().length === 4 + 7 &&
-                total() === '7 of 7 rows shown');
+                total() === '7 of 7 rows match');
             // Flat view: the same leaves, still selected; the query rides along.
             search('acme');
             await regroup('none');
@@ -1098,7 +1102,7 @@ end
             toggle('iban').click();
             check('add-level', await regrouped(['party', 'iban']));
             check('add-pills', pressed() === 'party+,iban+,rule-' && document.activeElement && document.activeElement.id === 'g-group-iban');
-            check('nested-rows', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows shown');
+            check('nested-rows', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
             row('g--group--Bakery').querySelector('[data-htmxo-tree-toggle]').click();
             row('g--group--Bakery--DE03').querySelector('[data-htmxo-tree-toggle]').click();
             check('open-nested', shown().includes('g--group--Bakery,g--group--Bakery--DE03,group--Bakery--DE03--p4,group--Bakery--DE03--p6') &&
@@ -1124,7 +1128,7 @@ end
             stage('drag-move');
             check('drag-marker-after', drag('party', 'iban', true) === 'after');
             check('drag-move', await regrouped(['rule', 'iban', 'party']));
-            check('three-levels', shown() === 'g--group--Shops,g--group--Media' && total() === '7 of 7 rows shown' &&
+            check('three-levels', shown() === 'g--group--Shops,g--group--Media' && total() === '7 of 7 rows match · 7 in collapsed groups' &&
                 'htmxoLazyRows' in row('g--group--Shops').dataset);
             // A selected nested group submits its path, with the grouping.
             stage('select');
@@ -1138,7 +1142,7 @@ end
             g().querySelector('.htmxo-tree-controls > button').click();
             check('expand-nested-lazy', await wait(() => rows().length === 21 && !rows().some(r => 'htmxoLazyRows' in r.dataset)));
             await new Promise(r => setTimeout(r, 60));
-            check('expand-all-open', rows().every(r => !r.hidden) && total() === '7 of 7 rows shown' &&
+            check('expand-all-open', rows().every(r => !r.hidden) && total() === '7 of 7 rows match' &&
                 row('group--Shops--DE01--Acme--p7').getAttribute('aria-level') === '4');
             // A regroup carries the search; removing a level keeps the others' order.
             stage('search');
@@ -2321,7 +2325,7 @@ end
         "IBAN" => ColumnSummary(:count)]))
     acme_row = row(first_col, group_row(first_col, "Acme"))
     tds = [m.match for m in eachmatch(r"<t[dh][^>]*>.*?</t[dh]>"s, acme_row)]
-    @test length(tds) == 3 && contains(tds[1], "data-htmxo-group-summary=\"0\"") && contains(tds[1], "aria-label=\"Toggle child rows\"")
+    @test length(tds) == 3 && contains(tds[1], "data-htmxo-group-summary=\"0\"") && contains(tds[1], "aria-label=\"Toggle child rows of Acme\"")
     @test !contains(tds[1], "data-htmxo-group-label") && contains(tds[3], "<strong data-htmxo-group-label=\"\">Acme</strong>")
     # The cell holding the key and count names the row, not the sum before it.
     @test startswith(tds[1], "<td") && startswith(tds[3], "<th scope=\"row\">")
@@ -2809,7 +2813,7 @@ end
             if !isnothing(numbers)
                 browser = split(numbers[1], '\n')
                 server_side = [HTMXObjects._format_finite(x, de, HTMXObjects._SigDigits(k)) * "\t" *
-                               HTMXObjects._summary_key(x, HTMXObjects._SigDigits(k)) for (x, k) in cases]
+                               HTMXObjects._summary_key(x, HTMXObjects._SigDigits(k), de) for (x, k) in cases]
                 @test length(browser) == length(cases)
                 @test [(cases[i], browser[i], server_side[i]) for i in eachindex(cases, browser) if browser[i] != server_side[i]] == []
             end
@@ -3285,7 +3289,7 @@ end
     @test count("data-htmxo-leaf-order=\"3\"", tree) == 2 &&
         count("data-htmxo-leaf-keys=\"{&quot;Status&quot;:[&quot;described&quot;]}\"", tree) == 2
     # The search count counts the clauses, each once, not the sections.
-    @test contains(tree, "4 of 4 rows shown")
+    @test contains(tree, "4 of 4 rows match")
     @test contains(tree, "data-htmxo-grouped=\"[&quot;Outline&quot;]\"") && contains(tree, "&quot;tree&quot;:&quot;Outline&quot;") &&
         contains(tree, "<template data-htmxo-tree=\"\"></template>")
     # The tree's pill stands alone: another pill replaces it.
@@ -3296,7 +3300,7 @@ end
     status = html(outline_table(group_by=["Status"], searchable=true, id="o"))
     @test ids(tbody(status)) == ["o--group--open", "group--open--c4", "o--group--shown", "group--shown--c1", "group--shown--c3",
                                  "o--group--described", "group--described--c2"]
-    @test contains(tbody(status), "c2 in 1.1") && !contains(tbody(status), "c2 in 2") && contains(status, "4 of 4 rows shown")
+    @test contains(tbody(status), "c2 in 1.1") && !contains(tbody(status), "c2 in 2") && contains(status, "4 of 4 rows match")
     stash = match(r"<template data-htmxo-tree=\"\">.*?</template>"s, status).match
     @test ids(stash) == ids(tbody(tree)) && contains(stash, "c2 in 2")
     @test contains(status, "id=\"o-group-Outline\" aria-pressed=\"false\" title=\"Group by Outline\"")
@@ -3369,7 +3373,7 @@ end
             // Another pill leaves the tree; it builds the server's rows.
             pill('o', 'Status').click();
             check('to-status', w('o').dataset.htmxoGrouped === '["Status"]' && await parity(w('o'), '/o?group_by=Status', true) &&
-                count('o') === '4 of 4 rows shown');
+                count('o') === '4 of 4 rows match · 4 in collapsed groups');
             pill('o', 'Status').click();
             check('to-flat', w('o').dataset.htmxoGroupBy === '["None"]' && await parity(w('o'), '/o?group_by=None', true));
             // The tree comes back as it was.
@@ -3388,9 +3392,9 @@ end
                 shown('o') === 's1,c1-c1,s1--1,c1--1-c2,c1--1-c3,s2,s3');
             // The search applies to the tree and to the groups, counting clauses.
             search('c3');
-            check('search-tree', count('o') === '1 of 4 rows shown' && shown('o') === 's1,s1--1,c1--1-c3');
+            check('search-tree', count('o') === '1 of 4 rows match' && shown('o') === 's1,s1--1,c1--1-c3');
             pill('o', 'Status').click();
-            check('search-status', shown('o') === 'o--group--shown,group--shown--c3' && count('o') === '1 of 4 rows shown');
+            check('search-status', shown('o') === 'o--group--shown,group--shown--c3' && count('o') === '1 of 4 rows match');
             search('');
             // A table that opens grouped: its tree comes from the page.
             check('p-first', await parity(w('p'), '/p?group_by=Status', true));

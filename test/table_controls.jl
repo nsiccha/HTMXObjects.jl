@@ -353,9 +353,11 @@ end
     @test contains(th, "data-sort-dir=\"asc\"") && contains(th, "aria-sort=\"ascending\"")
     @test contains(th, "title=\"$help\"")
     # The ⓘ is a tap target of its own beside the button: its box shows the
-    # help, and a click on it stops before the <th>'s sort.
+    # help, and a click on it stops before the <th>'s sort. The glyph has a
+    # span of its own, which a line break after the space cannot split.
     @test contains(th, ">Primal</button><span class=\"htmxo-term htmxo-column-help\" aria-hidden=\"true\" " *
-        "onclick=\"event.stopPropagation()\"><span class=\"htmxo-column-help-mark\"> ⓘ</span>" *
+        "onclick=\"event.stopPropagation()\"><span class=\"htmxo-column-help-mark\"> " *
+        "<span class=\"htmxo-column-help-glyph\">ⓘ</span></span>" *
         "<span class=\"htmxo-term-def\">$help</span></span>")
     # Markdown keeps the column name only.
     md = HTMXObjects.to_markdown_string(table)
@@ -900,10 +902,13 @@ end
             key=a -> "$id-$(a.id)", master=a -> (h.td(a.name), timing, timing, timing, h.td("passed")),
             detail=a -> h.p(a.name), header_groups=["Mean step time" => 2:4], id)
         # The body cells are red, so red inside the stuck header is a row showing
-        # through it. Control: the same table with Pico's collapsed borders back.
+        # through it. Control: the same table with Pico's collapsed borders back
+        # and without the background its header cells lay beneath them (snag
+        # recipes-consumer-73045290), which covers that strip too.
         style = h.style(Raw("""
             table > tbody > tr > :is(td, th) { background-color: rgb(255, 0, 0) !important; }
-            table:has(> #control) { border-collapse: collapse; }"""))
+            table:has(> #control) { border-collapse: collapse; }
+            table:has(> #control) > thead > tr > th::after { content: none; }"""))
         filler = h.p(repeat("Filler text. ", 200))
         content = h.main(; class="container")(style, h.section(table("fixed")), filler,
             h.section(table("control")), filler, filler)

@@ -2,13 +2,734 @@
 
 ## Unreleased
 
-## 0.1.223
+- A route is compiled once for all the query parameters its requests send.
+  Before, each new set of parameters a route received (`?q=x`, `?q=x&limit=5`,
+  …) compiled the route's dispatch, runtime-job and memo chain again on its
+  first request: 15 statements and about a second on a loaded host. In one
+  KnowledgeBase compile trace, 27 of the 100 route names seen arrived with more
+  than one set (`rowsearch` with 25). A request now
+  fills in each keyword it omits whose default is a literal (`""`, `50`,
+  `:all`, `true`, `nothing`, …) or names a global constant, so the route sees
+  every one of those keywords. A request that omits such a keyword and one
+  that sends its default share one cache entry. A default that reads a
+  property, another argument, a non-constant global or a fresh value
+  (`String[]`) is still evaluated by the route itself, and a route's
+  validation sees the parameters as sent.
+
+- A table wider than its column (a window-tall box that scrolls both ways)
+  keeps its header just below the table's sticky line (its toolbar, an app's
+  sticky header at `--htmxo-sticky-top`, or the window's top) when the page
+  itself scrolls past the box's top, as `scrollIntoView` on a row or a long
+  scroll gesture does. Before, the header stayed at the box's top and went
+  under the toolbar, which covered a `header_groups` row. The table runtime
+  gives the header the box's top as `--htmxo-box-top` on each scroll.
+
+- On a page zoomed by a pinch (a phone's desktop view), the rows scrolled
+  beneath a stuck table header no longer show through it: before, they showed
+  as dotted lines where two header cells meet and as a pixel row along the
+  header's top. Each stuck header cell lays the line's background
+  (`--htmxo-sticky-bg`) beneath itself, so the header's text and rules are
+  where they were; a `header_groups` header's text is now drawn in subpixel
+  colours, as a plain header's already was.
+
+- Error logs no longer print a request body's content as `body_params:`. A
+  body that is not a form, such as a file uploaded with curl's
+  `--data-binary @file` (labelled `application/x-www-form-urlencoded` by
+  default), reads `(raw body, <n> bytes, <Content-Type>)`; a body that does not
+  parse reads `(unreadable <format> body, <n> bytes)`, because a JSON parse
+  error quotes the bytes at its fault. Field names are escaped onto one line.
+  `__undeclared_params__` likewise reads no names from such an upload, and its
+  one warning says they were not checked, instead of reporting the upload's
+  text as unknown parameters.
+
+- A crowded table narrows a long text column below its preferred width
+  (16rem, or 40% of the room) only when that lets the table fit. A table too
+  wide either way keeps such a column at that width and scrolls in its own
+  box, its words whole, as before 0.1.221; since 0.1.221 the column fell to a
+  few letters per line while the table still scrolled.
+
+- Vendor and linked-runtime assets reuse their gzip representation after the
+  first eligible request. Encoding negotiation, middleware transformations,
+  versioned URLs and static exports retain their existing behavior.
+
+- Browser lifecycle handlers track live fragments and controls incrementally,
+  avoiding repeated page-wide discovery after small updates. Stream dispatch
+  still reaches current replacements, and table swaps retain held widths and
+  sticky geometry.
+
+- Table-filter events count hidden items correctly for every predicate name,
+  including `constructor`, `toString`, `hasOwnProperty` and `__proto__`.
+
+- Runtime job tracking indexes active computations directly by their job,
+  removing an intermediate ID lookup while preserving job and poll lifecycles.
+
+## 0.1.261
 
 - `render_markdown`, `markdown_parser` and `SemanticProse` generate heading
   identifiers with CommonMark's `AutoIdentifierRule` by default. Rendering
   preserves heading IDs from caller-supplied parser rules and parsed trees,
   so section links reach their targets. Duplicate counters belong to each
   parsed document; explicit compatibility anchors retain their authored IDs.
+
+## 0.1.260
+
+- Under `htmx(...; scripts=:after_paint)`, Treebars' client script runs once
+  the page shows any Treebars markup: a progress tree (`.treebar-node`), a
+  board, a poller, or a `.treebar-ws-frame`, the frame a page draws a
+  browser-side snapshot into with Treebars' `treebarRender`. It still also
+  runs with htmx. Before, only a board, a poller or htmx loaded it,
+  so on a page without htmx attributes a tree's running clocks never ticked,
+  and a page that calls `treebarRender` inside `htmxoReady` found it undefined
+  (snag `attempted-to-ena-d4aeb944`, user decision `04jzb0u`).
+- A static export (`StaticExport`, `static_transform`, `record!`,
+  `export_site`) leaves out the five runtime scripts that drive a live server's
+  operation pollers, which `treebars_assets=true` adds beside Treebars' own
+  stylesheet and script: `live_refresh`, `auto_terminal`, `mutation_poll`,
+  `operation_stream` and `sent_ahead` (63 KB, 21 KB gzipped). An export answers
+  every operation blocking, so its pages hold no poller. They are left out
+  inline, linked and on an after-paint page, and `export_site` writes no file
+  for them. A static site keeps the default `treebars_assets=true` and carries
+  Treebars' stylesheet and script only. Live pages are unchanged.
+
+## 0.1.259
+
+- A warm-up through `dispatch` now covers an app's first served request.
+  `dispatch` builds the request type `serve` hands a route: on HTTP.jl 2,
+  `HTTP.Request{HTTP.EmptyBody}` for a request without a body (before, always
+  `HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}`, which `serve` builds only for a
+  request with a body). A route is compiled once per request type, so the first
+  bodyless request a server received compiled the route's whole path again.
+- HTMXObjects' package image holds `serve`'s own request path: HTTP.jl's
+  connection task for the handler `serve` builds with its default settings, the
+  access log, the runtime tracker, compression, framing and the response write,
+  for requests with and without a body. Its precompile workload sends five
+  requests to a loopback server on a private router and puts back everything
+  it changed. Two things still compile on an app's first served request: its
+  own `serve` middleware, and HTMXObjects code that packages the app loads
+  after HTMXObjects invalidate. `prewarm_routes!(base, ["/"])` once the server
+  listens warms both.
+- Measured on Julia 1.10 and HTTP.jl 2.17.1, one thread, warmed through
+  `dispatch` (snag `first-http-reque-91aceff0`). A two-route app's first served
+  `GET /` took 4.8 s, of which the access log showed 1.6 s; it now takes
+  0.07 s, as a repeated request does. The reporter's Recipes app took 8.2 s
+  (3.3 s logged) and now takes 1.7 s (0.15 s logged), the rest compiling code
+  its other packages invalidate; with `prewarm_routes!(base, ["/"])` after its
+  warm-up (1.9 s at startup) it took 0.13 s.
+
+## 0.1.258
+
+- A page can paint before its scripts run: `htmx(...; scripts=:after_paint)`
+  (and `pico_page`, which forwards it). The head keeps its stylesheets and an
+  inline loader; every script that held the first paint (htmx and its
+  extensions, hyperscript, the runtime's script blocks, `extra_head` scripts)
+  waits in `<template id="htmxo-scripts">` and runs once the page has painted,
+  in order and as in a parsed head. A runtime script runs only once the page
+  shows what uses it (a table, a tabset, math, code, a component), then or
+  after a later swap; htmx and the blocks acting on its requests run once the
+  page shows an `hx-*` attribute; an app's own script marked
+  `data-htmxo-uses="<selector>"` likewise runs once the page shows a match.
+  Measured on a static dashboard (snag
+  `static-page-head-9be07279`) at 400 kbit/s and a 400 ms round trip: first
+  paint 16.1 s → 2.3 s, the HTML and stylesheets alone; its chart 16.1 s →
+  13.9 s; 60 → 30 requests, 694 → 551 KB.
+  The default `scripts=:blocking` is unchanged.
+- `htmxoReady(fn)` calls `fn` once every script the page's content uses has
+  run; every shell defines it, so page code reads the same in either mode (a
+  new `ready` runtime block, one more `<script>` in a default page's head).
+- A `tabset` whose script runs late opens its tabs from the start and hands
+  them to `tabset_script` when it has run, which restores the keyboard's tab
+  stop and the URL's tab unless the reader opened another one meanwhile. A
+  `card_deck` with `assets=false` likewise waits for `card_deck_script`
+  instead of warning that it is missing.
+- A static export of such a page keeps when each script runs:
+  `StaticExport()` puts a linked runtime block back inline inside the
+  template, with its marks.
+- An offline bundle (`export_site(...; offline)`, `offline_site`) registers
+  its service worker once the page has loaded and its scripts have run, not
+  while the head parses, so the precache no longer competes with the first
+  visit (co-report on the same snag: 1.0 to 3.2 s at 400 kbit/s).
+
+## 0.1.257
+
+- A table filled through row updates in place of stand-in rows ends with the
+  column widths a fresh load of its rows gives. A row marked
+  `data-htmxo-provisional` (in a `master_detail_table`,
+  `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`)
+  stands in for a row still on its way, such as one a slow route sends ahead
+  with `send_ahead(() -> master_detail_table(...; update_rows=key))`. Stand-ins
+  size the columns only while the table holds no other row, and a row update
+  that replaces or removes stand-ins sizes the columns again, once for all the
+  updates applied together and before the browser paints them; an update of
+  any other row still moves no column. Before, the columns kept the widths
+  measured over the stand-ins: in a 129-recipe index whose rows all started as
+  an address and "⏳ wird gelesen …", 268 of 774 cells of the filled table ran
+  past their column, and the app reloaded the whole table after each read to
+  fix them (snag `placeholder-rows-b9ae166f`). A table sized again while it is
+  not shown (a closed tab) is sized when it shows.
+
+## 0.1.256
+
+- An open detail of a table wider than its column is read where the table
+  sits. Such a table scrolls in its own box (`data-htmxo-width="wide"`), and a
+  `master_detail_table` detail's content, eager or lazy, now takes the box's
+  visible width instead of the whole table's and stays at the box's start
+  while the columns scroll sideways, so its text wraps at the box's edge and a
+  table in it wider than that scrolls in a box of its own. Before, the detail
+  was as wide as all the columns together: in an 888 px box a 1258 px table's
+  cooking steps were cut mid-word at the box's edge, and the reader scrolled
+  the table sideways and back for each line. A table that fits its column is
+  unchanged. The table runtime measures the box's visible width less the
+  detail cell's inline padding (`--htmxo-detail-box-w`, `--htmxo-detail-box-start`
+  on the `.table-wrap`).
+  **Changed:** a block other than a table that is wider than the box (a
+  fixed-width chart or image) moves with the detail, so the table's scroll no
+  longer reaches its far side: give it its own scroll box (`overflow-x: auto`),
+  as the docs already ask of a block wider than its column.
+
+## 0.1.255
+
+- A row marked `data-htmxo-live` keeps its detail row beside it, and a slow
+  refresh of it leaves nothing behind. A live refresh's progress reporter
+  joins the page when a refresh diverts into it and leaves once the refresh is
+  over, so a page at rest holds none; it was a hidden `div` put after every
+  marked element at page load. A table row's reporter is a row of its own
+  (`<tr class="htmxo-live-reporter">`), one cell spanning the row's columns,
+  after the row and its `detail-<key>` row, so in a `master_detail_table` whose
+  master rows are marked (`master_attrs = _ -> (data_htmxo_live = "",)`) the
+  progress of a row's slow action (`hx-target = "closest tr"`) shows at the
+  table's width while the row keeps its cells. The table runtime keeps that row
+  with its row: sorting moves it along, the search hides it with its row, the
+  CSV leaves it out, and a row update (`update_rows`) places rows past it and
+  removes it with a row that leaves. When the action answers with the rows
+  alone, its reporter leaves as they land; it stayed on the page as an empty
+  strip under the rows. Before, every marked master had a hidden `div` between
+  it and its detail row, and a row update placed rows after a master with its
+  detail still to come (snag `live-reporter-br-4331f0a6`).
+
+## 0.1.254
+
+- A table's row updates sent ahead by a running read now fill the table as
+  they arrive. A part `send_ahead(() -> master_detail_table(...; update_rows=key))`
+  replaces that row in its table, wherever the table is on the page, as the
+  same update in an htmx answer does, and the rest of the part lands above the
+  progress tree as before. Before, the update sat in the parts region inert,
+  and the table changed only when the route's finished answer arrived. A part
+  of row updates alone puts nothing above the progress tree, and beside a
+  result already on the screen (a `data-htmxo-live` refresh) it does not
+  replace that result, whose rows it may be updating. A row update that fails
+  in a part is logged to the console, as a part that fails to land is.
+
+## 0.1.253
+
+- Back from the entry a link to an `#id` made, to an entry htmx made
+  (`hx-push-url`), keeps the page as it is and shows the tab that entry's
+  address names. Before, htmx restored the page: from its snapshot, or, where
+  a tab had been picked on the link's entry since (a glossary term that opened
+  its tab), fetched anew and shown on its first tab, with every map and table
+  rebuilt. `url_anchor_script` stamps each history entry with the page content
+  it shows and lets htmx restore only an entry whose content the page no longer
+  shows. A page htmx restores on Back or Forward now shows the tab its address
+  names, from its snapshot or fetched anew (`tabset_script`).
+
+## 0.1.252
+
+- A searchable table finds a name however its accents and joins are typed.
+  The search of `sortable_table`, `master_detail_table` and `tree_table`
+  (`searchable=true`) matches every word typed, in any order, ignoring case,
+  accents (`uele` finds Bas-Uélé, `equateur` Équateur, `strasse` Straße) and a
+  hyphen or apostrophe between two letters (`nord kivu`, `kivu nord` and
+  `nordkivu` find Nord-Kivu, `ndjili` finds N’Djili). In a tree a word may
+  stand in the row or an ancestor, so `kivu beni` finds Beni under Nord-Kivu.
+  It was one case-insensitive phrase: `uele` and `nord kivu` found nothing.
+  A hyphen before a digit is still a minus sign (`-0,42` finds `−0,42`, not
+  `0,42`). `card_deck`'s search, which already matched words ignoring accents,
+  ignores a hyphen or apostrophe inside a name too.
+  **For predicates:** an `htmxoTableFilter` predicate's `ctx` gains `words`
+  (the query's folded words) and `folded` (the row's folded search text);
+  `ctx.text` and `ctx.query` are unchanged, so a regular-expression mode that
+  tests `ctx.input` against `ctx.text` keeps matching accented text.
+  **Changed results:** a query of several words now also finds rows where the
+  words stand apart or in another order.
+
+## 0.1.251
+
+- A link to an element in a hidden panel of a `tabset`, such as a glossary
+  term whose entry sits in a glossary on another tab, opens that tab, and the
+  tab of each tabset around it, as a click on the tab does, and lands on the
+  element; so does a page opened at such an `#id`. Before, the link did
+  nothing visible and cost a Back press. The tab is written into the address
+  of the link's own history entry (no extra entry), and Back and Forward
+  between a page's entries now show the tabs their addresses name, so Back
+  returns to the tab the reader was on. A reload, Back or Forward keeps the
+  tab its address names. `url_anchor_script` does this through
+  `window.htmxoTabReveal(element, landing)`, which `tabset_script` provides.
+
+## 0.1.250
+
+- An offline bundle says what it can do. `offline_status()` is a line that
+  stays empty until the service worker has cached every file of the bundle,
+  then reads "Saved for offline use", and reads "Offline: showing the saved
+  copy" while the browser is offline or once anything on the page came from
+  the saved copy (the worker `offline_site` writes now tells the page when it
+  answers from its copy). `offline_texts(locale; saved, offline)` replaces
+  its words.
+- `install_button` shows one line of help where the browser installs apps
+  from its own menu and never offers a prompt: "To install: tap Share, then
+  “Add to Home Screen”." on an iPhone or iPad (also in desktop view), "To
+  install: choose File › Add to Dock." in Safari 17+ on a Mac, the browser's
+  menu on Android without a prompt, and "open this page in Chrome, Edge or
+  Safari" where the browser cannot install apps. Nothing shows where the page
+  already runs installed, has no manifest, or is a `file:` URL; Chrome and
+  Edge keep the button. `help=false` leaves the line out, and
+  `install_texts(locale; label, ios, mac_safari, android, other)` replaces its
+  words. Both components write in the page's language (`:en`, `:de`).
+  **Changed markup:** the button's script now reads its elements from the
+  enclosing `span.htmxo-install`.
+- `offline_site`'s `icon` takes `path => purpose` pairs beside plain paths:
+  `icon=["icon-512.png", "icon-512-maskable.png" => :maskable]` writes
+  `"purpose": "maskable"` into that icon's manifest entry, so an Android
+  launcher draws it full-bleed in its own shape. `:any`, `:maskable`,
+  `:monochrome`, or a tuple of them; an icon without one is written as
+  before.
+
+## 0.1.249
+
+- A caption's title can be its figure's heading, so a reader who moves through
+  a page by its headings (a screen reader's usual way) reaches each figure:
+  `CaptionSpec(; title, short, long, heading=3)` writes the title as
+  `<h3 class="caption-title">` inside the `<figcaption>`, in every caption
+  path (`render_caption`, `with_caption`, the `caption=` of `render_table`,
+  `sortable_table` and `master_detail_table`, and AlgebraOfVega's
+  `with_plot_caption`, which passes the spec on). It looks as the bold title
+  did, with `" — "` and `short` after it on its line (`caption_style`), and in a
+  `numbered` document the heading starts with "Figure 1:". `heading=nothing`,
+  the default, keeps the title plain bold text; a caption without a title
+  makes no heading; a level outside 1–6 throws an `ArgumentError`. Markdown,
+  plain text and the `pdf_report` PDF are unchanged: the caption stays one
+  `**Title** — short` paragraph.
+
+## 0.1.248
+
+- Tree tables say which row a ▸/▾ control opens, the search count says what
+  it counts, and a captioned table is named by its caption.
+  - **Branch names:** a branch whose label holds a link or another control,
+    or whose first cell is a group summary, has a ▸/▾ button of its own. That
+    button is now named after its row, "Toggle child rows of Ituri" (German
+    "Unterzeilen von Ituri ein- oder ausblenden"), from the new `TableTexts`
+    text `toggle_children_of` with `{name}`; its open state stays in
+    `aria-expanded`. A row without label text keeps `toggle_children`
+    ("Toggle child rows"). Group rows the browser builds in a regroup are
+    named the same way. Before, every such button was "Toggle child rows".
+  - **Count wording:** the default count reads "{shown} of {total} rows
+    match" (German "{shown} von {total} Zeilen gefunden") instead of "rows
+    shown" / "Zeilen angezeigt", since its number counts the items the search
+    keeps, open or not. When some of them sit in collapsed groups or branches,
+    the line adds how many after " · ", from the new text `count_collapsed`
+    ("{count} in collapsed groups", German "{count} in eingeklappten
+    Gruppen"): "78 of 78 rows match · 77 in collapsed groups". An app's own
+    `count` text keeps its words and gets the note too. The
+    `htmxo:table-filtered` event's `detail` gains `collapsed`; a listener may
+    set it to 0 to leave the note out.
+  - **Table names:** a table with a `caption` carries `aria-label` with the
+    caption's title (else its short text), so a screen reader lists it by
+    name; a `<figcaption>` names only the figure around it. An `aria_label`
+    or `aria_labelledby` the caller passes wins, and `aria_label="…"` names a
+    table without a caption.
+  - **Changed markup:** a test that matched "rows shown" / "Zeilen
+    angezeigt", a branch's `aria-label="Toggle child rows"`, or a captioned
+    table's `<table …>` tag verbatim now sees the new words and `aria-label`.
+
+## 0.1.247
+
+- A caption's "More" toggle is named after its figure for screen readers:
+  `render_caption` (so `with_caption` and every captioned table) writes
+  `<summary aria-label="More: Weekly cases">More</summary>`, the toggle's word
+  from `texts=`, `": "` and the caption's title, else its `short` summary. A
+  page of captioned figures no longer lists one "More" per figure with nothing
+  to tell them apart (WCAG 2.4.6, 4.1.2). The visible word, the Markdown and
+  a caption with neither title nor summary are unchanged; the name starts with
+  the visible word, so voice control still finds it. AlgebraOfVega names a
+  captioned plot's other controls by the same rule ("Export: Weekly cases").
+  **Changed markup:** a test that matched `<summary>More</summary>` verbatim
+  now matches `>More</summary>`.
+
+## 0.1.246
+
+- A static bundle can be installed as an app and keep working without a
+  network. `export_site(dir; pages, offline=(; name, icon, theme_color, …))`
+  does it for the exported site, and `offline_site(dir; name, …)` for a
+  bundle a build script wrote with `htmx(...; assets="vendor")` and
+  `copy_vendorfiles`. Both write `manifest.webmanifest`, a service worker
+  `sw.js` built on Workbox 7.4.1 (vendored and pinned like htmx, in
+  `workbox/`), and its registration in every page, relative to the page's
+  folder, so the bundle also works from a GitHub Pages project path.
+  - **Updates:** the worker caches every file of the bundle on install, each
+    with a revision (a SHA-256 prefix of its bytes), so a rebuild fetches
+    only the changed files.
+  - **What is cached:** KaTeX is cached only when a page or fragment shows
+    math, and then only its `woff2` fonts. Of PrismJS's grammars, only those
+    of the languages the code elements name are cached, with the grammars
+    they build on.
+  - **Online and offline:** an online visit gets pages, fragments and data
+    from the network. When the network fails, or has not answered within
+    3 s, this build's cached copy answers. A file linked with a version
+    query (`?v=…`) comes straight from the cache.
+  - **Refused:** a page that loads a library from another site
+    (`assets=:cdn`).
+- `install_button(label)`: a button, hidden until the browser offers to
+  install the page as an app, that opens the browser's install prompt.
+
+## 0.1.245
+
+- Browser scripts can now format intervals and single numbers with the exact
+  rules of `format_interval` and `format_number`: every `htmx()` page shell
+  (and `master_detail_js()` / `sortable_table_js()`) exposes the globals
+  `htmxoFormatInterval(estimate, lower, upper, options)`,
+  `htmxoFormatNumber(x, options)`, and `htmxoTableTexts(source, overrides)`.
+  Options match the Julia keyword names (`texts`, `width_digits`, `log`,
+  `digits`, `sigdigits`, `max_sigdigits`, `compact`, `percent`), with
+  `compact` on by default for intervals and off for single numbers. Both `:en`
+  and `:de` formatting texts are embedded from `_TABLE_TEXT_LOCALES`: when
+  `options.texts` is omitted, the language follows the page's `<html lang>`
+  (`de` / `de-*` → German, else English); passing `'en'`, `'de'`, a DOM
+  element inside a table (resolved via `htmxoTexts(el)`), or a custom/partial
+  overrides object overrides it.
+
+## 0.1.244
+
+- `send_ahead(content; keep=true)` keeps a part of a route's answer: the
+  answer is the kept parts, in the order they were kept, followed by what the
+  route returns. A Markdown or plain-text read (`?plain`, `?markdown`,
+  `Accept: text/markdown`) through `serve` gets each part the moment it is
+  kept, in one chunked response, so a `curl` reader sees the cheap lines of a
+  slow route at once:
+
+  ```julia
+  @get retire_check() = begin
+      send_ahead(cheap_lines(id); keep=true)   # written at once
+      slow_lines(id)                            # written when it is ready
+  end
+  ```
+
+  Each part is rendered as a returned value is, in the format the request
+  asked for, and parts are joined by one blank line. The status (200) and
+  headers go out with the first part; with `serve(; compress=true)` and a
+  client that admits gzip, the parts go through one gzip stream flushed after
+  each part. A failure before the first part is the ordinary error answer with
+  its status. A failure after it is recorded in the error log, its rendering
+  is written as the last part, and the response is left without its
+  terminating chunk (and gzip trailer), so the reader can tell the answer is
+  incomplete (`curl` exits 18). Every reader that does not stream (an HTML
+  read, an htmx swap, `dispatch`, static export and recording) gets
+  the same answer whole; a browser's poller shows kept parts while the route
+  runs, as it shows parts sent ahead. A memoized route keeps its parts with
+  its value. A part can be kept from a helper, from a task the route waits
+  for, and from a `@queued` route's worker process. Outside a route
+  computation, after its route answered, or before a finished response
+  (`HTTP.Response`, `MIMEResponse`, `HXResponse`, `JSONResponse`), a kept
+  part is an `ArgumentError`. Routes that keep nothing answer as before, byte
+  for byte.
+- The `serve` docstring no longer says a streamed `IO` body keeps HTTP.jl's
+  framing: HTTP.jl 2 refuses an `IO` body (the route answers 500); a raw
+  streamed body there is an `HTTP.CallbackBody`.
+
+  Snag `streamed-plain-t-d79feb34` from Claude:remote-agents (the KB's
+  `retire_check?plain=1`), the user's pick on decision `1clw4yg`, following
+  the principles `kb-fragments` and `htmxo-send-ahead-default`.
+
+## 0.1.243
+
+- Large numbers in the unit of their size: `76k`, `1.7M`, `2.3B`, `1.2T` in
+  English and `76 Tsd.`, `1,7 Mio.`, `2,3 Mrd.`, `1,2 Bio.` in German (a
+  no-break space before the unit). The unit is chosen again after rounding
+  (999,700 is `1.0M`). It is used from 10,000 up and below 10¹⁵, where a power
+  of ten takes over as before. Only the decimal point moves: the digits a
+  number would keep in full are the digits it keeps in its unit, so an
+  interval's `digits = 0` writes 9,800 (7,400–12,800) as `9.800k (7.400–12.800k)`.
+  - **Intervals are compact by default, in every language:**
+    `format_interval`, `interval_cell` and an `IntervalEstimate` in
+    `render_table` or `master_detail_table`. `22,430 (21,510–23,320)` is now
+    written `22.4k (21.5–23.3k)`, or `22,4 Tsd. (21,5–23,3 Tsd.)` in German,
+    where 0.1.241 wrote `22,400 (21,500–23,300)`. All three numbers take the
+    unit of the largest, written on the estimate and on the interval. The
+    digits rule of `format_interval` is unchanged.
+    `format_interval(…; compact = false)`, `interval_cell(…; compact = false)`,
+    `IntervalEstimate(…; compact = false)` and a column's
+    `ColumnSpec(…; compact = false)` write the interval in full. **Breaking**
+    for an app whose tests compare interval text from 10,000 up: update the
+    expected text, or pass `compact = false`.
+  - **A single number is compact on request**, since it may be an exact count:
+    `format_number(x; compact = true)`, `number_cell(x; compact = true)`,
+    `ColumnSpec(label; compact = true)`, `ColumnSummary(…; compact = true)` and
+    `bound(x; compact = true)`. Without `digits` or `sigdigits` it keeps two
+    significant digits and never cuts whole units (`76k`, `263k`, `1.7M`).
+    With `digits` or `sigdigits` it keeps their digits, as an interval does
+    (`sigdigits = 3`: `1.68M`). A group
+    sum's range takes one unit, written once (`60–103 Tsd.`), and the browser
+    writes a regrouped sum and a `bound` value the same as the server.
+  - Downloads and sorting stay exact: the ⬇ CSV, `data-htmxo-number` and
+    `data-sort-value` hold the unrounded number (a group sum: its rounded
+    number written out, `29000`, as before).
+  - The units and the threshold are `TableTexts` texts: `compact_thousand`,
+    `compact_million`, `compact_billion`, `compact_trillion` (each with
+    `{number}`) and `compact_from` (a whole number from 1,000 up), so
+    `table_texts(:de; compact_from = 1000)` changes them.
+  - `compact = true` with `percent = true` or with a `date` is refused.
+
+  Todo `0d6os6z` (from UebernachtungsPrognose's decision `1urq7jz`), the
+  user's answers on decision `028wwxo`, following the principle
+  `german-compact-numbers`.
+
+## 0.1.242
+
+- `code_editor(...; language=:flatppl)` highlights FlatPPL models. `#` and
+  `###` comments and `%` and `%%%` doc-comment prose read as comments, so
+  words like `for` and `module` and a `$\theta_j$` in a model's prose stay
+  prose; distributions and predefined sets read as types; `~`, `=`, `:=`,
+  `->` and the model-building operations (`lawof`, `kernelof`, `iid`,
+  `likelihoodof`, `bayesupdate`, …) as keywords; strings and numbers as
+  such. The rules follow the canonical TextMate grammar of
+  flatppl-grammars, and its word list (`keyword-lists.json`, MIT) is
+  vendored unchanged into the bundle (`assets/code_editor/vendor/`), which
+  grows by 6 KB. Before, a FlatPPL page had to pick `:julia`, which colours
+  prose words as Julia keywords and leaves `%` notes as code, or `:text`,
+  which colours nothing. `code_editor_assets()` documents its tuple for a
+  hand-built head: splat it into `h.head(...)`. Snag
+  `code-editor-no-f-25bba67f` (reporter SamplerPlayground:page).
+
+## 0.1.241
+
+- On a phone (a touch screen narrower than 576 px) a swiping row's cut edge
+  shows a 44 px › or ‹ button over it, in the row's text colour: a gallery's
+  tag chips, a card deck's (a glossary's) group pills and a `tabset` bar. A
+  tap on it scrolls the row so the first item reaching into that edge comes
+  whole to the other edge. The fade alone showed nothing where the cut fell
+  in the gap between two items, and the row then looked complete: 4 of 105
+  rows on Portfolio's phone pages, among them 40 hidden chips of 45 and four
+  of six tabs. The button is for the finger only (hidden from a screen reader,
+  out of the Tab order: every item stays reachable both ways), and a tap on it
+  never lands on the half-shown item under it. The fade now ends 28 px short
+  of the edge, where the chevron sits, and an item scrolled into view keeps
+  68 px clear of a cut edge. The swipe-row runtime (`window.htmxoSwipeRow`)
+  makes the buttons (`.htmxo-swipe-cue`, `data-htmxo-swipe-cue` = its side)
+  beside the row in its parent, which it makes a containing block where it
+  is not one (`data-htmxo-swipe-host`), and installs the rows' fade and
+  buttons as its own style for every component, in place of each
+  component's copy of the fade. A phone's desktop view, a tablet and a mouse
+  keep the wrapping rows, with no button. Snag `swipe-row-cut-sh-0acbadf0`
+  (reporter Portfolio), the user's pick on decision `0ifa6ah`.
+
+## 0.1.240
+
+- On a touch screen a column's ⓘ help mark keeps the size and place it has
+  with a mouse, and a heading of any width breaks its lines where it does with
+  a mouse; the 44 px target is a square centred on the glyph that takes no
+  room in the heading (`htmxo_utility_styles`). Since 0.1.239 the
+  mark was a 44 px inline box: every heading with one grew about 20 px, a
+  marked column about 20 px wider, and a table with many marked columns could
+  overflow its frame. A tap within 22 px of the glyph's centre still opens the
+  help without sorting the column. The glyph now sits in a span of its own,
+  `<span class="htmxo-column-help-glyph">`, inside the mark, so the target
+  stays on the glyph when a narrow heading breaks after the mark's leading
+  space. Snag `help-mark-44px-g-e892bc1c` (reporter Portfolio).
+
+## 0.1.239
+
+- On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop
+  view) the small controls are at least 44 px tall, by padding, not larger
+  text: a pinned term box's link to the glossary (`.htmxo-term-more`), a
+  table's "Columns" button with its rows and Reset, a numbered document's
+  contents links, and a column's ⓘ help mark, which becomes one 44 px box
+  instead of a glyph whose box could split across two lines under a narrow
+  heading (`htmxo_utility_styles`). So are a caption's buttons
+  (`.caption-action`: a table's CSV button, and AlgebraOfVega's Export,
+  Share and interval switches, which were 23 px) and the toggle of a long
+  caption text (`caption_style`). A mouse keeps them as they were.
+- On a phone (a touch screen narrower than 576 px) a `tabset` bar too wide for
+  the screen stays one row that the finger swipes sideways, as a gallery's
+  chips and a deck's pills do since 0.1.238, instead of wrapping onto rows
+  that push the panel down (six tabs took four rows, 181 px, on a 390 px
+  phone; `tabset_styles`). `tabset_script` now carries the same swipe-row
+  runtime (`window.htmxoSwipeRow`) and hands it each tab bar: the open tab is
+  scrolled into view, sideways only, when it opens, when a page is opened at
+  it and when a tab bar in a panel shows, and the edge with more tabs beyond
+  it fades (`data-htmxo-swipe-cut` on the row). A phone's desktop view, a
+  tablet and a mouse keep the wrapping bar. Snag `used-htmxobjects-1608a157`
+  (reporter Portfolio), user design pick `1d0jya5`.
+
+## 0.1.238
+
+- On a phone (a touch screen narrower than 576 px) a gallery's and a card
+  deck's own bars leave the screen to the cards. `gallery_grid`'s toolbar
+  keeps its place at the top but is slimmer (53 px instead of 83 px: a 44 px
+  search box with less space around it), and a section's tag chips are one row
+  the finger swipes sideways, each chip a 44 px target, instead of rows that
+  pushed the first card down (45 chips took 13 rows, 367 px, on a 390 px
+  phone). A `card_deck`'s bar, such as an opened glossary's, holds the search
+  box and one swiping row of group pills, each 44 px tall (110 px instead of
+  348 px for twelve topics). The pressed chip or chosen pill is scrolled into
+  view, sideways only, when the row appears, when the page is opened with it
+  and when it is tapped, and the edge with more chips or pills beyond it fades
+  (`data-htmxo-swipe-cut` on the row). One runtime, `window.htmxoSwipeRow`,
+  carried by `gallery_controls_script` and `card_deck_script`, serves both. A
+  phone's desktop view, a tablet and a mouse keep the layout as it was, and a
+  deck's long list of groups keeps its searchable list. Snag
+  `gallery-and-deck-4a9edd54` (reporter Portfolio), the user's pick on
+  Portfolio's decision `05kr94b`.
+
+## 0.1.237
+
+- `window.htmxoDeck.show(deck, id)` measures the deck's bar, so a script that
+  has just opened a `<details>` around the deck can scroll to the card at once
+  and land below the bar (`card_deck_script`). A page opened at a glossary
+  entry (`#term-<id>`) now shows the entry below the glossary's sticky search
+  bar on every load. On a fast load it could stop under the bar, because the
+  scroll used the bar's height before the deck had measured it.
+
+## 0.1.236
+
+- A link to a collapsed glossary opens it, as a link to one of its entries
+  (`#term-<id>`) does since 0.1.235, and so does a page opened at it. That is a
+  link to the glossary's section, its bar or anything inside it, or to an
+  element that begins with the glossary, such as an app's own
+  `<section id="glossary">` around `glossary_section(g)` that a nav links to.
+  It comes into view as any link's target does. A link to an element that only
+  holds the glossary further down, such as a page's `<main>`, leaves it closed
+  (`glossary_script`).
+
+## 0.1.235
+
+- `glossary_section` shows a glossary as a searchable deck of cards by
+  default (`browse=true`): one card per entry, a search box that also finds an
+  entry by its other spellings (`forms`), and the topics as pills with their
+  number of entries, which follow the search while one is typed. Where the
+  glossary sits among other content (no `level=1`) it starts collapsed behind
+  one bar in the shared disclosure style, holding its heading and its size
+  (`Glossary · 100 terms in 11 topics`); `collapsed=true/false` overrides. A
+  link to an entry (`#term-<id>`), or a page opened at one, opens the glossary,
+  clears a search or topic that hides the entry, scrolls to it and highlights
+  it (`glossary_script`). `browse=false` keeps the definition list. Markdown,
+  `?plain`, PDF reports and HXML are unchanged.
+- `card_deck` takes `views=false` (no grid/carousel switch), `radio_max`
+  (pills up to that many group choices; default 8), `group_counts=true`
+  (each pill ends with its number of cards, following the search), and a
+  card's `search` words, which its search finds it by without showing them.
+
+## 0.1.234
+
+- `serve` keeps request handlers off thread 1, which runs Julia's I/O loop.
+  With two or more interactive threads, `parallel=false` (on HTTP.jl 2) and
+  `parallel=:interactive` run each request on a task pinned to the least busy
+  interactive thread other than thread 1, and a route operation that starts on
+  `:interactive` is placed the same way. A request that blocks in a file call
+  no longer holds back every other request's timers, subprocesses and
+  file-system completions. A pinned task does not move to an idle thread later,
+  and thread 1 handles no requests. Requests on `:default` (`parallel=true`, or
+  no interactive threads) are placed as before. With one interactive thread
+  requests still run on thread 1, and the `parallel=:interactive` warning now
+  says so.
+
+## 0.1.233
+
+- A route docstring's `# Arguments` entries reach `reflect`, OpenAPI and
+  generated form labels whole. An entry continued on further lines keeps
+  them, joined with spaces (before, only its first line was read).
+  ``- `a`, `b`: text`` documents each name, and the Julia manual's
+  ``- `n::Integer=1`: text`` documents `n` (before, both read as
+  undocumented). A paragraph indented under an entry after a blank line is
+  its next paragraph: a generated control's help text, as in a `@param`
+  docstring. A line of the section that is no entry, such as prose after the
+  list, now stays in the OpenAPI operation `description` under its heading
+  instead of being dropped.
+
+## 0.1.232
+
+- **Breaking:** query, urlencoded and multipart values bound to string vectors
+  preserve empty items: `x=` now means `[""]`, including `@options` fields.
+  To clear a vector, send `__htmxo_empty=x` with no `x` values in that source.
+  Omission still uses the default. Generated controls, hidden fields, URLs,
+  Records and saved page addresses use this marker automatically. Update old
+  manual clear requests and saved links that used `x=`. JSON and numeric-vector
+  blank conversion retain their existing behavior.
+
+## 0.1.231
+
+- `code_editor` keeps typed replacements exact when replacing a multiline
+  selection at the end of the source. Its bundled CodeMirror view includes
+  the upstream DOMReader fix, preventing an extra trailing newline in both
+  `getValue` and the submitted form field. Intentional newlines are preserved.
+
+## 0.1.230
+
+- `export_site` and `adopt_export_site` resolve existing directory parents to
+  physical paths on every platform, allowing ordinary macOS temporary paths
+  and aliased workspace parents. Aliases share a destination lock; retargeted
+  aliases and replaced parents are refused before promotion. Destination and
+  snapshot symlinks, traversal out of a symlink with `..`, protected roots,
+  and changed ownership inventories remain refused.
+
+## 0.1.229
+
+- `pdf_panel` loads PDF.js's image decoders, standard fonts and packed CMaps
+  from standard distribution layouts automatically. `pdfjs_resources` selects
+  an explicit resource root for other layouts, or disables that configuration
+  with `nothing`. The document cache distinguishes resource configurations.
+
+## 0.1.228
+
+- `dispatch` accepts raw streaming response bodies without reading them first.
+  Deferred reads retain the dispatch audience; public streams reject private
+  opening markers across chunk boundaries. EOF, failed reads, rejection and
+  explicit close release the source. HTTP 2 bodies retain the `CallbackBody`
+  read/close interface; HTTP 1 IO bodies retain Julia's IO interface.
+
+## 0.1.227
+
+- `ExecutionResult.stdout_raw` and `stderr_raw` preserve bounded diagnostic
+  bytes before UTF-8 display repair. Strict command consumers can validate the
+  successful raw response together with stderr; existing display strings,
+  constructors, byte limits and process outcomes retain their behavior.
+
+## 0.1.226
+
+- Add `code_editor` and `code_editor_assets`: a shared CodeMirror 6 source
+  editor with pinned offline assets, named form values, Unicode-aware source
+  diagnostics, read-only output, and a native textarea fallback. Editing,
+  history, selection, highlighting and HTMX lifecycle belong to the component;
+  applications retain their source rules and compile/share workflows.
+
+## 0.1.225
+
+- `export_site(; owner, replace=true)` stages and validates a new snapshot
+  before replacing an unchanged snapshot labelled for the same application.
+  `adopt_export_site(dir; owner)` explicitly registers an older snapshot without
+  changing its content. Ownership inventories, exclusive destination locks,
+  protected-path checks and recoverable promotion preserve the previous site
+  on failure. Ordinary exports still refuse nonempty destinations.
+
+## 0.1.224
+
+- Preserve the concrete runtime catalog type across its latest-world build,
+  reducing allocations when pages reuse cached runtime assets.
+- `render_markdown(::Markdown.MD)` retains Julia's Markdown dialect and applies
+  sortable-header and master/detail table policy in HTMXObjects. The string
+  overload continues to use CommonMark. The test catalog adopts the adapter.
+- Report Markdown and `pdf_report` preserve grouped table headers and merged
+  cells with Pandoc grid tables. Ordinary Markdown (`?plain`, `?markdown` and
+  `report=false`) keeps flattened pipe tables; simple tables stay unchanged.
+
+## 0.1.223
+
+- `command_executor(; concurrency=1)` returns an `Executor` that runs a
+  `BoundedCommand(cmd, input; response_bytes, success_codes=(0,))` as a child
+  process. A successful `execute` result holds at most `response_bytes` of
+  raw standard output in `value`, with the child's exit code; standard error
+  is bounded diagnostic text. The other outcomes are `:failed`, `:signaled`,
+  `:output_limit` and `:timeout`. The executor reads both streams while the
+  child runs, enforces the envelope's `wall_seconds`, stops the child at the
+  deadline or when the calling task is interrupted (`SIGTERM`, then
+  `SIGKILL`), and releases its slot on every outcome. It enforces no memory
+  or task limit: an envelope that requests one is `:unavailable`.
 
 ## 0.1.222
 

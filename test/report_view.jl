@@ -197,6 +197,99 @@ end
     @test HTMXObjects.HTMX.markdown_seams()
 end
 
+@testsnippet ReportGridTable begin
+    using HTMXObjects
+    import HTMXObjects: h, to_markdown_string
+
+    # Two header rows, a header rowspan, and body spans in both directions.
+    grid_table() = h.table(
+        h.thead(h.tr(h.th("Station"; rowspan=2), h.th("Coverage"; colspan=2)),
+                h.tr(h.th("Lower"), h.th("Upper"))),
+        h.tbody(h.tr(h.td("North"; rowspan=2), h.td("low1"), h.td("high1")),
+                h.tr(h.td("wide2"; colspan=2))))
+end
+
+@testitem "report tables keep grouped headers and spans while plain reads stay pipe tables" setup=[ReportGridTable] tags=[:unit] begin
+    import HTMXObjects: HTMX
+    table = grid_table()
+    plain = to_markdown_string(table)
+    report = to_markdown_string(table; report=true)
+    @test startswith(strip(plain), "| Station | Coverage / Lower | Coverage / Upper |")
+    @test occursin("| North | low1 | high1 |", plain)
+    @test occursin("|  | wide2 |  |", plain)
+    @test startswith(strip(report), "+")
+    @test occursin(r"(?m)^\+={2,}\+={2,}\+={2,}\+$", report)
+    @test !occursin("Coverage /", report)
+    for cell in ("Station", "Coverage", "Lower", "Upper", "North", "low1", "high1", "wide2")
+        @test length(findall(cell, report)) == 1
+    end
+    @test to_markdown_string(table; report=false) == plain
+    simple = h.table(h.tr(h.th("Name"), h.th("Value")), h.tr(h.td("North"), h.td("2")))
+    @test to_markdown_string(simple; report=true) == to_markdown_string(simple)
+
+    # A component's fresh sprint inherits report mode. Explicit false restores
+    # pipe output even inside a report, without changing its enclosing scope.
+    struct RendersGridTable
+        report::Union{Nothing,Bool}
+    end
+    Base.show(io::IO, ::MIME"text/markdown", x::RendersGridTable) =
+        print(io, to_markdown_string(grid_table(); report=x.report))
+    @test to_markdown_string(RendersGridTable(nothing); report=true) == report
+    @test to_markdown_string(RendersGridTable(false); report=true) == plain
+    HTMXObjects._with_report(true) do
+        @test to_markdown_string(table; report=false) == plain
+        @test repr(MIME"text/markdown"(), table) == report
+        @test HTMX.markdown_grid_tables()
+        @test !HTMX.markdown_seams()
+    end
+    @test_throws ErrorException HTMXObjects._with_report(() -> error("report failed"), true)
+    @test !HTMX.markdown_grid_tables()
+    @test HTMX.markdown_seams()
+    @test !HTMXObjects.page_report()
+
+    # A cached table is rendered for each request's mode, rather than the mode
+    # in which its value was first built.
+    @htmx struct ReportGridApp
+        @direct @get report_grid_table() = grid_table()
+    end
+    route!(ReportGridApp())
+    body(r) = String(HTMXObjects._message_body_bytes(r))
+    md = ["Accept" => "text/markdown"]
+    @test strip(body(dispatch(:GET, "/report_grid_table"; headers=md, report=true))) == strip(report)
+    @test strip(body(dispatch(:GET, "/report_grid_table?plain=1"))) == strip(plain)
+    @test strip(body(dispatch(:GET, "/report_grid_table?markdown=1"))) == strip(plain)
+    @test strip(body(dispatch(:GET, "/report_grid_table"; headers=md))) == strip(plain)
+end
+
+@testitem "pdf_report preserves grouped headers and cell spans" setup=[ReportGridTable] tags=[:quarto] begin
+    if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
+        @test_skip true
+    else
+        quarto = Sys.which("quarto")
+        mktempdir() do dir
+            md = joinpath(dir, "table.md")
+            write(md, to_markdown_string(grid_table(); report=true))
+            typst = read(`$quarto pandoc -f markdown -t typst $md`, String)
+            @test occursin("table.header(", typst)
+            @test occursin(r"table.cell\(rowspan: 2\)\[Station\]", typst)
+            @test occursin(r"table.cell\(colspan: 2\)\[Coverage\]", typst)
+            @test occursin(r"table.cell\(rowspan: 2\)\[North\]", typst)
+            @test occursin(r"table.cell\(colspan: 2\)\[wide2\]", typst)
+            out = joinpath(dir, "table.pdf")
+            @test pdf_report(grid_table(), out; title="Coverage", lang="en-GB") == out
+            @test occursin("<pdfuaid:part>1</pdfuaid:part>", read(out, String))
+            if isnothing(Sys.which("pdftotext"))
+                @test_skip "pdftotext reads the table's cell text"
+            else
+                text = read(`pdftotext -enc UTF-8 $out -`, String)
+                for cell in ("Station", "Lower", "Upper", "North", "low1", "high1", "wide2")
+                    @test length(findall(cell, text)) == 1
+                end
+            end
+        end
+    end
+end
+
 @testitem "pdf_report writes a value's Markdown for a report" setup=[ReportProbes] tags=[:unit] begin
     seen = Bool[]
     struct RecordsReport

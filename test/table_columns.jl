@@ -118,6 +118,83 @@ using TestItemRunner
     end
 end
 
+# Snag zaehlstellenbaye-ad399819: ZaehlstellenBayes' nine-column station table
+# in a 487 px pane (its overview at a 980 px window) is too wide for its room
+# even with every column at its narrowest. One name ("Schweigbach/Halbergmoos")
+# is wider than 40% of the room, which makes Name a long column. From 0.1.221
+# that column then fell to what it needs with words broken anywhere, its
+# header's width: every name broke inside its words while the table still
+# scrolled. A long column goes below its preferred width only when that lets
+# the table fit; the fitting case is the "styled" table of the item above.
+@testitem "a table too wide either way keeps its long column at its preferred width" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        names = ["Weiden i.d. Opf.", "Fladungen", "Schneizlreuth-Baumgarten", "Waltenhofen-Herzmanns",
+                 "Untermeitingen-Lagerle.", "Schweigbach/Halbergmoos", "Unterwössen-Oberwössen", "Eggenfelden (n)"]
+        rows = [(; nr=string(9100 + i), name, road="B $(10 + i)", basis=isodd(i) ? "BASt" : "BASt, nur Rohdaten",
+                  values=("1$i.804", "1.0$(i)9", "0,9$i", "0,5$i", "1,0$i")) for (i, name) in enumerate(names)]
+        headers = ["Nr.", "Name", "Straße", ColumnSpec("Daten"; help="Datenbasis"),
+            (ColumnSpec(l; help="Wert laut Anlage 5") for l in ("DTV 2024", "DTV SV", "fer", "bSo", "bFr"))...]
+        table = master_detail_table(headers, rows; key=r -> "dz-" * r.nr,
+            master=r -> (h.td(r.nr), h.td(r.name), h.td(r.road), h.td(r.basis), (h.td(v) for v in r.values)...),
+            detail=r -> h.p(r.name), searchable=true, id="dz")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          try {
+            await new Promise(r => setTimeout(r, 300));
+            const t = document.getElementById('dz').closest('table');
+            const room = t.parentElement.clientWidth;
+            const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+            const lines = td => { const r = document.createRange(); r.selectNodeContents(td);
+              return new Set(Array.from(r.getClientRects()).map(b => Math.round(b.top))).size; };
+            out.room = room;
+            out.bound = Math.min(16 * rem, 0.4 * room);
+            out.over = t.getBoundingClientRect().width - room;
+            out.held = t.dataset.htmxoColumns;
+            out.widths = Array.from(t.querySelectorAll(':scope > colgroup > col')).map(c => parseFloat(c.style.width));
+            out.lines = Object.fromEntries(Array.from(t.querySelectorAll(':scope > tbody > tr[id^="row-"] > td:nth-child(2)'))
+              .map(td => [td.textContent.trim(), lines(td)]));
+          } catch (error) { out.error = String(error); }
+          const pre = document.createElement('pre'); pre.id = 'out';
+          pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
+        }, {once:true});
+        """))
+        dom = mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
+            page = htmx(h.main(h.div(table; class="pane"), driver); assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+                htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)
+            # Monospace keeps the word widths the same on every host: the
+            # over-long name is 23 characters, 221 px, beside a 195 px bound.
+            css = "<style>.pane{width:487px}.pane table{font:16px monospace}</style>"
+            path = joinpath(dir, "page.html")
+            write(path, replace(repr("text/html", page), "</head>" => css * "</head>"))
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=980,2400 --virtual-time-budget=8000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$path`)
+        end
+        m = match(r"<pre id=\"out\">([^<]*)</pre>", dom)
+        @test !isnothing(m)
+        out = HTMXObjects.JSON.parse(replace(m[1], "&quot;" => "\"", "&amp;" => "&"))
+        @info "A table too wide either way" out
+        @test !haskey(out, "error")
+        @test out["held"] == "held" && length(out["widths"]) == 9
+        # Too wide either way: it scrolls in its own box, Name at its bound.
+        @test out["over"] > 1
+        @test out["widths"][2] >= out["bound"] - 0.5
+        # Names break between their words, not inside them.
+        @test out["lines"]["Fladungen"] == 1
+        @test out["lines"]["Weiden i.d. Opf."] == 1
+        @test out["lines"]["Schneizlreuth-Baumgarten"] <= 2
+        # Positive control: Name is a long column, so the narrowing ran and
+        # only the name wider than the bound breaks inside its word.
+        @test out["lines"]["Schweigbach/Halbergmoos"] == 2
+        @test out["widths"][2] < 221
+    end
+end
+
 # Snag master-detail-ta-244b9573: a table's columns jumped to new widths when
 # a row's detail opened, a lazy detail loaded, a group or branch expanded,
 # lazy group rows arrived or a search hid rows. Each scenario runs twice: on
@@ -547,6 +624,16 @@ end
         Element.prototype.getBoundingClientRect = function() { counted(); return rect.call(this); };
         const style = window.getComputedStyle;
         window.getComputedStyle = function(...args) { counted(); return style.apply(this, args); };
+        // A cell update also must not rediscover every table on the page.
+        let scans = 0;
+        [Document.prototype, Element.prototype].forEach(proto => {
+          const query = proto.querySelectorAll;
+          proto.querySelectorAll = function(selector) {
+            if ((this === document || this === document.body || this === document.documentElement) &&
+                /htmxo(Columns|Sticky)/.test(new Error().stack)) scans++;
+            return query.call(this, selector);
+          };
+        });
         // A real htmx swap, then time for the observer and the queued tasks.
         const swap = (target, url, how) => new Promise(resolve => {
           document.addEventListener('htmx:afterSettle', () => setTimeout(resolve, 400), {once: true});
@@ -564,13 +651,15 @@ end
           out.measured = held.startsWith('held|') && !held.includes('||') ? 1 : 0;
           try {
             // One cell of the table answered as it was, then a swap outside every table.
-            reads = 0;
+            reads = 0; scans = 0;
             await swap(document.getElementById('act-r7'), '/cell?id=r7', 'outerHTML');
             out.cellReads = reads;
+            out.cellScans = scans;
             out.cellSame = state() === held ? 1 : 0;
-            reads = 0;
+            reads = 0; scans = 0;
             await swap(document.getElementById('panel'), '/panel', 'innerHTML');
             out.panelReads = reads;
+            out.panelScans = scans;
             // A morph to the server's markup drops the colgroup and every measured
             // value during the swap; the swap puts them all back as they were.
             const panel = document.getElementById('panel');
@@ -592,7 +681,7 @@ end
             toolbar.style.paddingBottom = '40px';
             await pause(500);
             const grown = toolbar.parentElement.style.getPropertyValue('--htmxo-table-toolbar-h');
-            out.regrown = grown === toolbar.offsetHeight + 'px' && grown !== held.split('|')[5] ? 1 : 0;
+            out.regrown = grown === toolbar.getBoundingClientRect().height + 'px' && grown !== held.split('|')[5] ? 1 : 0;
             out.growReads = reads;
           } catch (e) { return report('error ' + e.message); }
           report(Object.entries(out).map(([k, v]) => k + ' ' + v).join('\n'));
@@ -650,12 +739,183 @@ end
         @info "Geometry reads per swap" got
         @test got["measured"] == 1
         @test got["cellReads"] == 0
+        @test got["cellScans"] == 0
         @test got["cellSame"] == 1
         @test got["panelReads"] == 0
+        @test got["panelScans"] == 0
         @test got["stripped"] == 1
         @test got["restored"] == 1
         @test got["restoreReads"] == 0
         @test got["regrown"] == 1
         @test got["growReads"] > 0
+    end
+end
+
+# Snag placeholder-rows-b9ae166f (Recipes): an index renders every recipe as a
+# stand-in row (its address, "–", "⏳ wird gelesen …") and a running read sends
+# each real row ahead as a row update. The columns were sized over the
+# stand-ins and held: 268 of 774 cells of the filled table ran past their
+# column, where a reload of the same rows had none. Rows marked
+# `data-htmxo-provisional` take no part in sizing once the table holds another
+# row, and a row update that replaces one sizes the columns again. On the base
+# runtime the marked table behaves as its unmarked control: `mid`, `end` and
+# `fresh` fail.
+@testitem "stand-in rows filled by row updates end with the widths a fresh load gives" tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP, Sockets
+
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        names = ["Apfel-Quinoa-Mandel-Bowl", "Asiatische Sobanudeln mit Lachs", "Auberginen-Curry mit Reis",
+                 "Bandnudeln mit Feldsalat-Pesto", "Bretonische Buchweizen-Pfannkuchen (Galettes)",
+                 "Brokkoli-Linsen-Salat", "Curry-Ramen-Suppe", "Einfache Spaghetti Aglio e Olio",
+                 "Erbsensuppe mit veganen Würstchen", "Feld- und Senfsalat mit Süßkartoffeln",
+                 "Darm-Smoothie mit Hanfsamen", "Dinkelnudeln mit Spinat und Bohnen"]
+        recipes = [(; key="r$i", name,
+                    url="ndr.de/ratgeber/kochen/rezepte/" * replace(name, ' ' => '-') * ",rezept$(2500 + i).html",
+                    minutes=10 * (i % 7 + 1), ingredients=6 + i, portions=2 + i % 3,
+                    tags=isodd(i) ? ["gesund", "Vegane Pasta-Rezepte"] : ["Einfache vegane Rezepte für Anfänger*innen"])
+                   for (i, name) in enumerate(names)]
+        headers = ["Rezept", "Zeit", "Zutaten", "Port.", "Merkmale", "Korb"]
+        # Text kept on one line, chips and a button: what a column too narrow
+        # for them cannot wrap.
+        one_line(x) = h.span(x; style="white-space: nowrap")
+        chip(t) = h.span(t; style="display: inline-block; white-space: nowrap; margin-right: .25rem")
+        real_cells(r) = (h.td(r.name), h.td(one_line("$(r.minutes) min")), h.td(string(r.ingredients)),
+            h.td(string(r.portions)), h.td(chip.(r.tags)...),
+            h.td(h.button("+ Korb"; type="button", class="outline", style="white-space: nowrap")))
+        stand_in_cells(r) = (h.td(h.a(r.url; href="#")), h.td("–"), h.td("–"), h.td("–"), h.td("⏳ wird gelesen …"), h.td())
+        detail(r) = h.p("Zutaten für ", r.name)
+        # The keys read so far: "" is the marked table, "c-" its unmarked control.
+        done = Dict("" => Set{String}(), "c-" => Set{String}())
+        standins(p; kw...) = master_detail_table(headers, recipes; key=r -> p * "s-" * r.key,
+            master=r -> r.key in done[p] ? real_cells(r) : stand_in_cells(r), detail,
+            master_attrs=r -> p == "" && !(r.key in done[p]) ? (; data_htmxo_provisional="") : (;),
+            id=p * "standins", kw...)
+        fresh = master_detail_table(headers, recipes; key=r -> "f-" * r.key, master=real_cells, detail, id="fresh")
+        renamed = Ref(false)
+        held(; kw...) = master_detail_table(headers, recipes; key=r -> "h-" * r.key, detail,
+            master=r -> real_cells(renamed[] && r.key == "r2" ?
+                (; r..., name=r.name * " mit Sesam, Frühlingszwiebeln und Ingwer-Dressing", minutes=120) : r),
+            id="held", kw...)
+        driver = h.script(Raw("const keys = " * HTMXObjects.JSON.json([r.key for r in recipes]) * ";\n" * raw"""
+        const pause = ms => new Promise(r => setTimeout(r, ms));
+        const report = body => fetch('/complete', {method: 'POST', body});
+        window.addEventListener('error', e => report('error ' + e.message));
+        const table = id => document.getElementById(id).closest('table');
+        const columns = id => Array.from(table(id).tHead.rows[0].cells)
+          .map(c => { const r = c.getBoundingClientRect(); return [r.left, r.width]; });
+        const moved = (a, b) => Math.max(...a.map((x, i) => Math.max(Math.abs(x[0] - b[i][0]), Math.abs(x[1] - b[i][1]))));
+        // The cells of real rows (a real row has its basket button) whose
+        // content runs past their column.
+        const spills = id => Array.from(table(id).querySelectorAll(':scope > tbody > tr[id^="row-"]'))
+          .filter(r => r.querySelector('button'))
+          .flatMap(r => Array.from(r.cells)).filter(c => c.scrollWidth > c.clientWidth + 1).length;
+        // A row read: half sent ahead as a part, half answering an htmx request.
+        const read = async (p, k, i) => {
+          const url = '/read?t=' + encodeURIComponent(p) + '&k=' + k;
+          if (i % 2) htmxoPartRowUpdates(await (await fetch(url)).text());
+          else await htmx.ajax('GET', url, {target: '#' + p + 'standins', swap: 'none'});
+        };
+        const fill = async (from, to) => {
+          for (let i = from; i < to; i++) for (const p of ['', 'c-']) await read(p, keys[i], i);
+          await pause(300);
+        };
+        window.addEventListener('load', async () => {
+          try {
+            await pause(400);
+            const out = {};
+            // Nothing but stand-ins: sized over them, as without the mark.
+            out.load = moved(columns('standins'), columns('c-standins'));
+            await fill(0, keys.length / 2);
+            out.mid = spills('standins');
+            out.midControl = spills('c-standins');
+            await fill(keys.length / 2, keys.length);
+            out.end = spills('standins');
+            out.endControl = spills('c-standins');
+            out.fresh = moved(columns('standins'), columns('fresh'));
+            out.freshControl = moved(columns('c-standins'), columns('fresh'));
+            out.heldState = table('standins').dataset.htmxoColumns === 'held' ? 1 : 0;
+            // An update of a real row still moves no column.
+            const before = columns('held');
+            await htmx.ajax('GET', '/rename', {target: '#held', swap: 'none'});
+            await pause(300);
+            out.held = moved(before, columns('held'));
+            out.renamed = document.getElementById('row-h-r2').textContent.includes('Sesam') ? 1 : 0;
+            report(Object.entries(out).map(([k, v]) => k + ' ' + v).join('\n'));
+          } catch (e) { report('error ' + e.message); }
+        });
+        """))
+        vendor = Dict(HTMXObjects._vendor_files(:htmx)..., HTMXObjects._vendor_files(:pico)...)
+        content = h.main(; class="container-fluid")(standins(""), standins("c-"), fresh, held(), driver)
+        page = repr("text/html", htmx(content; assets="/vendor", pico_version=HTMXObjects._PICO_VERSION,
+            sse_version=nothing, ws_version=nothing, hyperscript_version=nothing, preload_version=nothing,
+            katex_version=nothing))
+        html(s) = HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], s)
+        result = Channel{String}(1)
+        served = String[]
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2])
+        close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            uri = HTTP.URI(req.target)
+            path = uri.path
+            push!(served, req.target)
+            path == "/" && return html(page)
+            if startswith(path, "/vendor/") && haskey(vendor, path[9:end])
+                type = endswith(path, ".css") ? "text/css" : "application/javascript"
+                return HTTP.Response(200, ["Content-Type" => type], read(vendor[path[9:end]]))
+            end
+            if path == "/read"
+                q = HTTP.queryparams(uri)
+                p, k = get(q, "t", ""), q["k"]
+                push!(done[p], k)
+                return html(repr("text/html", standins(p; update_rows=p * "s-" * k)))
+            end
+            if path == "/rename"
+                renamed[] = true
+                return html(repr("text/html", held(; update_rows="h-r2")))
+            end
+            path == "/complete" && (isready(result) || put!(result, String(req.body)); return HTTP.Response(204))
+            HTTP.Response(404)
+        end
+        out = try
+            mktempdir() do profile
+                log = joinpath(profile, "browser.log")
+                browser = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1000 --enable-logging=stderr --v=0 --user-data-dir=$profile http://127.0.0.1:$port/`;
+                    stdout=devnull, stderr=log); wait=false)
+                try
+                    timedwait(() -> isready(result) || process_exited(browser), 60; pollint=0.1)
+                    isready(result) || error("the page reported nothing; requests: " * join(served, ", ") *
+                        "\nbrowser log:\n" * read(log, String))
+                    body = take!(result)
+                    startswith(body, "error ") && error("the page failed: " * body[7:end] *
+                        "\nrequests: " * join(served, ", "))
+                    Dict(first(kv) => parse(Float64, last(kv)) for kv in split.(split(body, '\n')))
+                finally
+                    process_exited(browser) || kill(browser)
+                    wait(browser)
+                end
+            end
+        finally
+            close(server)
+        end
+        @info "Stand-in rows filled by row updates" out
+        # A table of nothing but stand-ins is sized over them.
+        @test out["load"] <= 0.5
+        # While the stand-ins are replaced, and once they all are, no real
+        # row runs past its column; without the mark many do.
+        @test out["mid"] == 0
+        @test out["midControl"] > 0
+        @test out["end"] == 0
+        @test out["endControl"] > 0
+        # The filled table has the widths a fresh load of its rows gives.
+        @test out["fresh"] <= 1
+        @test out["freshControl"] > 2
+        @test out["heldState"] == 1
+        # An update of a real row still moves no column.
+        @test out["renamed"] == 1
+        @test out["held"] <= 0.5
     end
 end

@@ -97,6 +97,66 @@ or the value differs from the example's expectation. Keep application behavior
 on graph properties. A function below the graph can implement a compiler
 primitive, a library callback or a process entry point.
 
+## Run a command within limits
+
+[`command_executor`](@ref) covers one common host adapter: a trusted command
+that reads its request on standard input and answers on standard output. This
+example counts the words of a text in a separate Julia process.
+
+```@example operations
+counter = `$(Base.julia_cmd()) --startup-file=no -e 'print(length(split(read(stdin, String))))'`
+commands = command_executor(concurrency=2)
+count_words(text; context) = execute(commands,
+    BoundedCommand(counter, Vector{UInt8}(text); response_bytes=16);
+    capability=CapabilityPolicy(==(:builder)), context,
+    envelope=ResourceEnvelope(wall_seconds=60, stderr_bytes=4096))
+counted = count_words("three short words"; context=:builder)
+@assert counted.status === :ok # hide
+@assert count_words("three short words"; context=:guest).status === :refused # hide
+String(copy(counted.value))
+```
+
+A successful result holds the response as raw bytes in `value`. The
+application validates and decodes them, because a child that processed
+untrusted input can write anything. `stderr_raw` preserves bounded diagnostic
+bytes; `stderr` is valid display text with invalid characters replaced by `?`.
+An unsuccessful child's standard output likewise has `stdout_raw` and `stdout`;
+successful stdout lives only in `value`. Decide separately what a public response
+shows. An exit code outside the command's `success_codes` returns `:failed`
+with that code in `exit_code`, and a terminating signal returns `:signaled`. A
+compiler that exits with 1 after reporting diagnostics takes
+`success_codes=(0, 1)`.
+
+Starting with HTMXObjects 0.1.227, applications can strictly validate both streams
+without losing invalid diagnostic bytes. Validate the command response above:
+
+```@example operations
+counted.status === :ok || error("command did not complete: $(counted.status)")
+diagnostics = String(vcat(counted.value, counted.stderr_raw))
+isvalid(diagnostics) || error("command returned invalid UTF-8 diagnostics")
+@assert diagnostics == "3" # hide
+diagnostics
+```
+
+The raw vectors own their storage and keep the exact prefix up to each byte
+limit, even if it ends inside a character. The display strings keep complete
+characters within those same limits. Concatenation above copies the bytes;
+use `String(copy(result.stderr_raw))` to decode one vector without consuming it.
+
+Both streams are read while the child runs. A response longer than
+[`BoundedCommand`](@ref)'s `response_bytes`, or standard error longer than the
+envelope's `stderr_bytes`, returns `:output_limit` without a value. At the
+envelope's `wall_seconds` the child is stopped and the result is `:timeout`.
+Interrupting the calling task stops the child the same way. Every outcome
+releases its slot. A full executor answers `:saturated` at once and starts
+nothing, so a retry policy calls `execute` again on each attempt.
+
+Wall time is the only hard limit this executor enforces. It signals the
+process it started and no other, and an envelope that requests `memory_bytes`
+or `tasks` returns `:unavailable`. Put a sandbox or a resource-limiting
+launcher in the command itself, and build that command from application
+configuration.
+
 ## Runtime inspection
 
 ```@example operations
