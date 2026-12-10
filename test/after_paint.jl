@@ -73,7 +73,8 @@ end
     @test entries["hyperscript"]["data-htmxo-uses"] == "[_], [script], [data-script], script[type=\"text/hyperscript\"]"
     @test entries["table_runtime"]["data-htmxo-uses"] == "table"
     @test entries["table_runtime"]["data-htmxo-needs"] == "comparison toast_script"
-    @test entries["treebars_script"]["data-htmxo-uses"] == ".treebar-board, .treebar-poller"
+    @test entries["treebars_script"]["data-htmxo-uses"] ==
+        ".treebar-node, .treebar-ws-frame, .treebar-board, .treebar-poller"
     @test entries["treebars_script"]["data-htmxo-with"] == "htmx"
     for always in ("comparison", "toast_script")
         @test !any(k -> k in ("data-htmxo-uses", "data-htmxo-with"), keys(entries[always]))
@@ -123,6 +124,23 @@ end
     # A bundle that carries the runtime files keeps the links.
     kept = repr("text/html", static_transform(linked, StaticExport(; runtime=:linked)))
     @test script_entries(kept)["tabset_script"]["data-htmxo-runtime"] == "tabset_script"
+
+    # An export answers every operation blocking, so it holds no poller: the
+    # scripts that drive one stay out, and Treebars' own script stays, still
+    # run when the page shows a tree.
+    server_blocks = ("live_refresh", "auto_terminal", "mutation_poll", "operation_stream", "sent_ahead")
+    for page in (inline, linked)
+        live = script_entries(repr("text/html", page))
+        @test all(name -> haskey(live, name), server_blocks)
+        for spec in (StaticExport(), StaticExport(; runtime=:linked))
+            exported = repr("text/html", static_transform(page, spec))
+            entries = script_entries(exported)
+            @test !any(name -> haskey(entries, name), server_blocks)
+            @test !any(name -> contains(exported, "/htmxo/$name.js"), server_blocks)
+            @test sort(collect(keys(entries))) == sort(filter(!in(server_blocks), collect(keys(live))))
+            @test entries["treebars_script"]["data-htmxo-uses"] == live["treebars_script"]["data-htmxo-uses"]
+        end
+    end
 end
 
 @testitem "every runtime script says when an after-paint page runs it" setup=[HTMXOTestImports] tags=[:unit] begin
@@ -155,6 +173,12 @@ end
     @test contains(html(link_terms(h.p("Ein Modell."), Glossary(["Modell" => "Die Deklaration."]))), "htmxo-term")
     @test contains(html(h.div(; url_params(k = 1; values = (k = [1, 2],))...)), "data-htmxo-url-params")
     @test contains(html(sortable_table(["A"], [h.tr(h.td("1"))])), "<table")
+    root = Treebars.initialize_progress!(:state; description="markers")
+    tree = Treebars.with_progress(node -> html(Treebars.htmx_render(root)), root, 2; description="step")
+    # Every node of a tree, the server's or the one `treebarRender` draws, is a
+    # `.treebar-node`; the frame `treebarRender` draws into is a `.treebar-ws-frame`.
+    @test occursin(r"class=\"[^\"]*\btreebar-node\b", tree)
+    @test occursin(r"class=\"[^\"]*\btreebar-ws-frame\b", Treebars.htmx_ws_render(root; id="frame"))
 end
 
 @testitem "an after-paint page runs each script once the page shows what uses it, in a browser" setup=[HTMXOTestImports, AfterPaintPages] tags=[:browser] begin
@@ -168,6 +192,15 @@ end
         kw = (; assets=:vendor, runtime=:linked, pico_version=HTMXObjects._PICO_VERSION, scripts=:after_paint)
         table() = sortable_table(["A", "B"], [h.tr(h.td("1"), h.td("x")), h.tr(h.td("2"), h.td("y"))]; id="late-table")
         tabs() = tabset("One" => h.p("1"), "Two" => h.p("2"); names=["one", "two"], url_param="tab")
+        # A Treebars tree whose step still runs: the server wrote its clock,
+        # which Treebars' script ticks on.
+        root = Treebars.initialize_progress!(:state; description="Fit")
+        tree = Treebars.with_progress(root, 10; description="Sampling") do node
+            Treebars.update_progress!(node, Treebars.IncrementBy(3))
+            sleep(0.2)
+            html(Treebars.htmx_render(root))
+        end
+        clock = strip(match(r"<span class=\"treebar-duration\"[^>]*data-treebar-status=\"running\"[^>]*>([^<]*)<", tree)[1])
 
         # Each page: what it shows, the scripts it should run (besides the ones
         # every page runs) and the check that they set up what it shows. `htmx`
@@ -223,6 +256,17 @@ end
              head=(h.script(; src="/app/widget.js", data_htmxo_block="app_widget", data_htmxo_uses=".app-widget"),
                    h.script(; src="/app/absent.js", data_htmxo_block="app_absent", data_htmxo_uses=".app-absent")),
              check="window.widgetRan === true && window.absentRan === undefined"),
+            # A Treebars tree on a page without htmx: its running clock ticks.
+            (name="tree", body=(Raw(tree),), head=(), query="", blocks=["treebars_script"],
+             check="(d => !!d && d.textContent.trim() !== " * repr(clock) * ")" *
+                   "(document.querySelector('.treebar-duration[data-treebar-status=\"running\"]'))"),
+            # A frame a page script draws a browser-side tree into
+            # (`treebarRender`), inserted after load: Treebars' script runs
+            # before `htmxoReady` calls back.
+            (name="frame", body=(h.p("frame"), h.script(Raw("addEventListener('load', () => setTimeout(() => {" *
+                "document.body.insertAdjacentHTML('beforeend', '<div id=\"fit\" class=\"treebar-ws-frame\"></div>');" *
+                "htmxoReady(() => { window.frameReady = typeof window.treebarUpdatePoller === 'function'; }); }, 100));"))),
+             head=(), query="", blocks=["treebars_script"], check="window.frameReady === true"),
             # Brought by a swap: the fragment shows math.
             (name="swap", body=(h.div(; hx_get="/frag/math", hx_trigger="load"),), head=(), query="",
              blocks=["htmx", "math_script"], check="!!document.querySelector('#frag-math .katex')"),

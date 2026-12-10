@@ -116,8 +116,12 @@ end
     live = repr("text/html", page)
     exported = repr("text/html", static_transform(page, StaticExport(; controls=:remove, runtime=:linked)))
 
-    # Nothing goes back inline: the exported page is the linked page.
-    @test exported == live
+    # Nothing goes back inline: the exported page is the linked page, without
+    # the scripts that drive a live server's pollers (an export holds none).
+    server_blocks = r"<script src=\"[^\"]*/htmxo/(?:live_refresh|auto_terminal|mutation_poll|operation_stream|sent_ahead)\.js\?v=[^\"]*\" data-htmxo-runtime=\"[a-z_]+\"></script>"
+    @test length(collect(eachmatch(server_blocks, live))) == 5
+    @test exported == replace(live, server_blocks => "")
+    @test contains(exported, "/htmxo/treebars_script.js?v=") && contains(exported, "/htmxo/treebars_styles.css?v=")
     @test !contains(exported, "<style")
     @test all(isempty(m.captures[1]) for m in eachmatch(r"<script\b[^>]*>(.*?)</script>"s, exported))
     @test contains(exported, "src=\"../assets/vendor/htmxo/table_runtime.js?v=")

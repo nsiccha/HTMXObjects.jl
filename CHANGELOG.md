@@ -49,6 +49,26 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.260
+
+- Under `htmx(...; scripts=:after_paint)`, Treebars' client script runs once
+  the page shows any Treebars markup: a progress tree (`.treebar-node`), a
+  board, a poller, or a `.treebar-ws-frame`, the frame a page draws a
+  browser-side snapshot into with Treebars' `treebarRender`. It still also
+  runs with htmx. Before, only a board, a poller or htmx loaded it,
+  so on a page without htmx attributes a tree's running clocks never ticked,
+  and a page that calls `treebarRender` inside `htmxoReady` found it undefined
+  (snag `attempted-to-ena-d4aeb944`, user decision `04jzb0u`).
+- A static export (`StaticExport`, `static_transform`, `record!`,
+  `export_site`) leaves out the five runtime scripts that drive a live server's
+  operation pollers, which `treebars_assets=true` adds beside Treebars' own
+  stylesheet and script: `live_refresh`, `auto_terminal`, `mutation_poll`,
+  `operation_stream` and `sent_ahead` (63 KB, 21 KB gzipped). An export answers
+  every operation blocking, so its pages hold no poller. They are left out
+  inline, linked and on an after-paint page, and `export_site` writes no file
+  for them. A static site keeps the default `treebars_assets=true` and carries
+  Treebars' stylesheet and script only. Live pages are unchanged.
+
 ## 0.1.259
 
 - A warm-up through `dispatch` now covers an app's first served request.
