@@ -32,14 +32,18 @@ using TestItemRunner
     @test p === :default && occursin("only 1 thread", w)
 end
 
-@testitem "a placed request goes to the interactive thread with the fewest placed tasks" tags=[:unit] begin
-    pick(load, turn) = HTMXObjects._least_loaded_thread([2, 3, 4],
-        [Threads.Atomic{Int}(n) for n in load], turn)
-    @test pick([0, 5, 1, 2], 0) == 3
-    @test pick([0, 2, 2, 0], 0) == 4
-    # Ties go round, so requests that arrive together spread out.
-    @test [pick([0, 1, 1, 1], turn) for turn in 0:5] == [2, 3, 4, 2, 3, 4]
-    @test pick([0, 3, 1, 1], 1) == 3 && pick([0, 3, 1, 1], 2) == 4
+@testitem "request placement falls back to Julia with zero or one interactive thread" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects
+    @assert isempty(HTMXObjects._REQUEST_THREADS)
+    @assert isempty(HTMXObjects._REQUEST_DISPATCHERS)
+    expected = Threads.nthreads(:interactive) == 0 ? :default : :interactive
+    @assert fetch(HTMXObjects._spawn_placed(Threads.threadpool, :interactive)) === expected
+    @assert fetch(HTMXObjects._spawn_placed(Threads.threadpool, :default)) === :default
+    """
+    for threads in ("1,0", "1,1")
+        @test success(`$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`)
+    end
 end
 
 """
@@ -150,10 +154,11 @@ them on thread 1.
     report("unpinned_delay", [delay]); report("unpinned_threads", tids)
     close(server)
     report("request_threads", HTMXObjects._REQUEST_THREADS)
+    include(joinpath(ARGS[1], "support", "request_placement.jl"))
     """
     mktempdir() do dir
         out, err = joinpath(dir, "child.out"), joinpath(dir, "child.err")
-        cmd = `$(Base.julia_cmd()) --startup-file=no -t 3,4 --project=$(Base.active_project()) -e $code`
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t 3,4 --project=$(Base.active_project()) -e $code $(@__DIR__)`
         process = run(pipeline(cmd; stdout=out, stderr=err); wait=false)
         finished = timedwait(() -> process_exited(process), 900; pollint=0.5) === :ok
         finished || (kill(process, Base.SIGKILL); wait(process))
@@ -173,6 +178,7 @@ them on thread 1.
         @test length(results["placed_threads"]) == 4 && 1 ∉ results["placed_threads"]
         @test results["unpinned_delay"][1] >= 1.0
         @test 1 in results["unpinned_threads"]
+        @test results["queue_placement"] == [1]
     end
 end
 

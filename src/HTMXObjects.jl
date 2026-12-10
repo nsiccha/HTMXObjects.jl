@@ -448,11 +448,14 @@ file-system completions. A request that blocked there in a file call (an
 for every other request until the call returned. Julia puts thread 1 in the
 `:interactive` pool whenever that pool has threads, so with two or more
 interactive threads, `false` (on HTTP.jl 2) and `:interactive` run each request
-on a task pinned to the least busy interactive thread other than thread 1. A
-route's background operation that starts on `:interactive` is placed the same
-way. A pinned task does not move to another thread later, so one slow request
-holds its thread, and thread 1 handles no requests: give requests enough
-interactive threads. `:default` (`true`, or a process without interactive
+on a task claimed from a shared queue by an interactive thread other than
+thread 1. That thread starts the task immediately: a thread held by a
+non-yielding request cannot claim another request while other threads answer.
+A route's background operation that starts on `:interactive` uses the same
+queue. Once started, a task stays on its thread, including after it yields.
+If every request thread is held, pending work waits until one can run; thread
+1 handles no requests. Give requests enough interactive threads.
+`:default` (`true`, or a process without interactive
 threads) is left to Julia's scheduler, because requests there share threads
 with computations that need not yield, and a pinned request would wait behind
 one while other threads stood idle.
@@ -838,43 +841,58 @@ end
 # Julia 1.10 to 1.13 put thread 1 in the `:interactive` pool whenever that pool
 # has threads, and run a pool's tasks on any of its threads; nothing keeps them
 # off one. So a request handler or route operation bound for `:interactive` is
-# pinned (a sticky task) to the other interactive thread with the fewest placed
-# tasks still running. The cost: a pinned task never moves to an idle thread.
+# claimed from a shared queue by a dispatcher pinned to one of the other
+# interactive threads. The dispatcher immediately yields to that task, rather
+# than scheduling it behind work that could hold its thread. A held thread
+# cannot run its dispatcher and claim more work. Once started, the request
+# remains sticky: it never moves to an idle thread after yielding.
 # `:default` is left to Julia's scheduler. Requests there share threads with
 # computations that need not yield, so a pinned request could wait behind one
 # while other threads idle.
 
-# The `:interactive` threads other than thread 1 that requests are pinned to
-# (none: spawn as usual), and the placed tasks still running on each thread,
-# by thread id. `_init_request_threads!` sets both when the package loads.
+# The eligible threads (none: spawn as usual) and their shared queue. Tasks are
+# created by the submitting task, preserving its scoped values and logger.
+# Dispatchers belong to the process, not to an individual serve/terminate cycle.
 const _REQUEST_THREADS = Int[]
-const _REQUEST_THREAD_LOAD = Threads.Atomic{Int}[]
-const _REQUEST_THREAD_TURN = Threads.Atomic{Int}(0)
+const _REQUEST_QUEUE = Ref{Channel{Task}}()
+const _REQUEST_DISPATCHERS = Task[]
+
+function _pin_request_task!(task::Task, tid::Int)
+    task.sticky = true
+    Threads._spawn_set_thrpool(task, :interactive)
+    ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid - 1) == 1 ||
+        error("Julia refused to place a request task on thread $tid")
+    return task
+end
+
+function _dispatch_requests(queue::Channel{Task}, tid::Int)
+    for task in queue
+        _pin_request_task!(task, tid)
+        # Unlike schedule(task), yield(task) begins it on THIS thread before
+        # the scheduler can run another task. Never claim a batch in advance.
+        yield(task)
+    end
+    return nothing
+end
 
 function _init_request_threads!()
+    isassigned(_REQUEST_QUEUE) && close(_REQUEST_QUEUE[])
     empty!(_REQUEST_THREADS)
-    empty!(_REQUEST_THREAD_LOAD)
+    empty!(_REQUEST_DISPATCHERS)
     Threads.threadpool(1) === :interactive || return nothing
     pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
     append!(_REQUEST_THREADS,
         (tid for tid in 2:pools if Threads.threadpool(tid) === :interactive))
     isempty(_REQUEST_THREADS) && return nothing
-    append!(_REQUEST_THREAD_LOAD,
-        (Threads.Atomic{Int}(0) for _ in 1:maximum(_REQUEST_THREADS)))
-    return nothing
-end
-
-# The thread of `tids` with the fewest placed tasks in `load`. Ties go round
-# from `turn`, so requests that arrive together spread over idle threads.
-function _least_loaded_thread(tids, load, turn::Integer)
-    n = length(tids)
-    best, fewest = 0, typemax(Int)
-    for i in 0:n-1
-        tid = tids[mod(turn + i, n) + 1]
-        placed = load[tid][]
-        placed < fewest && ((best, fewest) = (tid, placed))
+    # A buffered Channel wakes all waiting takers on put!: an unrelated task
+    # holding one dispatcher's thread cannot strand the notification there.
+    queue = _REQUEST_QUEUE[] = Channel{Task}(Inf)
+    for tid in _REQUEST_THREADS
+        dispatcher = _pin_request_task!(Task(() -> _dispatch_requests(queue, tid)), tid)
+        push!(_REQUEST_DISPATCHERS, dispatcher)
+        errormonitor(schedule(dispatcher))
     end
-    return best
+    return nothing
 end
 
 # Start `f()` on `pool`, as `Threads.@spawn pool f()` does, but off thread 1:
@@ -885,16 +903,10 @@ _spawn_placed(f, ::Val{:default}) = Threads.@spawn :default f()
 function _spawn_placed(f, ::Val{:interactive})
     tids = _REQUEST_THREADS
     isempty(tids) && return Threads.@spawn :interactive f()
-    tid = _least_loaded_thread(tids, _REQUEST_THREAD_LOAD,
-                               Threads.atomic_add!(_REQUEST_THREAD_TURN, 1))
-    load = _REQUEST_THREAD_LOAD[tid]
-    Threads.atomic_add!(load, 1)
-    task = Task(() -> try f() finally Threads.atomic_sub!(load, 1) end)
-    task.sticky = true
+    task = Task(f)
     Threads._spawn_set_thrpool(task, :interactive)
-    ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid - 1) == 1 ||
-        error("Julia refused to place a request task on thread $tid")
-    return schedule(task)
+    put!(_REQUEST_QUEUE[], task)
+    return task
 end
 
 # Handle each request on a task spawned on `pool` (`_spawn_placed`), unless
