@@ -3132,6 +3132,8 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
                                                          ri.rest_kw, param_names))
         push!(block.args[1].args, _generate_route_keywords(type_name, ri.prop_name, ri.verb,
                                                            ri.kw_params, ri.rest_kw))
+        push!(block.args[1].args, _generate_route_keyword_fills(type_name, ri.prop_name,
+            ri.verb, ri.kw_params, ri.pos_params, _struct_type_params(struct_expr)))
     end
     # Emit the child-type methods for @include externals.
     # (Inline `@struct` children are emitted by DO's macro itself, on the same
@@ -3233,7 +3235,8 @@ _route_macros() = Set([Symbol("@get"), Symbol("@post"), Symbol("@put"), Symbol("
 # Returns [(prop_name::Symbol, verb::Symbol, positional_params, kwargs_params), ...]
 # where verb is the route macro symbol (e.g. Symbol("@get")), and
 #   positional_params = [(name::Symbol, type_expr_or_nothing), ...]
-#   kwargs_params     = [(name::Symbol, type_expr_or_nothing, has_default::Bool), ...]
+#   kwargs_params     = [(name::Symbol, type_expr_or_nothing, has_default::Bool,
+#                         default_expr_or_nothing), ...]
 function _extract_route_info(struct_expr)
     body = struct_expr.args[3]
     route_macros = _route_macros()
@@ -3260,7 +3263,7 @@ function _extract_route_info(struct_expr)
         Meta.isexpr(expr, :(=)) || continue
         lhs = expr.args[1]
         pos_params = Tuple{Symbol, Any}[]
-        kw_params = Tuple{Symbol, Any, Bool}[]
+        kw_params = Tuple{Symbol, Any, Bool, Any}[]
         rest_kw = nothing
         call_lhs = _route_call_lhs(lhs)
         if call_lhs !== nothing
@@ -3279,11 +3282,11 @@ function _extract_route_info(struct_expr)
                             kw_name_expr = kw_arg.args[1]
                             kw_type = _macro_extract_type(kw_arg)
                             kw_name = first(DynamicObjects.extractnames(kw_name_expr))
-                            push!(kw_params, (kw_name, kw_type, true))
+                            push!(kw_params, (kw_name, kw_type, true, kw_arg.args[2]))
                         else
                             kw_type = _macro_extract_type(kw_arg)
                             kw_name = first(DynamicObjects.extractnames(kw_arg))
-                            push!(kw_params, (kw_name, kw_type, false))
+                            push!(kw_params, (kw_name, kw_type, false, nothing))
                         end
                     end
                 else
@@ -3449,6 +3452,112 @@ end
 
 # Dispatch target for the generated per-route keyword lists.
 function _route_keywords end
+
+# A request names its route's keywords by what it sends, and the keyword names
+# it sends type the whole call below the parser: the runtime job, the memo key
+# and DynamicObjects' memo machinery. Each set of query parameters a route met
+# compiled that chain again on its first request (snag
+# `route-dispatch-c-21cbba86`: 15 statements, about a second, per new set). So
+# a request fills in the keywords it omits whose default needs no instance to
+# evaluate, and a route sees one keyword set whatever its requests omit.
+#
+# `_route_keyword_fills(::Type{T}, ::Val{name}, ::Verb{V})` lists the route's
+# declared keywords in order, each with how an omitted one is filled:
+# `_KwLiteral(v)` for an immutable literal default, `_KwGlobal(mod, name)` for a
+# default naming a global, filled only when it is a constant the struct does
+# not declare as a property (DynamicObjects reads a property's name in a
+# default as `__self__.<name>`), and `nothing` for a required keyword or a
+# default only the property's own call can evaluate (one reading the instance,
+# another argument, or a fresh mutable value): that keyword stays out of the
+# call unless the request sends it, as before.
+struct _KwLiteral{T}
+    value::T
+end
+struct _KwGlobal
+    mod::Module
+    name::Symbol
+end
+
+function _route_keyword_fill_expr(default, excluded)
+    default isa Union{AbstractString,Number,Char} &&
+        return :($(_KwLiteral)($default))
+    default isa QuoteNode && default.value isa Symbol &&
+        return :($(_KwLiteral)($default))
+    default === :nothing && return :($(_KwLiteral)(nothing))
+    default === :missing && return :($(_KwLiteral)(missing))
+    if default isa Symbol && !(default in excluded) && !startswith(string(default), "__")
+        return :($(_KwGlobal)($(Expr(:macrocall, GlobalRef(Base, Symbol("@__MODULE__")),
+                                     nothing)), $(QuoteNode(default))))
+    end
+    nothing
+end
+
+# The names of a struct's type parameters: `Foo{K, T<:Real}` → `[:K, :T]`.
+function _struct_type_params(struct_expr)
+    head = struct_expr.args[2]
+    Meta.isexpr(head, :(<:)) && (head = head.args[1])
+    Meta.isexpr(head, :curly) || return Symbol[]
+    names = Symbol[]
+    for p in head.args[2:end]
+        Meta.isexpr(p, (:(<:), :(>:))) && (p = p.args[1])
+        p isa Symbol && push!(names, p)
+    end
+    names
+end
+
+function _generate_route_keyword_fills(type_name, prop_name, verb, kw_params,
+                                       pos_params, type_params)
+    # A default naming another argument or a type parameter reads that, not a
+    # global of the same name.
+    excluded = Set{Symbol}(Symbol[first.(kw_params)..., first.(pos_params)...,
+                                  type_params...])
+    fills = Expr(:tuple, (Expr(:tuple, QuoteNode(kname),
+                               has_default ? _route_keyword_fill_expr(default, excluded) :
+                                             nothing)
+                          for (kname, _, has_default, default) in kw_params)...)
+    _M = @__MODULE__
+    _fname = Expr(:., _M, QuoteNode(:_route_keyword_fills))
+    _verb_ann = Expr(:(::), Expr(:curly, GlobalRef(_M, :Verb), QuoteNode(_verb_short(verb))))
+    _call = Expr(:call, _fname,
+        :(::Type{$type_name}), :(::Val{$(QuoteNode(prop_name))}), _verb_ann)
+    Expr(:(=), _call, fills)
+end
+
+_route_keyword_fills(::Type, ::Val, ::Verb) = ()
+
+_route_keyword_fill(@nospecialize(_leaf), ::Nothing) = _NO_DEFAULT
+_route_keyword_fill(@nospecialize(_leaf), fill::_KwLiteral) = fill.value
+function _route_keyword_fill(@nospecialize(leaf), fill::_KwGlobal)
+    hasproperty(leaf, fill.name) && return _NO_DEFAULT
+    isdefined(fill.mod, fill.name) && isconst(fill.mod, fill.name) || return _NO_DEFAULT
+    getfield(fill.mod, fill.name)
+end
+
+# The keywords the route is called with for a request that sent `kw_pairs`
+# (`_extract_args`: the declared keywords it sent, in declaration order, then
+# a keyword splat's fields): every declared keyword `_route_keyword_fills` can
+# fill, sent or not, in declaration order, then the splat's fields. Validation
+# and the operation's result keep the keywords as sent.
+function _route_call_pairs(@nospecialize(leaf), @nospecialize(LeafT::Type), name::Symbol,
+                           @nospecialize(verb_inst::Verb), kw_pairs::Vector{Pair{Symbol,Any}})
+    fills = _route_keyword_fills(LeafT, Val(name), verb_inst)::Tuple
+    isempty(fills) && return kw_pairs
+    out = Pair{Symbol,Any}[]
+    sizehint!(out, length(fills) + length(kw_pairs))
+    for (kname, fill) in fills
+        i = findfirst(pair -> first(pair) === kname, kw_pairs)
+        if i === nothing
+            value = _route_keyword_fill(leaf, fill)
+            value === _NO_DEFAULT || push!(out, kname => value)
+        else
+            push!(out, kw_pairs[i])
+        end
+    end
+    for pair in kw_pairs
+        any(f -> first(f) === first(pair), fills) || push!(out, pair)
+    end
+    out
+end
 
 
 """
@@ -19330,8 +19439,10 @@ function _run_operation(target, LeafT, name::Symbol, verb_inst::Verb,
                                  kw_pairs, context_values)
     page_shell = _operation_has_page_shell(target) &&
                  _operation_rich_page_request(req)
+    # One keyword set per route below this point, whatever the request omits.
+    call_pairs = _route_call_pairs(target.leaf, LeafT, name, verb_inst, kw_pairs)
     value = _execute_operation(operation_policy, descriptor, target, name,
-                               verb_inst, idx_vals, kw_pairs, req; page_shell,
+                               verb_inst, idx_vals, call_pairs, req; page_shell,
                                parent_progress=parent_progress, preload,
                                direct, queued)
     value = _as_declared(_declared_output_type(descriptor), value)
