@@ -41,8 +41,10 @@ end
     @assert fetch(HTMXObjects._spawn_placed(Threads.threadpool, :interactive)) === expected
     @assert fetch(HTMXObjects._spawn_placed(Threads.threadpool, :default)) === :default
     """
-    for threads in ("1,0", "1,1")
-        @test success(`$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`)
+    # Julia 1.10 accepts a single count for no interactive pool, not "1,0".
+    for threads in ("1", "1,1")
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`
+        @test success(pipeline(cmd; stdout, stderr))
     end
 end
 

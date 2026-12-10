@@ -47,12 +47,12 @@ end
     scope = ScopedValue(:outside)
     logger = SimpleLogger(IOBuffer())
     contextual = with(scope => :request) do
-        with_logger(logger) do
+        ScopedValues.with_logger(logger) do
             HTMXObjects._spawn_placed(:interactive) do
                 before = Threads.threadid()
                 sleep(0.01)
                 nested = fetch(HTMXObjects._spawn_operation(() -> 42, :interactive))
-                (scope[], current_logger(), before, Threads.threadid(), nested)
+                (scope[], ScopedValues.current_logger(), before, Threads.threadid(), nested)
             end
         end
     end
