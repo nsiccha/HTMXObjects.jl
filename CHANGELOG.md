@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A route is compiled once for all the query parameters its requests send.
+  Before, each new set of parameters a route received (`?q=x`, `?q=x&limit=5`,
+  …) compiled the route's dispatch, runtime-job and memo chain again on its
+  first request: 15 statements and about a second on a loaded host. In one
+  KnowledgeBase compile trace, 27 of the 100 route names seen arrived with more
+  than one set (`rowsearch` with 25). A request now
+  fills in each keyword it omits whose default is a literal (`""`, `50`,
+  `:all`, `true`, `nothing`, …) or names a global constant, so the route sees
+  every one of those keywords. A request that omits such a keyword and one
+  that sends its default share one cache entry. A default that reads a
+  property, another argument, a non-constant global or a fresh value
+  (`String[]`) is still evaluated by the route itself, and a route's
+  validation sees the parameters as sent.
+
 - A table wider than its column (a window-tall box that scrolls both ways)
   keeps its header just below the table's sticky line (its toolbar, an app's
   sticky header at `--htmxo-sticky-top`, or the window's top) when the page
