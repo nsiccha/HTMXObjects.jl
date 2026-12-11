@@ -5915,6 +5915,31 @@ _md_sort_onclick(col::Integer) = "if(window.sortTable)sortTable($col,this)"
 _md_cell_align_attrs(align::Symbol) =
     align === :none ? (;) : (; style="text-align: $(String(align))")
 
+# GFM unescapes `\|` across a table row before it parses the cells' inlines
+# (spec 0.29, example 200), so a cell writes a pipe as `\|` even inside a code
+# span: `` `a \| b` `` is the code `a | b`. A bare `|` there would end the cell
+# on GitHub. CommonMark.jl instead finds cells at the row's inline `|` tokens,
+# so a code span or formula, whose text it keeps byte for byte, never sees that
+# unescape and still holds the backslash. This modifier runs after
+# `TableRule`'s cell split (priority 100) and resolves the cell escape in those
+# literals of a pipe table's rows. A backslash that is itself escaped (`\\|`)
+# stays as written, as GFM's cell scanner reads it. Text needs nothing: the
+# ordinary backslash escape already makes `\|` there a `|`.
+struct _MarkdownTablePipeRule end
+
+const _MD_CELL_PIPE = r"(?<!\\)((?:\\\\)*)\\\|"
+
+CommonMark.inline_modifier(::_MarkdownTablePipeRule) =
+    CommonMark.Rule(101) do parser, block
+        block.t isa CommonMark.TableRow || return nothing
+        block.parent.parent.t isa CommonMark.Table || return nothing
+        for (node, entering) in block
+            entering && node.t isa Union{CommonMark.Code,CommonMark.Math} || continue
+            node.literal = replace(node.literal, _MD_CELL_PIPE => s"\1|")
+        end
+        return nothing
+    end
+
 # --- TeX math ---
 #
 # The parser decides what is math, so a browser never has to guess: the rule
@@ -6059,7 +6084,8 @@ end
     markdown_parser(; extra_rules=[], math=true) -> CommonMark.Parser
 
 Fresh parser per render: `Parser` holds mutable rule state. Enables heading
-identifiers, the GFM trio (pipe tables, strikethrough, task lists), TeX math unless `math=false`
+identifiers, the GFM trio (pipe tables, with GFM's `\\|` cell escape in code
+spans and math too, strikethrough, task lists), TeX math unless `math=false`
 (see [`render_markdown`](@ref)), plus caller-supplied `extra_rules` — rule
 instances like `CommonMark.TableRule()`, enabled in order. Pair with the
 [`render_markdown`](@ref) AST entry point to inspect the tree before
@@ -6068,6 +6094,7 @@ rendering it.
 function markdown_parser(; extra_rules::AbstractVector=[], math::Bool=true)
     parser = CommonMark.Parser()
     CommonMark.enable!(parser, CommonMark.TableRule())
+    CommonMark.enable!(parser, _MarkdownTablePipeRule())
     CommonMark.enable!(parser, CommonMark.StrikethroughRule())
     CommonMark.enable!(parser, CommonMark.TaskListRule())
     math && CommonMark.enable!(parser, _MarkdownMathRule())
@@ -6107,9 +6134,16 @@ without that rule and pass its tree. Heading text keeps its ordinary markup;
 no extra permalink link is inserted. Ordinary node-to-Markdown serialization
 retains the IDs as heading attributes; `SemanticProse` keeps its source.
 
+In a pipe-table cell, `\\|` is a literal `|` everywhere, code spans and math
+included, as GFM specifies: ``| `(1 \\| g)` |`` renders the code `(1 | g)`,
+and `| \$\\|x\\|\$ |` the formula `|x|` (write `\\Vert` for a norm). A bare
+`|` would end the cell on GitHub. The Markdown projection writes the pipe back
+as `\\|`.
+
 Math is `\$…\$` or `\\(…\\)` inline and `\$\$…\$\$`, `\\[…\\]` or a
 ```` ```math ```` fence for display. The TeX is kept byte for byte (`\\_`
-stays `\\_`), and code spans and fences never become math. Dollar signs
+stays `\\_`; a table cell's `\\|` is the cell's pipe, above), and code spans
+and fences never become math. Dollar signs
 follow pandoc's rules, so money stays text: an opening `\$` must be
 followed by a non-space and a closing `\$` preceded by one and not followed
 by a digit (`costs \$5 and \$10` is text, `\$x_1\$` is math); inline

@@ -63,6 +63,17 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.265
+
+- `render_markdown` and `markdown_parser` read a pipe-table cell's `\|` as a
+  literal `|` inside code spans and math too, as GFM specifies (spec 0.29,
+  example 200). Before, a code span kept the backslash, so a cell's
+  `` `(1 \| g)` `` rendered the code `(1 \| g)` instead of `(1 | g)`, and a
+  cell's `$|x|$` came back from its Markdown projection (`$\|x\|$`) as the
+  TeX norm `\|x\|`. The parser's tree now carries GFM's literal, so every
+  renderer sees it; text outside tables, and an escaped backslash before a
+  pipe (`\\|`), are unchanged. A norm in a table cell is written `\Vert`.
+
 ## 0.1.264
 
 - A pipe table that `render_markdown` renders from Markdown text or a
