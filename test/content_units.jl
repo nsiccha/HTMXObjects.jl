@@ -303,7 +303,7 @@ end
 @testitem "a Markdown table sits in the scroll container every table has" tags=[:unit] begin
     using HTMXObjects
     s = repr("text/html", SemanticProse("| a |\n| --- |\n| 1 |"))
-    @test occursin("<div class=\"table-wrap\"><table>", s) && occursin("</table></div>", s)
+    @test occursin("<div class=\"table-wrap\"><table class=\"htmxo-sortable-table\">", s) && occursin("</table></div>", s)
     # Its Markdown is the Markdown it was.
     @test repr("text/markdown", SemanticProse("| a |\n| --- |\n| 1 |")) == "| a |\n| --- |\n| 1 |"
 end

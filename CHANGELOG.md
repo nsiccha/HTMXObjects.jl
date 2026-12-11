@@ -63,6 +63,22 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.264
+
+- A pipe table that `render_markdown` renders from Markdown text or a
+  CommonMark tree, and so a `SemanticProse` table, sorts by its header cells,
+  as the stack's other tables and a Julia-dialect table
+  (`render_markdown(::Markdown.MD)`) do. The table is marked
+  `htmxo-sortable-table`, and each header cell carries the same guarded
+  `sortTable` handler and `u-pointer` class as a Julia-dialect header, so it
+  sorts on a page that loads the table runtime (the `htmx` shell does). A blank
+  cell stays a cell of its own, so the values after it keep their columns. The
+  Markdown and PDF output is unchanged. HTML that a caller matched exactly now
+  carries the class and the handler, and HXML names the two classes as view
+  styles, as a Julia-dialect table's does. A renderer that overrides
+  `markdown_node` for `CommonMark.Table` and `CommonMark.TableCell` keeps its
+  tables plain.
+
 ## 0.1.263
 
 - `render_markdown`, `markdown_parser` and `SemanticProse` generate heading
