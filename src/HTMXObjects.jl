@@ -5883,17 +5883,35 @@ _md_plain_text(n::CommonMark.Node) =
 # alignment renders as an inline `text-align`, so it holds with no app CSS.
 # In the scroll container every other table has: a table wider than its column
 # scrolls there instead of running over what holds it.
+#
+# It sorts as the stack's other tables do: the table is marked
+# `htmxo-sortable-table`, and each header cell over one column carries its
+# column's guarded `sortTable` handler, as a Julia-dialect table's does
+# (`_julia_markdown_table!`). It sorts where the page loads the table runtime
+# (the `htmx` shell does), and the click does nothing elsewhere. A blank GFM
+# cell stays a cell of its own, so every value keeps its column. A renderer
+# that wants plain tables overrides the `Table` and `TableCell` methods.
 markdown_node(r::MarkdownRenderer, ::CommonMark.Table, n, rules, context) =
-    h.div(; class="table-wrap")(h.table(markdown_children(r, n, rules, context)...))
+    h.div(; class="table-wrap")(h.table(markdown_children(r, n, rules, context)...;
+        class=_MD_SORTABLE_TABLE))
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableHeader, n, rules, context) =
     h.thead(markdown_children(r, n, rules, context)...)
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableBody, n, rules, context) =
     h.tbody(markdown_children(r, n, rules, context)...)
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableRow, n, rules, context) =
     h.tr(markdown_children(r, n, rules, context)...)
-markdown_node(r::MarkdownRenderer, t::CommonMark.TableCell, n, rules, context) =
-    (t.header ? h.th : h.td)(markdown_children(r, n, rules, context)...;
-        _md_cell_align_attrs(t.align)...)
+function markdown_node(r::MarkdownRenderer, t::CommonMark.TableCell, n, rules, context)
+    children = markdown_children(r, n, rules, context)
+    align = _md_cell_align_attrs(t.align)
+    t.header || return h.td(children...; align...)
+    # `column` is CommonMark's 1-based logical column; a GFM cell spans one.
+    t.colspan == 1 || return h.th(children...; align...)
+    h.th(children...; align..., onclick=_md_sort_onclick(t.column - 1), class="u-pointer")
+end
+# What both Markdown dialects put on a sortable table and on the header cell
+# over 0-based column `col`.
+const _MD_SORTABLE_TABLE = "htmxo-sortable-table"
+_md_sort_onclick(col::Integer) = "if(window.sortTable)sortTable($col,this)"
 _md_cell_align_attrs(align::Symbol) =
     align === :none ? (;) : (; style="text-align: $(String(align))")
 
@@ -6101,6 +6119,15 @@ as an element marked `htmxo-math` that carries its TeX as text; the
 until then, or without KaTeX, the reader sees the source. The Markdown
 projection writes it back as `\$…\$` / `\$\$…\$\$`. `math=false` parses no
 math, so every `\$` and `\\(` is text as before.
+
+A pipe table sorts by its header cells, as the stack's other tables do and a
+Julia-dialect table does (`render_markdown(::Markdown.MD)`): the
+table is marked `htmxo-sortable-table`, and each header cell sorts its column
+on a page that loads the table runtime, as the usual [`htmx`](@ref) shell does
+(or [`sortable_table_js`](@ref)). A blank cell stays a cell of its own, so the
+values after it keep their columns. The Markdown projection is unchanged. For
+plain tables, pass a `renderer` that overrides [`markdown_node`](@ref) for
+`CommonMark.Table` and `CommonMark.TableCell`.
 
 `rules` is the inline text-rule registry: a [`MarkdownRule`](@ref), or a
 vector of them, matched against each joined text run outside links, code

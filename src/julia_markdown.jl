@@ -38,7 +38,7 @@ end
 
 function _julia_markdown_table!(table::Node, key)
     classes = split(get(HTMX.attrs(table), :class, ""))
-    "htmxo-sortable-table" in classes || push!(classes, "htmxo-sortable-table")
+    _MD_SORTABLE_TABLE in classes || push!(classes, _MD_SORTABLE_TABLE)
     HTMX.attrs(table)[:class] = join(classes, " ")
     thead, tbody = HTMX.children(table)
     headers = HTMX.children(only(HTMX.children(thead)))
@@ -46,7 +46,7 @@ function _julia_markdown_table!(table::Node, key)
     for header in headers
         span = _cell_span(header)
         if span == 1
-            HTMX.attrs(header)[:onclick] = "if(window.sortTable)sortTable($(column - 1),this)"
+            HTMX.attrs(header)[:onclick] = _md_sort_onclick(column - 1)
             classes = split(get(HTMX.attrs(header), :class, ""))
             "u-pointer" in classes || push!(classes, "u-pointer")
             HTMX.attrs(header)[:class] = join(classes, " ")
