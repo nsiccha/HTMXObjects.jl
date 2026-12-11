@@ -5810,7 +5810,8 @@ markdown_node(r::MarkdownRenderer, ::CommonMark.Strikethrough, n, rules, context
     h.del(markdown_children(r, n, rules, context)...)
 markdown_node(r::MarkdownRenderer, t::CommonMark.Heading, n, rules, context) =
     getproperty(h, Symbol("h", clamp(t.level, 1, 6)))(
-        markdown_children(r, n, rules, context)...)
+        markdown_children(r, n, rules, context)...;
+        id=CommonMark.getmeta(n, "id", nothing))
 
 # Fenced or indented code block — the content is in `n.literal` and stays
 # byte-literal. The fence's info string (e.g. ```julia) is preserved as a
@@ -6039,8 +6040,8 @@ end
 """
     markdown_parser(; extra_rules=[], math=true) -> CommonMark.Parser
 
-Fresh parser per render: `Parser` holds mutable rule state. Enables the GFM
-trio (pipe tables, strikethrough, task lists), TeX math unless `math=false`
+Fresh parser per render: `Parser` holds mutable rule state. Enables heading
+identifiers, the GFM trio (pipe tables, strikethrough, task lists), TeX math unless `math=false`
 (see [`render_markdown`](@ref)), plus caller-supplied `extra_rules` — rule
 instances like `CommonMark.TableRule()`, enabled in order. Pair with the
 [`render_markdown`](@ref) AST entry point to inspect the tree before
@@ -6052,6 +6053,10 @@ function markdown_parser(; extra_rules::AbstractVector=[], math::Bool=true)
     CommonMark.enable!(parser, CommonMark.StrikethroughRule())
     CommonMark.enable!(parser, CommonMark.TaskListRule())
     math && CommonMark.enable!(parser, _MarkdownMathRule())
+    # Keep an explicitly supplied instance (and its state) rather than
+    # registering this rule twice, which CommonMark correctly refuses.
+    any(rule -> rule isa CommonMark.AutoIdentifierRule, extra_rules) ||
+        CommonMark.enable!(parser, CommonMark.AutoIdentifierRule())
     for rule in extra_rules
         CommonMark.enable!(parser, rule)
     end
@@ -6070,6 +6075,19 @@ strikethrough and task-list extensions, and TeX math — and render it into an
 `h` node tree: a `div` wrapping one node per block. The AST form renders an
 already-parsed tree instead, so a caller can inspect it first (parse with
 [`markdown_parser`](@ref) for the same stock extensions).
+
+Headings carry CommonMark's generated identifiers by default, so
+`[section](#my-heading)` reaches `# My heading`. `AutoIdentifierRule` supplies
+the spelling and duplicate counters: `# Same` twice yields `same` and
+`same-1` within one parsed document. Each parse starts fresh; separately
+rendered fragments and authored HTML targets do not share that counter.
+Keep authored compatibility IDs distinct from generated heading IDs.
+An explicit `parser_rules=[CommonMark.AutoIdentifierRule()]` is supported,
+and the AST overload preserves heading `id` metadata without modifying the
+input tree. To render without generated IDs, parse with a `CommonMark.Parser`
+without that rule and pass its tree. Heading text keeps its ordinary markup;
+no extra permalink link is inserted. Ordinary node-to-Markdown serialization
+retains the IDs as heading attributes; `SemanticProse` keeps its source.
 
 Math is `\$…\$` or `\\(…\\)` inline and `\$\$…\$\$`, `\\[…\\]` or a
 ```` ```math ```` fence for display. The TeX is kept byte for byte (`\\_`

@@ -63,6 +63,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.263
+
+- `render_markdown`, `markdown_parser` and `SemanticProse` generate heading
+  identifiers with CommonMark's `AutoIdentifierRule` by default. Rendering
+  preserves heading IDs from caller-supplied parser rules and parsed trees,
+  so section links reach their targets. Duplicate counters belong to each
+  parsed document; explicit compatibility anchors retain their authored IDs.
+
 ## 0.1.262
 
 - Interactive requests and route operations wait in a shared queue until a

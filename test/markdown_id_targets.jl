@@ -24,7 +24,8 @@
         "| <span id=\"t-1\"></span>P1 | x |")
 
     # In a heading and a list item.
-    @test contains(html("## <span id=\"h\"></span>Priors"), "<h2><span id=\"h\"></span>Priors</h2>")
+    @test occursin(r"<h2 id=\"[^\"]+\"><span id=\"h\"></span>Priors</h2>",
+        html("## <span id=\"h\"></span>Priors"))
     @test contains(html("- <span id=\"li\"></span>P1\n- P2\n"), "<li><span id=\"li\"></span>P1</li>")
 
     # SemanticProse renders through the same walk.
