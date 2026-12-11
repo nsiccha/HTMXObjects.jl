@@ -4,7 +4,60 @@ using TestItemRunner
 @testmodule RecordsFixtures begin
     using HTMXObjects, HTTP, Sockets
     using HTMXObjects.DynamicObjects: option_domain
-    export ScenarioApp, PresetApp, CheckedApp, CatalogApp, sidebar_of, attrs_of, body_of, browser_outcome
+    export ScenarioApp, PresetApp, CheckedApp, CatalogApp, ResetCardsApp, CheckedResetCardsApp,
+           sidebar_of, attrs_of, body_of, browser_outcome
+
+    # Card fields that `@resets` on a shared input (`fit`, whose options the
+    # indication's domain follows) and on another field of the record
+    # (`regimen`); `weight` keeps its edits.
+    @htmx struct ResetCardsApp
+        "Fit"
+        @param fit::String = "new"
+        @options(fit) = option_domain(["new" => "New fit", "old" => "Old fit"])
+        indications = fit == "new" ? ["Other", "AITL"] : ["AITL", "BLCL"]
+        "Indication"
+        @param indication::String = first(indications)
+        @options(indication) = option_domain([i => i for i in indications])
+        @resets(indication) = fit
+        "Age (years)"
+        @param age::Float64 = fit == "new" ? 50.0 : 60.0
+        @resets(age) = fit
+        "Regimen"
+        @param regimen::String = "daily"
+        @options(regimen) = option_domain(["daily" => "Daily", "bid" => "Twice daily"])
+        "Dose (mg)"
+        @param dose::Float64 = regimen == "daily" ? 100.0 : 50.0
+        @resets(dose) = regimen
+        "Weight (kg)"
+        @param weight::Float64 = 70.0
+        "Scenarios"
+        @param scenarios::Records = Records(:indication, :age, :regimen, :dose, :weight; label="Scenario")
+        @get series() = h.p(join((string(s.indication, "/", s.age, "/", s.regimen, "/", s.dose, "/", s.weight)
+                                  for s in scenarios), "|"))
+        @get count_cards() = h.p(length(scenarios))
+        @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
+    end
+
+    # The same shared-input resets on a checked list, as web-sim declares them.
+    @htmx struct CheckedResetCardsApp
+        "Fit"
+        @param fit::String = "new"
+        @options(fit) = option_domain(["new" => "New fit", "old" => "Old fit"])
+        indications = fit == "new" ? ["Other", "AITL"] : ["AITL", "BLCL"]
+        "Indication"
+        @param indication::String = first(indications)
+        @options(indication) = option_domain([i => i for i in indications])
+        @resets(indication) = fit
+        "Age (years)"
+        @param age::Float64 = fit == "new" ? 50.0 : 60.0
+        @resets(age) = fit
+        "Scenarios"
+        @param scenarios::Records = Records(:indication, :age; label="Scenario", check=:line)
+        line = string(fit, ":", indication, "/", age)
+        @get series() = h.p(join((r.value for r in checked_records(scenarios)), "|"))
+        @get count_cards() = h.p(length(scenarios))
+        @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
+    end
 
     @htmx struct CheckedApp
         "Sample name"
@@ -375,6 +428,127 @@ end
         });
         """; path)
         @test outcome == Dict("unmarked"=>"true", "corrected"=>"true", "reset"=>"true")
+    end
+end
+
+@testitem "a card field's @resets names its sources in each card" setup=[RecordsFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP
+    route!(ResetCardsApp(); operation_policy=:blocking)
+    html = body_of(dispatch(:GET, "/?scenarios.1.age=33&scenarios.2.age=44&scenarios.2.dose=7";
+                            headers=["HX-Request" => "true"]))
+    field(name) = attrs_of(html, Regex("<input[^>]*name=\"\\Q$name\\E\"[^>]*>"))
+    for i in 1:2
+        # A shared input keeps its name in every card, another field of the
+        # record is named in the card's own scope.
+        @test field("scenarios.$i.indication")["data-htmxo-resets"] == "fit"
+        @test field("scenarios.$i.age")["data-htmxo-resets"] == "fit"
+        @test field("scenarios.$i.dose")["data-htmxo-resets"] == "scenarios.$i.regimen"
+        @test !haskey(field("scenarios.$i.weight"), "data-htmxo-resets")
+        @test !haskey(field("scenarios.$i.regimen"), "data-htmxo-resets")
+    end
+    # The cards are drawn again when either kind of source changes.
+    region = attrs_of(sidebar_of(html),
+        r"<div class=\"htmxo-semantic-context-control\"[^>]*__htmxo_context_control=scenarios[^>]*>")
+    @test split(region["data-htmxo-depends"]) == ["fit", "scenarios"]
+    # The page omits a field that follows its default, so each card takes its
+    # default for the inputs sent; an explicit value, as in an address, stays.
+    series(query) = dispatch(:GET, "/series?" * query; headers=["HX-Request" => "true"])
+    @test body_of(series("fit=old&scenarios.1.age=33&scenarios.2.regimen=bid")) ==
+        "<p>AITL/33.0/daily/100.0/70.0|AITL/60.0/bid/50.0/70.0</p>"
+    @test HTTP.header(series("fit=old&scenarios.1.indication=Other"), "X-HTMXO-Error-Param") ==
+        "scenarios.1.indication"
+    # A checked list, as web-sim declares one, names the same sources.
+    route!(CheckedResetCardsApp(); operation_policy=:blocking)
+    checked = body_of(dispatch(:GET, "/?scenarios.1.indication=Other&scenarios.1.age=33";
+                               headers=["HX-Request" => "true"]))
+    for name in ("indication", "age")
+        @test attrs_of(checked, Regex("<input[^>]*name=\"scenarios\\.1\\.$name\"[^>]*>"))["data-htmxo-resets"] == "fit"
+    end
+end
+
+@testitem "a card field follows its default again when its @resets source changes, in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        helpers = raw"""
+          const cards = () => Array.from(document.querySelectorAll('.htmxo-record'));
+          const field = name => document.querySelector('[name="' + name + '"]:not([type="hidden"])');
+          const checked = name => document.querySelector('[name="' + name + '"]:checked').value;
+          const choose = (name, value) => document.querySelector('[name="' + name + '"][value="' + value + '"]').click();
+          const result = () => document.querySelector('[data-htmxo-follow="/series"]').textContent;
+          function type(name, value) {
+            const c = field(name); c.value = value;
+            c.dispatchEvent(new Event('input', {bubbles: true}));
+            c.dispatchEvent(new Event('change', {bubbles: true}));
+          }
+          async function until(check, label) {
+            const end = Date.now() + 20000;
+            while (!check()) {
+              if (Date.now() > end) throw Error(label + ': ' + result());
+              await new Promise(r => setTimeout(r, 25));
+            }
+          }
+        """
+        # Card 1's age and dose and card 2's age and weight are the reader's
+        # edits, as a page opened from its address has them.
+        route!(ResetCardsApp(); operation_policy=:blocking)
+        path = "/?scenarios.1.age=33&scenarios.1.dose=7&scenarios.2.age=44&scenarios.2.weight=80"
+        outcome = browser_outcome(helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          try {
+            await until(() => cards().length === 2 &&
+              result() === 'Other/33.0/daily/7.0/70.0|Other/44.0/daily/100.0/80.0', 'opened');
+            // The shared input resets the field in every card, an edit of a
+            // field that names no source stays, and the cards show the values
+            // the results use: "Other" is no indication of the old fit.
+            choose('fit', 'old');
+            await until(() => result() === 'AITL/60.0/daily/7.0/70.0|AITL/60.0/daily/100.0/80.0' &&
+              field('scenarios.1.age').value === '60' && field('scenarios.2.age').value === '60' &&
+              checked('scenarios.1.indication') === 'AITL', 'fit');
+            out.fit = String(field('scenarios.2.weight').value === '80' && field('scenarios.1.dose').value === '7');
+            // Another field of the record resets the field in its card only.
+            type('scenarios.2.dose', '8');
+            await until(() => result() === 'AITL/60.0/daily/7.0/70.0|AITL/60.0/daily/8.0/80.0', 'dose edit');
+            choose('scenarios.1.regimen', 'bid');
+            await until(() => result() === 'AITL/60.0/bid/50.0/70.0|AITL/60.0/daily/8.0/80.0' &&
+              field('scenarios.1.dose').value === '50', 'regimen');
+            out.card = String(field('scenarios.2.dose').value === '8');
+            // Cards numbered again name their own fields.
+            cards()[0].querySelector('[data-htmxo-record-action="remove"]').click();
+            await until(() => cards().length === 1 && result() === 'AITL/60.0/daily/8.0/80.0', 'removed');
+            out.renumbered = field('scenarios.1.dose').getAttribute('data-htmxo-resets');
+            choose('scenarios.1.regimen', 'bid');
+            await until(() => result() === 'AITL/60.0/bid/50.0/80.0' &&
+              field('scenarios.1.dose').value === '50', 'renumbered regimen');
+            choose('fit', 'new');
+            await until(() => result() === 'Other/50.0/bid/50.0/80.0' &&
+              checked('scenarios.1.indication') === 'Other', 'fit again');
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """; path)
+        @test outcome == Dict("fit"=>"true", "card"=>"true", "renumbered"=>"scenarios.1.regimen")
+
+        # A checked list's card, as web-sim's scenarios: its stale indication
+        # never reaches the result.
+        route!(CheckedResetCardsApp(); operation_policy=:blocking)
+        path = "/?scenarios.1.indication=Other&scenarios.1.age=33"
+        outcome = browser_outcome(helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          try {
+            await until(() => result() === 'new:Other/33.0', 'opened');
+            choose('fit', 'old');
+            await until(() => result() === 'old:AITL/60.0' && checked('scenarios.1.indication') === 'AITL' &&
+              field('scenarios.1.age').value === '60', 'fit');
+            out.checked = 'true';
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """; path)
+        @test outcome == Dict("checked"=>"true")
     end
 end
 
