@@ -63,6 +63,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.262
+
+- Interactive requests and route operations wait in a shared queue until a
+  thread other than thread 1 can start them. A thread held by a blocking call
+  or a computation that does not yield no longer receives new requests while
+  other request threads can run. Yielding long polls do not count as CPU load.
+  Started tasks remain on their thread, and the default pool and single-thread
+  fallbacks keep Julia's normal scheduling.
+
 ## 0.1.261
 
 - A `Records` card field declared with `@resets(name) = source` follows its
