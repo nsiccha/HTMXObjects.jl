@@ -199,6 +199,13 @@ display label for a choice. Repeated names get a numbered suffix. A name the
 reader types takes precedence, and clearing it restores automatic naming.
 Omit `label_from` to keep numbered names and copy labels.
 
+From 0.1.261 a card field's `@resets` ([Forms](forms.md)) applies in each
+card. With `@param scenarios::Records = Records(:regimen, :dose)`,
+`@resets(dose) = fit` returns every card's dose to its default for the new
+`fit`, and `@resets(dose) = regimen` returns a card's dose when that card's
+regimen changes, leaving the other cards' edits as they are. The cards are
+drawn again with the values the results use.
+
 The Include box shows each enabled card's colour in order. A plot using the
 page's default categorical palette and the same category order matches those
 colours, including in dark mode or with a page-wide `--aov-category` palette.

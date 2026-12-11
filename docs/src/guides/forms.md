@@ -260,12 +260,6 @@ Explicit values in an opened URL remain intentional. A direct request also
 honors its explicit parameters: resetting is a transition in the generated
 form, which knows the previous source value.
 
-From 0.1.261 a field of a list of records (`Records`) resets in each card. With `@param scenarios::Records = Records(:regimen, :dose)`,
-`@resets(dose) = fit` returns every card's dose to its default for the new
-`fit`, and `@resets(dose) = regimen` returns a card's dose when that card's
-regimen changes, leaving the other cards' edits as they are. The cards are
-drawn again with the values the results use.
-
 ## Generated choices
 
 See [Generated controls](controls.md) for choice tables, checkbox pills,
