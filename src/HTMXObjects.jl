@@ -36300,6 +36300,10 @@ function _with_record_check_reads(obj, param)
             defaulted = local_param.type === Records ? local_param : _with_default_reads(source, local_param)
             reads = _semantic_param_dependencies(_with_domain_reads(source, defaulted))
             isnothing(reads) || union!(inputs, setdiff(reads, fields))
+            # A field that `@resets` on another field of its record follows its
+            # default when that field changes, so the cards are drawn again on
+            # a change of the list, as a checked list's are.
+            isdisjoint(get(local_param, :resets, ()), fields) || push!(inputs, param.name)
             # Even a client-side visibility expression needs a fresh field
             # control after its shared input prevented the field from resolving.
             relevance = get(local_param, :relevance, nothing)
@@ -36615,7 +36619,10 @@ The control of a [`Records`](@ref) list: a `<fieldset>` with a card per record
 and an Add button. A card has a fold control, an on/off box, its label,
 Duplicate and Remove, and a control per field, drawn as the field's own
 control is (its `@options`, `@relevant` and `@help` text evaluated for that
-record: [`record_view`](@ref)), named `name.<i>.<field>`. A field's docstring
+record: [`record_view`](@ref)), named `name.<i>.<field>`. A field's `@resets`
+applies in each card: a change of a shared source returns the field to its
+default in every card, a change of another field of the record only in that
+card. A field's docstring
 help, the same in every card, is shown once, under the cards, after the
 field's label; each card's field names it in `aria-describedby`. The page
 runtime (`semantic_follow_script`) adds, duplicates and removes cards and
@@ -36725,7 +36732,7 @@ function _records_help_note(help, views, fields)
 end
 
 # A record's field as a visible request input of `T`, with what its control
-# needs of its `@options`, `@relevant` and `@help`.
+# needs of its `@options`, `@relevant`, `@help` and `@resets`.
 function _record_field_param(obj, T, field::Symbol)
     info = _reflect_local_param(T, field)
     info === nothing && throw(ArgumentError(string(
@@ -36736,7 +36743,7 @@ function _record_field_param(obj, T, field::Symbol)
     param = promoted === nothing ?
         merge(base, (; kind=:context, context_source=(type=T, property=field),
                        context_scope=:request)) : promoted
-    _with_control(obj, _with_help(obj, _with_relevance(obj, param)))
+    _with_control(obj, _with_resets(obj, _with_help(obj, _with_relevance(obj, param))))
 end
 
 function _record_card(T, name, records, fields, i, entry, view, values, texts;
@@ -36818,11 +36825,12 @@ function _pending_record_control(field, value)
 end
 
 # A field's control as the record `i` of the list `name` shows it: its fields
-# named `name.<i>.<field>`, the conditions the browser evaluates reading those
-# names, and every id (and what names one) suffixed `--name-<i>`, so cards
-# never share an id; the page runtime renumbers both when cards move. The ids
-# in `kept` name what the list shows once, outside the cards, and stay as
-# they are.
+# named `name.<i>.<field>`, the conditions the browser evaluates and the
+# `@resets` sources reading those names, and every id (and what names one)
+# suffixed `--name-<i>`, so cards never share an id; the page runtime
+# renumbers both when cards move. A source outside the list (a shared input)
+# keeps its name. The ids in `kept` name what the list shows once, outside the
+# cards, and stay as they are.
 _record_scoped(node, name, i, fields, kept=(); error_id=nothing) = node
 function _record_scoped(node::Node, name, i, fields, kept=(); error_id=nothing)
     field_names = Set(string.(fields))
@@ -36839,6 +36847,9 @@ function _record_scoped(node::Node, name, i, fields, kept=(); error_id=nothing)
     for key in (:name, Symbol("data-htmxo-relevant"))
         haskey(attrs, key) && (attrs[key] = rename(attrs[key]))
     end
+    resets = Symbol("data-htmxo-resets")
+    haskey(attrs, resets) &&
+        (attrs[resets] = join((rename(source) for source in split(string(attrs[resets]))), " "))
     if haskey(attrs, Symbol("data-show-when"))
         condition = JSON.parse(string(attrs[Symbol("data-show-when")]))
         attrs[Symbol("data-show-when")] = _schema_json(_record_condition(condition, rename))
@@ -42578,6 +42589,9 @@ shell installs it; include it once per page when building a `<head>` by hand.
 `@resets(threshold) = source` opts that input back into following its default
 when the reader changes the named source's value. A tuple names several
 sources. Equal values and changes in an unrelated form leave the edit intact.
+A field of a `Records` list resets in each card: a shared source's change
+returns it to that card's default in every card, a change of another field of
+the record in that card only, and the cards are drawn again with those values.
 """
 semantic_refresh_script() = h.script(Raw(raw"""
 (function() {
@@ -42808,6 +42822,11 @@ semantic_refresh_script() = h.script(Raw(raw"""
     var t = e.target;
     if (!t || !t.closest) return;
     var records = t.closest('[data-htmxo-checked-records]');
+    // A card field that `@resets` on the changed one follows its default
+    // (the listener above): its cards are drawn again, as a checked list's are.
+    var card = !records && t.name && t.closest('.htmxo-record');
+    if (card && card.querySelector('[data-htmxo-resets~=' + quoted(t.name) + ']'))
+      records = card.closest('[data-htmxo-records]');
     var name = records ? records.getAttribute('data-htmxo-records') : t.name;
     if (!name) return;
     // A control placed in a tab (`place`) belongs to the group by `form=`.
@@ -43686,6 +43705,11 @@ semantic_follow_script() = h.script(Raw(raw"""
         var v = el.getAttribute(a);
         if (v && at.test(v)) el.setAttribute(a, v.replace(at, fresh));
       });
+      // A field's `@resets` sources: the card's own fields among them.
+      var resets = el.getAttribute('data-htmxo-resets');
+      if (resets) el.setAttribute('data-htmxo-resets', resets.split(' ').map(function(t) {
+        return t.replace(at, fresh);
+      }).join(' '));
       if (emptyMarker(el) && at.test(el.value)) el.value = el.value.replace(at, fresh);
       if (el.id && id.test(el.id)) el.id = el.id.replace(id, suffix);
       ['for', 'aria-describedby', 'aria-controls', 'aria-labelledby', 'popovertarget', 'list'].forEach(function(a) {

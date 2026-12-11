@@ -63,6 +63,20 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.261
+
+- A `Records` card field declared with `@resets(name) = source` follows its
+  default again, in each card, when its source changes, as an input outside a
+  list does. Before, a card field's inputs carried no `data-htmxo-resets`, so a
+  card kept the value it had: once the reader switched the fit, a card's
+  indication stayed "Other", a value the new fit does not offer, and every view
+  answered `Invalid value for parameter scenarios.1.indication` (snag
+  `records-card-fie-bb12c474`, Bruno web-sim). A shared source (an input outside
+  the list) returns the field to its default in every card; another field of
+  the same record returns it in that card only. The cards are then drawn again
+  with the values the results use, in a list without `check` too. An edit of a
+  field that names no source, and an explicit value in an opened address, stay.
+
 ## 0.1.260
 
 - Under `htmx(...; scripts=:after_paint)`, Treebars' client script runs once
