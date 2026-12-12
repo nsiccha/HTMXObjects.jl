@@ -63,6 +63,12 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.272
+
+- When you Tab from a field to a glossary link and `semantic_app` redraws
+  the form, the link keeps keyboard focus without scrolling. Even if several
+  `Records` cards link to the same term, the next Tab continues in that card.
+
 ## 0.1.271
 
 - When a page loads `code_editor_assets()` in its head, `code_editor` now
