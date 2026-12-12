@@ -27758,6 +27758,11 @@ function htmxoRegroupConfig(wrapper) {
 }
 // `_md_safe_key` and JSON.jl string arrays, as the server writes them.
 function htmxoSafeKey(key) { return String(key).replace(/[^A-Za-z0-9_\-]/gu, '--'); }
+// As in _md_group_part, only the separators can become "--".
+function htmxoGroupPart(s) {
+    return /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(s) ? s :
+        s.replace(/[^A-Za-z0-9]/gu, c => '_' + c.codePointAt(0).toString(16) + '_');
+}
 // A row header that names its label alone (`aria-labelledby`, as
 // `_row_header_named!` writes it): the label's id, `rowlabel-<key>`, follows
 // the id of its row, `row-<key>`, wherever the runtime renames a row.
@@ -28090,7 +28095,7 @@ function htmxoRegroup(wrapper, levels) {
         }
         return order.map(k => [k, byKey.get(k)]);
     };
-    const leaf = (m, path, parent, level) => {
+    const leaf = (m, gid, parent, level) => {
         let row = m.row, detail = m.detail;
         if (m.placed) {
             row = row.cloneNode(true);
@@ -28099,7 +28104,8 @@ function htmxoRegroup(wrapper, levels) {
             if (detail) { fresh.add(detail); htmxoMdShow(row, detail, false); }
         }
         m.placed = true;
-        htmxoRekeyLeaf(row, detail, htmxoSafeKey(path.length ? 'group:' + path.join('/') + '/' + m.key : m.key) + place);
+        const key = htmxoSafeKey(m.key);
+        htmxoRekeyLeaf(row, detail, (gid ? htmxoSafeKey(gid) + '--' + htmxoGroupPart(key) : key) + place);
         row.dataset.htmxoParent = parent;
         htmxoRowLevel(row, level, table);
         out.push(row);
@@ -28108,12 +28114,13 @@ function htmxoRegroup(wrapper, levels) {
     };
     const group = (path, list, parent, level) => {
         const row = template.content.querySelector('tr').cloneNode(true), name = path[path.length - 1];
-        const gid = 'group:' + path.join('/'), id = 'row-' + htmxoSafeKey(wrapper.dataset.htmxoGroupScope + gid) + place, children = [];
+        const gid = 'group:' + path.map(htmxoGroupPart).join('/');
+        const id = 'row-' + htmxoSafeKey(wrapper.dataset.htmxoGroupScope + gid) + place, children = [];
         out.push(row);
         if (path.length < levels.length) {
             groupsAt(list, path.length).forEach(([k, ms]) => children.push(group([...path, k], ms, id, level + 1)));
-            list.filter(m => !keysAt(m, path.length).length).forEach(m => children.push(leaf(m, path, id, level + 1)));
-        } else list.forEach(m => children.push(leaf(m, path, id, level + 1)));
+            list.filter(m => !keysAt(m, path.length).length).forEach(m => children.push(leaf(m, gid, id, level + 1)));
+        } else list.forEach(m => children.push(leaf(m, gid, id, level + 1)));
         const open = String(cfg.open || list.some(m => m.open));
         row.id = id;
         htmxoRowLabelId(row);
@@ -28150,7 +28157,7 @@ function htmxoRegroup(wrapper, levels) {
         return id;
     };
     if (levels.length) groupsAt(members, 0).forEach(([k, ms]) => group([k], ms, '', 1));
-    else members.forEach(m => leaf(m, [], '', 1));
+    else members.forEach(m => leaf(m, '', '', 1));
     const rest = document.createDocumentFragment(), placedRows = document.createDocumentFragment();
     members.filter(m => !m.placed).forEach(m => { rest.append(m.row); if (m.detail) rest.append(m.detail); });
     out.forEach(r => placedRows.append(r));
@@ -32881,6 +32888,14 @@ _md_group_keys(keys::Union{AbstractVector,Tuple,AbstractSet}) = String[string(k)
 _md_group_keys(::Nothing) = String[]
 _md_group_keys(k) = String[string(k)]
 
+# A component of a generated row key (htmxoGroupPart in the browser).
+# Preserve simple words and internal single hyphens. Otherwise escape each
+# non-alphanumeric code point, including the escape marker itself. Thus even
+# after _md_safe_key, "--" can only come from a boundary between components.
+_md_group_part(s) = occursin(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z", s) ? s :
+    replace(s, r"[^A-Za-z0-9]" => c -> "_" * string(Int(only(c)); base=16) * "_")
+_md_group_id(path) = "group:" * join(_md_group_part.(path), "/")
+
 # The groups `grouping` sorts `items` into, as `key => members` in
 # first-appearance order, or by `rank` (key => place, from `group_order`).
 function _md_groups(items, grouping, rank=nothing)
@@ -34446,7 +34461,8 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # table they arrive in (`htmxoRescope`).
     table_id = string(something(get(kwargs, :id, nothing),
         "htmxo-grouped-" * string(hash([_md_safe_key(key(item)) for item in items]); base=36)))
-    row_scope = table_id * ":"
+    # "group:" itself starts an unscoped leaf id.
+    row_scope = (table_id == "group" ? "_group" : _md_group_part(table_id)) * ":"
     # The Group by control, pills that turn levels on and off and reorder
     # them, joins the tree controls; with a bulk form the grouping is also
     # submitted there, so a group selection arrives with its grouping.
@@ -34463,13 +34479,15 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # A group's key names it in callbacks, selections and requests; its
     # row key (and so its row id) joins its level keys under the table's
     # name (`grow`). A leaf's row key names the group it is listed under
-    # (`gid`, the caller's key keeps it unique); the flat view lists each
+    # (`_md_group_id`, the caller's key keeps it unique); the flat view lists each
     # leaf once, under its own key.
     gkey(path) = JSON.json(path)
     gpath(k) = group_path(string(k))
-    gid(path) = "group:" * join(path, "/")
-    grow(path) = row_scope * gid(path)
-    leaf_row_key(x) = isempty(x.group) ? string(key(x.item)) : x.group * "/" * string(key(x.item))
+    grow(path) = row_scope * _md_group_id(path)
+    # Keep the caller's existing safe-key equivalence, but a leaf key like
+    # "B--k" under A must not look like k under A / B.
+    leaf_row_key(x) = isempty(x.group) ? string(key(x.item)) :
+        x.group * "/" * _md_group_part(_md_safe_key(key(x.item)))
     # What the browser regroups a leaf by: its keys under every grouping, its
     # place among `items` (unranked groups keep first-appearance order) and its
     # `group_summary` inputs, on every row of the leaf, so a leaf's rows are
@@ -34568,8 +34586,9 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # alone keeps its rows on the page as they are.
     function group_children(g)
         subs, direct = contents(g)
-        update && return Any[subs..., (_MDGroupLeaf(gid(g.path), m) for m in direct)...]
-        Any[filter(keep, subs)..., (_MDGroupLeaf(gid(g.path), m) for m in direct if shown_leaf(g, m))...]
+        id = _md_group_id(g.path)
+        update && return Any[subs..., (_MDGroupLeaf(id, m) for m in direct)...]
+        Any[filter(keep, subs)..., (_MDGroupLeaf(id, m) for m in direct if shown_leaf(g, m))...]
     end
     roots = nlevels == 0 ? Any[_MDGroupLeaf("", item) for item in items] : subgroups(items, 1, String[])
     rendered = String[]
@@ -34579,14 +34598,15 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
         push!(rendered, grow(g.path))
         subs, direct = contents(g)
         foreach(render!, subs)
-        append!(rendered, [gid(g.path) * "/" * string(key(m)) for m in direct if shown_leaf(g, m)])
+        id = _md_group_id(g.path)
+        append!(rendered, [leaf_row_key(_MDGroupLeaf(id, m)) for m in direct if shown_leaf(g, m)])
     end
     update && foreach(render!, roots)
     leaf_text(item) = isnothing(search_text) ? _md_text(first(_md_master_row(master(item), texts))) :
         string(search_text(item))
     function group_attrs(g)
         attrs = _md_attr_union((; data_htmxo_group=""),
-            _md_group_select_attrs(selectable, gid(g.path), g.key, string(selectable, "_group")))
+            _md_group_select_attrs(selectable, _md_group_id(g.path), g.key, string(selectable, "_group")))
         url = lazy_url(g)
         isnothing(url) && return attrs
         # An update renders a lazy group's rows too, for a table that has
@@ -34702,7 +34722,7 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     tpl_path = [""]
     template = isempty(items) ? () : (html_only(h.template(; data_htmxo_group_template="")(
         first(tree(Any[_MDGroup(gkey(tpl_path), tpl_path, Any[first(items)])],
-                   x -> x isa _MDGroup ? Any[_MDGroupLeaf(gid(x.path), m) for m in x.members] : (),
+                   x -> x isa _MDGroup ? Any[_MDGroupLeaf(_md_group_id(x.path), m) for m in x.members] : (),
                    default_master; rows_only=true)))),)
     unplaced = nlevels == 0 ? Any[] : Any[_MDGroupLeaf("", m) for m in items if isempty(_md_group_keys(fns[1](m)))]
     store = html_only(h.template(; data_htmxo_unplaced="")(
