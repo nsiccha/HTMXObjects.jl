@@ -37317,7 +37317,7 @@ end
 # sidebar and a following tab's inputs of a `presentation=:tabs` page.
 function _semantic_control(obj, owner, param, values;
         radio_max::Int=_RADIO_MAX, presentation::Symbol=:auto, help_id=nothing,
-        heading=nothing, live::Bool=false)
+        heading=nothing, live::Bool=false, help_attrs=(;))
     value = get(values, param.name, nothing)
     doc_label, doc_help = _doc_label_help(param.doc)
     label = isnothing(doc_label) ? Long(param.name) : doc_label
@@ -37325,7 +37325,7 @@ function _semantic_control(obj, owner, param, values;
     control_obj, ControlT = _semantic_control_owner(obj, owner, param)
     default = _semantic_default_control(control_obj, ControlT, param, label, value, values;
                                         radio_max, presentation, live)
-    default = help_id === nothing ? _with_help_text(default, help) : _with_help_ref(default, help_id)
+    default = help_id === nothing ? _with_help_text(default, help, help_attrs) : _with_help_ref(default, help_id)
     # Alone in an input section whose heading already says its label.
     isnothing(heading) || (default = _heading_named(default, heading))
     control = semantic_control(control_obj, Val(param.name),
@@ -37395,10 +37395,12 @@ end
 # field names in `aria-describedby`. Pico styles a `<small>` after a field as
 # its help.
 const _HELP_SERIAL = Base.Threads.Atomic{UInt}(0)
-_with_help_text(control, ::Nothing) = control
-function _with_help_text(control, help::AbstractString)
+function _with_help_text(control, help, attrs)
+    # A computed note can start empty. Keep its target and description id
+    # available for the first edit that gives it text.
+    isnothing(help) && isempty(attrs) && return control
     id = "htmxo-help-" * string(Base.Threads.atomic_add!(_HELP_SERIAL, UInt(1)) + UInt(1))
-    note = h.small(_help_nodes(help)...; id, class="htmxo-help")
+    note = h.small(_help_nodes(help)...; id, class="htmxo-help", attrs...)
     _help_describable(control) || return h.div(control, note; class="htmxo-helped")
     described = _with_help_ref(control, id)
     Node(HTMX.tag(described), HTMX.attrs(described), Any[HTMX.children(described)..., note])
@@ -37418,6 +37420,7 @@ function _with_help_ref(control, id)
     Node(HTMX.tag(control), attrs, copy(HTMX.children(control)))
 end
 # Help text as nodes: a span between backticks is code (`100% q 24 x 14`).
+_help_nodes(::Nothing) = ()
 function _help_nodes(help::AbstractString)
     parts = split(help, '`')
     iseven(length(parts)) && return Any[help]   # an unpaired backtick: as written
@@ -38171,14 +38174,44 @@ domain is evaluated exactly as the operation's own form would evaluate it.
 """
 function _semantic_context_control(obj, route, param, current, action, shared_names;
         radio_max::Int=_RADIO_MAX, placed=nothing, heading=nothing, live::Bool=false)
-    control = _semantic_control(obj, route.owner, param, current; radio_max, heading, live)
+    refresh_url = _semantic_context_refreshable(route, param) ?
+        _semantic_context_refresh_url(route, param, current, action, shared_names; radio_max, placed, heading, live) :
+        nothing
+    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    # The group deliberately skips the control containing the edit. Let its
+    # note listen there directly, inheriting the group's hx-include. Only
+    # the note's contents change, so the field and its description id stay.
+    help = get(param, :help, nothing)
+    # A Records editor already refreshes its cards together on a check.
+    help_attrs = if !isnothing(refresh_url) && !isnothing(help) &&
+                    param.name in help.dependencies && !(param.type isa Type && param.type <: Records)
+        url = _operation_marker_url(refresh_url, "__htmxo_help")
+        (; NamedTuple{(method_key,)}((url,))...,
+           hx_trigger="change from:closest .htmxo-semantic-context-control target::valid",
+           hx_target="this", hx_swap="innerHTML", hx_sync="this:replace")
+    else
+        (;)
+    end
+    control = _semantic_control(obj, route.owner, param, current; radio_max, heading, live, help_attrs)
     # A control placed outside the group's form (`semantic_app(…; place)`)
     # still belongs to it: its fields name the form (`form=`).
     isnothing(placed) || (control = _with_form_owner(control, placed, param.name))
-    _semantic_context_refreshable(route, param) || return control
+    isnothing(refresh_url) && return control
     dependencies = _semantic_param_dependencies(param)
+    # Placed controls also receive group changes by form id, even their own.
+    isempty(help_attrs) || delete!(dependencies, param.name)
+    h.div(control; class="htmxo-semantic-context-control",
+          data_htmxo_depends=_semantic_names_attr(intersect(dependencies, shared_names)),
+          NamedTuple{(method_key,)}((refresh_url,))..., hx_trigger="htmxo-refresh",
+          hx_include=isnothing(placed) ? "closest .htmxo-semantic-context" : "#" * placed,
+          (isnothing(placed) ? (;) : (; data_htmxo_context=placed))...,
+          hx_target="this", hx_swap="outerHTML")
+end
+
+function _semantic_context_refresh_url(route, param, current, action, shared_names;
+        radio_max, placed, heading, live)
     lifted = get(route, :lifted, nothing)
-    refresh_url = query_url(_operation_marker_url(string(action), "__htmxo_form");
+    query_url(_operation_marker_url(string(action), "__htmxo_form");
         __htmxo_context_control=param.name,
         __htmxo_shared_context=_semantic_names_attr(shared_names, ','),
         (isnothing(lifted) ? (;) : (; __htmxo_lifted=_semantic_names_attr(lifted, ',')))...,
@@ -38189,13 +38222,6 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
         # The refreshed control is drawn under its section's heading again.
         (isnothing(heading) ? (;) : (; __htmxo_heading=heading))...,
         _semantic_hidden_values(route, current)...)
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
-    h.div(control; class="htmxo-semantic-context-control",
-          data_htmxo_depends=_semantic_names_attr(intersect(dependencies, shared_names)),
-          NamedTuple{(method_key,)}((refresh_url,))..., hx_trigger="htmxo-refresh",
-          hx_include=isnothing(placed) ? "closest .htmxo-semantic-context" : "#" * placed,
-          (isnothing(placed) ? (;) : (; data_htmxo_context=placed))...,
-          hx_target="this", hx_swap="outerHTML")
 end
 
 # `node` with each field named `name` owned by the form `form_id` (`form=`),
@@ -38301,11 +38327,17 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
                                    get(param, :kind, nothing) === :context, route.params)
         isnothing(index) && throw(ArgumentError(
             "$(LeafT).$(name) carries no shared context input $(repr(name)) to refresh"))
-        current = _semantic_form_values(target.leaf, route, extracted.values)
-        _semantic_context_control(target.leaf, route, route.params[index], current,
-                                  request_path, shared_context; radio_max, live,
-                                  placed=_operation_form_setting(req, :__htmxo_placed),
-                                  heading=_operation_form_setting(req, :__htmxo_heading))
+        param = route.params[index]
+        if _operation_poll_marker(get(queryparams(req), "__htmxo_help", nothing))
+            _, doc_help = _doc_label_help(param.doc)
+            h.span(_help_nodes(_param_help(target.leaf, param, doc_help))...)
+        else
+            current = _semantic_form_values(target.leaf, route, extracted.values)
+            _semantic_context_control(target.leaf, route, param, current,
+                                      request_path, shared_context; radio_max, live,
+                                      placed=_operation_form_setting(req, :__htmxo_placed),
+                                      heading=_operation_form_setting(req, :__htmxo_heading))
+        end
     elseif controls_only
         current = _semantic_form_values(target.leaf, route, extracted.values)
         only(_operation_form_controls(target.leaf, route, current, request_path;

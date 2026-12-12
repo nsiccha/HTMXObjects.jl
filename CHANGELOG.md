@@ -63,6 +63,12 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.274
+
+- When a shared input's `@help` reads its own value, committing an edit in
+  `semantic_app` updates the description in place. The input, its keyboard
+  focus and its link to the help text stay intact.
+
 ## 0.1.273
 
 - When you Tab from a field to a glossary link and `semantic_app` redraws
