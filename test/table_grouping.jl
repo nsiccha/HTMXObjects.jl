@@ -283,7 +283,7 @@ end
     using HTMXObjects
     import HTMXObjects: h, group_path
     html(x) = table_rows(repr("text/html", x))
-    ids(page) = [m[1] for m in eachmatch(r"<tr id=\"([^\"]*)\"", page)]
+    ids(page) = [m[1] for m in eachmatch(r"<tr\b[^>]*?\sid=\"([^\"]*)\"", page)]
     levels = ["outer", "inner"]
     page = html(path_table(levels))
     @test allunique(ids(page))
@@ -297,11 +297,12 @@ end
     @test all(in(keys), ["""["A/B","C"]""", """["A","B/C"]""", """["A B","C"]"""])
     update = html(path_table(levels; update_groups="""["A/B","C"]"""))
     @test contains(update, "data-htmxo-update-groups=\"[&quot;$(group_row(page, "A/B", "C"))&quot;]\"")
-    @test ids(update) == [group_row(page, "A/B"), group_row(page, "A/B", "C"),
-                          "row-group--A_2f_B--C--one", "detail-group--A_2f_B--C--one"]
+    leaf = ["row-group--A_2f_B--C--one", "detail-group--A_2f_B--C--one"]
+    @test ids(update) == [group_row(page, "A/B"), group_row(page, "A/B", "C"), leaf...]
     lazy = html(path_table(levels; group_rows_url=(k, ms) -> "/rows", group_rows="""["A/B","C"]"""))
-    @test ids(lazy) == ids(update)[3:4]
-    @test ids(html(path_table(levels; update_rows="B--k"))) ⊆ ids(page)
+    @test ids(lazy) == leaf
+    @test ids(html(path_table(levels; update_rows="B--k"))) ==
+          [group_row(page, "A"), "row-group--A--B_2d__2d_k", "detail-group--A--B_2d__2d_k"]
     @test allunique(vcat((ids(html(path_table(levels; id, key=t -> prefix * t.id)))
                          for (id, prefix) in (("x.y", "a"), ("x--y", "b")))...))
 end
