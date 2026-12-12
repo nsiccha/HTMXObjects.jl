@@ -1,4 +1,4 @@
-# Make the active environment able to run `Pkg.test` from a clean checkout:
+# Provision the active environment from a clean checkout:
 #
 #     julia --project=. test/provision.jl
 #
@@ -10,16 +10,15 @@
 # instantiate with `expected package HTMX [27f3e1ef] to be registered`, and
 # Julia 1.10 ignores `[sources]` altogether.
 #
-# This adds each such package that the manifest does not already provide,
-# tracked by git URL, in one batched `Pkg.add`: the url/rev of its `[sources]`
-# entry, otherwise the one in `UNREGISTERED`. Entries the manifest already has
-# (a developed local checkout, say) are kept, except a git-tracked one whose
-# url/rev differs from its `[sources]` entry: an earlier provision of an older
-# pin, re-added so that bumping the pin reaches an existing checkout. `Pkg.add` rewrites
-# `Project.toml` (Julia 1.10, for one, moves the weak/test dependency Treebars
-# into `[deps]`), so the file is restored byte for byte; the manifest keeps the
-# added packages, which is what `Pkg.test` instantiates from.
+# Apply the project's Git sources in one batched `Pkg.add`. This also moves
+# registered packages to a declared fork and refreshes stale Git revisions.
+# Keep explicit development paths. UNREGISTERED only fills missing entries.
+#
+# On Julia 1.10, `Pkg.add` moves the weak/test dependency Treebars into
+# `[deps]`. Restore `Project.toml` byte for byte and keep the added packages
+# in the manifest that the test selector instantiates.
 using Pkg
+include("support/git_sources.jl")
 
 # Git sources for the packages that `[sources]` does not name.
 const UNREGISTERED = Dict(
@@ -27,39 +26,76 @@ const UNREGISTERED = Dict(
     "HTMX" => Dict("url" => "https://github.com/nsiccha/HTMX.jl", "rev" => "dev"),
 )
 
+# Pkg only keeps dependencies reachable from the active project. Treat Git
+# extras as roots in memory during both Pkg.add and Pkg.test so a test-only
+# source such as SelectiveTests survives setup and test sandbox creation.
+function prepare_sources!(env, git_sources)
+    for (name, uuid) in env.project.extras
+        haskey(git_sources, name) && (env.project.deps[name] = uuid)
+    end
+    preserve_developed_sources!(env, git_sources)
+end
+
+git_sources_for(project) = filter(s -> haskey(s.second, "url"), get(project, "sources", Dict()))
+
+# Hash the project as Pkg reads it. On Julia 1.13 the normal save path
+# first adds sources for the fallback URLs to the project.
+function record_project_hash!(env)
+    env.manifest.other["project_hash"] = if isdefined(Pkg.Types, :workspace_resolve_hash)
+        Pkg.Types.workspace_resolve_hash(env)
+    else
+        Pkg.Types.project_resolve_hash(env.project)
+    end
+end
+
+function checkout_test_options()
+    env = Pkg.Types.EnvCache()
+    paths = prepare_sources!(env, git_sources_for(Pkg.TOML.parsefile(env.project_file)))
+    record_project_hash!(env)
+    isempty(paths) && return (; env)
+
+    # Pkg.test reads [sources] again from disk when building its sandbox.
+    # Reinstate development paths there before precompiling or running tests.
+    function restore_paths()
+        Base.active_project() == env.project_file && error("Expected an isolated test project")
+        Pkg.develop([PackageSpec(; path=abspath(dirname(env.manifest_file), p)) for p in paths])
+    end
+    (; env, test_fn=restore_paths)
+end
+
 function provision_unregistered!(project_file=Base.active_project())
     project_bytes = read(project_file)
     project = Pkg.TOML.parsefile(project_file)
     uuids = merge(get(project, "extras", Dict()), get(project, "weakdeps", Dict()), project["deps"])
-    git_sources = filter(s -> haskey(s.second, "url"), get(project, "sources", Dict()))
+    git_sources = git_sources_for(project)
     manifest_file = Base.project_file_manifest_path(project_file)
     manifest = manifest_file === nothing ? Dict() : Pkg.TOML.parsefile(manifest_file)
     manifest_entries = Dict(Base.UUID(entry["uuid"]) => entry for entries in values(get(manifest, "deps", Dict())) for entry in entries)
-    function provided(name, source)
+    function provided(name)
         entry = get(manifest_entries, Base.UUID(uuids[name]), nothing)
-        entry === nothing && return false
-        haskey(git_sources, name) && haskey(entry, "repo-url") || return true
-        (entry["repo-url"], get(entry, "repo-rev", nothing)) == (source["url"], get(source, "rev", nothing))
+        git_source_provided(entry, get(git_sources, name, nothing))
     end
     specs = [
         PackageSpec(; name, uuid=Base.UUID(uuids[name]), url=source["url"], rev=get(source, "rev", nothing))
-        for (name, source) in sort!(collect(merge(UNREGISTERED, git_sources)); by=first) if !provided(name, source)
+        for (name, source) in sort!(collect(merge(UNREGISTERED, git_sources)); by=first) if !provided(name)
     ]
     isempty(specs) && return specs
+    env = Pkg.Types.EnvCache(project_file)
+    prepare_sources!(env, git_sources)
     # Precompiling against the rewritten `Project.toml` fails the extensions;
     # `Pkg.test` precompiles once the file is restored.
-    restore() = read(project_file) == project_bytes || write(project_file, project_bytes)
     withenv("JULIA_PKG_PRECOMPILE_AUTO" => "0") do
         try
-            Pkg.add(specs)
-            restore()
-            # Records the restored `Project.toml` in the manifest, so Julia 1.10
-            # does not warn that the project changed since the last resolve.
-            Pkg.resolve()
+            Pkg.add(specs; env)
         finally
-            restore()
+            read(project_file) == project_bytes || write(project_file, project_bytes)
         end
     end
+    # Pkg.add already resolved the graph. A second resolve from the restored
+    # project would discard the extras before Pkg.test creates its sandbox.
+    restored = Pkg.Types.EnvCache(project_file)
+    record_project_hash!(restored)
+    Pkg.Types.write_manifest(restored)
     specs
 end
 

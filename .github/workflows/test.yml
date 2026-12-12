@@ -58,7 +58,7 @@ jobs:
           HTMXO_QUARTO_TESTS: "1"
         run: |
           set +e
-          julia --project=. --color=no -e 'using Pkg; Pkg.test(; coverage=true)' 2>&1 | tee test-output.log
+          julia --project=. --color=no -e 'include("test/provision.jl"); Pkg.test(; checkout_test_options()..., coverage=true)' 2>&1 | tee test-output.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             {

@@ -66,6 +66,14 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
 Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 
+[sources.CommonMark]
+url = "https://github.com/nsiccha/CommonMark.jl.git"
+rev = "8d2d08a9c65c9b6cebc4ffecf0ac9b1a13be64c7"
+
+[sources.PrecompileTools]
+url = "https://github.com/nsiccha/PrecompileTools.jl"
+rev = "e1198b45970f68eb507df5088696ce49684c7eff"
+
 [sources.Treebars]
 url = "https://github.com/nsiccha/Treebars.jl"
 rev = "1e52b7845eb8033697e6a3884210ceba47ddc5c2"
