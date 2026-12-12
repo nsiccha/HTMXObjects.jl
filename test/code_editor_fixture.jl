@@ -21,10 +21,15 @@ function code_editor_fixture(dir)
     value = "α = \"😀\"\n# e\u0301 and <markup>\n\n"
     diagnostics = [(source_id="model", line=1, column=1, end_column=2, message="First scalar"),
                    (source_id="model", line=4, column=1, message="End of source")]
+    model = code_editor(value; name="body", label="Model source", source_id="model", diagnostics, rows=8, assets=false)
+    # Keep the head script synchronous so the test can pause the HTML parser
+    # before the editor's last child without loading any other runtime.
+    stream = h.html(h.head(code_editor_assets()...), h.body(h.form(model)))
+    write(joinpath(dir, "stream.html"), "<!DOCTYPE html>", repr("text/html", stream))
     content = h.main(; class="container")(
         h.h1("Source editors"),
         h.form(; id="source-form", hx_post="/echo", hx_target="#echo", hx_swap="innerHTML")(
-            code_editor(value; name="body", label="Model source", source_id="model", diagnostics, rows=8, assets=false),
+            model,
             code_editor("f(x) = x + 1\n"; name="helper", label="Helper function", source_id="helper", rows=5, assets=false),
             h.button("Submit"; type="submit"), h.button("Reset"; type="reset")),
         code_editor("parameters { real mu; }\nmodel { mu ~ normal(0, 1); }\n";

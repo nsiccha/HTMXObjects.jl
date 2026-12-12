@@ -50,9 +50,65 @@ const body = () => editor('body').locator('.cm-content');
 const checks = [];
 async function check(name, run) { await run(); checks.push(name); console.log('PASS', name); }
 try {
+  const original = 'α = "😀"\n# e\u0301 and <markup>\n\n';
+  const stream = await readFile(join(root, 'stream.html'), 'utf8');
+  await check('head assets wait for complete editor markup during parsing', async () => {
+    const textarea = stream.indexOf('<textarea', stream.indexOf('<body'));
+    const midText = stream.indexOf('😀', textarea);
+    const beforeHost = stream.indexOf('<div', stream.indexOf('</textarea>', textarea));
+    const beforeDiagnostics = stream.indexOf('<div', beforeHost + 1);
+    assert(0 < textarea && textarea < midText && midText < beforeHost && beforeHost < beforeDiagnostics);
+    for (const cut of [textarea, midText, beforeHost, beforeDiagnostics]) {
+      await page.goto('about:blank');
+      // Separate browser tasks let the observer run between parser chunks.
+      await page.evaluate(chunk => {
+        document.open();
+        window.editorErrors = [];
+        document.addEventListener('htmxo:code-editor-error', e => window.editorErrors.push(String(e.detail.error)));
+        document.write(chunk);
+      }, stream.slice(0, cut));
+      assert.equal(await api('getValue', 'model'), null);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(await page.evaluate(() => window.editorErrors), []);
+      assert.equal(await page.locator('.cm-editor, input[name=body]').count(), 0);
+      const fallback = page.locator('textarea[name=body]');
+      if (cut > textarea) assert.equal(await fallback.isVisible(), true);
+      const expected = cut === beforeDiagnostics ? 'typed before mount\n' : original;
+      if (cut === beforeDiagnostics) {
+        await fallback.fill(expected);
+        assert.deepEqual(await page.evaluate(() => new FormData(document.forms[0]).getAll('body')), [expected]);
+      }
+      await page.evaluate(chunk => document.write(chunk), stream.slice(cut));
+      // Mount as soon as the last child arrives, without a DOMContentLoaded rescue.
+      assert.equal(await page.evaluate(() => document.readyState), 'loading');
+      assert.equal(await api('getValue', 'model'), expected);
+      await page.evaluate(() => document.close());
+      await page.waitForLoadState('domcontentloaded');
+      assert.equal(await page.locator('.cm-editor').count(), 1);
+      assert.equal(await page.locator('[data-code-editor-diagnostics] button').count(), expected === original ? 2 : 0);
+      assert.deepEqual(await page.evaluate(() => new FormData(document.forms[0]).getAll('body')), [expected]);
+      assert.deepEqual(await page.evaluate(() => window.editorErrors), []);
+      assert.deepEqual(errors, []);
+    }
+  });
+  await check('complete fragments mount and clean up after DOM ready', async () => {
+    const form = stream.slice(stream.lastIndexOf('<form'), stream.lastIndexOf('</form>') + '</form>'.length);
+    await page.evaluate(html => { document.body.innerHTML = html; }, form);
+    assert.equal(await api('getValue', 'model'), original);
+    assert.equal(await page.locator('.cm-editor').count(), 1);
+    const edited = 'α\r\nβ\n';
+    assert.equal(await api('setValue', 'model', edited), true);
+    const removed = await page.locator('form').elementHandle();
+    await removed.evaluate(el => el.remove());
+    assert.equal(await api('getValue', 'model'), null);
+    assert.equal(await removed.evaluate(el => el.querySelector('.cm-editor, input[name=body]')), null);
+    assert.equal(await removed.evaluate(el => el.querySelector('textarea[name=body]').hidden), false);
+    await removed.evaluate(el => document.body.append(el));
+    assert.equal(await api('getValue', 'model'), edited);
+    assert.deepEqual(await page.evaluate(() => window.editorErrors), []);
+  });
   await page.goto(origin);
   await page.waitForFunction(() => document.querySelectorAll('[data-code-editor-ready]').length === 5);
-  const original = 'α = "😀"\n# e\u0301 and <markup>\n\n';
   await check('exact Unicode/newline/empty form values and HTMX posts', async () => {
     const values = [original, '', '\n', '\r\nα\r\n😀\rX\n', '\t e\u0301\n</textarea><script>window.injected=1</script>\n'];
     for (const value of values) {
