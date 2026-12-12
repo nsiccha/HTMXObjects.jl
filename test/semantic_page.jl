@@ -517,6 +517,9 @@ end
             // dose_response reads basis, which changed while it was hidden,
             // and not scale.
             tab('dose_response');
+            // This page disabled request feedback, including the early cue.
+            if (document.querySelector('.htmxo-loading-status, [data-htmxo-follow][aria-busy]'))
+              throw new Error('feedback=false ignored');
             await until(() => shown('dose_response') === 'dose_response:one/typical/100/false:5, 10:a', 'dose_response again');
             await expect('/dose_response', 2, 'dose_response again');
             tab('timecourse'); await sleep(500); tab('dose_response'); await sleep(700);

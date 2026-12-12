@@ -399,6 +399,12 @@ end
     using HTMXObjects
     de = error_texts(:de)
     @test (de.loading, de.loading_named) == ("Wird geladen…", "{label} wird geladen…")
+    @test error_texts().updating_previous == "Updating… Showing previous settings."
+    @test error_texts().previous_settings == "Showing previous settings."
+    @test startswith(de.updating_previous, "Wird aktualisiert…")
+    custom = error_texts(:de; previous_settings="Alte Werte")
+    page = repr("text/html", htmx(h.p("x"); error_texts=custom))
+    @test contains(page, de.updating_previous) && contains(page, "Alte Werte")
     @test (error_texts().loading, error_texts().loading_named) == ("Loading…", "Loading {label}…")
     @test error_texts(:de; loading_named="Lade {label}…").loading_named == "Lade {label}…"
     # refused: the chosen value fills {label} only (decision 03xqwfw names it so)

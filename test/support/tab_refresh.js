@@ -89,6 +89,60 @@
   };
   const idle = () => !reporter() || reporter().hidden;
   const shown = value => region.querySelector('[data-value="' + value + '"]');
+  const tab = name => document.querySelector('a[data-tab-name="' + name + '"]').click();
+  async function editElsewhere(...values) {
+    tab('other');
+    // Let the browser observe that the preview is out of view.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    for (const value of values) {
+      input.value = value;
+      input.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    tab('tab_preview');
+  }
+  const lines = () => document.querySelectorAll('.htmxo-loading-status');
+  function clear() {
+    if (lines().length || region.hasAttribute('aria-busy') || region.classList.contains('htmxo-loading'))
+      throw Error('Unexpected refresh mark: ' + trial.name);
+  }
+  function updating() {
+    const line = lines()[0];
+    if (lines().length !== 1 || region.contains(line) || line.getAttribute('role') !== 'status' ||
+        line.textContent !== 'Updating… Showing previous settings.' ||
+        line.hasAttribute('data-htmxo-off') || region.getAttribute('aria-busy') !== 'true' ||
+        getComputedStyle(region).opacity !== '0.45') throw Error('Missing previous result label: ' + trial.name);
+    return line;
+  }
+  // Keep the worker gated until the browser has seen both the selection and
+  // the progress reply. A completed HTTP request need not be a new result.
+  async function reopen(name, value, previous) {
+    begin(name);
+    const previousSource = source;
+    await editElsewhere(value);
+    if (!shown(previous) || trial.requests) throw Error('Expected the old result before sending');
+    const line = updating();
+    await until(() => reporter() && reporter().querySelector('.treebar-poller-inner') &&
+      source && source !== previousSource, name);
+    if (updating() !== line || !shown(previous)) throw Error('Progress interrupted the announcement');
+    if (name === 'reopenOld') return;
+    if (name === 'reopenNewer') await fetch('/test-release/15');
+    if (name === 'reopen') {
+      // Typing alone commits no new refresh that could clear the busy state.
+      input.value = '17';
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    await release(value);
+    if (name === 'retained') {
+      await until(() => region.hasAttribute('data-htmxo-stale') && idle(), 'field error');
+      if (!shown(previous) || region.hasAttribute('aria-busy') || lines().length !== 1 ||
+          lines()[0].textContent !== 'Showing previous settings.') throw Error('Retained result mislabeled');
+    } else {
+      await until(() => shown(value) && idle(), name + ' answer');
+      clear();
+      if (name === 'reopen') input.value = value;
+    }
+    await until(() => source.readyState === NativeSource.CLOSED, name + ' stream close');
+  }
   async function run(name, value, previous = value - 1) {
     begin(name);
     const previousSource = source;
@@ -153,7 +207,33 @@
       await run('newer', 8, 5);
       await run('drop', 9);
       await run('legacy', 10);
-      await run('failure', 11);
+      begin('leave');
+      await editElsewhere(11, 12, 13);
+      updating();
+      tab('other');
+      clear();
+      await sleep(450);
+      await editElsewhere(10);
+      clear();
+      await sleep(450);
+      if (trial.requests || !shown(10)) throw Error('Leaving or reverting sent a request');
+      await reopen('reopen', 12, 10);
+      await reopen('reopenPoll', 13, 12);
+      begin('unchanged');
+      tab('other');
+      tab('tab_preview');
+      clear();
+      await sleep(500);
+      clear();
+      await reopen('retained', 14, 13);
+      input.value = '13';
+      input.dispatchEvent(new Event('change', {bubbles: true}));
+      clear();
+      if (region.hasAttribute('data-htmxo-stale') || input.hasAttribute('data-htmxo-invalid'))
+        throw Error('Reverting left a field error');
+      await reopen('reopenOld', 15, 13);
+      await reopen('reopenNewer', 16, 13);
+      await run('failure', 11, 16);
     } catch (err) { report.error = String(err.stack || err); }
     await fetch('/test-report', {method: 'POST', body: JSON.stringify(report)});
   });
