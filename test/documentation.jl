@@ -11,8 +11,14 @@ using TestItemRunner
     @test !isempty(originals)
     @test all(haskey(summaries, doc) && doc.object === original for (doc, original) in originals)
 
-    # The routes reference links to the public function, even when helpers precede it.
+    # The routes reference links to the public functions, even when helpers precede them.
     @test haskey(Base.Docs.meta(HTMXObjects), Base.Docs.Binding(HTMXObjects, :application_descriptor))
+    sp_binding = Base.Docs.Binding(HTMXObjects, :service_plan)
+    @test haskey(Base.Docs.meta(HTMXObjects), sp_binding)
+    @test !haskey(Base.Docs.meta(HTMXObjects), Base.Docs.Binding(HTMXObjects, :_service_resolve_lazy!))
+    @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects)[sp_binding].docs))
+    @test occursin("service_plan(root, slices; resources=[]) -> ServicePlan",
+                   string(@doc(HTMXObjects.service_plan)))
 
     # The signature is optional. A prose paragraph is required even when a signature exists.
     signature = "    RelativeTo(columns)"
