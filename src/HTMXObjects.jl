@@ -4803,7 +4803,7 @@ Structured, escape-safe HTML for an ordinary Julia value whose type defines no
 `show(::IO, ::MIME"text/html", …)` method. This is the framework's *generic
 presentation contract*: a route may return plain data (a `NamedTuple` of
 results, a `Dict`, a count) and still render in HTML/HX mode, the same way
-`?plain` markdown mode already renders any value via `show(::MIME"text/markdown")`.
+`?plain` markdown mode renders any value via [`to_markdown_string`](@ref).
 
 Shapes, in dispatch order:
 - `nothing` → `""` (empty body, not an error)
@@ -6565,8 +6565,33 @@ Base.show(io::IO, mime::MIME"application/vnd.hyperview+xml", section::SemanticSe
     end
 
 _semantic_show_leaf(io::IO, mime::MIME, value) =
-    showable(mime, value) ? show(io, mime, value) : print(io, value)
-_semantic_show_leaf(io::IO, ::MIME, value::AbstractString) = print(io, value)
+    value isa AbstractString || !showable(mime, value) ? print(io, value) : show(io, mime, value)
+
+# An explicit Markdown read accepts ordinary Julia values even when they
+# don't advertise a Markdown display. Keep the caller's stream (including
+# HTMX's paragraph and link state) and propagate errors from custom methods.
+_semantic_show_leaf(::IO, ::MIME"text/markdown", ::Nothing) = nothing
+_semantic_show_leaf(io::IO, m::MIME"text/markdown", value) =
+    applicable(show, io, m, value) ? show(io, m, value) : print(io, value)
+
+_markdown_numbers(xs::AbstractArray) = eltype(xs) <: Number ||
+    (!isempty(xs) && all(x -> x isa Number, xs))
+
+function _semantic_show_leaf(io::IO, m::MIME"text/markdown", xs::AbstractArray)
+    renders = applicable(show, io, m, xs)
+    if _markdown_numbers(xs)
+        # HTMX's former AbstractArray fallback joins measurements together.
+        # An array type with its own Markdown method still owns its display.
+        if !renders || which(show, (typeof(io), typeof(m), typeof(xs))).module === HTMX
+            return print(io, xs)
+        end
+    end
+    show(io, m, renders ? xs : h.div(xs))
+end
+
+# These are page elements even for a direct repr("text/markdown", metrics).
+Base.show(io::IO, m::MIME"text/markdown", xs::AbstractVector{<:SemanticNode}) =
+    show(io, m, h.div(xs))
 
 # A plot owns no markup: every format is its layer's own projection. That is
 # what lets an AlgebraOfVega layer drop in with no registration here and no
@@ -7036,9 +7061,13 @@ _finalized_response(m::MIMEResponse) = to_response(m)
 """
     to_markdown_string(val; audience=nothing, lang=nothing, report=nothing) -> String
 
-The Markdown of `val`, as a `?plain` or `Accept: text/markdown` answer holds it:
-`show(io, MIME"text/markdown"(), val)` once interactive chrome (forms, inputs,
-buttons) is dropped, or `""` when nothing else is left.
+The Markdown of `val`, as a `?plain` or `Accept: text/markdown` answer holds it.
+After removing interactive chrome, use the value's `show(io, MIME"text/markdown"(), val)`
+when defined, otherwise print it. Nothing left gives `""`.
+
+A bare array of numbers keeps Julia's separators and matrix rows, including
+a nonempty `Any` array containing only numbers. Other arrays are page siblings.
+Use `h.div(xs)` to render numbers as siblings too.
 
 `audience` (`:public` or `:private`) is who the Markdown is for:
 [`private`](@ref Private) content shows its stand-in, or nothing, for `:public`, and in
@@ -7082,14 +7111,8 @@ to_markdown_string(val; audience=nothing, lang=nothing, report=nothing) =
     _with_report(_check_report(report, "to_markdown_string")) do
         _with_page_lang(() -> _to_markdown_string(val, audience), _check_lang(lang, "to_markdown_string"))
     end
-# HTMX.jl defines show for Node; users can extend with show(io, MIME"text/markdown", val::MyType).
-# Interactive chrome (form/input/textarea/button) is dropped first by
-# `_strip_md_chrome` so a `?plain`/`?markdown` read never serializes a form's
-# fields into prose (e.g. an edit-form textarea pre-filled with the raw body).
-# An all-chrome val strips to `nothing` → empty markdown.
-_to_markdown_string(val, ::Nothing) = let stripped = _strip_md_chrome(val)
-    isnothing(stripped) ? "" : sprint(show, MIME"text/markdown"(), stripped)
-end
+_to_markdown_string(val, ::Nothing) =
+    sprint(_semantic_show_leaf, MIME"text/markdown"(), _strip_md_chrome(val))
 _to_markdown_string(val, audience) =
     _with_audience(() -> _to_markdown_string(val, nothing), _check_audience(audience, "to_markdown_string"))
 
@@ -7199,11 +7222,8 @@ _semantic_layout_children(r::ReportView) = (r.content,)
 
 # Markdown and plain text: the view of the Markdown being written, which is
 # stripped of chrome like the rest of it.
-function Base.show(io::IO, m::MIME"text/markdown", r::ReportView)
-    shown = _report_shown(r)
-    isnothing(shown) || show(io, m, shown)
-    nothing
-end
+Base.show(io::IO, m::MIME"text/markdown", r::ReportView) =
+    _semantic_show_leaf(io, m, _report_shown(r))
 Base.show(io::IO, m::MIME"text/plain", r::ReportView) = _show_html_content(io, m, _report_shown(r))
 HTMX.markdown_block(r::ReportView) = HTMX.markdown_block(_report_shown(r))
 _strip_md_chrome(r::ReportView) = _strip_md_chrome(_report_shown(r))
@@ -7515,7 +7535,11 @@ function Base.show(io::IO, m::MIME"text/markdown", x::_PrivateMark)
             end
         else
             print(io, "[*", label, ":* ")
-            show(io, m, h.span(x.content))
+            if x.content isa AbstractArray && _markdown_numbers(x.content)
+                _semantic_show_leaf(io, m, x.content)
+            else
+                show(io, m, h.span(x.content))
+            end
             print(io, "]{.htmxo-private}")
         end
     end
@@ -7580,9 +7604,7 @@ Base.show(io::IO, m::MIME"application/vnd.hyperview+xml", p::Private) =
 # Without this, plain text would print the struct, private content included.
 Base.show(io::IO, m::MIME"text/plain", p::Private) = _show_html_content(io, m, _shown(p))
 Base.show(io::IO, m::MIME"text/markdown", p::Private) =
-    let shown = _shown(p)
-        isnothing(shown) || show(io, m, shown)
-    end
+    _semantic_show_leaf(io, m, _shown(p))
 HTMX.markdown_block(p::Private) = HTMX.markdown_block(_shown(p))
 # A whole answer, as the route had returned what it shows.
 auto(p::Private; wrap) = let shown = _shown(p)
@@ -7711,9 +7733,7 @@ Base.show(io::IO, m::MIME"text/html", c::_LabelledControl) = show(io, m, c.contr
 Base.show(io::IO, m::MIME"application/vnd.hyperview+xml", c::_LabelledControl) =
     show(io, m, c.control)
 Base.show(io::IO, m::MIME"text/markdown", c::_LabelledControl) =
-    let label = _strip_md_chrome(c.control)
-        isnothing(label) || show(io, m, label)
-    end
+    _semantic_show_leaf(io, m, _strip_md_chrome(c.control))
 Base.show(io::IO, m::MIME"text/plain", c::_LabelledControl) =
     let label = _strip_md_chrome(c.control)
         isnothing(label) || _semantic_show_leaf(io, m, label)
@@ -16403,6 +16423,8 @@ function _record_public(f, record_dir, save_path, val)
 end
 _save_recording(record_dir, path, resp; kwargs...) =
     save_response(record_dir, path, _check_public(resp, "the recording of $path"); kwargs...)
+_save_markdown_recording(record_dir, path, val) =
+    _save_recording(record_dir, "/md" * path, markdown_response(to_markdown_string(val)); ext=".md")
 
 function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing, record_base::String="")
     # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
@@ -16444,14 +16466,7 @@ function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing,
     _record_public(record_dir, save_path, val) do
         wrapper = _page_wrapper(obj)
         if wants_markdown(req)
-            # Recording skips markdown for values whose type doesn't define
-            # `show(::IO, ::MIME"text/markdown", ...)` — `showable` is the
-            # explicit check, rather than catching any error from rendering.
-            if showable(MIME"text/markdown"(), val)
-                _save_recording(record_dir, "/md" * save_path,
-                    HTTP.Response(200, ["Content-Type" => "text/markdown"]; body=to_markdown_string(val));
-                    ext=".md")
-            end
+            _save_markdown_recording(record_dir, save_path, val)
         elseif _hx_partial_swap(req)
             _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
         elseif !isnothing(wrapper)
@@ -20568,14 +20583,7 @@ function _resolve_response_nested(page_chain, req, val; root=nothing,
     # full-page-wrapped, picked by the request header alone.
     _record_public(record_dir, save_path, val) do
         if wants_markdown(req)
-            # Recording skips markdown for values whose type doesn't define
-            # `show(::IO, ::MIME"text/markdown", ...)` — `showable` is the
-            # explicit check, rather than catching any error from rendering.
-            if showable(MIME"text/markdown"(), val)
-                _save_recording(record_dir, "/md" * save_path,
-                    HTTP.Response(200, ["Content-Type" => "text/markdown"]; body=to_markdown_string(val));
-                    ext=".md")
-            end
+            _save_markdown_recording(record_dir, save_path, val)
         elseif _hx_partial_swap(req)
             _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
         else
@@ -22340,7 +22348,7 @@ Each path is hit once per enabled variant:
 
   * `full=true`     — plain GET. Saves the page-wrapped HTML at `<record_dir>/<path>.html`.
   * `hx=true`       — `HX-Request: true`. Saves the body fragment at `<record_dir>/hx/<path>.html`.
-  * `markdown=true` — `Accept: text/markdown`. Saves the markdown view at `<record_dir>/md/<path>.md` (only if the route's `to_markdown_string(val)` succeeds; otherwise skipped).
+  * `markdown=true` — `Accept: text/markdown`. Saves the public Markdown view at `<record_dir>/md/<path>.md`.
 
 Calls `route!(app; record_dir, record_base, operation_policy=OperationPolicy(:blocking))`
 first to register the handlers with the recording config. Recording forces
@@ -23016,7 +23024,15 @@ consumer annotation — the automatic counterpart to [`html_only`](@ref), which
 is the explicit per-node opt-out for other HTML-only content.
 """
 _strip_md_chrome(val) = val
-_strip_md_chrome(val::AbstractArray) = filter(!isnothing, _strip_md_chrome.(val))
+function _strip_md_chrome(xs::AbstractArray)
+    # Filtering would flatten a matrix and can narrow an Any array. Keep a
+    # value's own type when nothing changed, including its Markdown method.
+    _markdown_numbers(xs) && return xs
+    kept = _strip_md_chrome_children(xs)
+    length(kept) == length(xs) && all(x === y for (x, y) in zip(xs, kept)) && return xs
+    # Removing a form or a private sibling cannot turn a page into data.
+    _markdown_numbers(kept) ? h.div(kept) : kept
+end
 _strip_md_chrome(val::Tuple) = filter(!isnothing, _strip_md_chrome.(val))
 _strip_md_chrome((content, id)::Pair) = let f = _strip_md_chrome(content)
     isnothing(f) ? nothing : f => id
@@ -23185,8 +23201,8 @@ _md_options!(out, child::Node, ::Val{:option}) = push!(out, child)
 _md_options!(out, child::Node, ::Val{:optgroup}) =
     (foreach(c -> _md_options!(out, c), HTMX.children(child)); out)
 
-_md_option_label(option::Node) = something(_md_attr(option, "label"),
-    strip(to_markdown_string(Any[HTMX.children(option)...])))
+_md_label_content(node::Node) = strip(to_markdown_string(h.span(HTMX.children(node))))
+_md_option_label(option::Node) = @something _md_attr(option, "label") _md_label_content(option)
 
 # A browser shows the selected options; with none selected, a single select
 # shows its first enabled option and a multiple select shows nothing.
@@ -23227,7 +23243,7 @@ function _md_choice_list(node::Node)
         if _md_tag(n) === :label && !isnothing(_md_find(checked, n))
             label = _md_find(c -> "htmxo-choice-label" in
                 split(something(_md_attr(c, "class"), "")), n)
-            isnothing(label) || push!(labels, strip(to_markdown_string(Any[HTMX.children(label)...])))
+            isnothing(label) || push!(labels, _md_label_content(label))
             return
         end
         for child in HTMX.children(n)
@@ -30728,7 +30744,7 @@ end
 _relative_spec(::Nothing, headers, header_groups; kw...) = nothing
 
 # A header's label: its text, or a hand-built `<th>`'s as Markdown reads it.
-_relative_label(hdr) = something(_header_label(hdr), strip(repr("text/markdown", hdr)))
+_relative_label(hdr) = @something _header_label(hdr) strip(to_markdown_string(hdr))
 
 # The `data-htmxo-relative-to` JSON the runtime reads.
 _relative_json(spec) = JSON.json(Dict("columns" => spec.columns,
@@ -48323,7 +48339,7 @@ end
 Base.show(io::IO, m::MIME"text/html", p::_TabsetPart) = show(io, m, p.node)
 Base.show(io::IO, m::MIME"application/vnd.hyperview+xml", p::_TabsetPart) = show(io, m, p.node)
 function Base.show(io::IO, m::MIME"text/markdown", p::_TabsetPart)
-    _shows_nothing(p.markdown, _ambient_audience()) || show(io, m, p.markdown)
+    _shows_nothing(p.markdown, _ambient_audience()) || _semantic_show_leaf(io, m, p.markdown)
     nothing
 end
 # Plain text reads a tabset as Markdown does, in its own peer: each tab its
