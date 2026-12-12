@@ -63,6 +63,16 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.271
+
+- **Breaking:** In `to_markdown_string`, Markdown responses and reports, a
+  bare numeric array keeps its separators and rows. For example, `[1.25, 2.5]`
+  used to read as `1.252.5`. Use `h.div(xs)` to join the values deliberately.
+  Mixed page content still renders as siblings.
+- Plain text, scalars and groups of page elements render and record even
+  when HTMX provides Markdown display only for its nodes and node arrays.
+  Values with their own Markdown renderer keep it.
+
 ## 0.1.270
 
 - Following the same `gallery_grid` link again reveals its card or section
