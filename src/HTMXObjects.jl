@@ -3555,19 +3555,17 @@ function _route_call_pairs(@nospecialize(leaf), @nospecialize(LeafT::Type), name
     isempty(fills) && return kw_pairs
     out = Pair{Symbol,Any}[]
     sizehint!(out, length(fills) + length(kw_pairs))
+    i = 1
     for (kname, fill) in fills
-        i = findfirst(pair -> first(pair) === kname, kw_pairs)
-        if i === nothing
+        if i <= length(kw_pairs) && first(kw_pairs[i]) === kname
+            push!(out, kw_pairs[i])
+            i += 1
+        else
             value = _route_keyword_fill(leaf, fill)
             value === _NO_DEFAULT || push!(out, kname => value)
-        else
-            push!(out, kw_pairs[i])
         end
     end
-    for pair in kw_pairs
-        any(f -> first(f) === first(pair), fills) || push!(out, pair)
-    end
-    out
+    append!(out, @view kw_pairs[i:end])
 end
 
 

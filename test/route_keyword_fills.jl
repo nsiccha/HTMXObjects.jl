@@ -137,3 +137,29 @@ end
     # A default naming a type parameter of its struct reads the parameter.
     @test HTMXObjects._struct_type_params(:(struct Foo{K, T<:Real} end)) == [:K, :T]
 end
+
+@testitem "submitted keywords keep declaration order across gaps and precede the sorted splat" tags=[:unit] begin
+    using HTMXObjects, HTTP
+    using HTMXObjects: _route_call_pairs, _run_operation
+
+    @htmx struct MixedKeywords
+        @get mixed(; a::Int=1, b::Int=a, c::Int, d::Int=c, e::Int=5, fields...) =
+            (a, b, c, d, e, Tuple(keys(fields)))
+    end
+
+    app = MixedKeywords()
+    verb = Verb{:GET}()
+    target = (context=nothing, root=app, leaf=app)
+    function check(query, submitted, called, expected)
+        op = _run_operation(target, MixedKeywords, :mixed, verb,
+            HTTP.Request("GET", "/mixed?$query"), 0, 0; operation_policy=OperationPolicy(:blocking))
+        @test _route_call_pairs(app, MixedKeywords, :mixed, verb, op.kw_pairs) == called
+        @test op.kw_pairs == submitted
+        @test op.value == expected
+    end
+    check("c=3", [:c=>3], [:a=>1, :c=>3, :e=>5], (1, 1, 3, 3, 5, ()))
+    check("z=last&d=4&c=3&x=first&a=8",
+          [:a=>8, :c=>3, :d=>4, :x=>"first", :z=>"last"],
+          [:a=>8, :c=>3, :d=>4, :e=>5, :x=>"first", :z=>"last"],
+          (8, 8, 3, 4, 5, (:x, :z)))
+end
