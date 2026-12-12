@@ -684,6 +684,70 @@ end
     @test err isa ArgumentError && contains(err.msg, "`__glossary__` on GlossaryBadApp")
 end
 
+@testitem "a report_view keeps the web figure's column help and caption links" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    (; G, html, hrefs) = GlossaryFixture
+
+    web_figure() = h.figure(
+        h.table(h.thead(h.tr(h.th("Modell"; scope="col"))), h.tbody(h.tr(h.td("42")))),
+        h.figcaption("Modell, Registerzelle, Modell."))
+    paper_figure() = h.p("Posterior on paper.")
+    view = report_view(web_figure(), paper_figure())
+    linked = link_terms(view, G)
+    @test glossary_terms(view, G) == glossary_terms(web_figure(), G)
+    @test hrefs(html(linked)) == ["/glossar#term-modell", "/glossar#term-registerzelle"]
+    @test to_markdown_string(linked) == to_markdown_string(link_terms(web_figure(), G))
+    @test to_markdown_string(linked; report=true) == to_markdown_string(paper_figure(); report=true)
+    @test html(view) == html(web_figure())
+
+    @htmx struct GlossaryReportApp
+        __glossary__ = GlossaryFixture.G
+        @get glossary_report_figure() = SemanticSection("Results", report_view(web_figure(), paper_figure()))
+    end
+    route!(GlossaryReportApp())
+    body(target; kw...) = String(HTMXObjects._message_body_bytes(dispatch(:GET, target; kw...)))
+    for (options, prefix) in ((NamedTuple(), ""), ((static=StaticExport(; record_base="/base"),), "/base"))
+        page = body("/glossary_report_figure"; options...)
+        @test count("htmxo-column-help-mark", page) == 1
+        @test hrefs(page) == prefix .* hrefs(html(linked))
+        @test contains(page, ">42</td>") && !contains(page, "on paper")
+    end
+    @test contains(body("/glossary_report_figure?plain"), "[Modell](/glossar#term-modell)")
+    paper = body("/glossary_report_figure?plain"; report=true)
+    @test contains(paper, "Posterior on paper.") && !contains(paper, "#term-")
+end
+
+@testitem "a web-only first use does not consume the report's next link" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h, to_markdown_string
+    (; G, html, links) = GlossaryFixture
+    for shared in (h.p("Modell here."), SemanticProse("Modell here."))
+        web = h.p("Modell online.")
+        page = link_terms(h.div(report_view(web, nothing), shared), G)
+        @test links(html(page)) == 1
+        @test to_markdown_string(page) == to_markdown_string(link_terms(h.div(web, shared), G))
+        @test to_markdown_string(page; report=true) ==
+              to_markdown_string(link_terms(h.div(shared), G); report=true)
+    end
+
+    # A web-only heading starts a new section only on the web.
+    before, after = h.p("Modell before."), h.p("Modell after.")
+    heading = report_view(h.h2("Web"), nothing)
+    page = link_terms(h.div(before, heading, after), G)
+    @test links(html(page)) == 2
+    @test to_markdown_string(page; report=true) ==
+          to_markdown_string(link_terms(h.div(before, after), G); report=true)
+
+    # A private alternative can contain a view, and vice versa.
+    inside = private(report_view(h.p("Modell online."), nothing); public=h.p("Public"))
+    nested = link_terms(h.div(report_view(inside, nothing), after), G)
+    @test to_markdown_string(nested; report=true) ==
+          to_markdown_string(link_terms(h.div(after), G); report=true)
+    split = link_terms(h.div(inside, after), G)
+    @test contains(to_markdown_string(split; report=true), "[Modell](/glossar#term-modell) after.")
+end
+
 @testitem "a static export keeps term links on the exported glossary" setup=[GlossaryFixture] tags=[:unit] begin
     using HTMXObjects, Test
     import HTMXObjects: h
