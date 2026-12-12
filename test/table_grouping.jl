@@ -95,6 +95,18 @@
     plain_outline(; prefix="", kw...) = master_detail_table(["Item", "Status", "Points"], OUTLINE;
         key=outline_key(prefix), children=outline_children, master=outline_master, detail=outline_detail, kw...)
 
+    export step_table, STATUS, PROGRESS
+    const STATUS = ColumnSummary(:tally, s -> s.status)
+    const PROGRESS = ColumnSummary(:ratio, s -> 100 * s.done, s -> s.planned)
+    function step_table(headings; group_by=["team"], group_summary=[
+            HTMXObjects.ColumnIndex(5) => STATUS, HTMXObjects.ColumnIndex(6) => PROGRESS])
+        steps = [(id="one", status="Done", done=1, planned=1), (id="two", status="Open", done=2, planned=4)]
+        master_detail_table(["Step", "Team", "Done", "Planned", headings...], steps;
+            key=s -> s.id, id="steps",
+            master=s -> (h.td(s.id), h.td("A"), h.td(s.done), h.td(s.planned), h.td(s.status), h.td(100s.done / s.planned)),
+            groupings=["team" => s -> "A", "status" => s -> s.status, "flat" => nothing], group_by, group_summary)
+    end
+
     export MEDIA, SUMMARY, regroup_table, regroup_driver_prelude
 
     # "media" lists only the two Prime payments: the others wait beside the table.
@@ -2198,6 +2210,58 @@ end
             @test endswith(line, ":true")
         end
         @test length(lazy) == 3
+    end
+end
+
+@testitem "group summary positions distinguish identical headings and preserve label lookup" setup=[GroupingFixtures] tags=[:unit] begin
+    using HTMXObjects
+    cells(headings; kw...) = let page = repr("text/html", step_table(headings; kw...))
+        row = match(r"<tr id=\"row-steps--group--A\"[^>]*>(.*?)</tr>"s, page)[1]
+        [m.match for m in eachmatch(r"<t[dh]\b.*?</t[dh]>"s, row)]
+    end
+    repeated = ("Progress (%)", "Progress (%)")
+    for headings in (repeated, ("Stand", "Fortschritt"), ("6", "5"))
+        row = cells(headings)
+        @test length(row) == 6
+        @test contains(row[5], "aria-label=\"2 (Done: 1; Open: 1)\"")
+        # (1 + 2) / (1 + 4) = 60%, not the unweighted mean of 100% and 50%.
+        @test contains(row[6], ">60</td>")
+    end
+    @test cells(repeated; group_summary=["Progress (%)" => STATUS, ColumnIndex(6) => PROGRESS]) == cells(repeated)
+    @test cells(("6", "5"); group_summary=[6 => STATUS, 5 => PROGRESS]) == cells(repeated)
+    @test cells(("Stand", "Fortschritt"); group_summary=[:Stand => STATUS, :Fortschritt => PROGRESS]) == cells(repeated)
+    # One-based positions within the header list, one summary per target.
+    for i in (0, -1, true, 7)
+        @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(i) => STATUS])
+    end
+    @test_throws ArgumentError step_table(repeated; group_summary=[5 => STATUS])
+    @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(6) => STATUS, ColumnIndex(6) => PROGRESS])
+    @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(5) => STATUS, "Progress (%)" => PROGRESS])
+end
+
+@testitem "group summary positions follow the headers across browser regrouping" setup=[GroupingFixtures, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        for headings in (("Progress (%)", "Progress (%)"), ("Stand", "Fortschritt"))
+            content = (step_table(headings), h.template(step_table(headings; group_by=["status"]); id="status"),
+                       h.template(step_table(headings); id="team"))
+            checks = regroup_checks(dump_dom, content, "const expected = $(HTMXObjects.JSON.json(headings));" * raw"""
+                const row = name => document.getElementById('row-steps--group--' + name);
+                const totals = (name, n, percent) => row(name).cells[4].querySelector('[data-htmxo-tally]').dataset.htmxoTally === n &&
+                    row(name).cells[5].textContent === percent;
+                const titles = Array.from(wrapper.querySelector('thead tr').cells, c => c.textContent.trim());
+                check('initial', totals('A','2','60'));
+                htmxoRegroup(wrapper, ['status']);
+                check('status', same('status') && totals('Done','1','100') && totals('Open','1','50'));
+                htmxoRegroup(wrapper, ['team']);
+                check('team', same('team') && totals('A','2','60'));
+                check('headings', titles[4] === expected[0] && titles[5] === expected[1] || titles.join('|'));
+            """)
+            @test checks == ["initial:true", "status:true", "team:true", "headings:true"]
+        end
     end
 end
 

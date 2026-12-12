@@ -197,6 +197,7 @@ names = [
 names = [
     "CaptionSpec",
     "CaptionTexts",
+    "ColumnIndex",
     "ColumnSpec",
     "ColumnSummary",
     "IntervalEstimate",

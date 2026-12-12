@@ -40,7 +40,7 @@ export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
 export hx_link, htmx_or, modifier_click_script
-export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
+export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
 export comparison_view, comparison_js, comparison_styles
 export html_only, markdown_only, HtmlOnly, MarkdownOnly, HTMLSnapshot, report_view
 export CaptionTexts, caption_texts
@@ -32545,11 +32545,11 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   `group_rows` or `update_groups`: those give the grouping and the group keys
   to your own code, so write `group_by` as a list there and declare every
   route's `group_by::Vector{String}`.
-- `group_summary`: `column label => ColumnSummary(...)` pairs (see
-  [`ColumnSummary`](@ref)): each named column of a group row shows that summary
-  of the group's leaves, a sum, mean, minimum, maximum, count or ratio of two
-  sums, written with the table's `decimal` and `thousands` texts. The first
-  column holds the group's key and count.
+- `group_summary`: pairs such as `"Amount" => ColumnSummary(:sum, t -> t.amount)`
+  or `ColumnIndex(5) => ColumnSummary(:tally, t -> t.status)`. A label selects
+  the first matching header. Use [`ColumnIndex`](@ref) for a one-based position
+  when labels can repeat. Each column takes at most one [`ColumnSummary`](@ref).
+  The first column left free holds the group's key and count.
 - `group_order`: `grouping name => order` pairs that put a grouping's groups
   in an order of their own instead of first-appearance order, at every level
   it is nested at, in the server's render and in every regroup in the browser
@@ -33022,12 +33022,29 @@ _number_rounding(::Integer, ::Integer, who="format_number") = throw(ArgumentErro
     "$who: give digits (fixed decimals) or sigdigits (significant digits), not both"))
 
 """
+    ColumnIndex(i::Integer)
+
+Select column `i` in the original header order of a [`master_detail_table`](@ref)
+for `group_summary`. Positions start at one. Use `ColumnIndex(2)` for the
+second column even if two headings match. A bare `2` still names the heading
+`"2"`.
+"""
+struct ColumnIndex
+    index::Int
+    function ColumnIndex(i::Integer)
+        !(i isa Bool) && 1 <= i <= typemax(Int) ||
+            throw(ArgumentError("ColumnIndex requires a positive column number, got $(repr(i))"))
+        new(Int(i))
+    end
+end
+
+"""
     ColumnSummary(reduce, values...; digits=0, sigdigits=nothing, compact=false)
     ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing, compact=false)
 
 One column of a group row in a regroupable [`master_detail_table`](@ref),
-computed from the leaves under the group: pass it in `group_summary` under the
-column's header label, `group_summary = ["Amount" => ColumnSummary(:sum, t -> t.amount)]`.
+computed from the leaves under the group. Pass it in `group_summary` under
+the column's header label or its one-based [`ColumnIndex`](@ref).
 The browser computes it again for every grouping the reader picks, so it works
 in a recorded page with no server.
 
@@ -34260,24 +34277,37 @@ _interval_csv_th(th::Node, texts) = Node(HTMX.tag(th), merge(copy(HTMX.attrs(th)
     Symbol("data-htmxo-interval-csv") => _sort_values_json((texts.sort_lower, texts.sort_upper)))), HTMX.children(th))
 _interval_csv_th(th, texts) = th
 
-# `group_summary` as (column index => summary) pairs, by header label.
-_md_group_summaries(headers, ::Nothing) = Pair{Int,ColumnSummary}[]
+# Only an explicit position bypasses the existing string lookup.
+_md_summary_column(label, positions) = get(positions, string(label), 0)
+_md_summary_column(column::ColumnIndex, positions) = column.index
+
+# Keep summaries in caller order for the browser's inputs. Map each physical
+# column back to its summary once, both to detect duplicates and to fill rows.
 function _md_group_summaries(headers, summaries)
-    labels = [_header_label(hdr) for hdr in headers]
     out = Pair{Int,ColumnSummary}[]
-    for (label, s) in summaries
-        s isa ColumnSummary || throw(ArgumentError(string("master_detail_table: group_summary ",
-            repr(label), " must be a ColumnSummary, got ", typeof(s))))
-        col = findfirst(==(string(label)), labels)
-        isnothing(col) && throw(ArgumentError(string("master_detail_table: group_summary names no column ",
-            repr(label), "; columns are ", join(repr.(filter(!isnothing, labels)), ", "))))
-        any(p -> first(p) == col, out) && throw(ArgumentError(
-            "master_detail_table: group_summary names $(repr(label)) twice"))
-        push!(out, col => s)
+    at = zeros(Int, length(headers))
+    isnothing(summaries) && return out, at
+    positions = Dict{String,Int}()
+    for (i, header) in enumerate(headers)
+        label = _header_label(header)
+        isnothing(label) || get!(positions, label, i) # first match wins
     end
-    length(out) < length(labels) || throw(ArgumentError(string("master_detail_table: group_summary names ",
+    for (target, s) in summaries
+        s isa ColumnSummary || throw(ArgumentError(string("master_detail_table: group_summary ",
+            repr(target), " must be a ColumnSummary, got ", typeof(s))))
+        col = _md_summary_column(target, positions)
+        col == 0 && throw(ArgumentError(string("master_detail_table: group_summary names no column ",
+            repr(target), "; columns are ", join(repr.(filter(!isnothing, _header_label.(headers))), ", "))))
+        col <= length(at) || throw(ArgumentError(
+            "master_detail_table: group_summary column $col is outside 1:$(length(at))"))
+        iszero(at[col]) || throw(ArgumentError(
+            "master_detail_table: group_summary names column $col twice (at $(repr(target)))"))
+        push!(out, col => s)
+        at[col] = length(out)
+    end
+    length(out) < length(at) || throw(ArgumentError(string("master_detail_table: group_summary names ",
         "every column, but a group row writes its key and count in one it leaves free")))
-    out
+    out, at
 end
 
 # Default group row: the group's own key and member count in the first
@@ -34435,7 +34465,7 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     leaf_value(item) = string(isnothing(select_value) ? key(item) : select_value(item))
     leaf_select(item) = _md_group_select_attrs(selectable, string(key(item)), leaf_value(item), nothing)
     ncols = length(headers)
-    summaries = _md_group_summaries(headers, group_summary)
+    summaries, summary_at = _md_group_summaries(headers, group_summary)
     # The browser regroups a table whose leaves are all on the page
     # (`htmxoRegroup`). Lazy groups hold rows it has not got, so their
     # control regroups through the server. Group rows from `group_master`
@@ -34522,9 +34552,9 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     end
     isempty(tallies) || nlevels == 0 || measure!(items, 1)
     scale_style = isempty(longest) ? (;) : (; style=_md_tally_scale_style(longest))
-    label_col = something(findfirst(c -> !any(p -> first(p) == c, summaries), 1:ncols), 1)
-    group_cell(col, k, members) = let i = findfirst(p -> first(p) == col, summaries)
-        isnothing(i) && return h.td("")
+    label_col = something(findfirst(iszero, summary_at), 1)
+    group_cell(col, k, members) = let i = summary_at[col]
+        iszero(i) && return h.td("")
         value = _md_summary_value(last(summaries[i]), Any[inputs(m)[i] for m in members])
         _md_summary_cell(last(summaries[i]), value, texts, (; data_htmxo_group_summary=string(i - 1));
                          wrap=col == 1 || col in values(column_groups), cats=categories[i], scale="$(col - 1)-$(length(gpath(k)))")
