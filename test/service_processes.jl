@@ -142,3 +142,101 @@ using TestItemRunner
         end
     end
 end
+
+@testitem "live peer replacement switches independent worker processes without restarting the caller" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
+    import JSON
+    import Random
+
+    include(joinpath(@__DIR__, "..", "examples", "service_slices", "application.jl"))
+    script = joinpath(@__DIR__, "..", "examples", "service_slices", "server.jl")
+    token = Random.randstring(32)
+    children = []
+    root = mktempdir()
+    function start_writer(; tok=token)
+        port = free_port()
+        control = mktempdir(root; prefix="writer-")
+        logfile = joinpath(control, "server.log")
+        io = open(logfile, "w")
+        command = `$(Base.julia_cmd()) --project=$(dirname(Base.active_project())) --threads=2,1 $script writer $port $control`
+        process = run(pipeline(addenv(command, "HTMXO_SERVICE_TOKEN" => tok), stdout=io, stderr=io); wait=false)
+        child = (; process, port, control, logfile, io, url="http://127.0.0.1:$port")
+        push!(children, child)
+        child
+    end
+    function await_file(child, name; timeout=600)
+        path = joinpath(child.control, name)
+        status = timedwait(() -> isfile(path) || process_exited(child.process), timeout; pollint=0.05)
+        status === :ok && isfile(path) || error("writer did not produce $name: " * read(child.logfile, String))
+        path
+    end
+    ready_info(child) = JSON.parse(read(await_file(child, "ready.json"), String))
+    function post_append(child, seq, val)
+        timeout = pkgversion(HTTP) >= v"2" ? (; request_timeout=300) : (; readtimeout=300)
+        res = HTTP.request("POST", child.url * "/append?sequence=$seq&value=$val",
+            ["X-Actor" => "demo", "Accept" => "application/json"]; retry=false, status_exception=false, timeout...)
+        res.status == 200 || error("append failed: $(res.status) $(String(res.body))")
+        JSON.parse(String(res.body))
+    end
+    try
+        writer_a = start_writer()
+        writer_b = start_writer()
+        writer_bad = start_writer(; tok=Random.randstring(32))
+        info_a, info_b, info_bad = ready_info(writer_a), ready_info(writer_b), ready_info(writer_bad)
+        @test length(Set([info_a["pid"], info_b["pid"], info_bad["pid"]])) == 3
+        @test info_a["generation"] != info_b["generation"]
+
+        post_append(writer_a, 1, 2.0) # assess total=2 -> forecast(scale=3) = 9.0
+        post_append(writer_b, 1, 10.0) # assess total=10 -> forecast(scale=3) = 45.0
+
+        caller = ServiceExample.runtime(:reader; writer_url=writer_a.url, token)
+        mount_service_monitor!(caller; path="/services", timeout=30)
+        caller_gen = caller.generation
+        caller_started = caller.started_at
+        auth = ["X-Actor" => "demo", "Accept" => "application/json"]
+
+        status_before = JSON.parse(String(caller(HTTP.Request("GET", "/status", auth)).body))
+        @test JSON.parse(String(caller(HTTP.Request("GET", "/forecast?scale=3", auth)).body))["forecast"] == 9.0
+        qual_a = switch_service_peer!(caller, :writer, writer_a.url; headers=auth, timeout=120,
+            ready=c -> c.generation == info_a["generation"] && c(:GET, "/forecast?scale=3").status == 200)
+        @test qual_a.switched && qual_a.current.generation == info_a["generation"]
+
+        # Bad token candidate is refused; writer A stays live.
+        bad_res = switch_service_peer!(caller, :writer, writer_bad.url; headers=auth, timeout=60)
+        @test !bad_res.switched && bad_res.status == :denied
+        @test service_peer(caller, :writer).generation == info_a["generation"]
+
+        # Switch live caller to writer B at its distinct port, preserving caller identity, RootProvider cache and metrics.
+        sw_b = switch_service_peer!(caller, :writer, writer_b.url; headers=auth,
+            expected_generation=info_a["generation"], timeout=120, drain_timeout=10,
+            ready=c -> c.generation == info_b["generation"] &&
+                JSON.parse(String(c(:GET, "/forecast?scale=3").body))["forecast"] == 45.0)
+        @test sw_b.switched && sw_b.drained === true && sw_b.current.generation == info_b["generation"]
+        @test caller.generation == caller_gen && caller.started_at == caller_started
+        @test JSON.parse(String(caller(HTTP.Request("GET", "/status", auth)).body)) == status_before
+        @test JSON.parse(String(caller(HTTP.Request("GET", "/forecast?scale=3", auth)).body))["forecast"] == 45.0
+
+        obs = service_observations(caller).snapshot
+        @test obs.generation == caller_gen
+        @test only(obs.forwards).peer_generation == info_b["generation"]
+        @test only(obs.forwards).lifetime.requests >= 2
+        @test service_observations(caller; peer=:writer, headers=auth, timeout=60).snapshot["generation"] == info_b["generation"]
+
+        # Drain and stop old writer A while caller keeps serving on writer B.
+        touch(joinpath(writer_a.control, "drain"))
+        @test timedwait(() -> process_exited(writer_a.process), 30; pollint=0.05) === :ok
+        @test success(writer_a.process)
+        @test JSON.parse(String(caller(HTTP.Request("GET", "/forecast?scale=3", auth)).body))["forecast"] == 45.0
+    finally
+        for child in children
+            touch(joinpath(child.control, "release"))
+            touch(joinpath(child.control, "drain"))
+        end
+        for child in children
+            if timedwait(() -> process_exited(child.process), 10; pollint=0.05) !== :ok
+                kill(child.process, Base.SIGKILL)
+                timedwait(() -> process_exited(child.process), 10; pollint=0.05)
+            end
+            close(child.io)
+        end
+    end
+end

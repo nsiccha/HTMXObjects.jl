@@ -19,6 +19,12 @@ using TestItemRunner
     @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects)[sp_binding].docs))
     @test occursin("service_plan(root, slices; resources=[]) -> ServicePlan",
                    string(@doc(HTMXObjects.service_plan)))
+    @test !haskey(Base.Docs.meta(HTMXObjects), Base.Docs.Binding(HTMXObjects, :_service_observe_origin))
+    for sym in (:service_observations, :service_peer, :switch_service_peer!, :drain_service_peer!)
+        b = Base.Docs.Binding(HTMXObjects, sym)
+        @test haskey(Base.Docs.meta(HTMXObjects), b)
+        @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects)[b].docs))
+    end
 
     # The signature is optional. A prose paragraph is required even when a signature exists.
     signature = "    RelativeTo(columns)"

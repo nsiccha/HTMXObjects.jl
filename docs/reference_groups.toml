@@ -28,6 +28,7 @@ names = [
     "create_app",
     "dispatch",
     "drain_service!",
+    "drain_service_peer!",
     "formdata",
     "formparams",
     "hx_boosted",
@@ -61,10 +62,12 @@ names = [
     "serve",
     "service_plan",
     "service_owns",
+    "service_peer",
     "service_observations",
     "service_topology",
     "service_topology_view",
     "set_inputs",
+    "switch_service_peer!",
     "terminate",
 ]
 
