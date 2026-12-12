@@ -185,6 +185,87 @@ end
     end
 end
 
+@testitem "a toast and its dismiss button stay in sight when zooming and panning" setup=[TabsetBrowser] tags=[:browser] begin
+    using HTMXObjects, HTTP
+    import JSON
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        # A phone's desktop view starts at 412/980. Even after a pinch to
+        # 0.87, the right half of the layout can be entirely off screen.
+        inside = raw"""(() => {
+            const v = visualViewport, card = document.querySelector('.htmxo-toast-show');
+            if (!card || getComputedStyle(card).opacity !== '1') return false;
+            const text = card.querySelector('span');
+            return text.scrollWidth <= text.clientWidth && text.scrollHeight <= text.clientHeight &&
+                [card, text, card.querySelector('button')].every(e => {
+                    const r = e.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && r.left >= v.offsetLeft && r.top >= v.offsetTop &&
+                        r.right <= v.offsetLeft + v.width && r.bottom <= v.offsetTop + v.height;
+                });
+        })()"""
+        mktempdir() do dir
+            page = joinpath(dir, "toast.html")
+            write(page, """<!doctype html><meta name="viewport" content="width=980">
+                <style>html { color-scheme: light dark }</style>""",
+                repr("text/html", toast_styles()), repr("text/html", toast_script()), "<body></body>")
+            profile = joinpath(dir, "profile")
+            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
+            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
+            try
+                active = joinpath(profile, "DevToolsActivePort")
+                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
+                port = strip(first(readlines(active)))
+                targets = JSON.parse(String(HTTP.get("http://127.0.0.1:$port/json/list").body))
+                target = only(t for t in targets if t["type"] == "page")
+                HTTP.WebSockets.open(target["webSocketDebuggerUrl"]; suppress_close_error=true) do ws
+                    b = Browser(ws, Ref(0))
+                    send(method; kw...) = TabsetBrowser.call(b, method, JSON.json((; kw...)))
+                    touch(type, points...) = send("Input.dispatchTouchEvent"; type, touchPoints=points)
+                    send("Emulation.setDeviceMetricsOverride"; width=412, height=915, deviceScaleFactor=2.625, mobile=true)
+                    send("Emulation.setTouchEmulationEnabled"; enabled=true)
+                    for theme in ("light", "dark")
+                        send("Emulation.setEmulatedMedia"; features=[(; name="prefers-color-scheme", value=theme)])
+                        @test open_page(b, "file://$page"; ready="window.htmxoToast")
+                        send("Emulation.setPageScaleFactor"; pageScaleFactor=0.87)
+                        @test wait_for(b, "Math.abs(innerWidth - 980) <= 1 && Math.abs(visualViewport.width - 474) < 2 && visualViewport.offsetLeft < 1")
+                        # Focus holds the toast while we move its visible corner.
+                        evaluate(b, """htmxoToast('Die Einkaufsliste hat sich geändert. Der Vorrat bleibt unverändert.', 'success')
+                            .querySelector('button').focus({preventScroll: true})""")
+                        @test wait_for(b, inside)
+                        touch("touchStart", (; x=400, y=900))
+                        for k in 1:10
+                            touch("touchMove", (; x=400-35k, y=900-60k))
+                        end
+                        # Rest before lifting. A fling consumes the next tap.
+                        for _ in 1:4
+                            sleep(0.04)
+                            touch("touchMove", (; x=50, y=300))
+                        end
+                        touch("touchEnd")
+                        @test wait_for(b, "visualViewport.offsetLeft > 50 && visualViewport.offsetTop > 50 && $inside")
+                        send("Emulation.setPageScaleFactor"; pageScaleFactor=1.65)
+                        @test wait_for(b, "visualViewport.width < 260 && $inside")
+                        xy = evaluate(b, """(() => {
+                            const r = document.querySelector('.htmxo-toast-close').getBoundingClientRect(), v = visualViewport;
+                            return [r.left + r.width / 2 - v.offsetLeft, r.top + r.height / 2 - v.offsetTop].join(' ');
+                        })()""")
+                        x, y = parse.(Float64, split(xy))
+                        touch("touchStart", (; x, y))
+                        touch("touchEnd")
+                        @test wait_for(b, "!document.querySelector('.htmxo-toast')")
+                    end
+                end
+            finally
+                process_exited(process) || kill(process)
+                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                wait(process)
+            end
+        end
+    end
+end
+
 # A request that fails before it reaches HTMXObjects (a gateway's 413, a
 # dropped connection) used to show only request feedback's two-second red
 # outline (snag `request-feedback-02dea6aa`: an upload over a gateway's size
