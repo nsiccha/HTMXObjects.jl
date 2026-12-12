@@ -3495,8 +3495,7 @@ function _route_keyword_fill_expr(default, excluded)
         return :($(_KwLiteral)($default))
     default isa QuoteNode && default.value isa Symbol &&
         return :($(_KwLiteral)($default))
-    default === :nothing && return :($(_KwLiteral)(nothing))
-    default === :missing && return :($(_KwLiteral)(missing))
+    # Even `nothing` and `missing` are names an earlier argument can shadow.
     if default isa Symbol && !(default in excluded) && !startswith(string(default), "__")
         return :($(_KwGlobal)($(Expr(:macrocall, GlobalRef(Base, Symbol("@__MODULE__")),
                                      nothing)), $(QuoteNode(default))))

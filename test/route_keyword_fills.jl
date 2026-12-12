@@ -9,6 +9,7 @@ using TestItemRunner
 @testmodule RouteKeywordFillFixtures begin
 using HTMXObjects
 export KeywordFillApp, SEARCH_RUNS, FILL_DEFAULT_LIMIT
+export KeywordBindingApp, SENTINEL_RUNS
 
 const SEARCH_RUNS = Ref(0)
 const FILL_DEFAULT_LIMIT = 50
@@ -27,6 +28,57 @@ FILL_NONCONST_COUNT = 7
               second::String=first) =
         string(echo, "|", count, "|", tags, "|", first, "|", second)
 end
+
+const SENTINEL_RUNS = Ref(0)
+@htmx struct KeywordBindingApp
+    @get from_missing(; missing::String="NA", label=missing) =
+        h.p(string(missing, "|", label))
+    @get from_nothing(; nothing::String="NA", label=nothing) =
+        h.p(string(nothing, "|", label))
+    @options label = ("custom",)
+    @get typed_missing(; missing::String="NA", label::String=missing) =
+        h.p(string(missing, "|", label))
+    @get typed_nothing(; nothing::String="NA", label::String=nothing) =
+        h.p(string(nothing, "|", label))
+    @get sentinels(; a=missing, b=nothing) =
+        (SENTINEL_RUNS[] += 1; string(a, "|", b))
+end
+end
+
+@testitem "missing and nothing in a route default can name an earlier argument" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
+    using HTMXObjects
+    route!(KeywordBindingApp(); operation_policy=:blocking)
+    function fragment(url)
+        r = dispatch(:GET, url; headers=["HX-Request" => "true"])
+        @test r.status == 200
+        # A handler type error also returns 200 with an error fragment.
+        String(r.body)
+    end
+    for source in ("missing", "nothing"), prefix in ("from", "typed")
+        path = "/$(prefix)_$source"
+        @test fragment(path) == "<p>NA|NA</p>"
+        @test fragment("$path?$source=absent") == "<p>absent|absent</p>"
+        @test fragment("$path?label=custom&$source=absent") == "<p>absent|custom</p>"
+    end
+    # Only a submitted label is checked against the declared options.
+    @test dispatch(:GET, "/typed_missing?label=absent").status == 400
+    @test fragment("/sentinels") == "missing|nothing"
+    @test fragment("/sentinels?a=x&b=y") == "x|y"
+end
+
+@testitem "genuine missing and nothing defaults share the explicit call's memo entry" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
+    using HTMXObjects, HTTP
+    app = KeywordBindingApp()
+    target = (context=nothing, root=app, leaf=app)
+    verb = Verb{:GET}()
+    SENTINEL_RUNS[] = 0
+    result = HTMXObjects._run_operation(target, KeywordBindingApp, :sentinels, verb,
+        HTTP.Request("GET", "/sentinels"), 0, 0; operation_policy=OperationPolicy(:blocking))
+    @test isempty(result.kw_pairs)
+    @test result.value == "missing|nothing"
+    # Query strings cannot send the two singleton values directly.
+    @test app.sentinels(verb; a=missing, b=nothing) == result.value
+    @test SENTINEL_RUNS[] == 1
 end
 
 @testitem "a request that omits a keyword and one that sends its default share one computation" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
