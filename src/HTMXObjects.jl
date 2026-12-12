@@ -42799,8 +42799,10 @@ next field, an arrow key on a radio pill, a checked `Records` card) takes it
 back, with its caret. htmx returns the focus only to an element with the same
 `id`, and a generated field has none, so the field is found again by its name
 and type (and value, for a radio or checkbox; the checked one when that value
-is no longer offered), a control without a name by its tag and position. A
-focus that htmx returned, or that the reader moved elsewhere meanwhile, stays.
+is no longer offered), a control without a name by its tag and position.
+A link keeps focus by destination within its field, so the same glossary term
+in another `Records` card cannot take it. A focus that htmx returned, or that
+the reader moved elsewhere meanwhile, stays.
 
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
@@ -43021,7 +43023,25 @@ semantic_refresh_script() = h.script(Raw(raw"""
   // meanwhile, or one htmx returned, stays where it is.
   var places = new WeakMap();
   var PLACES = 'input:not([type="hidden"]), select, textarea, button, [tabindex]';
+  // A term and its tooltip link to the same entry but have different tab
+  // stops. The field's submitted name also distinguishes repeated cards.
+  function linkField(link) {
+    var field = link.closest('.htmxo-input-field');
+    var input = field && field.querySelector('input[name], select[name], textarea[name]');
+    return input && fieldName(input);
+  }
+  function matchingLinks(root, place) {
+    return candidates(root, 'a[href]').filter(function(link) {
+      return link.getAttribute('href') === place.href && link.tabIndex === place.tabIndex &&
+        linkField(link) === place.field;
+    });
+  }
   function placeIn(root, el) {
+    if (el.matches('a[href]')) {
+      var link = {href: el.getAttribute('href'), tabIndex: el.tabIndex, field: linkField(el)};
+      link.index = matchingLinks(root, link).indexOf(el);
+      return link;
+    }
     var all = Array.prototype.filter.call(root.querySelectorAll(PLACES), function(c) {
       return c.tagName === el.tagName && (c.name || '') === (el.name || '') &&
         (c.type || '') === (el.type || '');
@@ -43036,11 +43056,17 @@ semantic_refresh_script() = h.script(Raw(raw"""
     } catch (_) {}
     return place;
   }
+  function candidates(root, selector) {
+    var all = root.querySelectorAll ? Array.from(root.querySelectorAll(selector)) : [];
+    if (root.matches && root.matches(selector)) all.unshift(root);
+    return all;
+  }
   function found(root, place) {
-    var all = [];
-    if (root.matches && root.matches(PLACES)) all.push(root);
-    Array.prototype.push.apply(all, root.querySelectorAll ? root.querySelectorAll(PLACES) : []);
-    all = all.filter(function(c) {
+    if (place.href != null) {
+      var link = matchingLinks(root, place)[place.index];
+      return link && link.getClientRects().length ? link : null;
+    }
+    var all = candidates(root, PLACES).filter(function(c) {
       return c.tagName === place.tag && (c.name || '') === place.name && (c.type || '') === place.type &&
         !c.disabled && c.getClientRects().length > 0;
     });

@@ -8,7 +8,7 @@ using TestItemRunner
 @testmodule ControlFocusFixtures begin
     using HTMXObjects
     using HTMXObjects.DynamicObjects: option_domain
-    export FocusFormApp, FocusSidebarApp, FOCUS_PRELUDE
+    export FocusFormApp, FocusSidebarApp, FocusLinksApp, FOCUS_PRELUDE
 
     const QUANTITY = Dict("pk" => "cmax", "pbmc" => "min_change")
 
@@ -41,6 +41,24 @@ using TestItemRunner
         @get second_result() = h.p("second:", catalog, ":", kind; class="result")
         @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
     end
+
+    const TERMS = Glossary(["Vessel" => "The container."])
+    @htmx struct FocusLinksApp
+        __glossary__ = TERMS
+        @param sample::String = "A"
+        "Vessel"
+        @param vessel::String = "cup"
+        @options(vessel) = option_domain(["cup" => "Cup", "jar" => "Jar"])
+        @param samples::Records = Records(:sample, :vessel; check=:entry, label_from=:sample,
+            presets=[(sample="A",), (sample="B",)])
+        entry = sample * vessel
+        @get series() = h.p(join((r.value for r in checked_records(samples)), "|"); class="result")
+        @get counts() = h.p(length(samples))
+        @get index() = semantic_app(__self__; presentation=:tabs, active=:series,
+                                    select=e -> e.name !== :index)
+    end
+    # Each section gets its own first-use glossary link, with the same destination.
+    HTMXObjects.semantic_control(::FocusLinksApp, ::Val{:vessel}, c) = h.section(c.default)
 
     # Driver helpers: `until` polls a condition; `redrawn(el)` waits until a
     # swap has taken `el` off the page and htmx has settled the new content;
@@ -105,6 +123,46 @@ end
         });
         """)
         @test outcome == Dict("enter"=>"true", "tabRedrawn"=>"true", "tab"=>"true", "left"=>"true")
+    end
+end
+
+@testitem "a glossary link keeps focus in its own Records card after a redraw" setup=[RecordsFixtures, ControlFocusFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        route!(FocusLinksApp(); operation_policy=:blocking)
+        outcome = browser_outcome(FOCUS_PRELUDE * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const link = i => field('samples.' + i + '.vessel', 'cup').closest('fieldset')
+            .querySelector('legend .htmxo-term > a');
+          async function edit(i, value) {
+            const old = field('samples.' + i + '.sample'), next = link(i);
+            old.focus(); old.value = value; changed(old); next.focus();
+            window.scrollTo(0, 0);
+            await redrawn(next, 'card ' + i);
+            return String(document.activeElement === link(i) && window.scrollY === 0);
+          }
+          try {
+            await until(() => result('Acup|Bcup'), 'initial series');
+            // After moving on to the link the reader scrolls it out of view.
+            document.body.style.paddingTop = '200vh';
+            out.first = await edit(1, 'C');
+            // An earlier occurrence can appear on redraw. Matching just the
+            // destination or the position in the list would pick card one.
+            link(1).remove();
+            out.second = await edit(2, 'D');
+            await until(() => result('Ccup|Dcup'), 'both edits');
+            // A link that no longer exists must not hand focus to a neighbour.
+            link(2).href = '#different';
+            await edit(2, 'E');
+            out.gone = String(document.activeElement === document.body);
+          } catch (e) { out.error = String(e); }
+          report(out);
+        });
+        """)
+        @test outcome == Dict("first"=>"true", "second"=>"true", "gone"=>"true")
     end
 end
 
