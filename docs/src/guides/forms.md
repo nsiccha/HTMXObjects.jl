@@ -83,10 +83,9 @@ checks = (
 foreach(println, pairs(checks))
 ```
 
-`linput` supplies the label, input name and value. It does not infer an HTTP
-endpoint from that name. Here `get_form` owns the request and targets an element
-whose ID is `results`; the containing page must provide that element and the
-HTMX runtime, for example through its `htmx` page shell.
+`linput` supplies the label, input name and value. `get_form` sets the endpoint
+and targets `#results`. Provide that element and load HTMX on the page, for
+example through the `htmx` shell.
 
 Pass visible controls as positional children of `get_form` or `post_form`.
 They appear before the submit button. Extra non-attribute keyword arguments
@@ -96,12 +95,14 @@ parameters already supplied by visible controls.
 
 ## Refreshing a tab
 
-Committing a valid edit (for example, on blur) refreshes the visible tab on the
-next browser turn once dependent controls settle. Results ready within the
-default 100 ms return inline. Otherwise, progress appears beside the previous
-result and replaces it after `progress_after` seconds (default 3). With
-Treebars 0.1.5 or later, ordinary HTML arrives on the page stream.
-The browser fetches responses carrying htmx headers or recorded errors over HTTP.
+Opening a tab or committing a valid edit requests a missing or outdated visible
+result on the next browser turn once dependent controls settle. Scrolling to
+it waits 300 ms. Moving focus sends nothing.
+
+Results ready within 100 ms by default return inline. Otherwise progress appears
+beside the previous result, replacing it after `progress_after` seconds (default 3).
+With Treebars 0.1.5 or later, ordinary HTML streams in. Responses with htmx
+headers or recorded errors use HTTP.
 
 ## Opening a result after a mutation
 

@@ -144,6 +144,12 @@ end
                     # The page drew the open tab's result as a load placeholder,
                     # and the edit replaced its request.
                     @test report["placeholder"]
+                    @test report["skipped"] == 0
+                    @test report["clickedNextTurn"] == 1
+                    @test report["clickedRequests"] == 1
+                    @test report["unchanged"] == 2  # initial load and edit to b
+                    @test report["initialNextTurn"] == 1
+                    @test report["initialRequests"] == 3  # just one more for c
                     for (name, label) in ("edit" => "Initial view", "clicked" => "Clicked view",
                                           "opened" => "Opened view")
                         seen = report[name]
