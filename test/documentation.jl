@@ -11,6 +11,9 @@ using TestItemRunner
     @test !isempty(originals)
     @test all(haskey(summaries, doc) && doc.object === original for (doc, original) in originals)
 
+    # The routes reference links to the public function, even when helpers precede it.
+    @test haskey(Base.Docs.meta(HTMXObjects), Base.Docs.Binding(HTMXObjects, :application_descriptor))
+
     # The signature is optional. A prose paragraph is required even when a signature exists.
     signature = "    RelativeTo(columns)"
     summarize(text) = reference_summary(binding, Markdown.parse(text))

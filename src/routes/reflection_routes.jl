@@ -411,32 +411,6 @@ end
 _htmx_declaration_fragment(@nospecialize(semantic::NamedTuple), @nospecialize(declaration::NamedTuple)) =
     _htmx_declaration_fragment_graph(semantic.graph, declaration)
 
-"""
-    application_descriptor(root; contributions=()) -> NamedTuple
-
-Combine object declarations, mounted routes and artifacts into a JSON-serializable application descriptor. `root` accepts an application type or object.
-
-Compose DynamicObjects' declaration graph with HTMXObjects' mount, route and
-artifact reflection into a deterministic, JSON-serializable application
-descriptor. `root` may be an application type or object. The flat `nodes` and
-`edges` retain DynamicObjects' stable IDs and source/provenance records, then
-add HTMXObjects nodes with the following relations:
-
-- `:mounts` — a declared type is mounted at a URL location;
-- `:serves` — a mount serves a route;
-- `:reads` — a route is backed by its declared operation property, or a mount
-  requires its declared construction property;
-- `:produces` — a declared materialized property produces an artifact.
-
-DynamicObjects' `:contains`, `:depends_on` and `:describes` relations remain
-unchanged. `contributions` uses DynamicObjects' plain-data contribution shape
-`(; namespace, nodes, edges)`, so a domain package can add nodes and explicit
-links without HTMXObjects depending on it or learning its vocabulary.
-
-This function reflects declarations only. It does not construct `root`, run a
-route, evaluate an option declaration, or compute a property. Use
-[`application_observations`](@ref) for the separate optional live-state layer.
-"""
 function _application_descriptor_parts(root::Type)
     base = _do_declaration_graph(root)
     graph = _semantic_graph(root)
@@ -464,6 +438,32 @@ function _finalize_application_descriptor(root::Type, htmx_fragment::NamedTuple,
     )
 end
 
+"""
+    application_descriptor(root; contributions=()) -> NamedTuple
+
+Combine object declarations, mounted routes and artifacts into a JSON-serializable application descriptor. `root` accepts an application type or object.
+
+Compose DynamicObjects' declaration graph with HTMXObjects' mount, route and
+artifact reflection into a deterministic, JSON-serializable application
+descriptor. `root` may be an application type or object. The flat `nodes` and
+`edges` retain DynamicObjects' stable IDs and source/provenance records, then
+add HTMXObjects nodes with the following relations:
+
+- `:mounts` — a declared type is mounted at a URL location;
+- `:serves` — a mount serves a route;
+- `:reads` — a route is backed by its declared operation property, or a mount
+  requires its declared construction property;
+- `:produces` — a declared materialized property produces an artifact.
+
+DynamicObjects' `:contains`, `:depends_on` and `:describes` relations remain
+unchanged. `contributions` uses DynamicObjects' plain-data contribution shape
+`(; namespace, nodes, edges)`, so a domain package can add nodes and explicit
+links without HTMXObjects depending on it or learning its vocabulary.
+
+This function reflects declarations only. It does not construct `root`, run a
+route, evaluate an option declaration, or compute a property. Use
+[`application_observations`](@ref) for the separate optional live-state layer.
+"""
 function application_descriptor(root::Type; contributions=())
     external = _contribution_tuple(contributions)
     (; htmx_fragment, statistics) = _application_descriptor_parts(root)
