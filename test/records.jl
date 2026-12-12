@@ -640,6 +640,93 @@ end
     end
 end
 
+@testitem "Records keep edits across temporary irrelevance until a reset source changes" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        using HTMXObjects.DynamicObjects: option_domain
+
+        @htmx struct BasisCardsApp
+            @param fit::String = "first"
+            @options(fit) = option_domain(["first" => "First", "next" => "Next"])
+            @param basis::String = "typical"
+            @options(basis) = option_domain(["typical" => "Typical", "cohort" => "Cohort"])
+            @param male::Bool = false
+            @options(male) = option_domain([false => "Female", true => "Male"])
+            @relevant(male) = basis != "cohort"
+            @resets(male) = fit
+            @param age::Float64 = fit == "first" ? 48.0 : 55.0
+            @relevant(age) = basis != "cohort"
+            @resets(age) = fit
+            @param weight::Float64 = fit == "first" ? 73.2 : 80.0
+            # Only the server can evaluate this condition.
+            @relevant(weight) = !startswith(basis, "cohort")
+            @resets(weight) = fit
+            @param scenarios::Records = Records(:male, :age, :weight; check=:line)
+            line = string(male, "/", age, "/", weight)
+            @get series() = h.p(fit, " ", basis, " ", join((r.value for r in checked_records(scenarios)), "|"))
+            @get count_cards() = h.p(length(scenarios))
+            @get index() = semantic_app(__self__; presentation=:tabs, active=:series,
+                                        select=e -> e.name !== :index)
+        end
+
+        route!(BasisCardsApp(); operation_policy=:blocking)
+        path = "/?scenarios.1.male=true&scenarios.1.age=65&scenarios.1.weight=75" *
+               "&scenarios.2.on=false&scenarios.2.male=true&scenarios.2.age=66&scenarios.2.weight=77"
+        outcome = browser_outcome(RecordsFixtures.reset_helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const values = () => cards().map((card, i) => {
+            const prefix = 'scenarios.' + (i + 1) + '.';
+            return [checked(prefix + 'male'), field(prefix + 'age').value, field(prefix + 'weight').value].join('/');
+          }).join('|');
+          const inAddress = () => Array.from(new URLSearchParams(location.search).keys())
+            .filter(k => /\.(age|weight|male)$/.test(k)).length;
+          async function change(name, value, prefix) {
+            const old = cards()[0];
+            choose(name, value);
+            await until(() => !old.isConnected && result().startsWith(prefix), prefix);
+          }
+          try {
+            await until(() => result() === 'first typical true/65.0/75.0', 'opened');
+            await change('basis', 'cohort', 'first cohort');
+            out.hidden = values();
+            out.omitted = String(inAddress() === 0 && cards().every(card =>
+              card.querySelectorAll('[data-htmxo-relevant][hidden]').length === 3));
+            out.cohort = result();
+            await change('basis', 'typical', 'first typical');
+            out.shown = values();
+            out.saved = String(inAddress());
+            // The second card was off throughout the switch.
+            cards()[1].querySelector('.htmxo-record-on input').click();
+            await until(() => result().includes('|'), 'second card');
+            out.typical = result();
+            // A reader edit also survives a redraw. A fit change while the
+            // fields are hidden must clear the edits in both cards.
+            type('scenarios.1.age', '67');
+            await until(() => result().includes('true/67.0/75.0'), 'edit');
+            await change('basis', 'cohort', 'first cohort');
+            out.edited = values();
+            await change('fit', 'next', 'next cohort');
+            await change('basis', 'typical', 'next typical');
+            out.reset = values();
+            out.next = result();
+            out.following = String(inAddress() === 0);
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """; path)
+        @test outcome == Dict(
+            "hidden"=>"true/65/75|true/66/77", "omitted"=>"true",
+            "cohort"=>"first cohort false/48.0/73.2",
+            "shown"=>"true/65/75|true/66/77", "saved"=>"6",
+            "typical"=>"first typical true/65.0/75.0|true/66.0/77.0",
+            "edited"=>"true/67/75|true/66/77", "reset"=>"false/55/80|false/55/80",
+            "next"=>"next typical false/55.0/80.0|false/55.0/80.0", "following"=>"true")
+    end
+end
+
 @testitem "Records reset history follows surviving and duplicated cards in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
         @test_skip true
