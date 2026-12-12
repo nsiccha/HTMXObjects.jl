@@ -226,6 +226,70 @@ end
     @test contains(body(failed), "data-htmxo-param=\"n\"")
 end
 
+@testitem "editing a shared input refreshes its own help in place" setup=[RecordsFixtures, ControlFocusFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+
+        @htmx struct SharedHelpPage
+            @param amount::Int = 1
+            @help(amount) = "Amount `$amount`"
+            @param fit::Int = 60
+            @param dose::Int = fit
+            @resets(dose) = fit
+            @param count::Int = 14
+            @param scenarios::Records = Records(:count; check=:schedule)
+            schedule = count
+            total = sum(s.count for s in scenarios)
+            @help(dose) = "$total doses of $dose mg"
+            @get course() = h.p("course:", amount, ":", dose, ":", total; class="result")
+            @get summary() = h.p(amount, dose, total)
+            @get index() = semantic_app(__self__; presentation=:tabs, active=:course,
+                select=e -> e.name !== :index)
+        end
+        route!(SharedHelpPage(); operation_policy=:blocking)
+        outcome = browser_outcome(FOCUS_PRELUDE * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const help = el => document.getElementById(el.getAttribute('aria-describedby'));
+          const edit = (el, value) => { el.value = value; changed(el); };
+          const settled = value => until(() => result('course:') === 'course:' + value, value);
+          try {
+            await settled('1:60:14');
+            const amount = field('amount'), dose = field('dose');
+            const a = help(amount), d = help(dose);
+            amount.focus();
+            edit(amount, 2);
+            await settled('2:60:14');
+            out.self = a.querySelector('code').textContent;
+            out.focus = document.activeElement === amount && amount === field('amount') && help(amount) === a;
+            for (const value of [65, 70]) {
+              edit(dose, value);
+              await settled('2:' + value + ':14');
+              out[value] = d.textContent;
+            }
+            edit(dose, 71);
+            edit(dose, 76);
+            await settled('2:76:14');
+            out.latest = d.textContent;
+            out.kept = dose === field('dose') && help(dose) === d && document.activeElement === amount;
+            edit(field('scenarios.1.count'), 7);
+            await settled('2:76:7');
+            out.records = help(field('dose')).textContent;
+            edit(field('fit'), 50);
+            await settled('2:50:7');
+            out.reset = field('dose').value + '/' + help(field('dose')).textContent;
+          } catch (e) { out.error = String(e); }
+          report(out);
+        });
+        """)
+        @test outcome == Dict("self"=>"2", "focus"=>"true", "65"=>"14 doses of 65 mg",
+            "70"=>"14 doses of 70 mg", "latest"=>"14 doses of 76 mg", "kept"=>"true",
+            "records"=>"7 doses of 76 mg", "reset"=>"50/7 doses of 50 mg")
+    end
+end
+
 @testitem "a page shows a fault at its input's field and keeps the result it shows in a browser" setup=[FieldHelpFixtures] tags=[:browser, :semantic] begin
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
         @test_skip true
