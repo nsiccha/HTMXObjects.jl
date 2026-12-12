@@ -63,6 +63,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.266
+
+- `render_markdown(::Markdown.MD)` pairs a full-width detail only with
+  the primary directly above it. A blank row stays independent and breaks
+  the pair. Rendering identical tables separately gives them distinct row
+  IDs without formatting the document. These generated IDs also appear in
+  HXML and can change on each render.
+
 ## 0.1.265
 
 - `render_markdown` and `markdown_parser` read a pipe-table cell's `\|` as a
