@@ -43366,10 +43366,11 @@ Keep the results of a [`semantic_app`](@ref)`(…; presentation=:tabs)` page on
 their inputs. Each read's result region (`[data-htmxo-follow]`) names its
 address, the forms it is sent (`data-htmxo-inputs`: the sidebar and its tab's
 own inputs) and, where DynamicObjects can tell, the inputs it reads
-(`data-htmxo-reads`). A valid edit committed in a visible server-backed tab
-schedules its request on the next browser turn. Results and the page address
-wait for any in-flight refresh of dependent controls. When a region comes
-into view, opening its tab or scrolling to it schedules a check after 300 ms.
+(`data-htmxo-reads`). Selecting a tab by click, tap, Enter or Space checks its
+visible server result on the next browser turn, as does committing a valid
+edit. Moving focus alone opens nothing. Scrolling a result into view still
+waits 300 ms. Results and the page address wait for any in-flight refresh of
+dependent controls.
 
 The region requests a result only if its forms are valid and the inputs it
 reads differ from those of its shown result. Reopening an unchanged tab or
@@ -43580,7 +43581,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   function later(region, committed) {
     var immediate = committed && !region.hasAttribute('data-htmxo-browser');
     var pending = timers.get(region);
-    // A visibility notification cannot postpone an already committed edit.
+    // Scrolling cannot postpone a committed edit or an explicit tab selection.
     if (pending && pending.immediate) return;
     if (pending) clearTimeout(pending.timer);
     var timer = setTimeout(function() {
@@ -43614,9 +43615,27 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   }
   var seen = new WeakSet();
-  var observer = 'IntersectionObserver' in window ? new IntersectionObserver(function(entries) {
-    entries.forEach(function(e) { if (e.isIntersecting) later(e.target); });
-  }) : null;
+  var activated = new WeakSet();
+  function intersections(entries) {
+    entries.forEach(function(e) {
+      var picked = activated.delete(e.target);
+      if (e.isIntersecting) later(e.target, picked);
+    });
+  }
+  var observer = 'IntersectionObserver' in window ? new IntersectionObserver(intersections) : null;
+  document.addEventListener('htmxo:tab-activated', function(e) {
+    var panel = e.target;
+    panel.querySelectorAll('[data-htmxo-follow]:not([data-htmxo-browser])').forEach(function(r) {
+      if (r.closest('.tab-panel') !== panel) return;
+      if (!observer) return later(r, true);
+      // Ask for a fresh visibility check even if the result stays offscreen.
+      // Only that first check may skip the delay. A later scroll must wait.
+      intersections(observer.takeRecords()); // earlier entries belong to the previous selection
+      activated.add(r);
+      observer.unobserve(r);
+      observer.observe(r);
+    });
+  });
   // A region the page rendered with its first answer under way was asked for
   // with the values on the page: that is its shown key.
   function arm(root) {
@@ -48223,6 +48242,10 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
         tabs(ts).forEach(t => t.setAttribute('tabindex', t === a ? '0' : '-1'));
         swipe(ts);
     };
+    const activated = a => {
+        const panel = panelOf(a.closest('.tabset'), a);
+        if (panel) panel.dispatchEvent(new Event('htmxo:tab-activated', {bubbles: true}));
+    };
     const stop = e => e.stopPropagation();
     // A tabset of an app (`url_scope`, its address name) keeps its tab under
     // that name (`first.tab`) once the page shows apps of more than one name,
@@ -48352,6 +48375,9 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
         e.preventDefault();
         a.addEventListener('click', stop, {once: true});
         select(ts, a);
+        // A reader's click, tap or Enter. Address restoration and a
+        // mutation's open_tab can also click a tab programmatically.
+        if (e.isTrusted) activated(a);
         if (!recording(ts)) return;
         const url = new URL(location.href), param = ts.dataset.tabParam, own = ownKey(ts);
         if (own && several()) {
@@ -48429,7 +48455,12 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     document.addEventListener('keydown', e => {
         const a = tabOf(e);
         if (!a || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-        if (e.key === ' ') { e.preventDefault(); a.click(); return; }
+        if (e.key === ' ') {
+            e.preventDefault();
+            a.click(); // This click is synthetic even for a real Space key.
+            activated(a);
+            return;
+        }
         const all = tabs(a.closest('.tabset')), at = all.indexOf(a), n = all.length;
         const next = {ArrowRight: (at + 1) % n, ArrowLeft: (at - 1 + n) % n, Home: 0, End: n - 1}[e.key];
         if (next === undefined) return;

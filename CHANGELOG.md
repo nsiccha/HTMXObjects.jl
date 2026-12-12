@@ -63,6 +63,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.276
+
+- In `semantic_app(...; presentation=:tabs)`, opening a tab by click, tap,
+  Enter or Space requests a new or changed server result on the next browser
+  turn once it comes into view. Scrolling to a result still waits 300 ms.
+  Moving focus or revisiting an unchanged result sends no request.
+
 ## 0.1.275
 
 - When a shared setting changes, checked `Records` keep unchanged inputs,

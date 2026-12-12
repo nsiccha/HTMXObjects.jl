@@ -103,6 +103,10 @@ appears beside the previous result, replacing it after `progress_after`
 seconds (default 3). Treebars 0.1.5+ streams ordinary HTML. Responses with
 htmx headers or recorded errors use HTTP.
 
+With valid, settled inputs, opening a tab by click, tap, Enter or Space
+requests a missing or outdated visible server result on the next browser
+turn. Scrolling to a result waits 300 ms. Moving focus sends nothing.
+
 ## Opening a result after a mutation
 
 Return [`open_tab`](@ref) from an upload to select its new fit and open Time course.
@@ -118,13 +122,11 @@ keep their values. Omit `fit` to open the tab with the current selection.
 
 ## Several apps on one page
 
-A generated tabbed app places its tab bar above its shared-input sidebar
-and selected result. The bar uses the width of that app, including when
-embedded in an article. Labels wrap onto another row when the space runs out.
+In `presentation=:tabs`, tabs span the app above its shared-input sidebar and result,
+even in an article. Labels wrap as needed.
 
-A `presentation=:tabs` page keeps the inputs the reader set and its open tab in
-the page address (`?rate=5&tab=other`), so a reload or a shared link reopens
-it. A page can show several such apps, each a mounted object:
+The address (`?rate=5&tab=other`) restores inputs and the open tab on reload
+or sharing. Mount each app separately to show several together.
 
 ```@example forms
 @htmx struct Melt
