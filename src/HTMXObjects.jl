@@ -39890,7 +39890,7 @@ function _default_semantic_tabs_layout(parts)
     tabs = _tabset(sidebar, parts.tabs; id=parts.id * "-tabs", names=parts.tab_names,
                    active=parts.active, url_scope=get(parts, :url_scope, nothing))
     body = if !isnothing(sidebar)
-        h.main(tabs; id=parts.id * "-content")
+        h.div(tabs; id=parts.id * "-content")
     else
         isnothing(parts.context) ? tabs : h.div(parts.context, tabs)
     end
@@ -39944,7 +39944,9 @@ place. Add `open=true` to the named tuple to start expanded. The panel keeps
 the reader's choice across tab switches and resizes. A custom `layout(parts)`
 receives the option as `parts.sidebar_fold` when supplied. The page is as tall as
 its inputs and results, so it can be one part of a longer page, between
-paragraphs of an article or a report. A result taller than its bound (a
+paragraphs of an article or a report. The default layout leaves the single
+`<main>` landmark to the page shell, such as `HTMXObjects.pico_page`, even when
+several apps share the page. A result taller than its bound (a
 table of a few hundred rows, say) scrolls inside itself instead of
 lengthening the page, so the inputs beside it and the text around it stay
 where they are: `result_height=:window` (the default) bounds it at the

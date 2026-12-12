@@ -63,6 +63,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.267
+
+- The default `semantic_app(…; presentation=:tabs)` layout leaves the page's
+  `<main>` landmark to the shell. With a sidebar, the wrapper around the
+  tabset is now a `<div>` with the same content ID. A page using `pico_page`
+  can embed several apps without nesting landmarks. If you supply your own
+  shell, put its single `<main>` around the page content.
+
 ## 0.1.266
 
 - In `report_view(web, paper)`, a root's `__glossary__`, `link_terms` and
