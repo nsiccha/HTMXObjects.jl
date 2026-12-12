@@ -237,9 +237,10 @@ _architecture_component(x) = HTTP.URIs.escapeuri(string(x))
 _mount_node_id(parts) = "htmx:mount:" *
     (isempty(parts) ? "root" : join(_architecture_component.(parts), "/"))
 
-function _route_node_id(mount_id, route)
-    signature = join((string(param.name, "::", get(param, :type, Any))
-                      for param in get(route, :params, NamedTuple[])), ",")
+function _route_node_id(mount_id::String, @nospecialize(route))
+    params = get(route, :params, NamedTuple[])
+    signature = isempty(params) ? "" :
+        join((string(param.name, "::", get(param, :type, Any)) for param in params), ",")
     join(("htmx:route", _architecture_component(mount_id),
           _architecture_component(route.verb), _architecture_component(route.path),
           _architecture_component(route.name),
@@ -284,22 +285,32 @@ _contribution_tuple(xs::AbstractVector) = Tuple(xs)
 _contribution_tuple(x) = throw(ArgumentError(
     "contributions must be a contribution NamedTuple or a tuple/vector of them, got $(typeof(x))"))
 
-function _descriptor_declaration(properties, descriptor)
+function _descriptor_declaration(properties::Vector{NamedTuple}, @nospecialize(descriptor))
     descriptor === nothing && return nothing
-    index = findfirst(candidate -> isequal(candidate, descriptor), properties)
-    index === nothing && return nothing
+    index = 0
+    for i in eachindex(properties)
+        if isequal(properties[i], descriptor)
+            index = i
+            break
+        end
+    end
+    index == 0 && return nothing
     name = descriptor.name
-    count(candidate -> candidate.name === name, @view properties[begin:index])
+    n = 0
+    for i in firstindex(properties):index
+        properties[i].name === name && (n += 1)
+    end
+    n
 end
 
-function _htmx_declaration_fragment(semantic, declaration)
+function _htmx_declaration_fragment_graph(@nospecialize(root_node), @nospecialize(declaration::NamedTuple))
     nodes = NamedTuple[]
     edges = NamedTuple[]
     mount_count = Ref(0)
     route_count = Ref(0)
     artifact_count = Ref(0)
 
-    function walk(node, ancestry::Vector{Symbol}, parent_mount, mount_properties=String[])
+    function walk(@nospecialize(node), ancestry::Vector{Symbol}, parent_mount, mount_properties::Vector{String}=String[])
         mount_id = _mount_node_id(ancestry)
         type_id = _do_declaration_node_id(declaration, node.type)
         mount_count[] += 1
@@ -376,19 +387,29 @@ function _htmx_declaration_fragment(semantic, declaration)
         end
 
         for child in node.children
-            declarations = count(p -> p.name === child.name, node.properties)
-            properties = String[_do_declaration_node_id(declaration, node.type, child.name;
-                declaration=i) for i in 1:declarations]
-            walk(child, [ancestry; child.name], mount_id, properties)
+            child_name = child.name::Symbol
+            declarations = 0
+            for p in node.properties
+                p.name === child_name && (declarations += 1)
+            end
+            child_properties = String[]
+            for i in 1:declarations
+                push!(child_properties,
+                      _do_declaration_node_id(declaration, node.type, child_name; declaration=i))
+            end
+            walk(child, [ancestry; child_name], mount_id, child_properties)
         end
     end
 
-    walk(semantic.graph, Symbol[], nothing)
+    walk(root_node, Symbol[], nothing)
     fragment = (namespace="htmxobjects", nodes, edges)
     statistics = (mounts=mount_count[], routes=route_count[],
                   artifacts=artifact_count[])
     fragment, statistics
 end
+
+_htmx_declaration_fragment(@nospecialize(semantic::NamedTuple), @nospecialize(declaration::NamedTuple)) =
+    _htmx_declaration_fragment_graph(semantic.graph, declaration)
 
 """
     application_descriptor(root; contributions=()) -> NamedTuple
@@ -416,11 +437,15 @@ This function reflects declarations only. It does not construct `root`, run a
 route, evaluate an option declaration, or compute a property. Use
 [`application_observations`](@ref) for the separate optional live-state layer.
 """
-function application_descriptor(root::Type; contributions=())
-    external = _contribution_tuple(contributions)
+function _application_descriptor_parts(root::Type)
     base = _do_declaration_graph(root)
-    semantic = semantic_descriptor(root)
-    htmx_fragment, statistics = _htmx_declaration_fragment(semantic, base)
+    graph = _semantic_graph(root)
+    htmx_fragment, statistics = _htmx_declaration_fragment_graph(graph, base)
+    (; htmx_fragment, statistics)
+end
+
+function _finalize_application_descriptor(root::Type, htmx_fragment::NamedTuple,
+        statistics::NamedTuple, external::Tuple)
     graph = _do_declaration_graph(root;
         contributions=(htmx_fragment, external...))
     (
@@ -437,6 +462,12 @@ function application_descriptor(root::Type; contributions=())
                                         String[]),
         ),
     )
+end
+
+function application_descriptor(root::Type; contributions=())
+    external = _contribution_tuple(contributions)
+    (; htmx_fragment, statistics) = _application_descriptor_parts(root)
+    _finalize_application_descriptor(root, htmx_fragment, statistics, external)
 end
 
 application_descriptor(root; contributions=()) =

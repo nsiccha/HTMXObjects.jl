@@ -469,3 +469,84 @@ end
     html = sprint(show, MIME"text/html"(), service_topology_view(plan; observations=[stale]))
     @test occursin("Stale observation", html)
 end
+
+@testitem "service precompile workload leaves no global state and shares get-router type" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    tracker = runtime_tracker()
+    ledger() = lock(() -> (tracker.next_request, tracker.total_requests,
+        [r.id for r in tracker.history], sort!(collect(keys(tracker.inflight)))), tracker.lock)
+
+    before_ledger = ledger()
+    before_providers = lock(() -> copy(HTMXObjects._root_providers), HTMXObjects._root_providers_lock)
+    before_semantic_roots = lock(() -> copy(HTMXObjects._semantic_root_types), HTMXObjects._root_providers_lock)
+    before_templates = copy(HTMXObjects._root_templates)
+    before_policies = copy(HTMXObjects._operation_policies)
+    before_included = copy(HTMXObjects._included_type_parents)
+
+    @test HTMXObjects._precompile_service_paths() === nothing
+
+    @test ledger() == before_ledger
+    @test lock(() -> HTMXObjects._root_providers == before_providers, HTMXObjects._root_providers_lock)
+    @test lock(() -> HTMXObjects._semantic_root_types == before_semantic_roots, HTMXObjects._root_providers_lock)
+    @test HTMXObjects._root_templates == before_templates
+    @test HTMXObjects._operation_policies == before_policies
+    @test HTMXObjects._included_type_parents == before_included
+    @test !haskey(HTMXObjects._root_templates, HTMXObjects._PrecompileServiceApp)
+    @test !haskey(HTMXObjects._operation_policies, HTMXObjects._PrecompileServiceApp)
+    @test !haskey(HTMXObjects._included_type_parents, HTMXObjects._PrecompileServiceGroup)
+    @test !haskey(HTMXObjects._included_type_parents, HTMXObjects._PrecompileServiceChild)
+    for T in (HTMXObjects._PrecompileServiceApp, HTMXObjects._PrecompileServiceGroup,
+              HTMXObjects._PrecompileServiceChild)
+        @test !haskey(HTMXObjects._property_descriptors_memo.entries, T)
+        @test !haskey(HTMXObjects._semantic_descriptor_memo.entries, T)
+    end
+    # Workload routes stayed on private routers, never on the global ROUTER or _GET_ROUTER.
+    @test HTMXObjects.ROUTER(HTTP.Request("GET", "/group/child/plain/ok")).status == 404
+    @test HTMXObjects._GET_ROUTER(HTTP.Request("GET", "/group/child/plain/ok")) isa HTMXObjects._NoGetRoute
+
+    # Local service routers share `_GET_ROUTER`'s concrete type so route registration
+    # and operation wrappers do not recompile per router closure type.
+    @test typeof(HTTP.Router(HTMXObjects._no_get_route, HTMXObjects._no_get_route)) ===
+          typeof(HTMXObjects._GET_ROUTER)
+end
+
+@testitem "service_plan single-pass descriptor matches application_descriptor and rejects reserved observations path" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    @htmx struct SinglePassChild
+        "Documented GET route."
+        @get read(id::String) = id
+        @get undocumented() = "plain"
+    end
+    @htmx struct SinglePassApp
+        @include child = SinglePassChild()
+    end
+
+    plan = service_plan(SinglePassApp, [
+        ServiceSlice(:reader; routes=[r"^/child"]),
+        ServiceSlice(:empty; routes=[]),
+    ])
+    reader = only(filter(s -> s.name === :reader, plan.slices))
+    empty_slice = only(filter(s -> s.name === :empty, plan.slices))
+    @test reader.public isa Vector{NamedTuple}
+    @test reader.internal isa Vector{NamedTuple}
+    @test isempty(reader.internal)
+    @test isempty(empty_slice.public) && empty_slice.public isa Vector{NamedTuple}
+
+    # Reconstruct the services fragment directly from plan.descriptor and verify
+    # `application_descriptor(SinglePassApp; contributions=...)` produces the exact same descriptor.
+    svc_nodes = NamedTuple[n for n in plan.descriptor.nodes if n.fragment == "htmxobjects.services"]
+    svc_edges = NamedTuple[e for e in plan.descriptor.edges if e.fragment == "htmxobjects.services"]
+    expected = application_descriptor(SinglePassApp;
+        contributions=((; namespace="htmxobjects.services", nodes=svc_nodes, edges=svc_edges),))
+    @test plan.descriptor == expected
+
+    # Reserved observations path is rejected even with no forwards configured.
+    @htmx struct ReservedObsApp
+        @include __htmxobjects = begin
+            @include services = begin
+                @get observations() = "collision"
+            end
+        end
+    end
+    obs_plan = service_plan(ReservedObsApp, [ServiceSlice(:only; routes=[r"^/__htmxobjects"])])
+    @test_throws ArgumentError ServiceRuntime(obs_plan, :only, ReservedObsApp();
+        token="test", contract="v1")
+end

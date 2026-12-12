@@ -36,27 +36,48 @@ struct ServicePlan
     descriptor::NamedTuple
 end
 
-_service_route_key(route) = (route.verb, route.path)
-_service_keys(routes) = Set(_service_route_key(route) for route in routes)
-_service_routes(T, selection) = [route for (_, route) in _resolve_collection(T, selection)]
+_service_route_key(@nospecialize(route)) = (route.verb::Symbol, route.path::String)
+
+function _service_keys(routes)
+    out = Set{Tuple{Symbol,String}}()
+    for route in routes
+        push!(out, _service_route_key(route))
+    end
+    out
+end
+
+function _service_routes(inventory::Vector{Tuple{Type,NamedTuple}}, selection)
+    selection isa AbstractVector && isempty(selection) && return NamedTuple[]
+    out = NamedTuple[]
+    for (_, route) in _resolve_collection_from_inventory(inventory, selection)
+        push!(out, route)
+    end
+    out
+end
+_service_routes(T::Type, selection) =
+    selection isa AbstractVector && isempty(selection) ? NamedTuple[] :
+    _service_routes(_route_inventory(T), selection)
 
 # Only HTTP/mount wiring is inferred here. DynamicObjects owns requirement
 # traversal, containment context, boundary stopping and uncertainty diagnostics.
-function _service_declarations(root, plans, resources)
-    descriptor = application_descriptor(root)
+function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources::Vector{NamedTuple})
+    (; htmx_fragment, statistics) = _application_descriptor_parts(root)
     route_nodes = Dict{Tuple{Symbol,String},Vector{String}}()
     properties = Dict{Tuple{Symbol,String},Set{String}}()
-    mounts = Set(n.id for n in descriptor.nodes if n.kind === :mount && n.fragment == "htmxobjects")
-    for node in descriptor.nodes
-        node.kind === :route && node.fragment == "htmxobjects" || continue
-        key = (node.metadata.verb, node.metadata.path)
-        push!(get!(Vector{String}, route_nodes, key), node.id)
-        property = node.metadata.property_node
-        property === nothing || push!(get!(Set{String}, properties, key), property)
+    mounts = Set{String}()
+    for node in htmx_fragment.nodes
+        if node.kind === :mount
+            push!(mounts, node.id::String)
+        elseif node.kind === :route
+            meta = node.metadata
+            key = (meta.verb::Symbol, meta.path::String)
+            push!(get!(Vector{String}, route_nodes, key), node.id::String)
+            property = meta.property_node
+            property === nothing || push!(get!(Set{String}, properties, key), property::String)
+        end
     end
     edges = NamedTuple[]
-    for edge in descriptor.edges
-        edge.fragment == "htmxobjects" || continue
+    for edge in htmx_fragment.edges
         if edge.kind === :reads
             push!(edges, _architecture_edge(:depends_on, edge.from, edge.to;
                 metadata=(; via=edge.id, role=:operation_or_mount)))
@@ -73,15 +94,22 @@ function _service_declarations(root, plans, resources)
         service_ids[plan.name] = id
         push!(nodes, _architecture_node(id, :service, string(plan.name), (; name=plan.name)))
         public = _service_keys(plan.public)
-        for route in plan.local_routes, target in route_nodes[_service_route_key(route)]
-            exposure = _service_route_key(route) in public ? :public : :internal
-            push!(edges, _architecture_edge(:depends_on, id, target;
-                metadata=(; role=:local, exposure)))
-        end
-        for (key, destination) in sort!(collect(plan.forwards); by=first), target in route_nodes[key]
+        for route in plan.local_routes
+            key = _service_route_key(route)
             exposure = key in public ? :public : :internal
-            push!(edges, _architecture_edge(:depends_on, id, target;
-                metadata=(; role=:forward, destination, exposure)))
+            for target in route_nodes[key]
+                push!(edges, _architecture_edge(:depends_on, id, target;
+                    metadata=(; role=:local, exposure)))
+            end
+        end
+        if !isempty(plan.forwards)
+            for (key, destination) in sort!(collect(plan.forwards); by=first)
+                exposure = key in public ? :public : :internal
+                for target in route_nodes[key]
+                    push!(edges, _architecture_edge(:depends_on, id, target;
+                        metadata=(; role=:forward, destination, exposure)))
+                end
+            end
         end
     end
     for resource in resources
@@ -93,14 +121,20 @@ function _service_declarations(root, plans, resources)
             push!(edges, _architecture_edge(:guards, id, target))
         end
     end
-    descriptor = application_descriptor(root;
-        contributions=((; namespace="htmxobjects.services", nodes, edges),))
+    services_fragment = (; namespace="htmxobjects.services", nodes, edges)
+    descriptor = _finalize_application_descriptor(root, htmx_fragment, statistics, (services_fragment,))
     graph = _declaration_graph_from_application(descriptor)
     selected = NamedTuple[]
     for plan in plans
-        boundaries = String[id for key in keys(plan.forwards) for id in route_nodes[key]]
+        boundaries = String[]
+        for key in keys(plan.forwards)
+            append!(boundaries, route_nodes[key])
+        end
         execution = DynamicObjects.declaration_selection(graph, service_ids[plan.name]; boundaries)
-        compile_roots = String[id for route in plan.compile for id in route_nodes[_service_route_key(route)]]
+        compile_roots = String[]
+        for route in plan.compile
+            append!(compile_roots, route_nodes[_service_route_key(route)])
+        end
         compilation = DynamicObjects.declaration_selection(graph, compile_roots)
         push!(selected, merge(plan, (; execution, compilation)))
     end
@@ -129,20 +163,39 @@ retained alongside operation dependencies. `execution.unresolved` reports
 uncertain dynamic/nested reads; all definitions remain loaded conservatively,
 so an empty diagnostic list is not a whole-program or purity proof.
 """
+function _service_resolve_lazy!(
+        inv_ref::Base.RefValue{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}},
+        root::Type, selection)
+    selection isa AbstractVector && isempty(selection) && return NamedTuple[]
+    inv = inv_ref[]
+    if inv === nothing
+        inv = _route_inventory(root)
+        inv_ref[] = inv
+    end
+    _service_routes(inv, selection)
+end
+
 function service_plan(root::Type, slices; resources=[])
-    names = Symbol[slice.name for slice in slices]
-    length(unique(names)) == length(names) || throw(ArgumentError("duplicate service names"))
+    names = Symbol[]
+    seen_names = Set{Symbol}()
+    for slice in slices
+        sname = slice.name::Symbol
+        sname in seen_names && throw(ArgumentError("duplicate service names"))
+        push!(seen_names, sname)
+        push!(names, sname)
+    end
     isempty(names) && throw(ArgumentError("a service plan needs at least one slice"))
+    inv_ref = Ref{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}}(nothing)
     plans = NamedTuple[]
     for slice in slices
-        public = _service_routes(root, slice.routes)
-        internal = _service_routes(root, slice.internal)
+        public = _service_resolve_lazy!(inv_ref, root, slice.routes)
+        internal = _service_resolve_lazy!(inv_ref, root, slice.internal)
         forwards = Dict{Tuple{Symbol,String},Symbol}()
         for (selection, destination) in slice.forwards
             destination = Symbol(destination)
-            destination in names || throw(ArgumentError("unknown destination service $destination"))
+            destination in seen_names || throw(ArgumentError("unknown destination service $destination"))
             destination == slice.name && throw(ArgumentError("service $(slice.name) forwards to itself"))
-            for route in _service_routes(root, selection)
+            for route in _service_resolve_lazy!(inv_ref, root, selection)
                 route.verb in (:SSE, :WEBSOCKET) && throw(ArgumentError(
                     "service boundaries require buffered HTTP operations"))
                 key = _service_route_key(route)
@@ -150,19 +203,27 @@ function service_plan(root::Type, slices; resources=[])
                 forwards[key] = destination
             end
         end
-        local_routes = unique([r for r in vcat(public, internal)
-                               if !haskey(forwards, _service_route_key(r))])
+        local_routes = NamedTuple[]
+        seen_local = Set{Tuple{Symbol,String}}()
+        for group in (public, internal), r in group
+            key = _service_route_key(r)
+            (haskey(forwards, key) || key in seen_local) && continue
+            push!(seen_local, key)
+            push!(local_routes, r)
+        end
         compile = slice.compile === nothing ? copy(local_routes) :
-                  _service_routes(root, slice.compile)
-        for route in vcat(public, internal, compile)
+                  _service_resolve_lazy!(inv_ref, root, slice.compile)
+        for group in (public, internal, compile), route in group
             route.verb in (:SSE, :WEBSOCKET) && throw(ArgumentError(
                 "service slices currently support buffered HTTP operations, not $(route.verb) $(route.path)"))
         end
         push!(plans, (; name=slice.name, public, internal, local_routes,
                        forwards, compile, owns=copy(slice.owns)))
     end
-    byname = Dict(p.name => p for p in plans)
-    local_keys = Dict(p.name => _service_keys(p.local_routes) for p in plans)
+    local_keys = Dict{Symbol,Set{Tuple{Symbol,String}}}()
+    for p in plans
+        local_keys[p.name] = _service_keys(p.local_routes)
+    end
     mutation_owner = Dict{Tuple{Symbol,String},Symbol}()
     for plan in plans
         for (key, destination) in plan.forwards
@@ -183,11 +244,11 @@ function service_plan(root::Type, slices; resources=[])
         name = Symbol(name)
         name in declared_resources && throw(ArgumentError("duplicate resource $name"))
         push!(declared_resources, name)
-        owners = [p.name for p in plans if name in p.owns]
+        owners = Symbol[p.name for p in plans if name in p.owns]
         length(owners) == 1 || throw(ArgumentError(
             "resource $name needs exactly one owner; found $(repr(owners))"))
         owner = only(owners)
-        routes = _service_routes(root, selection)
+        routes = _service_resolve_lazy!(inv_ref, root, selection)
         keys = _service_keys(routes)
         for plan in plans
             plan.name == owner && continue
@@ -208,9 +269,10 @@ function service_plan(root::Type, slices; resources=[])
         end
         for plan in selected
             plan.name === resource.owner && continue
-            overlap = intersect(resource_properties, Set(plan.execution.required))
-            isempty(overlap) || throw(ArgumentError(
-                "service $(plan.name) directly requires $(resource.name) operations owned by $(resource.owner); use dispatch at the declared forwarding boundary"))
+            for req_id in plan.execution.required::Vector{String}
+                req_id in resource_properties && throw(ArgumentError(
+                    "service $(plan.name) directly requires $(resource.name) operations owned by $(resource.owner); use dispatch at the declared forwarding boundary"))
+            end
         end
     end
     ServicePlan(root, selected, resource_plans, descriptor)
@@ -457,24 +519,105 @@ mutable struct ServiceRuntime
     monitors::Dict{String,Function}
 end
 
-function _service_register!(router, routes, handler)
-    for route in routes
-        # Include the same trailing-default URL variants as the registrar.
-        path_params = [p for p in route.params if p.source === :path && !p.inherited]
-        paths = String[route.path]
-        for p in reverse(path_params)
-            p.required && break
-            endswith(last(paths), "/{" * string(p.name) * "}") || break
-            push!(paths, first(rsplit(last(paths), '/'; limit=2)))
-        end
-        for path in paths
-            HTTP.register!(router, string(route.verb), isempty(path) ? "/" : path, handler)
-        end
+struct _ServiceStaticResponse
+    status::Int
+end
+(h::_ServiceStaticResponse)(_) = HTTP.Response(h.status)
+
+struct _ServiceNotFound
+    service::ServiceRuntime
+end
+(h::_ServiceNotFound)(req) = _service_run(h.service, _ServiceStaticResponse(404), req)
+
+struct _ServiceMethodNotAllowed
+    service::ServiceRuntime
+end
+(h::_ServiceMethodNotAllowed)(req) = _service_run(h.service, _ServiceStaticResponse(405), req)
+
+struct _ServiceLocalCall
+    service::ServiceRuntime
+    key::Tuple{Symbol,String}
+end
+(h::_ServiceLocalCall)(req) = _service_run(h.service, h.service.local_router, req; key=h.key)
+
+struct _ServiceForwarder
+    service::ServiceRuntime
+    peer::Symbol
+end
+(h::_ServiceForwarder)(req) = _service_forward(h.service, h.peer, req)
+
+struct _ServiceForwardCall
+    service::ServiceRuntime
+    peer::Symbol
+    key::Tuple{Symbol,String}
+end
+(h::_ServiceForwardCall)(req) =
+    _service_run(h.service, _ServiceForwarder(h.service, h.peer), req; key=h.key)
+
+struct _ServiceDispatchCall
+    service::ServiceRuntime
+end
+(h::_ServiceDispatchCall)(req) = h.service.calls(req)
+
+struct _ServiceBlockingRouter{R}
+    router::R
+end
+function (h::_ServiceBlockingRouter)(request)
+    # These transports may detach work from the admitted HTTP request.
+    # Refuse them before the ordinary registrar can start such work.
+    if _preload_request(request) || _operation_poll_request(request) ||
+            _operation_attach_request(request)
+        return HTTP.Response(400, "Service slices require a new blocking request, without preload or polling markers.\n")
+    end
+    h.router(request)
+end
+
+# ASCII `'/'` (0x2f) never appears inside a multi-byte UTF-8 sequence, so
+# scanning codeunits avoids `rsplit`/`rstrip` calls that depend on AbstractString
+# invalidation triggers (e.g. StyledStrings).
+function _service_rstrip_slashes(s::String)::String
+    i = ncodeunits(s)
+    while i > 0 && @inbounds(codeunit(s, i)) == UInt8('/')
+        i -= 1
+    end
+    i == ncodeunits(s) ? s : String(SubString(s, 1, i))
+end
+
+function _service_parent_path(p::String)::String
+    i = ncodeunits(p)
+    while i > 0 && @inbounds(codeunit(p, i)) != UInt8('/')
+        i -= 1
+    end
+    i <= 1 ? "" : String(SubString(p, 1, i - 1))
+end
+
+function _service_register_route!(router, @nospecialize(route), handler)
+    # Include the same trailing-default URL variants as the registrar.
+    path_params = NamedTuple[]
+    for p in route.params
+        p.source === :path && !p.inherited && push!(path_params, p)
+    end
+    paths = String[route.path::String]
+    for idx in lastindex(path_params):-1:firstindex(path_params)
+        p = path_params[idx]
+        p.required && break
+        endswith(last(paths), "/{" * string(p.name) * "}") || break
+        push!(paths, _service_parent_path(last(paths)))
+    end
+    verb = string(route.verb::Symbol)
+    for path in paths
+        HTTP.register!(router, verb, isempty(path) ? "/" : path, handler)
     end
 end
 
-function _service_local_router(T, routes, provider, policy)
-    routers = (; all=HTTP.Router(), get=HTTP.Router(_ -> _NoGetRoute(), _ -> _NoGetRoute()))
+function _service_register!(router, routes, handler)
+    for route in routes
+        _service_register_route!(router, route, handler)
+    end
+end
+
+function _service_local_router(T::Type, routes::Vector{NamedTuple}, provider, policy)
+    routers = (; all=HTTP.Router(), get=HTTP.Router(_no_get_route, _no_get_route))
     task_local_storage(:htmxo_registration_routers, routers) do
         _register_routes(T; root_provider=provider, operation_policy=policy,
                          selection=_service_keys(routes))
@@ -482,7 +625,7 @@ function _service_local_router(T, routes, provider, policy)
     routers.all
 end
 
-function ServiceRuntime(plan::ServicePlan, name, app; endpoints=Dict(), token,
+function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=Dict(), token,
         contract, middleware=[], root_provider=nothing,
         identity_headers=["Authorization", "Cookie", "X-Request-ID"], request_timeout::Real=60,
         metrics::Bool=true)
@@ -494,11 +637,15 @@ function ServiceRuntime(plan::ServicePlan, name, app; endpoints=Dict(), token,
     any(_service_header, identity_headers) && throw(ArgumentError(
         "identity_headers must not contain reserved service headers"))
     slice = _service_slice(plan, name)
-    any(r -> r.path == _SERVICE_OBSERVATIONS_PATH, reflect(plan.root)) && throw(ArgumentError(
-        "$(_SERVICE_OBSERVATIONS_PATH) is reserved for authenticated service observations"))
+    for node in plan.descriptor.nodes
+        node.kind === :route && get(node, :fragment, "") == "htmxobjects" &&
+            node.metadata.path == _SERVICE_OBSERVATIONS_PATH &&
+            throw(ArgumentError(
+                "$(_SERVICE_OBSERVATIONS_PATH) is reserved for authenticated service observations"))
+    end
     addresses = Dict{Symbol,String}()
     for (peer, url) in endpoints
-        url = rstrip(String(url), '/')
+        url = _service_rstrip_slashes(String(url)::String)
         uri = HTTP.URI(url)
         uri.scheme in ("http", "https") && !isempty(uri.host) &&
             isempty(uri.userinfo) && isempty(uri.path) && isempty(uri.query) &&
@@ -511,12 +658,22 @@ function ServiceRuntime(plan::ServicePlan, name, app; endpoints=Dict(), token,
     (; provider, policy) = _configure_route_root!(app; root_provider,
                                                  operation_policy=OperationPolicy(:blocking))
     local_router = _service_local_router(plan.root, slice.local_routes, provider, policy)
+    metrics_map = if metrics
+        d = Dict{Tuple{Symbol,String},_ServiceMetric}()
+        for route in slice.local_routes
+            d[_service_route_key(route)] = _ServiceMetric()
+        end
+        for key in keys(slice.forwards)
+            haskey(d, key) || (d[key] = _ServiceMetric())
+        end
+        d
+    else
+        nothing
+    end
     service = ServiceRuntime(plan, slice.name, HTTP.Router(), local_router, HTTP.Router(),
         Dict{Symbol,HTTP.Router}(), addresses, String(token), String(contract),
         Random.randstring(24), collect(middleware), String[h for h in identity_headers],
-        Float64(request_timeout), ReentrantLock(), true, 0,
-        metrics ? Dict(key => _ServiceMetric() for key in
-            union(_service_keys(slice.local_routes), keys(slice.forwards))) : nothing, time(),
+        Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}())
     # Unknown routes still pass through application policy, but never allocate
     # a metric keyed by an arbitrary caller-controlled URL.
@@ -524,30 +681,32 @@ function ServiceRuntime(plan::ServicePlan, name, app; endpoints=Dict(), token,
     service.calls = _service_empty_router(service)
     for route in slice.local_routes
         key = _service_route_key(route)
-        _service_register!(service.calls, [route],
-            req -> _service_run(service, local_router, req; key))
+        _service_register_route!(service.calls, route, _ServiceLocalCall(service, key))
     end
-    inventory = reflect(plan.root)
-    for (key, peer) in slice.forwards
-        routes = filter(r -> _service_route_key(r) == key, inventory)
-        _service_register!(service.calls, routes,
-            req -> _service_run(service, r -> _service_forward(service, peer, r), req; key))
+    if !isempty(slice.forwards)
+        inventory = reflect(plan.root)
+        for (key, peer) in slice.forwards
+            routes = NamedTuple[r for r in inventory if _service_route_key(r) == key]
+            _service_register!(service.calls, routes, _ServiceForwardCall(service, peer, key))
+        end
     end
-    _service_register!(service.public, slice.public, req -> service.calls(req))
+    dispatch_call = _ServiceDispatchCall(service)
+    _service_register!(service.public, slice.public, dispatch_call)
     for caller in plan.slices
-        allowed = [r for r in slice.local_routes
-                   if get(caller.forwards, _service_route_key(r), nothing) == slice.name]
+        allowed = NamedTuple[]
+        for r in slice.local_routes
+            get(caller.forwards, _service_route_key(r), nothing) == slice.name && push!(allowed, r)
+        end
         isempty(allowed) && continue
         router = _service_empty_router(service)
-        _service_register!(router, allowed, req -> service.calls(req))
+        _service_register!(router, allowed, dispatch_call)
         service.incoming[caller.name] = router
     end
     service
 end
 
-_service_empty_router(service) = HTTP.Router(
-    req -> _service_run(service, _ -> HTTP.Response(404), req),
-    req -> _service_run(service, _ -> HTTP.Response(405), req))
+_service_empty_router(service::ServiceRuntime) =
+    HTTP.Router(_ServiceNotFound(service), _ServiceMethodNotAllowed(service))
 
 _service_header(name) = startswith(lowercase(String(name)), "x-htmxo-service-")
 const _SERVICE_HOP_HEADERS = Set(["connection", "keep-alive", "proxy-authenticate",
@@ -606,15 +765,7 @@ function _service_apply(service, router, req)
     req.context[:htmxo_operation_policy] = OperationPolicy(:blocking)
     isempty(HTTP.header(req, "X-Request-ID", "")) &&
         HTTP.setheader(req, "X-Request-ID" => Random.randstring(24))
-    app = request -> begin
-        # These transports may detach work from the admitted HTTP request.
-        # Refuse them before the ordinary registrar can start such work.
-        if _preload_request(request) || _operation_poll_request(request) ||
-                _operation_attach_request(request)
-            return HTTP.Response(400, "Service slices require a new blocking request, without preload or polling markers.\n")
-        end
-        router(request)
-    end
+    app = _ServiceBlockingRouter(router)
     for middleware in reverse(service.middleware)
         app = middleware(app)
     end

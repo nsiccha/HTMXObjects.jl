@@ -125,6 +125,80 @@ end
     @get preview(count::Int=1) = h.p(string(count))
 end
 
+# A small package-owned multi-level `@include` hierarchy exercises
+# `service_plan`, `ServiceRuntime`, local request execution and draining
+# without opening a listener, mutating `ROUTER`, or leaving entries in any
+# root/memo table.
+@htmx struct _PrecompileServiceChild
+    "Precompile service index."
+    @get index() = h.p("ok")
+    "Precompile service plain text response."
+    @get plain(name::String) =
+        HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"], name)
+    @post update(; value::Int=1) = string(value)
+end
+
+@htmx struct _PrecompileServiceGroup
+    @include child = _PrecompileServiceChild()
+end
+
+@htmx struct _PrecompileServiceApp
+    @include group = _PrecompileServiceGroup()
+end
+
+function _precompile_service_paths()
+    app = _PrecompileServiceApp()
+    try
+        single = service_plan(_PrecompileServiceApp,
+            [ServiceSlice(:reader; routes=[r"^/group/child"])])
+        split = service_plan(_PrecompileServiceApp, [
+            ServiceSlice(:reader; routes=[r"^/group/child"], forwards=[:update => :writer]),
+            ServiceSlice(:writer; routes=[:update], owns=[:state]),
+        ]; resources=[:state => [:update]])
+        runtime = ServiceRuntime(single, :reader, app;
+            token="precompile-token", contract="precompile/1")
+        r_plain = runtime(HTTP.Request("GET", "/group/child/plain/ok"))
+        r_node = runtime(HTTP.Request("GET", "/group/child", ["HX-Request" => "true"]))
+        r_miss = runtime(HTTP.Request("GET", "/missing"))
+        r_plain.status == 200 && r_node.status == 200 && r_miss.status == 404 ||
+            error("service workload answered $((r_plain.status, r_node.status, r_miss.status))")
+        drain_service!(runtime; timeout=1) || error("service workload did not drain")
+        fwd_runtime = ServiceRuntime(split, :reader, app;
+            endpoints=Dict(:writer => "http://127.0.0.1:1"),
+            token="precompile-token", contract="precompile/1")
+        drain_service!(fwd_runtime; timeout=1) || error("forwarded service workload did not drain")
+        writer_runtime = ServiceRuntime(split, :writer, app;
+            token="precompile-token", contract="precompile/1")
+        drain_service!(writer_runtime; timeout=1) || error("writer service workload did not drain")
+        # Deeper `@include` chains hit `Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry}`
+        # with `NTuple{D,DataType}` keys; precompile depths 3–4 once here.
+        D = Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry}
+        for K in (Tuple{DataType,Symbol,NTuple{3,DataType}},
+                  Tuple{DataType,Symbol,NTuple{4,DataType}})
+            precompile(get, (D, K, Nothing))
+            precompile(setindex!, (D, _ReflectParamEntry, K))
+        end
+    finally
+        lock(_root_providers_lock) do
+            delete!(_root_providers, _PrecompileServiceApp)
+            delete!(_semantic_root_types, _PrecompileServiceApp)
+        end
+        delete!(_root_templates, _PrecompileServiceApp)
+        delete!(_operation_policies, _PrecompileServiceApp)
+        delete!(_included_type_parents, _PrecompileServiceGroup)
+        delete!(_included_type_parents, _PrecompileServiceChild)
+        for T in (_PrecompileServiceApp, _PrecompileServiceGroup, _PrecompileServiceChild)
+            lock(_property_descriptors_memo.lock) do
+                delete!(_property_descriptors_memo.entries, T)
+            end
+            lock(_semantic_descriptor_memo.lock) do
+                delete!(_semantic_descriptor_memo.entries, T)
+            end
+        end
+    end
+    nothing
+end
+
 @setup_workload let rows = [(; id=i, name="row $i", amount=i / 10) for i in 1:2]
     @compile_workload begin
         _precompile_page_paths()
@@ -135,6 +209,7 @@ end
         catch err
             @warn "HTMXObjects could not precompile `serve`'s request path; an app's first served request compiles it" exception=(err, catch_backtrace())
         end
+        _precompile_service_paths()
         table = master_detail_table(["Name", "Amount"], rows;
             key=x -> x.id, master=x -> h.tr(h.td(x.name), number_cell(x.amount)),
             detail=x -> h.p(x.name), id="precompile-table")

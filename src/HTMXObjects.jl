@@ -138,7 +138,8 @@ const ROUTER = HTTP.Router()
 # (`_register_get_route!`), so a plain GET that reaches a resume-only GET is
 # answered by whatever `ROUTER` would have matched without it.
 struct _NoGetRoute end
-const _GET_ROUTER = HTTP.Router(_ -> _NoGetRoute(), _ -> _NoGetRoute())
+_no_get_route(_) = _NoGetRoute()
+const _GET_ROUTER = HTTP.Router(_no_get_route, _no_get_route)
 
 """
     Verb{V}
@@ -19752,10 +19753,11 @@ end
 # and `@include` registration paths go through one rule.
 function _route_path(prefix::AbstractString, name::Symbol, param_strs::AbstractVector)
     segs = String[]
-    isempty(prefix) || push!(segs, prefix)
+    pstr = String(prefix)
+    isempty(pstr) || push!(segs, pstr)
     name === :index || push!(segs, string(name))
     for p in param_strs
-        push!(segs, "{" * p * "}")
+        push!(segs, "{" * string(p)::String * "}")
     end
     isempty(segs) ? "/" : "/" * join(segs, "/")
 end
@@ -19816,7 +19818,7 @@ end
 # trailing-default positions for shortened-route emission. Identical block
 # previously inlined in both top-level and included registration paths.
 function _route_param_shape(positional_indices)
-    param_strs = [string(first(DynamicObjects.extractnames(idx))) for idx in positional_indices]
+    param_strs = String[string(first(DynamicObjects.extractnames(idx))) for idx in positional_indices]
     n_params = length(param_strs)
     default_positions = Int[]
     for (j, idx) in enumerate(positional_indices)
@@ -19834,12 +19836,23 @@ end
 # non-indexed / zero-arg indexed / kwargs-only / general-with-trailing-default
 # shortening) in one place. Both `_register_routes` (top-level) and
 # `_register_included_routes` (nested @include) funnel here.
-function _register_one_route(OwnerT, RouteT, chain::Vector, prefix::AbstractString,
-                              mount_prefix::AbstractString, name::Symbol, info,
+function _register_one_route(OwnerT::Type, RouteT::Type, chain::Vector, prefix::AbstractString,
+                              mount_prefix::AbstractString, name::Symbol, @nospecialize(info),
                               method::AbstractString, record_dir, record_base::AbstractString,
                               root_provider::RootProvider,
                               operation_policy::OperationPolicy;
                               selection=nothing)
+    _register_one_route_impl(OwnerT, RouteT, chain, String(prefix), String(mount_prefix),
+                             name, info, String(method), record_dir, String(record_base),
+                             root_provider, operation_policy, selection)
+end
+
+function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, prefix::String,
+                                  mount_prefix::String, name::Symbol, @nospecialize(info),
+                                  method::String, record_dir, record_base::String,
+                                  root_provider::RootProvider,
+                                  operation_policy::OperationPolicy,
+                                  selection)
     positional_indices = Any[]
     has_kwargs = false
     # The first positional index of every route is the injected
@@ -20001,22 +20014,23 @@ function _walk_route_meta(IterT, recurse_nested, register_route)
     end
 end
 
-function _register_routes(T; prefix="", record_dir=nothing, record_base::String="",
+function _register_routes(T::Type; prefix="", record_dir=nothing, record_base::String="",
         parent_chain=Any[], root_provider=_registered_root_provider(T, RootProvider()),
         operation_policy=get(_operation_policies, T, OperationPolicy()), selection=nothing)
-    mount_prefix = _mount_prefix(prefix)
+    pstr = String(prefix)
+    mount_prefix = _mount_prefix(pstr)
     _with_route_registration_pass() do
         _walk_route_meta(T,
             (name, info, nested_type) -> begin
-                nested_prefix, step = _nested_prefix_and_step(T, name, info, prefix)
+                nested_prefix, step = _nested_prefix_and_step(T, name, info, pstr)
                 chain = vcat(parent_chain, [step])
                 _register_included_routes(T, nested_type, chain, nested_prefix, record_dir;
                                           root_prefix=mount_prefix, record_base, root_provider,
                                           operation_policy, selection)
             end,
-            (name, info, method) -> _register_one_route(T, T, Symbol[], prefix,
-                mount_prefix, name, info, method, record_dir, record_base,
-                root_provider, operation_policy; selection),
+            (name, info, method) -> _register_one_route_impl(T, T, Any[], pstr,
+                mount_prefix, name, info, String(method), record_dir, record_base,
+                root_provider, operation_policy, selection),
         )
     end
 end
@@ -20605,7 +20619,7 @@ end
 # `root_prefix` is the parent's mount prefix (with leading "/") — passed verbatim
 # to the handler so `ParentT(; __prefix__=root_prefix)` constructs correctly,
 # and the parent's `@include` desugar then threads `/<name>` per nesting level.
-function _register_included_routes(ParentT, NestedT, chain::Vector, prefix::String,
+function _register_included_routes(ParentT::Type, NestedT::Type, chain::Vector, prefix::String,
         record_dir; root_prefix::String="", record_base::String="",
         root_provider=_registered_root_provider(ParentT, RootProvider()),
         operation_policy=get(_operation_policies, ParentT, OperationPolicy()), selection=nothing)
@@ -20618,9 +20632,9 @@ function _register_included_routes(ParentT, NestedT, chain::Vector, prefix::Stri
                 nested_prefix, record_dir; root_prefix, record_base, root_provider,
                 operation_policy, selection)
         end,
-        (name, info, method) -> _register_one_route(ParentT, NestedT, chain,
-            prefix, root_prefix, name, info, method, record_dir, record_base,
-            root_provider, operation_policy; selection),
+        (name, info, method) -> _register_one_route_impl(ParentT, NestedT, chain,
+            prefix, root_prefix, name, info, String(method), record_dir, record_base,
+            root_provider, operation_policy, selection),
     )
 end
 
@@ -20879,10 +20893,23 @@ _reflect_param_props(OwnerT, method, parent_stack, cache=_ReflectCache()) =
 # (`OwnerT` itself for a local one), or `nothing` when no type in the chain
 # declares it. `reflect`'s param descriptor has no such field; the `/schema`
 # document keys its shared params on it.
-function _reflect_param_entry(cache::_ReflectCache, OwnerT, method, parent_stack)
+function _dict_get_param_entry(d::Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry},
+                               @nospecialize(key::Tuple{Type,Symbol,Tuple}))
+    get(d, key, nothing)
+end
+function _dict_set_param_entry!(d::Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry},
+                                @nospecialize(key::Tuple{Type,Symbol,Tuple}),
+                                entry::_ReflectParamEntry)
+    d[key] = entry
+end
+
+function _reflect_param_entry(cache::_ReflectCache, OwnerT::Type, method, parent_stack)
     src = _reflect_kw_source(method)
-    get!(() -> _build_reflect_param_props(OwnerT, src, parent_stack, cache),
-         cache.param_props, (OwnerT, src, Tuple(parent_stack)))
+    key = (OwnerT, src, Tuple(parent_stack))
+    entry = _dict_get_param_entry(cache.param_props, key)
+    entry === nothing || return entry
+    entry = _build_reflect_param_props(OwnerT, src, parent_stack, cache)
+    _dict_set_param_entry!(cache.param_props, key, entry)
 end
 
 function _build_reflect_param_props(OwnerT, src, parent_stack, cache)
@@ -20926,17 +20953,21 @@ end
 # transport view and the hierarchical semantic graph derive a route from the
 # SAME body — two walks, one answer. Anything route-shaped that needs a
 # descriptor calls this; nobody re-derives paths or params locally.
-function _reflect_route(IterT, name::Symbol, info, method, prefix, parent_stack,
-                        cache=_ReflectCache())
+function _reflect_route(IterT::Type, name::Symbol, @nospecialize(info), method::AbstractString,
+                        prefix::AbstractString, parent_stack, cache=_ReflectCache())
+    mstr = String(method)
+    pstr = String(prefix)
     route_doc = _decl_doc(info)
     arg_docs = isnothing(route_doc) ? Dict{Symbol,String}() :
                _parse_arguments_section(route_doc)
-    path_params, kwargs = _reflect_call_params(IterT, info, method, arg_docs)
-    param_strs = [string(p.name) for p in path_params]
-    path = _route_path(prefix, name, param_strs)
-    params = vcat(path_params, kwargs,
-                  _reflect_param_props(IterT, method, parent_stack, cache))
-    (verb=Symbol(method), path=path, name=name, doc=route_doc, params=params)
+    path_params, kwargs = _reflect_call_params(IterT, info, mstr, arg_docs)
+    param_strs = String[string(p.name) for p in path_params]
+    path = _route_path(pstr, name, param_strs)
+    params = NamedTuple[]
+    append!(params, path_params)
+    append!(params, kwargs)
+    append!(params, _reflect_param_props(IterT, mstr, parent_stack, cache))
+    (verb=Symbol(mstr), path=path, name=name, doc=route_doc, params=params)
 end
 
 function _reflect_walk!(acc, IterT, prefix, parent_stack=Any[];
@@ -20966,7 +20997,7 @@ ergonomic entry point for schema-autogen
 (the KB-MCP), docs, and tooling; mirrors the registration walk so paths/verbs
 match what `route!` registers.
 """
-function reflect(::Type{T}) where {T}
+function reflect(T::Type)
     hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return NamedTuple[]
     acc = NamedTuple[]
     _reflect_walk!(acc, T, "")
@@ -21072,7 +21103,7 @@ _select_patterns(ps) = Regex[ps...]
 # Owner-aware inventory: `(leaf-type, descriptor)` pairs. `reflect` drops the
 # owner (its descriptor contract is fixed); precompilation needs it, because
 # the handler method is keyed on the leaf struct that declares the route.
-function _route_inventory(::Type{T}) where {T}
+function _route_inventory(T::Type)
     inv = Tuple{Type,NamedTuple}[]
     hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return inv
     _reflect_walk!(inv, T, ""; enrich=(owner, route, _parents) -> (owner, route))
@@ -21082,23 +21113,25 @@ end
 # Strip a full URL down to its path, then drop query/fragment. Accepts plain
 # paths unchanged, so `"/agents/x"`, `"/agents/x?a=1"` and
 # `"http://127.0.0.1:8080/agents/x"` all resolve to `"/agents/x"`.
-function _url_path_only(u::AbstractString)
+function _url_path_only(u::AbstractString)::String
     s = String(u)
     i = findfirst("://", s)
     if i !== nothing
         j = findnext('/', s, last(i) + 1)
         s = j === nothing ? "/" : s[j:end]
     end
-    s = first(split(s, '#'; limit=2))
-    s = first(split(s, '?'; limit=2))
+    s = String(first(split(s, '#'; limit=2)))
+    s = String(first(split(s, '?'; limit=2)))
     isempty(s) ? "/" : s
 end
 
-_split_segments(path::AbstractString) =
-    filter(!isempty, split(path, '/'; keepempty=false))
+_split_segments(path::String) =
+    SubString{String}[seg for seg in split(path, '/'; keepempty=false) if !isempty(seg)]
+_split_segments(path::AbstractString) = _split_segments(String(path))
 
-_is_param_segment(seg::AbstractString) =
+_is_param_segment(seg::Union{String,SubString{String}}) =
     startswith(seg, "{") && endswith(seg, "}")
+_is_param_segment(seg::AbstractString) = _is_param_segment(String(seg))
 
 # Resolve one concrete URL against the inventory. A route matches when every
 # segment aligns: template `{param}` segments match anything, other segments
@@ -21110,7 +21143,7 @@ function _match_url(inv::AbstractVector{Tuple{Type,NamedTuple}}, url::AbstractSt
     segs = _split_segments(_url_path_only(url))
     scored = Tuple{Int,Tuple{Type,NamedTuple}}[]
     for entry in inv
-        tsegs = _split_segments(entry[2].path)
+        tsegs = _split_segments(entry[2].path::String)
         length(tsegs) == length(segs) || continue
         exact = 0
         ok = true
@@ -21135,8 +21168,7 @@ end
 # `nothing` selects the whole inventory. Anything resolving to zero routes is
 # an `ArgumentError` — a warm list that silently matches nothing is how a
 # hand-rolled list rots unnoticed.
-function _resolve_collection(::Type{T}, coll) where {T}
-    inv = _route_inventory(T)
+function _resolve_collection_from_inventory(inv::Vector{Tuple{Type,NamedTuple}}, coll)
     entries = _resolve_entries(inv, coll)
     seen = Set{Tuple{Type,Symbol,Symbol,String}}()
     out = Tuple{Type,NamedTuple}[]
@@ -21147,6 +21179,10 @@ function _resolve_collection(::Type{T}, coll) where {T}
         push!(out, (owner, route))
     end
     out
+end
+
+function _resolve_collection(T::Type, coll)
+    _resolve_collection_from_inventory(_route_inventory(T), coll)
 end
 
 _resolve_entries(inv, ::Nothing) = inv
@@ -21735,13 +21771,13 @@ prewarm_workload!(root; kwargs...) = _prewarm_workload!(root, nothing; kwargs...
 prewarm_workload!(streams::Function, root; kwargs...) =
     _prewarm_workload!(root, streams; kwargs...)
 
-function _semantic_request_context_param(param, SourceT, cache=nothing)
-    descriptor = _property_descriptor(SourceT, param.name)
+function _semantic_request_context_param(@nospecialize(param), SourceT::Type, cache=nothing)
+    descriptor = _property_descriptor(SourceT, param.name::Symbol)
     descriptor === nothing && return nothing
     domain = get(descriptor, :domain, nothing)
     domain === nothing && return nothing
     get(domain, :kind, :unrestricted) === :declared || return nothing
-    _reflect_local_param(cache, SourceT, param.name) === nothing && return nothing
+    _reflect_local_param(cache, SourceT, param.name::Symbol) === nothing && return nothing
     # A lowered @param property does not retain its output annotation in its
     # domain descriptor. Its request parameter still knows the container type.
     domain = merge(domain, (; multiple=get(domain, :multiple, false) || _vector_param(param.type)))
@@ -21753,24 +21789,27 @@ function _semantic_request_context_param(param, SourceT, cache=nothing)
     ))
 end
 
-function _semantic_param(param, property, owner, parent_stack, cache)
+function _semantic_param(@nospecialize(param), @nospecialize(property), owner::Type, parent_stack, cache)
     if property !== nothing
         inputs = get(property, :inputs, NamedTuple[])
-        input = findfirst(candidate -> candidate.name === param.name, inputs)
-        if input !== nothing
-            semantic_input = inputs[input]
-            return merge(param, (kind=get(semantic_input, :kind, nothing),
-                                 domain=get(semantic_input, :domain, nothing)))
+        pname = param.name::Symbol
+        for semantic_input in inputs
+            if semantic_input.name === pname
+                return merge(param, (kind=get(semantic_input, :kind, nothing),
+                                     domain=get(semantic_input, :domain, nothing)))
+            end
         end
     end
-    for SourceT in (owner, Iterators.reverse(parent_stack)...)
-        promoted = _semantic_request_context_param(param, SourceT, cache)
+    promoted = _semantic_request_context_param(param, owner, cache)
+    promoted === nothing || return promoted
+    for i in lastindex(parent_stack):-1:firstindex(parent_stack)
+        promoted = _semantic_request_context_param(param, parent_stack[i]::Type, cache)
         promoted === nothing || return promoted
     end
     merge(param, (kind=nothing, domain=nothing))
 end
 
-function _semantic_context_param(input, verb::Symbol)
+function _semantic_context_param(@nospecialize(input), verb::Symbol)
     source = get(input, :source, nothing)
     source isa NamedTuple || throw(ArgumentError(
         "semantic context input $(repr(input.name)) has no source descriptor"))
@@ -21794,22 +21833,41 @@ function _semantic_context_param(input, verb::Symbol)
      context_scope=get(input, :scope, :object))
 end
 
-function _semantic_context_params(property, verb::Symbol)
+function _semantic_context_params(@nospecialize(property), verb::Symbol)
     property === nothing && return NamedTuple[]
-    [_semantic_context_param(input, verb) for input in _operation_context_inputs(property)]
+    out = NamedTuple[]
+    for input in _operation_context_inputs(property)
+        push!(out, _semantic_context_param(input, verb))
+    end
+    out
 end
 
-function _semantic_route(owner, route, parent_stack, cache)
-    property = _property_descriptor(owner, route.name, route.verb)
-    context_params = _semantic_context_params(property, route.verb)
-    route_params = [_semantic_param(param, property, owner, parent_stack, cache)
-                    for param in route.params]
-    context_names = Set(param.name for param in context_params)
-    overlap = [param.name for param in route_params if param.name in context_names]
-    isempty(overlap) || throw(ArgumentError(string(
-        "semantic route $(route.verb) $(route.path) declares operation inputs that ",
-        "collide with inherited context inputs: $(join(map(repr, overlap), ", "))")))
-    params = vcat(context_params, route_params)
+function _semantic_route(owner::Type, @nospecialize(route), parent_stack, cache)
+    rname = route.name::Symbol
+    rverb = route.verb::Symbol
+    property = _property_descriptor(owner, rname, rverb)
+    context_params = _semantic_context_params(property, rverb)
+    route_params = NamedTuple[]
+    for param in route.params
+        push!(route_params, _semantic_param(param, property, owner, parent_stack, cache))
+    end
+    if !isempty(context_params)
+        context_names = Set{Symbol}()
+        for param in context_params
+            push!(context_names, param.name::Symbol)
+        end
+        overlap = Symbol[]
+        for param in route_params
+            pname = param.name::Symbol
+            pname in context_names && push!(overlap, pname)
+        end
+        isempty(overlap) || throw(ArgumentError(string(
+            "semantic route $(rverb) $(route.path) declares operation inputs that ",
+            "collide with inherited context inputs: $(join(map(repr, overlap), ", "))")))
+    end
+    params = NamedTuple[]
+    append!(params, context_params)
+    append!(params, route_params)
     merge(route, (owner=owner, params=params, property=property))
 end
 
@@ -21924,13 +21982,17 @@ end
 # A node's durable artifacts: properties DynamicObjects reports as materializing
 # to disk (`@mmap` / `@cached`). Projected from the DO descriptors already on
 # the node — not separately derived.
-_nav_resources(properties) =
-    NamedTuple[(; descriptor.name, descriptor.role,
-                 tier=descriptor.output.materialization.tier,
-                 type=descriptor.output.type,
-                 versioned=get(descriptor.semantics, :versioned, false))
-               for descriptor in properties
-               if descriptor.output.materialization.tier in (:mmap, :serialized)]
+function _nav_resources(properties::Vector{NamedTuple})
+    out = NamedTuple[]
+    for descriptor in properties
+        tier = descriptor.output.materialization.tier
+        (tier === :mmap || tier === :serialized) || continue
+        push!(out, (; descriptor.name, descriptor.role, tier,
+                      type=descriptor.output.type,
+                      versioned=get(descriptor.semantics, :versioned, false)))
+    end
+    out
+end
 
 """
     _semantic_graph(T, name, prefix, parent_stack; indexed, selection) -> NamedTuple
@@ -21956,32 +22018,39 @@ A type that is not a DynamicObjects type still yields a well-formed node with
 empty content — reflection describes what it finds and does not throw on a
 plain `struct` mounted somewhere in the tree.
 """
-function _semantic_graph(T, name::Symbol=nameof(T), prefix::AbstractString="",
+function _semantic_graph(T::Type, name::Symbol=nameof(T), prefix::AbstractString="",
                          parent_stack=Any[];
                          indexed::Bool=false,
                          selection::Vector{NamedTuple}=NamedTuple[],
                          cache=_ReflectCache())
-    path = _nav_path(isempty(prefix) ? "" : "/" * prefix)
+    pstr = String(prefix)
+    path = _nav_path(isempty(pstr) ? "" : "/" * pstr)
+    route_prefix = _nav_prefix_arg(path)
+    origin = _node_origin(T)
     is_dynamic = hasmethod(DynamicObjects.meta, Tuple{Type{T}})
     properties = is_dynamic ? _property_descriptors(T) : NamedTuple[]
     children = NamedTuple[]
+    routes = NamedTuple[]
     if is_dynamic
         _walk_route_meta(T,
             (child, info, nested_type) -> begin
-                nested_prefix, _step = _nested_prefix_and_step(T, child, info, prefix)
+                nested_prefix, _step = _nested_prefix_and_step(T, child, info, pstr)
                 child_selection = _nav_selection(T, child, info)
                 push!(children, _semantic_graph(nested_type, child, nested_prefix,
                                                 push!(copy(parent_stack), T);
                                                 indexed=!isempty(child_selection),
                                                 selection=child_selection, cache))
             end,
-            (_name, _info, _method) -> nothing)
+            (rname, info, method) -> begin
+                route = _reflect_route(T, rname, info, String(method), route_prefix, parent_stack, cache)
+                push!(routes, merge(_semantic_route(T, route, parent_stack, cache),
+                                    (; label=_humanize(rname), origin)))
+            end)
     end
     (; _nav_node(name, T, path; indexed, selection)...,
        properties,
        resources=_nav_resources(properties),
-       routes=_nav_routes(T, path, parent_stack; cache,
-           enrich=(owner, route, parents) -> _semantic_route(owner, route, parents, cache)),
+       routes,
        children)
 end
 
@@ -22008,7 +22077,7 @@ generic walker drop it without hardcoding the name. See
 [`internal_input`](@ref), which is the same predicate for a descriptor read
 straight from `DynamicObjects.property_descriptor`.
 """
-semantic_descriptor(::Type{T}) where {T} = _build_semantic_descriptor(T)
+semantic_descriptor(T::Type) = _build_semantic_descriptor(T)
 
 semantic_descriptor(obj) = semantic_descriptor(typeof(obj))
 
