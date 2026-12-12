@@ -63,6 +63,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.270
+
+- Following the same `gallery_grid` link again reveals its card or section
+  below the toolbar even after a search, tag filter or page change hides it.
+  If the target is still visible, following the same link keeps the filters.
+  Neither repeat adds a history entry.
+
 ## 0.1.269
 
 - `master_detail_table` accepts `ColumnIndex(i)` as a one-based

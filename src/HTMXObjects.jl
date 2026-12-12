@@ -49119,7 +49119,8 @@ controls, a link to a section none of whose cards shows reveals it: the
 search is cleared only if it hides all of the section's cards, the section's
 chips are released only if they then still do, and the page turns to its
 first card. A link to a card reveals the card. Both also apply when a page
-opens at the link, and a target scrolls to just below the sticky toolbar.
+opens at the link or a filter hides the target and the reader follows the
+same link again. The target scrolls to just below the sticky toolbar.
 
 A custom `card_renderer` builds its card with [`gallery_card`](@ref):
 the controller only sees `<article>` children of a section, and reads
@@ -49326,6 +49327,7 @@ gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
                 : want.every(t => tags.includes(t));
         };
         const filtered = c => c.hasAttribute('data-search-hidden') || c.hasAttribute('data-tag-hidden');
+        const shown = c => !filtered(c) && !c.hasAttribute('data-page-hidden');
 
         const setAttr = (el, name, on) => {
             if (on) el.setAttribute(name, ''); else el.removeAttribute(name);
@@ -49391,9 +49393,7 @@ gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
 
         const applySectionVisibility = () => sections().forEach(sec => {
             const allCards = sec.querySelectorAll(':scope > article');
-            const anyVisible = Array.from(allCards).some(c =>
-                !filtered(c) && !c.hasAttribute('data-page-hidden'));
-            setAttr(sec, 'data-empty', !anyVisible);
+            setAttr(sec, 'data-empty', !Array.from(allCards).some(shown));
         });
 
         const refresh = () => { applyFilter(); applyPagination(); applySectionVisibility(); };
@@ -49462,7 +49462,7 @@ gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
         // to the page of its first card. Returns whether anything changed.
         const revealSection = sec => {
             const own = Array.from(sec.querySelectorAll(':scope > article'));
-            if (own.some(c => !filtered(c) && !c.hasAttribute('data-page-hidden'))) return false;
+            if (own.some(shown)) return false;
             if (search && search.value && own.every(c => c.hasAttribute('data-search-hidden'))) {
                 search.value = ''; applyFilter();
             }
@@ -49472,18 +49472,35 @@ gallery_controls_script() = _SWIPE_ROW_SCRIPT * """
             if (first) turnTo(first);
             return true;
         };
-        const jumpToHash = () => {
+        const jumpToHash = (repeat = false) => {
             const id = decodeURIComponent((window.location.hash || '').slice(1));
             if (!id) return;
             const sel = 'article[data-id="' + CSS.escape(id) + '"], #' + CSS.escape(id);
             const target = gallery.querySelector(sel);
             if (!target) return;
-            const changed = sections().includes(target) ? revealSection(target)
-                : (revealCard(target.closest('article') || target), true);
+            const section = sections().includes(target);
+            const card = target.closest('article') || target;
+            if (repeat && (section ? !target.hasAttribute('data-empty') : shown(card))) return;
+            const changed = section ? revealSection(target) : (revealCard(card), true);
             if (changed) { applyPagination(); applySectionVisibility(); syncUrl(); }
             target.scrollIntoView({ block: 'start' });
         };
-        window.addEventListener('hashchange', jumpToHash);
+        window.addEventListener('hashchange', () => jumpToHash());
+        // Filtering keeps the fragment. Following the same address again
+        // fires no hashchange. Let the browser follow the link first, then
+        // reveal only a target it could not scroll to.
+        window.addEventListener('click', e => {
+            if (!location.hash || e.defaultPrevented || e.button !== 0 ||
+                e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+            const link = e.target instanceof Element && e.target.closest('a[href]');
+            const href = location.href;
+            if (!(link instanceof HTMLAnchorElement) || link.href !== href || link.hasAttribute('download')) return;
+            const target = link.getAttribute('target') ?? document.querySelector('base[target]')?.target;
+            if (target && target.toLowerCase() !== '_self') return;
+            setTimeout(() => {
+                if (!e.defaultPrevented && root.isConnected && location.href === href) jumpToHash(true);
+            }, 0);
+        });
 
         refresh();
         // A page opened at a section's or a card's `#id` shows it as well.
