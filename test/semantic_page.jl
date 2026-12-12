@@ -155,7 +155,7 @@ using TestItemRunner
         @browser(fit) = browser_module(; source=TWICE_JS, entry=:twice)
         @get index() = semantic_app(__self__; presentation=:tabs, select=TWO_TABS)
         "Twice"
-        @get result() = h.p(h.strong(bound(fit.total; digits=1); data_result="first"))
+        @get result() = with_caption("Double", h.p(h.strong(bound(fit.total; digits=1); data_result="first")))
         "Also twice"
         @get other() = h.p(h.strong(bound(fit.total; digits=1); data_other="first"))
     end
@@ -166,7 +166,7 @@ using TestItemRunner
         fit = (; total=3 * rate)
         @browser(fit) = browser_module(; source=TRIPLE_JS, entry=:triple)
         "Triple"
-        @get result() = h.p(h.strong(bound(fit.total; digits=1); data_result="second"))
+        @get result() = with_caption("Triple", h.p(h.strong(bound(fit.total; digits=1); data_result="second")))
         "Also triple"
         @get other() = h.p(h.strong(bound(fit.total; digits=1); data_other="second"))
     end
@@ -175,11 +175,13 @@ using TestItemRunner
         @include second = TwoAppsSecond()
         __page__(content) = HTMXObjects.pico_page(content; title="Two apps", lang="en",
             assets=:vendor, runtime=:linked)
-        @get index() = h.main(
+        @get index() = h.article(numbered(
+            h.p("Before the first picture."),
             h.section(semantic_app(first; presentation=:tabs, select=TWO_TABS)),
-            h.section(semantic_app(second; presentation=:tabs, select=TWO_TABS)))
-        @get one() = h.main(h.section(semantic_app(first; presentation=:tabs, select=TWO_TABS)))
-        @get without() = h.main(
+            h.p("Between the pictures."),
+            h.section(semantic_app(second; presentation=:tabs, select=TWO_TABS))))
+        @get one() = h.section(semantic_app(first; presentation=:tabs, select=TWO_TABS))
+        @get without() = h.div(
             h.section(semantic_app(first; presentation=:tabs, select=TWO_TABS, url_state=false)),
             h.section(semantic_app(second; presentation=:tabs, select=TWO_TABS)))
     end
@@ -654,6 +656,22 @@ end
     @test_throws "url_state= keeps the inputs of presentation=:tabs" semantic_app(app; url_state=true)
     @test_throws "url_state must be true or false" semantic_app(app; presentation=:tabs, url_state=1,
         select=entry -> entry.name !== :index)
+end
+
+@testitem "a numbered article with two sidebar apps leaves the main landmark to the page shell" setup=[SemanticPageFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects
+    route!(TwoAppsPage(); operation_policy=:blocking)
+    static = StaticExport(; controls=:disable, runtime=:linked, audience=:public)
+    html = String(HTMXObjects._response_bytes(dispatch(:GET, "/"; static)))
+    @test count(r"<main\b", html) == 1
+    @test count(r"<div id=\"htmxo-semantic-page-[^\"]+-content\">", html) == 2
+    @test count("class=\"tabset htmxo-app-layout\"", html) == 2
+    @test [m[1] for m in eachmatch(r"htmxo-caption-number\">(Figure \d+):", html)] == ["Figure 1", "Figure 2"]
+
+    response = dispatch(:GET, "/"; headers=["Accept" => "text/markdown"], report=true)
+    report = String(HTMXObjects._response_bytes(response))
+    @test occursin("Figure 1: Double", report)
+    @test occursin("Figure 2: Triple", report)
 end
 
 @testitem "apps on one page keep their inputs and open tab under their own names in the page address" setup=[SemanticPageFixtures] tags=[:unit, :semantic] begin
@@ -1168,6 +1186,9 @@ end
           const tab = (i, name) => document.querySelectorAll('.tabset')[i].querySelector('a[data-tab-name="' + name + '"]').click();
           const step = sessionStorage.getItem('htmxo-test-step');
           try {
+            if (document.querySelectorAll('main').length !== 1 ||
+                document.querySelectorAll('main article .htmxo-semantic-page .tabset > aside').length !== 2)
+              throw new Error('expected one main landmark containing both sidebar apps');
             if (step === null) {
               await until(() => text('[data-result=first]') === '6.0' && text('[data-result=second]') === '30.0', 'first');
               await sleep(300);
