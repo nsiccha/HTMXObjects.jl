@@ -165,21 +165,46 @@ end
             chip('custom', 'blue').click();
             check('any-widens', shown('custom') === 'blue1,both1,red1');
             chip('custom', 'blue').click(); chip('custom', 'red').click();
-            // Following a card's #anchor reveals it past the chips.
+            // Follow a real link from Beta to Alpha twice, hiding Alpha
+            // again without changing the fragment between clicks.
+            const link = document.querySelector('#b a[href="#a"]');
+            const card = document.getElementById('a');
+            const entries = history.length;
+            const revealed = () => card.offsetHeight > 0 && !on('demo', 'web')
+                && !search.value && !location.search && location.hash === '#a';
+            const clickAgain = () => new Promise(resolve => {
+                link.click();
+                setTimeout(resolve, 0);
+            });
             chip('demo', 'web').click();
+            type('beta');
             check('web-only', shown('demo') === 'b');
-            window.addEventListener('hashchange', () => setTimeout(() => {
-                check('hash-reveals', shown('demo').split(',').includes('a') && !on('demo', 'web'));
+            window.addEventListener('hashchange', async () => {
+                check('hash-reveals', revealed() && history.length === entries + 1);
+                type('beta');
+                check('hidden-again', card.offsetHeight === 0 && location.hash === '#a');
+                link.addEventListener('click', e => e.preventDefault(), {once: true});
+                await clickAgain();
+                check('cancelled-keeps-filter', !card.offsetHeight && search.value === 'beta');
+                await clickAgain();
+                check('repeat-reveals', revealed() && history.length === entries + 1);
+                const gap = card.getBoundingClientRect().top
+                    - document.querySelector('.htmxo-gallery-toolbar').getBoundingClientRect().bottom;
+                check('repeat-below-toolbar', gap >= -0.5 && gap <= 17);
+                type('stan');
+                await clickAgain();
+                check('repeat-visible-keeps-search', search.value === 'stan' && shown('demo') === 'a,b');
                 finish();
-            }, 0));
-            location.hash = 'a';
+            }, {once: true});
+            link.click();
         });
         """))
+        render_link(it) = it.id == "b" ? gallery_card(it)(h.a("Earlier card"; href="#a")) : default_gallery_card(it)
         page = htmx(
-            gallery_grid(g.items; section_titles=g.section_titles, tag_filters=true),
+            gallery_grid(g.items; section_titles=g.section_titles, tag_filters=true, card_renderer=render_link),
             gallery_grid(cg.items; card_renderer=render, tag_filters=true, tag_match=:any,
                          search=false, pagination=false),
-            driver; pico_version=nothing,
+            h.div(; style="height: 2000px"), driver; pico_version=nothing,
             hyperscript_version=nothing, feedback=false, compose=false, overlay=false)
         # Serve the static export as plain files would be: no app behind it.
         exported = repr("text/html", static_transform(page, StaticExport(; controls=:remove)))
@@ -190,7 +215,7 @@ end
                 HTTP.Response(200, ["Content-Type" => "text/html"], exported) : HTTP.Response(404)
         end
         try
-            for (query, n) in (("", 21), ("?tag.demo=bayes,stan", 3))
+            for (query, n) in (("", 26), ("?tag.demo=bayes,stan", 3))
                 dom = mktempdir() do profile
                     dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=5000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/$query`)
                 end
@@ -276,6 +301,11 @@ end
             await go('pkgs');
             check('page-turns', info().startsWith('Page 3') && shown('pkgs') === 'e,f' && !visible('demo'));
             check('page-in-url', new URLSearchParams(location.search).get('page') === '3');
+            document.querySelector('[data-role="prev"]').click();
+            check('page-hides-section', !visible('pkgs') && location.hash === '#pkgs');
+            document.querySelector('a[href="#pkgs"]').click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            check('repeat-section', shown('pkgs') === 'e,f' && belowToolbar('pkgs'));
             psSel.value = '0'; psSel.dispatchEvent(new Event('change', {bubbles: true}));
             type('julia');
             await go('demo');
@@ -298,7 +328,8 @@ end
         """))
         # Two cards a page, and room below the gallery to scroll its last
         # section to the top of the window.
-        page = htmx(gallery_grid(g.items; section_titles=g.section_titles, tag_filters=true,
+        page = htmx(h.a("Packages"; href="#pkgs"),
+                    gallery_grid(g.items; section_titles=g.section_titles, tag_filters=true,
                                  page_size=2, page_sizes=(2, 0)),
                     h.div(; style="height: 2000px"), driver; pico_version=nothing,
                     hyperscript_version=nothing, feedback=false, compose=false, overlay=false)
@@ -310,7 +341,7 @@ end
                 HTTP.Response(200, ["Content-Type" => "text/html"], body) : HTTP.Response(404)
         end
         try
-            for (fragment, n) in (("", 9), ("#pkgs", 2))
+            for (fragment, n) in (("", 11), ("#pkgs", 2))
                 dom = mktempdir() do profile
                     dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1000,600 --virtual-time-budget=5000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/$fragment`)
                 end
