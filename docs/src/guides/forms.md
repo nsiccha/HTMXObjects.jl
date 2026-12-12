@@ -83,9 +83,10 @@ checks = (
 foreach(println, pairs(checks))
 ```
 
-`linput` supplies the label, input name and value. `get_form` sets the endpoint
-and targets `#results`. Provide that element and load HTMX on the page, for
-example through the `htmx` shell.
+`linput` supplies the label, input name and value. It does not infer an HTTP
+endpoint from that name. Here `get_form` owns the request and targets an element
+whose ID is `results`; the containing page must provide that element and the
+HTMX runtime, for example through its `htmx` page shell.
 
 Pass visible controls as positional children of `get_form` or `post_form`.
 They appear before the submit button. Extra non-attribute keyword arguments
@@ -95,14 +96,16 @@ parameters already supplied by visible controls.
 
 ## Refreshing a tab
 
-Opening a tab or committing a valid edit requests a missing or outdated visible
-result on the next browser turn once dependent controls settle. Scrolling to
-it waits 300 ms. Moving focus sends nothing.
+Committing a valid edit (for example, on blur) refreshes the visible tab on the
+next browser turn once dependent controls settle. Results ready within the
+default 100 ms return inline. Otherwise, progress appears beside the previous
+result and replaces it after `progress_after` seconds (default 3). With
+Treebars 0.1.5 or later, ordinary HTML arrives on the page stream.
+The browser fetches responses carrying htmx headers or recorded errors over HTTP.
 
-Results ready within 100 ms by default return inline. Otherwise progress appears
-beside the previous result, replacing it after `progress_after` seconds (default 3).
-With Treebars 0.1.5 or later, ordinary HTML streams in. Responses with htmx
-headers or recorded errors use HTTP.
+With valid, settled inputs, opening a tab by click, tap, Enter or Space
+requests a missing or outdated visible server result on the next browser
+turn. Scrolling to a result waits 300 ms. Moving focus sends nothing.
 
 ## Opening a result after a mutation
 
@@ -119,13 +122,11 @@ keep their values. Omit `fit` to open the tab with the current selection.
 
 ## Several apps on one page
 
-A generated tabbed app places its tab bar above its shared-input sidebar
-and selected result. The bar uses the width of that app, including when
-embedded in an article. Labels wrap onto another row when the space runs out.
+In `presentation=:tabs`, tabs span the app above its shared-input sidebar and result,
+even in an article. Labels wrap as needed.
 
-A `presentation=:tabs` page keeps the inputs the reader set and its open tab in
-the page address (`?rate=5&tab=other`), so a reload or a shared link reopens
-it. A page can show several such apps, each a mounted object:
+The address (`?rate=5&tab=other`) restores inputs and the open tab on reload
+or sharing. Mount each app separately to show several together.
 
 ```@example forms
 @htmx struct Melt
