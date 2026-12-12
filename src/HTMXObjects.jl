@@ -47492,12 +47492,16 @@ button beats Pico's unlayered `button` rule. [`htmx`](@ref) includes it.
 """
 toast_styles() = h.style(Raw(raw"""
 .htmxo-toasts {
-    position: fixed; inset-block-end: 1rem; inset-inline-end: 1rem; z-index: 9999;
+    position: fixed; z-index: 9999; pointer-events: none;
+    inset-block-end: calc(1rem + var(--htmxo-toast-bottom, 0px));
+    inset-inline-end: calc(1rem + var(--htmxo-toast-end, 0px));
     display: flex; flex-direction: column; align-items: flex-end; gap: .5rem;
-    max-width: min(28rem, calc(100vw - 2rem)); pointer-events: none;
+    max-width: min(28rem, calc(var(--htmxo-toast-width, 100vw) - 2rem));
+    max-height: calc(var(--htmxo-toast-height, 100vh) - 2rem);
 }
 .htmxo-toast {
     pointer-events: auto; display: flex; align-items: flex-start; gap: .5rem;
+    min-height: 0;
     padding: .5rem .4rem .5rem .85rem; border-radius: .3rem; font-size: .9em; line-height: 1.4;
     background: var(--pico-card-background-color, Canvas); color: var(--pico-color, CanvasText);
     border: 1px solid var(--pico-muted-border-color, color-mix(in srgb, currentColor 25%, transparent));
@@ -47508,7 +47512,7 @@ toast_styles() = h.style(Raw(raw"""
 .htmxo-toast-show { opacity: 1; transform: none; }
 .htmxo-toast-success { border-inline-start-color: var(--htmxo-success, #2a9d8f); }
 .htmxo-toast-error { border-inline-start-color: var(--htmxo-error, #e76f51); }
-.htmxo-toast > span { flex: 1; overflow-wrap: anywhere; }
+.htmxo-toast > span { flex: 1; overflow-wrap: anywhere; align-self: stretch; overflow: auto; }
 .htmxo-toast > .htmxo-toast-close {
     width: auto; margin: 0; padding: 0 .3rem; border: none; border-radius: .2rem;
     background: transparent; color: inherit; font: inherit; line-height: 1.4;
@@ -47581,6 +47585,34 @@ toast_script() = h.script(Raw(raw"""
         if (raw !== textsRaw) { textsRaw = raw; textsRead = raw ? JSON.parse(raw) : ENGLISH; }
         return textsRead;
     }
+    // Fixed positioning follows the layout viewport. A pinch can leave its
+    // whole bottom corner off screen, even at a scale below 1 on a phone.
+    var view = window.visualViewport, bounds;
+    function placeToasts() {
+        var r = document.getElementById('htmxo-toasts');
+        if (!view || !r || !r.firstElementChild) return;
+        var root = document.documentElement;
+        if (!bounds && root.clientWidth <= view.width && root.clientHeight <= view.height) return;
+        var end = getComputedStyle(r).direction === 'rtl' ? view.offsetLeft :
+            root.clientWidth - view.offsetLeft - view.width;
+        var bottom = root.clientHeight - view.offsetTop - view.height;
+        if (!bounds) {
+            // Share the measurements across replacements of the live region.
+            var style = document.createElement('style');
+            style.textContent = '.htmxo-toasts{}';
+            document.head.appendChild(style);
+            if (!style.sheet) { style.remove(); return; }
+            bounds = style.sheet.cssRules[0].style;
+        }
+        bounds.setProperty('--htmxo-toast-end', Math.max(0, end) + 'px');
+        bounds.setProperty('--htmxo-toast-bottom', Math.max(0, bottom) + 'px');
+        bounds.setProperty('--htmxo-toast-width', view.width + 'px');
+        bounds.setProperty('--htmxo-toast-height', view.height + 'px');
+    }
+    if (view) {
+        view.addEventListener('resize', placeToasts);
+        view.addEventListener('scroll', placeToasts);
+    }
     // The live region exists before the first message, so screen readers
     // announce it; a swap that replaced the body gets a fresh one.
     function region() {
@@ -47635,6 +47667,7 @@ toast_script() = h.script(Raw(raw"""
             arm();
         } };
         region().appendChild(t);
+        placeToasts();
         void t.offsetWidth;
         t.classList.add('htmxo-toast-show');
         arm();
