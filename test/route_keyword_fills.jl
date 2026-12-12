@@ -9,6 +9,7 @@ using TestItemRunner
 @testmodule RouteKeywordFillFixtures begin
 using HTMXObjects
 export KeywordFillApp, SEARCH_RUNS, FILL_DEFAULT_LIMIT
+export KeywordBindingApp, SENTINEL_RUNS
 
 const SEARCH_RUNS = Ref(0)
 const FILL_DEFAULT_LIMIT = 50
@@ -27,6 +28,57 @@ FILL_NONCONST_COUNT = 7
               second::String=first) =
         string(echo, "|", count, "|", tags, "|", first, "|", second)
 end
+
+const SENTINEL_RUNS = Ref(0)
+@htmx struct KeywordBindingApp
+    @get from_missing(; missing::String="NA", label=missing) =
+        h.p(string(missing, "|", label))
+    @get from_nothing(; nothing::String="NA", label=nothing) =
+        h.p(string(nothing, "|", label))
+    @options label = ("custom",)
+    @get typed_missing(; missing::String="NA", label::String=missing) =
+        h.p(string(missing, "|", label))
+    @get typed_nothing(; nothing::String="NA", label::String=nothing) =
+        h.p(string(nothing, "|", label))
+    @get sentinels(; a=missing, b=nothing) =
+        (SENTINEL_RUNS[] += 1; string(a, "|", b))
+end
+end
+
+@testitem "missing and nothing in a route default can name an earlier argument" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
+    using HTMXObjects
+    route!(KeywordBindingApp(); operation_policy=:blocking)
+    function fragment(url)
+        r = dispatch(:GET, url; headers=["HX-Request" => "true"])
+        @test r.status == 200
+        # A handler type error also returns 200 with an error fragment.
+        String(r.body)
+    end
+    for source in ("missing", "nothing"), prefix in ("from", "typed")
+        path = "/$(prefix)_$source"
+        @test fragment(path) == "<p>NA|NA</p>"
+        @test fragment("$path?$source=absent") == "<p>absent|absent</p>"
+        @test fragment("$path?label=custom&$source=absent") == "<p>absent|custom</p>"
+    end
+    # Only a submitted label is checked against the declared options.
+    @test dispatch(:GET, "/typed_missing?label=absent").status == 400
+    @test fragment("/sentinels") == "missing|nothing"
+    @test fragment("/sentinels?a=x&b=y") == "x|y"
+end
+
+@testitem "genuine missing and nothing defaults share the explicit call's memo entry" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
+    using HTMXObjects, HTTP
+    app = KeywordBindingApp()
+    target = (context=nothing, root=app, leaf=app)
+    verb = Verb{:GET}()
+    SENTINEL_RUNS[] = 0
+    result = HTMXObjects._run_operation(target, KeywordBindingApp, :sentinels, verb,
+        HTTP.Request("GET", "/sentinels"), 0, 0; operation_policy=OperationPolicy(:blocking))
+    @test isempty(result.kw_pairs)
+    @test result.value == "missing|nothing"
+    # Query strings cannot send the two singleton values directly.
+    @test app.sentinels(verb; a=missing, b=nothing) == result.value
+    @test SENTINEL_RUNS[] == 1
 end
 
 @testitem "a request that omits a keyword and one that sends its default share one computation" setup=[RouteKeywordFillFixtures] tags=[:unit] begin
@@ -84,4 +136,30 @@ end
     @test get_body("/kept?echo=e&count=3&tags=t&second=s") == "e|3|[\"t\"]|a|s"
     # A default naming a type parameter of its struct reads the parameter.
     @test HTMXObjects._struct_type_params(:(struct Foo{K, T<:Real} end)) == [:K, :T]
+end
+
+@testitem "submitted keywords keep declaration order across gaps and precede the sorted splat" tags=[:unit] begin
+    using HTMXObjects, HTTP
+    using HTMXObjects: _route_call_pairs, _run_operation
+
+    @htmx struct MixedKeywords
+        @get mixed(; a::Int=1, b::Int=a, c::Int, d::Int=c, e::Int=5, fields...) =
+            (a, b, c, d, e, Tuple(keys(fields)))
+    end
+
+    app = MixedKeywords()
+    verb = Verb{:GET}()
+    target = (context=nothing, root=app, leaf=app)
+    function check(query, submitted, called, expected)
+        op = _run_operation(target, MixedKeywords, :mixed, verb,
+            HTTP.Request("GET", "/mixed?$query"), 0, 0; operation_policy=OperationPolicy(:blocking))
+        @test _route_call_pairs(app, MixedKeywords, :mixed, verb, op.kw_pairs) == called
+        @test op.kw_pairs == submitted
+        @test op.value == expected
+    end
+    check("c=3", [:c=>3], [:a=>1, :c=>3, :e=>5], (1, 1, 3, 3, 5, ()))
+    check("z=last&d=4&c=3&x=first&a=8",
+          [:a=>8, :c=>3, :d=>4, :x=>"first", :z=>"last"],
+          [:a=>8, :c=>3, :d=>4, :e=>5, :x=>"first", :z=>"last"],
+          (8, 8, 3, 4, 5, (:x, :z)))
 end
