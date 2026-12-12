@@ -4803,7 +4803,7 @@ Structured, escape-safe HTML for an ordinary Julia value whose type defines no
 `show(::IO, ::MIME"text/html", …)` method. This is the framework's *generic
 presentation contract*: a route may return plain data (a `NamedTuple` of
 results, a `Dict`, a count) and still render in HTML/HX mode, the same way
-`?plain` markdown mode renders any value via [`to_markdown_string`](@ref).
+`?plain` markdown mode renders any value via `HTMXObjects.to_markdown_string`.
 
 Shapes, in dispatch order:
 - `nothing` → `""` (empty body, not an error)
@@ -40163,7 +40163,7 @@ input of the sidebar's form. The contract is the API reference's *An app
 page*.
 
 In the page's Markdown (`?plain`, `Accept: text/markdown`,
-[`to_markdown_string`](@ref), and a report: `dispatch(…; report=true)`,
+`HTMXObjects.to_markdown_string`, and a report: `dispatch(…; report=true)`,
 [`pdf_report`](@ref)) each tab is its label followed by its result, as the
 result's own address answers it as Markdown at the page's inputs: the report
 view in a report, and for a result computed in the browser what the server
