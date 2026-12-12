@@ -43345,10 +43345,20 @@ semantic_follow_script() = h.script(Raw(raw"""
   // Track their form owners (including controls placed outside their form),
   // and count overlapping refreshes independently. Unrelated forms keep working.
   var refreshing = new Map();
+  var recordEdits = new WeakMap();
   function busy(form) { return refreshing.has(form); }
   document.addEventListener('htmx:beforeSend', function(e) {
     var d = e.detail, config = d && d.requestConfig, target = d && d.target;
     if (!config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    // A redraw can hide a field even when only the server knows its
+    // relevance. Keep each card's edits across the swap, except inputs
+    // following their defaults (including a reset by this very change).
+    var edits = new Map();
+    target.querySelectorAll('.htmxo-record [data-htmxo-relevant]').forEach(function(field) {
+      var name = field.dataset.htmxoRelevant, values = valuesOf(field, name, true);
+      if (values) edits.set(name, values);
+    });
+    if (edits.size) recordEdits.set(d.xhr, edits);
     var forms = [], owner = target.closest && target.closest('form');
     if (owner) forms.push(owner);
     target.querySelectorAll('input, select, textarea').forEach(function(c) {
@@ -43366,6 +43376,19 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (touched && d.xhr.status >= 200 && d.xhr.status < 300) writeAddress();
     }, {once: true});
   });
+  // An irrelevant field's computed value is its default. Restore the edit
+  // only in the hidden control, before the reset listener seeds the card.
+  // Results and the address still omit it. Visible controls use the reply.
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var edits = e.detail && recordEdits.get(e.detail.xhr);
+    if (!edits) return;
+    e.target.querySelectorAll('.htmxo-record [data-htmxo-relevant][hidden]').forEach(function(field) {
+      var name = field.dataset.htmxoRelevant, values = edits.get(name);
+      if (!values) return;
+      var offered = offeredAddressValues(field, name, values);
+      if (offered) setControls(field, name, offered, []);
+    });
+  }, true);
   function consider(region) {
     if (!window.htmx || !visible(region) || !valid(region) || formsOf(region).some(busy)) return;
     var pairs = pairsOf(region);
@@ -43460,11 +43483,14 @@ semantic_follow_script() = h.script(Raw(raw"""
   // that differs from that is written into the address; one at it, a blank
   // scalar and one that does not apply (hidden) are left out. Other parameters
   // (`tab`) stay. The entry is replaced, keeping htmx's history state.
-  function valuesOf(form, name) {
+  function controlsOf(owner) {
+    return owner.elements || owner.querySelectorAll('input, select, textarea');
+  }
+  function valuesOf(form, name, includeHidden) {
     var values = null;
-    Array.prototype.forEach.call(form.elements, function(c) {
-      if (fieldName(c) !== name || c.disabled || PRESSED.test(c.type) || c.closest('[hidden]')) return;
-      if (c.hasAttribute(FOLLOWS)) return;
+    Array.prototype.forEach.call(controlsOf(form), function(c) {
+      if (fieldName(c) !== name || c.disabled || PRESSED.test(c.type)) return;
+      if (c.hasAttribute(FOLLOWS) || (!includeHidden && c.closest('[hidden]'))) return;
       values = values || [];
       if (emptyMarker(c)) return;
       if (c.type === 'radio') { if (c.checked) values.push(c.value); return; }
@@ -43477,7 +43503,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         Array.prototype.forEach.call(c.selectedOptions, function(o) { values.push(o.value); });
         return;
       }
-      if (c.value !== '' || c.type === 'hidden' || listed(form, name)) values.push(c.value);
+      if (includeHidden || c.value !== '' || c.type === 'hidden' || listed(form, name)) values.push(c.value);
     });
     return values;
   }
@@ -43674,8 +43700,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   // changes nothing.
   var applying = false;
   function setControls(owner, name, wanted, changed) {
-    var controls = owner.elements || owner.querySelectorAll('input, select, textarea');
-    Array.prototype.forEach.call(controls, function(c) {
+    Array.prototype.forEach.call(controlsOf(owner), function(c) {
       if (fieldName(c) !== name || PRESSED.test(c.type)) return;
       if (emptyMarker(c)) {
         c.disabled = wanted.length > 0;
@@ -43706,7 +43731,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     var n = Number(wire);
     return Number.isFinite(n) ? (kind === 'float32' ? Math.fround(n) : n) : null;
   }
-  // Return null for a single choice a saved link can no longer select.
+  // Return null for a single choice the control no longer offers.
   // Clearing that control would leave it empty while results use its default.
   function offeredAddressValues(form, name, wanted, notice) {
     if (notice && notice.hasAttribute('data-htmxo-empty-domain')) return null;
@@ -43717,7 +43742,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (wanted.indexOf(value) >= 0) offered = true;
       else if (number !== null && number === choiceNumber(value, kind)) equivalent = value;
     }
-    Array.prototype.forEach.call(form.elements, function(c) {
+    Array.prototype.forEach.call(controlsOf(form), function(c) {
       if (fieldName(c) !== name || PRESSED.test(c.type)) return;
       if (c.hasAttribute('data-htmxo-choice-empty')) {
         offered = offered || wanted.length === 0;
