@@ -63,6 +63,16 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.269
+
+- `master_detail_table` accepts `ColumnIndex(i)` as a one-based
+  `group_summary` target. Two columns can show the same heading and carry
+  different summaries. A bare number still names a heading with that text.
+- Group rows and leaf copies keep distinct IDs for labels such as `A/B`,
+  `A B` and `A--B`, including after browser regrouping and row updates.
+  Generated IDs and group selection keys can change. Displayed labels,
+  callback paths and submitted values stay the same.
+
 ## 0.1.268
 
 - `render_markdown(::Markdown.MD)` pairs a full-width detail only with

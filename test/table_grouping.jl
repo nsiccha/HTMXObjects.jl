@@ -25,8 +25,45 @@
     # `html`: group rows carry the table's name, its `id` or, without one, a
     # name from its leaves' keys (`data-htmxo-group-scope`).
     group_scope(html) = match(r"data-htmxo-group-scope=\"([^\"]*)\"", html).captures[1]
-    group_row(html, path...) = "row-" * HTMXObjects.master_detail_safe_key(group_scope(html) * "group:" * join(path, "/"))
+    group_row(html, path...) = "row-" * HTMXObjects.master_detail_safe_key(group_scope(html) * HTMXObjects._md_group_id(path))
     export table_rows, group_scope, group_row
+
+    export path_table, regroup_checks
+    # A leaf shared by paths with identical slash joins, punctuation and
+    # literal spellings of the escapes. The last two leaves also exercise
+    # the boundary between the last level and the caller's key.
+    const PATH_ITEMS = [
+        (id="one", outer=["A/B", "A B", "A--B", "A_2f_B", "Work.A", "Work--A", "Å🌳", "A"], inner=["C"], amount=2),
+        (id="two", outer=["A"], inner=["B/C"], amount=3),
+        (id="B--k", outer=["A"], inner=String[], amount=5),
+        (id="k", outer=["A"], inner=["B"], amount=7)]
+    path_table(levels; items=PATH_ITEMS, kw...) = master_detail_table(["Item", "Amount"], items;
+        id="paths", key=t -> t.id, master=t -> (h.td(t.id), h.td(t.amount)), detail=t -> h.p(t.id),
+        groupings=["outer" => t -> t.outer, "inner" => t -> t.inner, "flat" => nothing], group_by=levels,
+        group_summary=["Amount" => ColumnSummary(:sum, t -> t.amount)], selectable="pick", select_form="bulk",
+        link="items", kw...)
+
+    # Compare browser regroupings against fresh server renders on the same
+    # static page. The references live in inert templates, outside the DOM.
+    function regroup_checks(dump_dom, content, js)
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        driver = regroup_driver_prelude() * """
+            window.addEventListener('load', () => {
+                const wrapper = document.querySelector('[data-htmxo-grouped]');
+                const same = id => JSON.stringify(rowsOf(wrapper)) === JSON.stringify(rowsOf(document.getElementById(id).content));
+                try { $js } catch (e) { check('error', String(e)); }
+                finish();
+            });
+        """
+        mktempdir() do directory
+            fixture = joinpath(directory, "regroup.html")
+            page = h.html(h.head(h.meta(; charset="utf-8"), sortable_table_js()), h.body(content..., h.script(Raw(driver))))
+            write(fixture, "<!DOCTYPE html>", repr("text/html", page))
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=5000 --dump-dom --user-data-dir=$(joinpath(directory, "profile")) file://$fixture`)
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            isnothing(checks) ? ["no checks"] : split(checks[1], '\n')
+        end
+    end
 
     export OUTLINE, OUTLINE_GROUPINGS, outline_children, outline_key, outline_master, outline_table, plain_outline
 
@@ -57,6 +94,18 @@
     # The same tree without `groupings`.
     plain_outline(; prefix="", kw...) = master_detail_table(["Item", "Status", "Points"], OUTLINE;
         key=outline_key(prefix), children=outline_children, master=outline_master, detail=outline_detail, kw...)
+
+    export step_table, STATUS, PROGRESS
+    const STATUS = ColumnSummary(:tally, s -> s.status)
+    const PROGRESS = ColumnSummary(:ratio, s -> 100 * s.done, s -> s.planned)
+    function step_table(headings; group_by=["team"], group_summary=[
+            HTMXObjects.ColumnIndex(5) => STATUS, HTMXObjects.ColumnIndex(6) => PROGRESS])
+        steps = [(id="one", status="Done", done=1, planned=1), (id="two", status="Open", done=2, planned=4)]
+        master_detail_table(["Step", "Team", "Done", "Planned", headings...], steps;
+            key=s -> s.id, id="steps",
+            master=s -> (h.td(s.id), h.td("A"), h.td(s.done), h.td(s.planned), h.td(s.status), h.td(100s.done / s.planned)),
+            groupings=["team" => s -> "A", "status" => s -> s.status, "flat" => nothing], group_by, group_summary)
+    end
 
     export MEDIA, SUMMARY, regroup_table, regroup_driver_prelude
 
@@ -230,6 +279,71 @@ end
     @test !isnothing(body) && count("aria-controls=\"$(body[1])\"", tree) == 2 && !contains(tree, "nothing")
 end
 
+@testitem "group paths distinguish punctuation, escapes and level boundaries in rows and updates" setup=[GroupingFixtures] tags=[:unit] begin
+    using HTMXObjects
+    import HTMXObjects: h, group_path
+    html(x) = table_rows(repr("text/html", x))
+    ids(page) = [m[1] for m in eachmatch(r"<tr\b[^>]*?\sid=\"([^\"]*)\"", page)]
+    levels = ["outer", "inner"]
+    page = html(path_table(levels))
+    @test allunique(ids(page))
+    @test allunique(m[1] for m in eachmatch(r"data-htmxo-select-key=\"(group:[^\"]+)\"", page))
+    @test count("data-htmxo-leaf=\"one\"", page) == 8
+    @test contains(page, "data-htmxo-leaf=\"B--k\"") && contains(page, "data-htmxo-link-key=\"B--k\"")
+    @test contains(page, "data-htmxo-select-value=\"[&quot;A/B&quot;,&quot;C&quot;]\"")
+    @test contains(page, ">A/B</strong>") && contains(page, ">A B</strong>")
+    keys = Set{String}()
+    html(path_table(levels; group_master=(k, ms) -> (push!(keys, k); (h.td(last(group_path(k))), h.td("")))))
+    @test all(in(keys), ["""["A/B","C"]""", """["A","B/C"]""", """["A B","C"]"""])
+    update = html(path_table(levels; update_groups="""["A/B","C"]"""))
+    @test contains(update, "data-htmxo-update-groups=\"[&quot;$(group_row(page, "A/B", "C"))&quot;]\"")
+    leaf = ["row-group--A_2f_B--C--one", "detail-group--A_2f_B--C--one"]
+    @test ids(update) == [group_row(page, "A/B"), group_row(page, "A/B", "C"), leaf...]
+    lazy = html(path_table(levels; group_rows_url=(k, ms) -> "/rows", group_rows="""["A/B","C"]"""))
+    @test ids(lazy) == leaf
+    @test ids(html(path_table(levels; update_rows="B--k"))) ==
+          [group_row(page, "A"), "row-group--A--B_2d__2d_k", "detail-group--A--B_2d__2d_k"]
+    @test allunique(vcat((ids(html(path_table(levels; id, key=t -> prefix * t.id)))
+                         for (id, prefix) in (("x.y", "a"), ("x--y", "b")))...))
+end
+
+@testitem "group paths survive browser regrouping, selection and updates" setup=[GroupingFixtures, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        levels = ["outer", "inner"]
+        items = [(; t..., amount=t.id == "one" ? 11 : t.amount) for t in GroupingFixtures.PATH_ITEMS]
+        content = (h.form(; id="bulk"), path_table(levels),
+            h.template(path_table(reverse(levels)); id="reverse"),
+            h.template(path_table(levels); id="forward"),
+            h.template(path_table(levels; items, update_groups="""["A/B"]"""); id="update"))
+        checks = regroup_checks(dump_dom, content, raw"""
+            const groups = () => Array.from(wrapper.querySelectorAll('tbody tr[data-htmxo-group]'));
+            const group = (...path) => groups().find(r => r.dataset.htmxoSelectValue === JSON.stringify(path));
+            const unique = () => { const ids = Array.from(wrapper.querySelectorAll('[id]'), r => r.id); return new Set(ids).size === ids.length; };
+            check('initial', unique() && group('A/B', 'C').id !== group('A', 'B/C').id);
+            htmxoRegroup(wrapper, ['inner', 'outer']);
+            check('reverse', unique() && same('reverse'));
+            htmxoRegroup(wrapper, []);
+            check('flat', document.getElementById('row-B--k').dataset.htmxoLeaf === 'B--k');
+            htmxoRegroup(wrapper, ['outer', 'inner']);
+            check('forward', unique() && same('forward'));
+            group('A/B').querySelector('[data-htmxo-tree-toggle]').click();
+            check('open', !group('A/B','C').hidden && group('A B','C').hidden &&
+                group('A/B','C').dataset.htmxoParent === group('A/B').id &&
+                group('A/B').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-controls') === group('A/B','C').id);
+            htmxoSelectRows('#paths', [group('A/B').dataset.htmxoSelectKey, group('A B').dataset.htmxoSelectKey]);
+            check('submitted', new FormData(document.getElementById('bulk')).getAll('pick_group').join('|') === '["A/B"]|["A B"]');
+            htmxoUpdateRows(document.getElementById('update').content.firstElementChild);
+            check('update', unique() && !group('A/B','C').hidden && group('A B','C').hidden &&
+                group('A/B').cells[1].textContent === '11' && group('A B').cells[1].textContent === '2');
+        """)
+        @test checks == ["initial:true", "reverse:true", "flat:true", "forward:true", "open:true", "submitted:true", "update:true"]
+    end
+end
+
 @testitem "lazy groups: placeholders carry search text and selection keys" setup=[GroupingFixtures] tags=[:unit] begin
     using HTMXObjects
     html(x) = repr("text/html", x)
@@ -397,7 +511,7 @@ end
     @test contains(acme, "data-htmxo-update-groups=\"[&quot;row-g--group--Acme&quot;]\"")
     # A run of listed siblings names the neighbours of its first row only;
     # the others follow the row before them in the update.
-    @test places(acme) == "{'row-g--group--Acme':['','row-g--group--Acme--Prime'],'row-group--Acme--p1':['','row-group--Acme--p2']}"
+    @test places(acme) == "{'row-g--group--Acme':['','row-g--group--Acme_20_Prime'],'row-group--Acme--p1':['','row-group--Acme--p2']}"
     @test contains(acme, "data-htmxo-lazy-rows=\"/rows?key=Acme\"") && contains(acme, "data-htmxo-lazy-leaves=\"[[&quot;p1&quot;,&quot;Acme DE01 -10.0&quot;],[&quot;p2&quot;,&quot;Acme DE02 -20.0&quot;],[&quot;p7&quot;,&quot;Acme DE01 -70.0&quot;]]\"")
     @test all(contains(acme, "id=\"row-group--Acme--$id\"") for id in ("p1", "p2", "p7"))
     @test !contains(acme, "Bakery")
@@ -472,7 +586,7 @@ end
             !contains(answer, "data-htmxo-update-groups")
     end
     places(page) = replace(match(r"data-htmxo-update-places=\"([^\"]*)\"", page)[1], "&quot;" => "'")
-    @test places(html(table(["party"]; group_masters=true))) == "{'row-g--group--Acme':['','row-g--group--Acme--Prime']}"
+    @test places(html(table(["party"]; group_masters=true))) == "{'row-g--group--Acme':['','row-g--group--Acme_20_Prime']}"
     # A group with subgroups names its first subgroup's neighbours; the leaves
     # listed directly in it (no key at the inner level) are not rendered.
     @test places(html(table(["rule", "iban"]; group_masters=true))) ==
@@ -530,9 +644,9 @@ end
     @test attr(row(page, "row-g--group--Shops"), "data-htmxo-select-value")[1] == "[&quot;Shops&quot;]"
     # A vector-valued grouping lists a leaf under each of its groups, at every level.
     @test count("data-htmxo-leaf=\"p3\"", page) == 2 &&
-        contains(page, "id=\"row-group--Shops--Acme--Prime--p3\"") && contains(page, "id=\"row-group--Media--Acme--Prime--p3\"")
+        contains(page, "id=\"row-group--Shops--Acme_20_Prime--p3\"") && contains(page, "id=\"row-group--Media--Acme_20_Prime--p3\"")
     by_party = html(grouped(group_by=["party", "rule"]))
-    @test contains(by_party, "id=\"row-group--Acme--Prime--Shops--p3\"") && contains(by_party, "id=\"row-group--Acme--Prime--Media--p3\"")
+    @test contains(by_party, "id=\"row-group--Acme_20_Prime--Shops--p3\"") && contains(by_party, "id=\"row-group--Acme_20_Prime--Media--p3\"")
     # The pills: active levels first, in order, each with ‹ › (disabled at the ends); then the rest.
     pills = match(r"<span class=\"htmxo-group-pills\".*?</p>"s, page).match
     @test !contains(page, "<select name=\"group_by\"")
@@ -622,7 +736,7 @@ end
     @test startswith(rows, "<tbody data-htmxo-group-rows=\"[&quot;Shops&quot;]\" data-htmxo-group-scope=\"$(group_scope(page))\"><tr id=\"$(group_row(page, "Shops", "Acme"))\"")
     @test contains(row(rows, group_row(rows, "Shops", "Acme")), "data-htmxo-lazy-rows=\"/rows?key=%5B%22Shops%22%2C%22Acme%22%5D\"")
     eager = html(grouped(group_by=by, selectable="tx", initially_open=true))
-    for id in (group_row(rows, "Shops", "Bakery"), "row-group--Shops--Bakery--p4", "row-group--Shops--Acme--Prime--p3", "detail-group--Shops--Bakery--p6")
+    for id in (group_row(rows, "Shops", "Bakery"), "row-group--Shops--Bakery--p4", "row-group--Shops--Acme_20_Prime--p3", "detail-group--Shops--Bakery--p6")
         @test row(rows, id) == row(eager, id)
     end
     @test !contains(rows, "id=\"$(group_row(rows, "Shops"))\"") && !contains(rows, "id=\"$(group_row(rows, "Media"))") &&
@@ -640,13 +754,13 @@ end
     # Acme in Shops, and comes first in Media.
     @test replace(match(r"data-htmxo-update-places=\"([^\"]*)\"", upd)[1], "&quot;" => "'") ==
         "{'row-g--group--Shops':['','row-g--group--Media']," *
-        "'row-g--group--Shops--Acme--Prime':['row-g--group--Shops--Acme','row-g--group--Shops--Bakery']," *
-        "'row-group--Shops--Acme--Prime--p3':['','']," *
-        "'row-g--group--Media--Acme--Prime':['','row-g--group--Media--Prime--Video']," *
-        "'row-group--Media--Acme--Prime--p3':['','']}"
-    @test ids(upd) == ["row-g--group--Shops", "row-g--group--Shops--Acme--Prime", "row-group--Shops--Acme--Prime--p3",
-        "row-g--group--Media", "row-g--group--Media--Acme--Prime", "row-group--Media--Acme--Prime--p3"]
-    @test row(upd, "row-group--Media--Acme--Prime--p3") == row(full, "row-group--Media--Acme--Prime--p3")
+        "'row-g--group--Shops--Acme_20_Prime':['row-g--group--Shops--Acme','row-g--group--Shops--Bakery']," *
+        "'row-group--Shops--Acme_20_Prime--p3':['','']," *
+        "'row-g--group--Media--Acme_20_Prime':['','row-g--group--Media--Prime_20_Video']," *
+        "'row-group--Media--Acme_20_Prime--p3':['','']}"
+    @test ids(upd) == ["row-g--group--Shops", "row-g--group--Shops--Acme_20_Prime", "row-group--Shops--Acme_20_Prime--p3",
+        "row-g--group--Media", "row-g--group--Media--Acme_20_Prime", "row-group--Media--Acme_20_Prime--p3"]
+    @test row(upd, "row-group--Media--Acme_20_Prime--p3") == row(full, "row-group--Media--Acme_20_Prime--p3")
     @test contains(row(upd, "row-g--group--Shops"), "<strong data-htmxo-group-label=\"\">Shops</strong> <small data-htmxo-group-count=\"\">(6)</small>")
     # A group update, by path: the group whole, with the rows on its path.
     bakery = html(grouped(group_by=by, id="g", update_groups="[\"Shops\",\"Bakery\"]"))
@@ -705,7 +819,7 @@ end
                 await new Promise(r => setTimeout(r, 50));
             };
             const total = () => g().querySelector('[data-htmxo-table-count]').textContent;
-            check('initial', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
+            check('initial', shown() === 'g--group--Acme,g--group--Acme_20_Prime,g--group--Bakery,g--group--Prime_20_Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
             check('lazy-placeholder', row('g--group--Acme').dataset.htmxoLazyRows && !row('group--Acme--p1'));
             // The count reaches the leaves of a group that has not loaded: only p2 is DE02,
             // and the note counts it as folded until its rows load.
@@ -715,7 +829,7 @@ end
             // Expanding a lazy group fetches its rows once and opens it.
             toggle('g--group--Acme');
             await wait(() => row('group--Acme--p1'));
-            check('lazy-loaded', shown() === 'g--group--Acme,group--Acme--p1,group--Acme--p2,group--Acme--p7,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' &&
+            check('lazy-loaded', shown() === 'g--group--Acme,group--Acme--p1,group--Acme--p2,group--Acme--p7,g--group--Acme_20_Prime,g--group--Bakery,g--group--Prime_20_Video' &&
                 row('g--group--Acme').getAttribute('aria-expanded') === 'true' && !('htmxoLazyRows' in row('g--group--Acme').dataset));
             check('lazy-count', total() === '7 of 7 rows match · 4 in collapsed groups');
             check('lazy-aria-controls', row('g--group--Acme').querySelector('[data-htmxo-tree-toggle]').getAttribute('aria-controls') === 'row-group--Acme--p1 row-group--Acme--p2 row-group--Acme--p7');
@@ -950,10 +1064,10 @@ end
             // joins where a full render has it (here, last).
             await post('/delete?id=p7&group_by=party', row('group--Acme--p7'));
             check('deleted', !row('group--Acme--p7') && !detail('group--Acme--p7') && under('g--group--Acme') === 'group--Acme--p1');
-            await post('/move?id=p5&to=Zed&group_by=party', row('g--group--Prime--Video'));
+            await post('/move?id=p5&to=Zed&group_by=party', row('g--group--Prime_20_Video'));
             const groups = rows().filter(r => 'htmxoGroup' in r.dataset).map(r => r.id.slice(4)).join(',');
-            check('groups-follow', !row('g--group--Prime--Video') && !row('group--Prime--Video--p5') && row('group--Zed--p5') &&
-                groups === 'g--group--Acme,g--group--Bakery,g--group--Acme--Prime,g--group--Zed');
+            check('groups-follow', !row('g--group--Prime_20_Video') && !row('group--Prime_20_Video--p5') && row('group--Zed--p5') &&
+                groups === 'g--group--Acme,g--group--Bakery,g--group--Acme_20_Prime,g--group--Zed');
             check('no-leaks', leaked() === 0 && document.querySelectorAll('tbody[data-htmxo-row-update]').length === 0);
             // Rows rendered for another grouping are refused, loudly, and change
             // nothing (htmx leaves an empty class on the row it sent the request from).
@@ -1102,7 +1216,7 @@ end
             toggle('iban').click();
             check('add-level', await regrouped(['party', 'iban']));
             check('add-pills', pressed() === 'party+,iban+,rule-' && document.activeElement && document.activeElement.id === 'g-group-iban');
-            check('nested-rows', shown() === 'g--group--Acme,g--group--Acme--Prime,g--group--Bakery,g--group--Prime--Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
+            check('nested-rows', shown() === 'g--group--Acme,g--group--Acme_20_Prime,g--group--Bakery,g--group--Prime_20_Video' && total() === '7 of 7 rows match · 7 in collapsed groups');
             row('g--group--Bakery').querySelector('[data-htmxo-tree-toggle]').click();
             row('g--group--Bakery--DE03').querySelector('[data-htmxo-tree-toggle]').click();
             check('open-nested', shown().includes('g--group--Bakery,g--group--Bakery--DE03,group--Bakery--DE03--p4,group--Bakery--DE03--p6') &&
@@ -1497,14 +1611,14 @@ end
             check('rule-others-closed', detail('group--Shops--p1').hidden);
             // Party grouping, p1 opened: lazy-sized Acme renders eagerly and open.
             const party = shown('g-party');
-            check('party-shown ' + party, party === 'g-party--group--Acme,group--Acme--p1,group--Acme--p2,group--Acme--p7,g-party--group--Acme--Prime,g-party--group--Bakery,g-party--group--Prime--Video');
+            check('party-shown ' + party, party === 'g-party--group--Acme,group--Acme--p1,group--Acme--p2,group--Acme--p7,g-party--group--Acme_20_Prime,g-party--group--Bakery,g-party--group--Prime_20_Video');
             check('party-not-lazy', !('htmxoLazyRows' in row('g-party--group--Acme').dataset));
             await wait(() => detail('group--Acme--p1').textContent.includes('memo 1'));
             check('party-detail', !detail('group--Acme--p1').hidden && detail('group--Acme--p1').textContent.includes('memo 1'));
             // The user's own toggles still work on a group opened by the predicate.
             row('g-party--group--Acme').querySelector('[data-htmxo-tree-toggle]').click();
             const collapsed = shown('g-party');
-            check('party-collapse ' + collapsed, collapsed === 'g-party--group--Acme,g-party--group--Acme--Prime,g-party--group--Bakery,g-party--group--Prime--Video' &&
+            check('party-collapse ' + collapsed, collapsed === 'g-party--group--Acme,g-party--group--Acme_20_Prime,g-party--group--Bakery,g-party--group--Prime_20_Video' &&
                 detail('group--Acme--p1').hidden);
             } catch (e) { check('threw ' + e, false); }
             const result = document.createElement('pre'); result.id = 'checks';
@@ -2100,6 +2214,58 @@ end
     end
 end
 
+@testitem "group summary positions distinguish identical headings and preserve label lookup" setup=[GroupingFixtures] tags=[:unit] begin
+    using HTMXObjects
+    cells(headings; kw...) = let page = repr("text/html", step_table(headings; kw...))
+        row = match(r"<tr id=\"row-steps--group--A\"[^>]*>(.*?)</tr>"s, page)[1]
+        [m.match for m in eachmatch(r"<t[dh]\b.*?</t[dh]>"s, row)]
+    end
+    repeated = ("Progress (%)", "Progress (%)")
+    for headings in (repeated, ("Stand", "Fortschritt"), ("6", "5"))
+        row = cells(headings)
+        @test length(row) == 6
+        @test contains(row[5], "aria-label=\"2 (Done: 1; Open: 1)\"")
+        # (1 + 2) / (1 + 4) = 60%, not the unweighted mean of 100% and 50%.
+        @test contains(row[6], ">60</td>")
+    end
+    @test cells(repeated; group_summary=["Progress (%)" => STATUS, ColumnIndex(6) => PROGRESS]) == cells(repeated)
+    @test cells(("6", "5"); group_summary=[6 => STATUS, 5 => PROGRESS]) == cells(repeated)
+    @test cells(("Stand", "Fortschritt"); group_summary=[:Stand => STATUS, :Fortschritt => PROGRESS]) == cells(repeated)
+    # One-based positions within the header list, one summary per target.
+    for i in (0, -1, true, 7)
+        @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(i) => STATUS])
+    end
+    @test_throws ArgumentError step_table(repeated; group_summary=[5 => STATUS])
+    @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(6) => STATUS, ColumnIndex(6) => PROGRESS])
+    @test_throws ArgumentError step_table(repeated; group_summary=[ColumnIndex(5) => STATUS, "Progress (%)" => PROGRESS])
+end
+
+@testitem "group summary positions follow the headers across browser regrouping" setup=[GroupingFixtures, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        for headings in (("Progress (%)", "Progress (%)"), ("Stand", "Fortschritt"))
+            content = (step_table(headings), h.template(step_table(headings; group_by=["status"]); id="status"),
+                       h.template(step_table(headings); id="team"))
+            checks = regroup_checks(dump_dom, content, "const expected = $(HTMXObjects.JSON.json(headings));" * raw"""
+                const row = name => document.getElementById('row-steps--group--' + name);
+                const totals = (name, n, percent) => row(name).cells[4].querySelector('[data-htmxo-tally]').dataset.htmxoTally === n &&
+                    row(name).cells[5].textContent === percent;
+                const titles = Array.from(wrapper.querySelector('thead tr').cells, c => c.textContent.trim());
+                check('initial', totals('A','2','60'));
+                htmxoRegroup(wrapper, ['status']);
+                check('status', same('status') && totals('Done','1','100') && totals('Open','1','50'));
+                htmxoRegroup(wrapper, ['team']);
+                check('team', same('team') && totals('A','2','60'));
+                check('headings', titles[4] === expected[0] && titles[5] === expected[1] || titles.join('|'));
+            """)
+            @test checks == ["initial:true", "status:true", "team:true", "headings:true"]
+        end
+    end
+end
+
 @testitem "group summaries: ColumnSummary columns of a group row" setup=[GroupingFixtures] tags=[:unit] begin
     using HTMXObjects
     import HTMXObjects: h, to_markdown_string
@@ -2253,8 +2419,8 @@ end
     groups(page) = [m[1] for m in eachmatch(r"<tr id=\"row-plan--group--([^\"]*)\"", table_rows(page))]
     # By the low end, AP 1 (9) comes after AP 2 (50) when descending; its high
     # end (100) or middle (54.5) would put it first.
-    @test groups(html(plan(default_sort="Progress (%)" => :desc))) == ["AP--2", "AP--1"]
-    @test groups(html(plan(default_sort="Progress (%)" => :asc))) == ["AP--1", "AP--2"]
+    @test groups(html(plan(default_sort="Progress (%)" => :desc))) == ["AP_20_2", "AP_20_1"]
+    @test groups(html(plan(default_sort="Progress (%)" => :asc))) == ["AP_20_1", "AP_20_2"]
     # Refused: an empty interval, an interval as a denominator or as a tally's
     # number, and a value that is neither a number nor an interval.
     @test_throws "is empty" summary_cell(ColumnSummary(:sum, identity), [3 .. 1])
@@ -2336,7 +2502,7 @@ end
     sorted = table_rows(html(grouped(group_by="party", default_sort="IBAN" => :desc,
         group_summary=["IBAN" => ColumnSummary(:tally, t -> t.iban)])))
     @test [last(split(m[1], "--group--")) for m in eachmatch(r"<tr id=\"row-([^\"]*)\"", sorted)
-           if contains(m[1], "--group--") && !startswith(m[1], "group--")] == ["Acme", "Bakery", "Acme--Prime", "Prime--Video"]
+           if contains(m[1], "--group--") && !startswith(m[1], "group--")] == ["Acme", "Bakery", "Acme_20_Prime", "Prime_20_Video"]
     # A row the app builds itself shows the same cell: `summary_cell`.
     own = html(summary_cell(ColumnSummary(:tally, t -> t.iban), TX[1:3]))
     @test startswith(own, "<td data-htmxo-number=\"3\">") && contains(own, "aria-label=\"3 (DE01: 2; DE02: 1)\"") &&
@@ -2361,8 +2527,8 @@ end
     # Bakery and Prime Video before the Acmes, ties in first-appearance order;
     # DE04 and DE03 first, then the others as they appear; Media first.
     ORDER = ["party" => k -> startswith(k, "Acme") ? 1 : 0, "iban" => ["DE04", "DE03"], "rule" => ["Media", "Shops"]]
-    @test groups(html(grouped(group_by="party"))) == ["Acme", "Acme--Prime", "Bakery", "Prime--Video"]
-    @test groups(html(grouped(group_by="party", group_order=ORDER))) == ["Bakery", "Prime--Video", "Acme", "Acme--Prime"]
+    @test groups(html(grouped(group_by="party"))) == ["Acme", "Acme_20_Prime", "Bakery", "Prime_20_Video"]
+    @test groups(html(grouped(group_by="party", group_order=ORDER))) == ["Bakery", "Prime_20_Video", "Acme", "Acme_20_Prime"]
     @test groups(html(grouped(group_by="iban", group_order=ORDER))) == ["DE04", "DE03", "DE01", "DE02"]
     # A listed key no item has makes no group, and keeps its place in the list.
     absent = html(grouped(group_by="iban", group_order=["iban" => ["DE09", "DE04"]]))
@@ -2370,8 +2536,8 @@ end
     @test contains(regroup_config(absent), "&quot;order&quot;:{&quot;iban&quot;:[&quot;DE09&quot;,&quot;DE04&quot;,&quot;DE01&quot;,&quot;DE02&quot;,&quot;DE03&quot;]}")
     # Every level nested by a list follows its own grouping's order.
     nested = html(grouped(group_by=["rule", "party"], group_order=ORDER))
-    @test groups(nested) == ["Media", "Media--Prime--Video", "Media--Acme--Prime",
-                             "Shops", "Shops--Bakery", "Shops--Acme", "Shops--Acme--Prime"]
+    @test groups(nested) == ["Media", "Media--Prime_20_Video", "Media--Acme_20_Prime",
+                             "Shops", "Shops--Bakery", "Shops--Acme", "Shops--Acme_20_Prime"]
     # A grouping without an order keeps first appearance; leaves keep the
     # order of `items` in their group.
     @test groups(html(grouped(group_by=["rule", "iban"], group_order=["rule" => ["Media", "Shops"]]))) ==
@@ -2392,7 +2558,7 @@ end
     @test !contains(html(grouped(group_by="party", update_rows="p1")), "data-htmxo-group-order")
     lazy = (; group_by=["party"], group_order=ORDER, group_by_url="/table", group_rows_url=(k, ms) -> "/rows")
     @test !contains(html(grouped(; lazy..., update_rows="p1")), "data-htmxo-group-order")
-    @test groups(html(grouped(; lazy..., initially_open=true))) == ["Bakery", "Prime--Video", "Acme", "Acme--Prime"]
+    @test groups(html(grouped(; lazy..., initially_open=true))) == ["Bakery", "Prime_20_Video", "Acme", "Acme_20_Prime"]
     # Markdown and PDFs list the groups in the same order.
     md = to_markdown_string(grouped(group_by="party", group_order=ORDER))
     at(s) = first(findfirst(s, md))
@@ -2603,7 +2769,7 @@ end
             const table = g().querySelector('table');
             check('scale', table.style.getPropertyValue('--htmxo-tally-max-1-1') === '3' &&
                 Math.abs(width('g--group--Bakery', 0) / width('g--group--Acme', 0) - 2 / 3) < 0.03 &&
-                Math.abs(width('g--group--Acme--Prime', 0) / width('g--group--Acme', 0) - 1 / 3) < 0.03 || [width('g--group--Acme', 0), width('g--group--Bakery', 0)]);
+                Math.abs(width('g--group--Acme_20_Prime', 0) / width('g--group--Acme', 0) - 1 / 3) < 0.03 || [width('g--group--Acme', 0), width('g--group--Bakery', 0)]);
             regroup('rule');
             check('rescaled', table.style.getPropertyValue('--htmxo-tally-max-1-1') === '6' &&
                 value('g--group--Shops', 0).getAttribute('aria-label') === '6 (DE03: 2; DE01: 3; DE02: 1)' &&
@@ -2694,14 +2860,14 @@ end
             regroup('iban');
             check('listed-first', groups(o()) === 'o--group--DE04,o--group--DE03,o--group--DE01,o--group--DE02');
             regroup('party');
-            check('sorted', groups(o()) === 'o--group--Bakery,o--group--Prime--Video,o--group--Acme,o--group--Acme--Prime');
+            check('sorted', groups(o()) === 'o--group--Bakery,o--group--Prime_20_Video,o--group--Acme,o--group--Acme_20_Prime');
             // Nested pills: each level in its own grouping's order.
             const pill = name => n().querySelector('[data-htmxo-group-name="' + name + '"] > button');
             pill('rule').click();
             check('nested', await parity(n(), '/nested?group_by=party&group_by=rule', true));
             document.getElementById('on-group-rule-earlier').click();
             check('nested-moved', await parity(n(), '/nested?group_by=rule&group_by=party', true) && groups(n()) ===
-                'on--group--Media,on--group--Media--Prime--Video,on--group--Media--Acme--Prime,on--group--Shops,on--group--Shops--Bakery,on--group--Shops--Acme,on--group--Shops--Acme--Prime');
+                'on--group--Media,on--group--Media--Prime_20_Video,on--group--Media--Acme_20_Prime,on--group--Shops,on--group--Shops--Bakery,on--group--Shops--Acme,on--group--Shops--Acme_20_Prime');
             check('no-requests', requests === 0);
             // A row update brings a group key new to the page: the next regroup
             // in the browser puts it where the server does.
@@ -2844,7 +3010,7 @@ end
             for (const v of ['iban', 'rule', 'media', 'none', 'party'])
                 (regroup(v), check('parity-' + v, await parity(s(), '/r?group_by=' + v)));
             const cell = (id, i) => document.getElementById('row-' + id).querySelector('[data-htmxo-group-summary="' + i + '"]');
-            const acme = cell('r--group--Acme', 0), prime = cell('r--group--Acme--Prime', 1), bakery = cell('r--group--Bakery', 1);
+            const acme = cell('r--group--Acme', 0), prime = cell('r--group--Acme_20_Prime', 1), bakery = cell('r--group--Bakery', 1);
             check('range', acme.textContent === '−105,0 bis −95,0' && acme.dataset.htmxoNumber === '-105.0–-95.0' &&
                 acme.dataset.sortValue === '-105.0' || acme.outerHTML);
             check('share', prime.textContent === '0–100' && prime.dataset.htmxoNumber === '0–100' && prime.dataset.sortValue === '0' || prime.outerHTML);
@@ -2853,7 +3019,7 @@ end
             // (−105), Bakery (−100), Prime Video (−55), Acme Prime (−30).
             s().querySelectorAll('thead th')[2].click();
             const groups = Array.from(s().querySelector('table').tBodies[0].rows).filter(r => r.dataset.htmxoLevel === '1').map(r => r.id).join(',');
-            check('sorted', groups === 'row-r--group--Acme,row-r--group--Bakery,row-r--group--Prime--Video,row-r--group--Acme--Prime' || groups);
+            check('sorted', groups === 'row-r--group--Acme,row-r--group--Bakery,row-r--group--Prime_20_Video,row-r--group--Acme_20_Prime' || groups);
             finish();
         });
         """))
@@ -3093,7 +3259,7 @@ end
             const w = () => document.querySelector('[data-htmxo-grouped]');
             const shown = () => Array.from(w().querySelector('tbody').rows).filter(r => !r.hidden && !r.id.startsWith('detail-')).map(r => r.id.slice(4)).join(',');
             const pill = name => w().querySelector('[data-htmxo-group-name="' + name + '"] > button');
-            check('recorded', shown() === 'r--group--Acme,r--group--Acme--Prime,r--group--Bakery,r--group--Prime--Video');
+            check('recorded', shown() === 'r--group--Acme,r--group--Acme_20_Prime,r--group--Bakery,r--group--Prime_20_Video');
             pill('party').click();
             pill('rule').click();
             check('regrouped', w().dataset.htmxoGrouped === '["rule"]' && shown() === 'r--group--Shops,r--group--Media' &&

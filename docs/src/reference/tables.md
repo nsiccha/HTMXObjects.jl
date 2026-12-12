@@ -39,6 +39,28 @@ occupies one cell with the same rounded text as on the page. The CSV download
 writes the exact estimate, lower bound and upper bound in three fields.
 A column explicitly hidden through the Columns menu follows the usual export rules.
 
+Group labels such as `A/B` and `A B` can appear in the same table. Pass the
+JSON path you receive in a group callback directly to `update_groups`. Use
+`HTMXObjects.group_path(key)` to read its original labels.
+
+When two headings translate to the same text, choose each summary by its
+one-based position in the original headers. For example, this counts steps
+by status in column 5 and divides total completed work by total planned
+work in column 6, even if both headings read “Progress”.
+
+```@example summary_columns
+using HTMXObjects
+group_summary = [
+    ColumnIndex(5) => ColumnSummary(:tally, step -> step.status),
+    ColumnIndex(6) => ColumnSummary(:ratio, step -> 100 * step.done, step -> step.planned),
+]
+nothing # hide
+```
+
+You can mix positions with labels. A label selects the first matching
+heading, so `5` still means the heading `"5"`. Leave one column free for
+the group label and count, and give each column at most one summary.
+
 To let readers compare columns against one of their choice, pass
 `relative_to=RelativeTo(["Wren", "RKPPL", "Soss"])`. The toolbar then offers
 *Relative to*: picking a label divides each compared number cell by the same

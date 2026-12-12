@@ -40,7 +40,7 @@ export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
 export hx_link, htmx_or, modifier_click_script
-export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
+export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
 export comparison_view, comparison_js, comparison_styles
 export html_only, markdown_only, HtmlOnly, MarkdownOnly, HTMLSnapshot, report_view
 export CaptionTexts, caption_texts
@@ -27755,6 +27755,11 @@ function htmxoRegroupConfig(wrapper) {
 }
 // `_md_safe_key` and JSON.jl string arrays, as the server writes them.
 function htmxoSafeKey(key) { return String(key).replace(/[^A-Za-z0-9_\-]/gu, '--'); }
+// As in _md_group_part, only the separators can become "--".
+function htmxoGroupPart(s) {
+    return /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(s) ? s :
+        s.replace(/[^A-Za-z0-9]/gu, c => '_' + c.codePointAt(0).toString(16) + '_');
+}
 // A row header that names its label alone (`aria-labelledby`, as
 // `_row_header_named!` writes it): the label's id, `rowlabel-<key>`, follows
 // the id of its row, `row-<key>`, wherever the runtime renames a row.
@@ -28087,7 +28092,7 @@ function htmxoRegroup(wrapper, levels) {
         }
         return order.map(k => [k, byKey.get(k)]);
     };
-    const leaf = (m, path, parent, level) => {
+    const leaf = (m, gid, parent, level) => {
         let row = m.row, detail = m.detail;
         if (m.placed) {
             row = row.cloneNode(true);
@@ -28096,7 +28101,8 @@ function htmxoRegroup(wrapper, levels) {
             if (detail) { fresh.add(detail); htmxoMdShow(row, detail, false); }
         }
         m.placed = true;
-        htmxoRekeyLeaf(row, detail, htmxoSafeKey(path.length ? 'group:' + path.join('/') + '/' + m.key : m.key) + place);
+        const key = htmxoSafeKey(m.key);
+        htmxoRekeyLeaf(row, detail, (gid ? htmxoSafeKey(gid) + '--' + htmxoGroupPart(key) : key) + place);
         row.dataset.htmxoParent = parent;
         htmxoRowLevel(row, level, table);
         out.push(row);
@@ -28105,12 +28111,13 @@ function htmxoRegroup(wrapper, levels) {
     };
     const group = (path, list, parent, level) => {
         const row = template.content.querySelector('tr').cloneNode(true), name = path[path.length - 1];
-        const gid = 'group:' + path.join('/'), id = 'row-' + htmxoSafeKey(wrapper.dataset.htmxoGroupScope + gid) + place, children = [];
+        const gid = 'group:' + path.map(htmxoGroupPart).join('/');
+        const id = 'row-' + htmxoSafeKey(wrapper.dataset.htmxoGroupScope + gid) + place, children = [];
         out.push(row);
         if (path.length < levels.length) {
             groupsAt(list, path.length).forEach(([k, ms]) => children.push(group([...path, k], ms, id, level + 1)));
-            list.filter(m => !keysAt(m, path.length).length).forEach(m => children.push(leaf(m, path, id, level + 1)));
-        } else list.forEach(m => children.push(leaf(m, path, id, level + 1)));
+            list.filter(m => !keysAt(m, path.length).length).forEach(m => children.push(leaf(m, gid, id, level + 1)));
+        } else list.forEach(m => children.push(leaf(m, gid, id, level + 1)));
         const open = String(cfg.open || list.some(m => m.open));
         row.id = id;
         htmxoRowLabelId(row);
@@ -28147,7 +28154,7 @@ function htmxoRegroup(wrapper, levels) {
         return id;
     };
     if (levels.length) groupsAt(members, 0).forEach(([k, ms]) => group([k], ms, '', 1));
-    else members.forEach(m => leaf(m, [], '', 1));
+    else members.forEach(m => leaf(m, '', '', 1));
     const rest = document.createDocumentFragment(), placedRows = document.createDocumentFragment();
     members.filter(m => !m.placed).forEach(m => { rest.append(m.row); if (m.detail) rest.append(m.detail); });
     out.forEach(r => placedRows.append(r));
@@ -32535,11 +32542,11 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   `group_rows` or `update_groups`: those give the grouping and the group keys
   to your own code, so write `group_by` as a list there and declare every
   route's `group_by::Vector{String}`.
-- `group_summary`: `column label => ColumnSummary(...)` pairs (see
-  [`ColumnSummary`](@ref)): each named column of a group row shows that summary
-  of the group's leaves, a sum, mean, minimum, maximum, count or ratio of two
-  sums, written with the table's `decimal` and `thousands` texts. The first
-  column holds the group's key and count.
+- `group_summary`: pairs such as `"Amount" => ColumnSummary(:sum, t -> t.amount)`
+  or `ColumnIndex(5) => ColumnSummary(:tally, t -> t.status)`. A label selects
+  the first matching header. Use [`ColumnIndex`](@ref) for a one-based position
+  when labels can repeat. Each column takes at most one [`ColumnSummary`](@ref).
+  The first column left free holds the group's key and count.
 - `group_order`: `grouping name => order` pairs that put a grouping's groups
   in an order of their own instead of first-appearance order, at every level
   it is nested at, in the server's render and in every regroup in the browser
@@ -32878,6 +32885,14 @@ _md_group_keys(keys::Union{AbstractVector,Tuple,AbstractSet}) = String[string(k)
 _md_group_keys(::Nothing) = String[]
 _md_group_keys(k) = String[string(k)]
 
+# A component of a generated row key (htmxoGroupPart in the browser).
+# Preserve simple words and internal single hyphens. Otherwise escape each
+# non-alphanumeric code point, including the escape marker itself. Thus even
+# after _md_safe_key, "--" can only come from a boundary between components.
+_md_group_part(s) = occursin(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*\z", s) ? s :
+    replace(s, r"[^A-Za-z0-9]" => c -> "_" * string(Int(only(c)); base=16) * "_")
+_md_group_id(path) = "group:" * join(_md_group_part.(path), "/")
+
 # The groups `grouping` sorts `items` into, as `key => members` in
 # first-appearance order, or by `rank` (key => place, from `group_order`).
 function _md_groups(items, grouping, rank=nothing)
@@ -33004,12 +33019,29 @@ _number_rounding(::Integer, ::Integer, who="format_number") = throw(ArgumentErro
     "$who: give digits (fixed decimals) or sigdigits (significant digits), not both"))
 
 """
+    ColumnIndex(i::Integer)
+
+Select column `i` in the original header order of a [`master_detail_table`](@ref)
+for `group_summary`. Positions start at one. Use `ColumnIndex(2)` for the
+second column even if two headings match. A bare `2` still names the heading
+`"2"`.
+"""
+struct ColumnIndex
+    index::Int
+    function ColumnIndex(i::Integer)
+        !(i isa Bool) && 1 <= i <= typemax(Int) ||
+            throw(ArgumentError("ColumnIndex requires a positive column number, got $(repr(i))"))
+        new(Int(i))
+    end
+end
+
+"""
     ColumnSummary(reduce, values...; digits=0, sigdigits=nothing, compact=false)
     ColumnSummary(:tally, item -> category; order=[], label=string, color=nothing, digits=0, sigdigits=nothing, compact=false)
 
 One column of a group row in a regroupable [`master_detail_table`](@ref),
-computed from the leaves under the group: pass it in `group_summary` under the
-column's header label, `group_summary = ["Amount" => ColumnSummary(:sum, t -> t.amount)]`.
+computed from the leaves under the group. Pass it in `group_summary` under
+the column's header label or its one-based [`ColumnIndex`](@ref).
 The browser computes it again for every grouping the reader picks, so it works
 in a recorded page with no server.
 
@@ -34242,24 +34274,37 @@ _interval_csv_th(th::Node, texts) = Node(HTMX.tag(th), merge(copy(HTMX.attrs(th)
     Symbol("data-htmxo-interval-csv") => _sort_values_json((texts.sort_lower, texts.sort_upper)))), HTMX.children(th))
 _interval_csv_th(th, texts) = th
 
-# `group_summary` as (column index => summary) pairs, by header label.
-_md_group_summaries(headers, ::Nothing) = Pair{Int,ColumnSummary}[]
+# Only an explicit position bypasses the existing string lookup.
+_md_summary_column(label, positions) = get(positions, string(label), 0)
+_md_summary_column(column::ColumnIndex, positions) = column.index
+
+# Keep summaries in caller order for the browser's inputs. Map each physical
+# column back to its summary once, both to detect duplicates and to fill rows.
 function _md_group_summaries(headers, summaries)
-    labels = [_header_label(hdr) for hdr in headers]
     out = Pair{Int,ColumnSummary}[]
-    for (label, s) in summaries
-        s isa ColumnSummary || throw(ArgumentError(string("master_detail_table: group_summary ",
-            repr(label), " must be a ColumnSummary, got ", typeof(s))))
-        col = findfirst(==(string(label)), labels)
-        isnothing(col) && throw(ArgumentError(string("master_detail_table: group_summary names no column ",
-            repr(label), "; columns are ", join(repr.(filter(!isnothing, labels)), ", "))))
-        any(p -> first(p) == col, out) && throw(ArgumentError(
-            "master_detail_table: group_summary names $(repr(label)) twice"))
-        push!(out, col => s)
+    at = zeros(Int, length(headers))
+    isnothing(summaries) && return out, at
+    positions = Dict{String,Int}()
+    for (i, header) in enumerate(headers)
+        label = _header_label(header)
+        isnothing(label) || get!(positions, label, i) # first match wins
     end
-    length(out) < length(labels) || throw(ArgumentError(string("master_detail_table: group_summary names ",
+    for (target, s) in summaries
+        s isa ColumnSummary || throw(ArgumentError(string("master_detail_table: group_summary ",
+            repr(target), " must be a ColumnSummary, got ", typeof(s))))
+        col = _md_summary_column(target, positions)
+        col == 0 && throw(ArgumentError(string("master_detail_table: group_summary names no column ",
+            repr(target), "; columns are ", join(repr.(filter(!isnothing, _header_label.(headers))), ", "))))
+        col <= length(at) || throw(ArgumentError(
+            "master_detail_table: group_summary column $col is outside 1:$(length(at))"))
+        iszero(at[col]) || throw(ArgumentError(
+            "master_detail_table: group_summary names column $col twice (at $(repr(target)))"))
+        push!(out, col => s)
+        at[col] = length(out)
+    end
+    length(out) < length(at) || throw(ArgumentError(string("master_detail_table: group_summary names ",
         "every column, but a group row writes its key and count in one it leaves free")))
-    out
+    out, at
 end
 
 # Default group row: the group's own key and member count in the first
@@ -34417,7 +34462,7 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     leaf_value(item) = string(isnothing(select_value) ? key(item) : select_value(item))
     leaf_select(item) = _md_group_select_attrs(selectable, string(key(item)), leaf_value(item), nothing)
     ncols = length(headers)
-    summaries = _md_group_summaries(headers, group_summary)
+    summaries, summary_at = _md_group_summaries(headers, group_summary)
     # The browser regroups a table whose leaves are all on the page
     # (`htmxoRegroup`). Lazy groups hold rows it has not got, so their
     # control regroups through the server. Group rows from `group_master`
@@ -34443,7 +34488,8 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # table they arrive in (`htmxoRescope`).
     table_id = string(something(get(kwargs, :id, nothing),
         "htmxo-grouped-" * string(hash([_md_safe_key(key(item)) for item in items]); base=36)))
-    row_scope = table_id * ":"
+    # "group:" itself starts an unscoped leaf id.
+    row_scope = (table_id == "group" ? "_group" : _md_group_part(table_id)) * ":"
     # The Group by control, pills that turn levels on and off and reorder
     # them, joins the tree controls; with a bulk form the grouping is also
     # submitted there, so a group selection arrives with its grouping.
@@ -34460,13 +34506,15 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # A group's key names it in callbacks, selections and requests; its
     # row key (and so its row id) joins its level keys under the table's
     # name (`grow`). A leaf's row key names the group it is listed under
-    # (`gid`, the caller's key keeps it unique); the flat view lists each
+    # (`_md_group_id`, the caller's key keeps it unique); the flat view lists each
     # leaf once, under its own key.
     gkey(path) = JSON.json(path)
     gpath(k) = group_path(string(k))
-    gid(path) = "group:" * join(path, "/")
-    grow(path) = row_scope * gid(path)
-    leaf_row_key(x) = isempty(x.group) ? string(key(x.item)) : x.group * "/" * string(key(x.item))
+    grow(path) = row_scope * _md_group_id(path)
+    # Keep the caller's existing safe-key equivalence, but a leaf key like
+    # "B--k" under A must not look like k under A / B.
+    leaf_row_key(x) = isempty(x.group) ? string(key(x.item)) :
+        x.group * "/" * _md_group_part(_md_safe_key(key(x.item)))
     # What the browser regroups a leaf by: its keys under every grouping, its
     # place among `items` (unranked groups keep first-appearance order) and its
     # `group_summary` inputs, on every row of the leaf, so a leaf's rows are
@@ -34501,9 +34549,9 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     end
     isempty(tallies) || nlevels == 0 || measure!(items, 1)
     scale_style = isempty(longest) ? (;) : (; style=_md_tally_scale_style(longest))
-    label_col = something(findfirst(c -> !any(p -> first(p) == c, summaries), 1:ncols), 1)
-    group_cell(col, k, members) = let i = findfirst(p -> first(p) == col, summaries)
-        isnothing(i) && return h.td("")
+    label_col = something(findfirst(iszero, summary_at), 1)
+    group_cell(col, k, members) = let i = summary_at[col]
+        iszero(i) && return h.td("")
         value = _md_summary_value(last(summaries[i]), Any[inputs(m)[i] for m in members])
         _md_summary_cell(last(summaries[i]), value, texts, (; data_htmxo_group_summary=string(i - 1));
                          wrap=col == 1 || col in values(column_groups), cats=categories[i], scale="$(col - 1)-$(length(gpath(k)))")
@@ -34565,8 +34613,9 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     # alone keeps its rows on the page as they are.
     function group_children(g)
         subs, direct = contents(g)
-        update && return Any[subs..., (_MDGroupLeaf(gid(g.path), m) for m in direct)...]
-        Any[filter(keep, subs)..., (_MDGroupLeaf(gid(g.path), m) for m in direct if shown_leaf(g, m))...]
+        id = _md_group_id(g.path)
+        update && return Any[subs..., (_MDGroupLeaf(id, m) for m in direct)...]
+        Any[filter(keep, subs)..., (_MDGroupLeaf(id, m) for m in direct if shown_leaf(g, m))...]
     end
     roots = nlevels == 0 ? Any[_MDGroupLeaf("", item) for item in items] : subgroups(items, 1, String[])
     rendered = String[]
@@ -34576,14 +34625,15 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
         push!(rendered, grow(g.path))
         subs, direct = contents(g)
         foreach(render!, subs)
-        append!(rendered, [gid(g.path) * "/" * string(key(m)) for m in direct if shown_leaf(g, m)])
+        id = _md_group_id(g.path)
+        append!(rendered, [leaf_row_key(_MDGroupLeaf(id, m)) for m in direct if shown_leaf(g, m)])
     end
     update && foreach(render!, roots)
     leaf_text(item) = isnothing(search_text) ? _md_text(first(_md_master_row(master(item), texts))) :
         string(search_text(item))
     function group_attrs(g)
         attrs = _md_attr_union((; data_htmxo_group=""),
-            _md_group_select_attrs(selectable, gid(g.path), g.key, string(selectable, "_group")))
+            _md_group_select_attrs(selectable, _md_group_id(g.path), g.key, string(selectable, "_group")))
         url = lazy_url(g)
         isnothing(url) && return attrs
         # An update renders a lazy group's rows too, for a table that has
@@ -34699,7 +34749,7 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     tpl_path = [""]
     template = isempty(items) ? () : (html_only(h.template(; data_htmxo_group_template="")(
         first(tree(Any[_MDGroup(gkey(tpl_path), tpl_path, Any[first(items)])],
-                   x -> x isa _MDGroup ? Any[_MDGroupLeaf(gid(x.path), m) for m in x.members] : (),
+                   x -> x isa _MDGroup ? Any[_MDGroupLeaf(_md_group_id(x.path), m) for m in x.members] : (),
                    default_master; rows_only=true)))),)
     unplaced = nlevels == 0 ? Any[] : Any[_MDGroupLeaf("", m) for m in items if isempty(_md_group_keys(fns[1](m)))]
     store = html_only(h.template(; data_htmxo_unplaced="")(
