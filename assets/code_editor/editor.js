@@ -29,6 +29,7 @@ const selector = '[data-htmxo-code-editor]';
 // One runtime, even when several swapped fragments carry the inline bundle.
 if (!window.htmxoCodeEditor) {
   const editors = new Map();
+  const pending = new WeakSet();
   const savedValues = new WeakMap();
   const isolateControls = scope => {
     for (const control of [
@@ -87,7 +88,7 @@ if (!window.htmxoCodeEditor) {
       button.textContent = `${d.line}:${d.column} — ${d.message}`;
       return button;
     });
-    entry.root.querySelector('[data-code-editor-diagnostics]').replaceChildren(...buttons);
+    entry.diagnosticList.replaceChildren(...buttons);
     return true;
   }
   function notify(entry, type) {
@@ -104,6 +105,7 @@ if (!window.htmxoCodeEditor) {
     }
   }
   function destroy(root) {
+    pending.delete(root);
     const entry = editors.get(root);
     if (!entry) return;
     sync(entry);
@@ -122,6 +124,14 @@ if (!window.htmxoCodeEditor) {
     if (!root.isConnected || editors.has(root)) return;
     const fallback = root.querySelector('textarea');
     const host = root.querySelector('[data-code-editor-host]');
+    const diagnosticList = root.querySelector('[data-code-editor-diagnostics]');
+    // A head script can see the root while the parser is still inside the
+    // textarea. Leave the native field untouched until all three children exist.
+    if (!fallback || !host || !diagnosticList) {
+      pending.add(root);
+      return;
+    }
+    pending.delete(root);
     let entry;
     try {
       const config = JSON.parse(root.getAttribute('data-htmxo-code-editor'));
@@ -134,7 +144,8 @@ if (!window.htmxoCodeEditor) {
       field.type = 'hidden';
       field.name = config.name;
       field.value = value;
-      entry = {root, config, fallback, host, field, changed: false, diagnostics: [], diagnosticValue: value, listeners: new AbortController()};
+      entry = {root, config, fallback, host, diagnosticList, field, changed: false,
+        diagnostics: [], diagnosticValue: value, listeners: new AbortController()};
       const extensions = [
         EditorState.lineSeparator.of('\n'), EditorState.readOnly.of(config.readonly),
         EditorView.editable.of(!config.readonly),
@@ -154,7 +165,7 @@ if (!window.htmxoCodeEditor) {
           entry.changed = true;
           entry.diagnostics = [];
           entry.diagnosticValue = null;
-          entry.root.querySelector('[data-code-editor-diagnostics]').replaceChildren();
+          entry.diagnosticList.replaceChildren();
           entry.view.contentDOM.setAttribute('aria-invalid', 'false');
           // Clear after the current update; CodeMirror forbids nested dispatch.
           queueMicrotask(() => {
@@ -240,7 +251,12 @@ if (!window.htmxoCodeEditor) {
   // one observer for the page; each editor's own DOM listeners die with its view.
   new MutationObserver(records => {
     for (const [root] of editors) if (!root.isConnected) destroy(root);
-    for (const record of records) for (const node of record.addedNodes) if (node.nodeType === 1) { isolateControls(node); init(node); }
+    for (const {target, addedNodes} of records) {
+      // The parser adds the remaining children to the existing root, which
+      // won't appear among the added nodes a second time.
+      if (addedNodes.length && pending.has(target)) mount(target);
+      for (const node of addedNodes) if (node.nodeType === 1) { isolateControls(node); init(node); }
+    }
   }).observe(document.documentElement, {subtree: true, childList: true});
   document.addEventListener('DOMContentLoaded', () => init(), {once: true});
 }

@@ -63,6 +63,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.271
+
+- When a page loads `code_editor_assets()` in its head, `code_editor` now
+  waits for its textarea, editor host and diagnostics area before starting
+  CodeMirror. This prevents a startup error when the browser receives the
+  editor in pieces. The textarea stays usable until the editor is ready,
+  and CodeMirror picks up any edits made there.
+
 ## 0.1.270
 
 - Following the same `gallery_grid` link again reveals its card or section
