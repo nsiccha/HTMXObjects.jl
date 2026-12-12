@@ -166,6 +166,26 @@ using TestItemRunner
     end
     body_of(r) = String(HTMXObjects._message_body_bytes(r))
 
+    const reset_helpers = raw"""
+      const cards = () => Array.from(document.querySelectorAll('.htmxo-record'));
+      const field = name => document.querySelector('[name="' + name + '"]:not([type="hidden"])');
+      const checked = name => document.querySelector('[name="' + name + '"]:checked').value;
+      const choose = (name, value) => document.querySelector('[name="' + name + '"][value="' + value + '"]').click();
+      const result = () => document.querySelector('[data-htmxo-follow="/series"]').textContent;
+      function type(name, value) {
+        const c = field(name); c.value = value;
+        c.dispatchEvent(new Event('input', {bubbles: true}));
+        c.dispatchEvent(new Event('change', {bubbles: true}));
+      }
+      async function until(check, label) {
+        const end = Date.now() + 20000;
+        while (!check()) {
+          if (Date.now() > end) throw Error(label + ': ' + result());
+          await new Promise(r => setTimeout(r, 25));
+        }
+      }
+    """
+
     # The routed app's page at `path`, with the script `driver` (which ends by
     # fetching `/complete?<key>=<value>&…`), opened in headless Chrome: the
     # values the driver reported, or an empty Dict when it reported nothing
@@ -179,16 +199,20 @@ using TestItemRunner
         if pico
             assets["/test-assets/pico.min.css"] = read(HTMXObjects._vendor_file(:pico), String)
         end
-        page = repr("text/html", htmx(Raw(body_of(dispatch(:GET, path; headers=["HX-Request" => "true"]))),
+        render(url) = repr("text/html", htmx(Raw(body_of(dispatch(:GET, url; headers=["HX-Request" => "true"]))),
             h.script(Raw(driver)); assets="/test-assets", sse_version=nothing, ws_version=nothing,
             preload_version=nothing, pico_version=pico ? HTMXObjects._PICO_VERSION : nothing,
             feedback=false, compose=false, overlay=false))
+        page = render(path)
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2])
         close(socket)
         server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
             target = HTTP.URI(req.target).path
-            target == "/" && return HTTP.Response(200, ["Content-Type" => "text/html"], page)
+            # A reload after an edit must render the saved address. A static
+            # fixture (address different from path) always serves the same page.
+            target == "/" && return HTTP.Response(200, ["Content-Type" => "text/html"],
+                address != path || req.target == address ? page : render(req.target))
             if haskey(assets, target)
                 mime = endswith(target, ".css") ? "text/css" : "application/javascript"
                 return HTTP.Response(200, ["Content-Type" => mime], assets[target])
@@ -471,25 +495,7 @@ end
         @test_skip true
     else
         using HTMXObjects
-        helpers = raw"""
-          const cards = () => Array.from(document.querySelectorAll('.htmxo-record'));
-          const field = name => document.querySelector('[name="' + name + '"]:not([type="hidden"])');
-          const checked = name => document.querySelector('[name="' + name + '"]:checked').value;
-          const choose = (name, value) => document.querySelector('[name="' + name + '"][value="' + value + '"]').click();
-          const result = () => document.querySelector('[data-htmxo-follow="/series"]').textContent;
-          function type(name, value) {
-            const c = field(name); c.value = value;
-            c.dispatchEvent(new Event('input', {bubbles: true}));
-            c.dispatchEvent(new Event('change', {bubbles: true}));
-          }
-          async function until(check, label) {
-            const end = Date.now() + 20000;
-            while (!check()) {
-              if (Date.now() > end) throw Error(label + ': ' + result());
-              await new Promise(r => setTimeout(r, 25));
-            }
-          }
-        """
+        helpers = RecordsFixtures.reset_helpers
         # Card 1's age and dose and card 2's age and weight are the reader's
         # edits, as a page opened from its address has them.
         route!(ResetCardsApp(); operation_policy=:blocking)
@@ -549,6 +555,98 @@ end
         });
         """; path)
         @test outcome == Dict("checked"=>"true")
+    end
+end
+
+@testitem "Records reset history follows surviving and duplicated cards in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        route!(ResetCardsApp(); operation_policy=:blocking)
+        helpers = RecordsFixtures.reset_helpers
+        # Change to the previous occupant's regimen after reusing its slot.
+        for (action, first, second, expected) in (
+                ("remove", "daily", "bid", "daily/100.0"),
+                ("remove", "bid", "daily", "bid/50.0"),
+                ("duplicate", "daily", "bid", "daily/7.0|bid/50.0|bid/8.0"))
+            path = "/?scenarios.1.regimen=$first&scenarios.1.dose=7&scenarios.2.regimen=$second&scenarios.2.dose=8"
+            outcome = browser_outcome(helpers * "const action = '$action';" * raw"""
+            window.addEventListener('load', async () => {
+              const out = JSON.parse(sessionStorage.getItem('saved') || '{}');
+              const copying = action === 'duplicate', index = copying ? 2 : 1;
+              const prefix = 'scenarios.' + index + '.', dose = prefix + 'dose', source = prefix + 'regimen';
+              const series = () => result().split('|').map(s => s.split('/').slice(2, 4).join('/')).join('|');
+              try {
+                if (out.saved) {
+                  await until(() => series() === out.shown, 'reload');
+                  out.reload = field(dose).value + ' ' + series();
+                } else {
+                  const first = checked('scenarios.1.regimen'), second = checked('scenarios.2.regimen');
+                  const a = first + '/7.0', b = second + '/8.0', next = copying ? second : first;
+                  await until(() => series() === a + '|' + b, 'opened');
+                  cards()[0].querySelector('[data-htmxo-record-action="' + action + '"]').click();
+                  await until(() => series() === (copying ? [a, a, b].join('|') : b), action);
+                  const before = field(dose);
+                  performance.clearResourceTimings();
+                  choose(source, next);
+                  await until(() => !before.isConnected && series().split('|')[index - 1].startsWith(next + '/'),
+                              'changed regimen');
+                  const urls = performance.getEntriesByType('resource').map(e => new URL(e.name));
+                  const sent = url => url.searchParams.get(source) + '/' + url.searchParams.get(dose);
+                  out.controls = urls.filter(u => u.searchParams.has('__htmxo_form')).map(sent).join(',');
+                  out.result = urls.filter(u => u.pathname === '/series' && !u.searchParams.has('__htmxo_form')).map(sent).join(',');
+                  out.input = field(dose).value;
+                  out.shown = series();
+                  out.saved = String(new URLSearchParams(location.search).get(dose));
+                  sessionStorage.setItem('saved', JSON.stringify(out));
+                  location.reload();
+                  return;
+                }
+              } catch (e) { out.error = String(e); }
+              fetch('/complete?' + new URLSearchParams(out));
+            });
+            """; path)
+            regimen = action == "duplicate" ? second : first
+            dose = regimen == "daily" ? "100" : "50"
+            @test outcome == Dict("controls"=>"$regimen/null", "result"=>"$regimen/null",
+                "input"=>dose, "shown"=>expected, "saved"=>"null", "reload"=>"$dose $expected")
+        end
+
+        # An edit is pending on card 2 when Duplicate moves it to slot 3.
+        # Re-emitting the copy's unchanged regimen must keep its own override.
+        path = "/?scenarios.1.regimen=daily&scenarios.1.dose=7&scenarios.2.regimen=bid&scenarios.2.dose=8"
+        outcome = browser_outcome(helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const change = c => c.dispatchEvent(new Event('change', {bubbles: true}));
+          const doses = () => cards().map((_, i) => field('scenarios.' + (i + 1) + '.dose').value).join(',');
+          try {
+            await until(() => result().includes('/bid/8.0/'), 'opened');
+            const pending = document.querySelector('[name="scenarios.2.regimen"][value="daily"]');
+            pending.checked = true;
+            pending.dispatchEvent(new Event('input', {bubbles: true}));
+            cards()[0].querySelector('[data-htmxo-record-action="duplicate"]').click();
+            await until(() => result().split('|').length === 3 && result().includes('/daily/8.0/'), 'moved');
+            change(document.querySelector('[name="scenarios.2.regimen"]:checked'));
+            out.unchanged = !field('scenarios.2.dose').hasAttribute('data-htmxo-follows');
+            change(pending);
+            out.committed = field('scenarios.3.dose').hasAttribute('data-htmxo-follows');
+            await until(() => doses() === '7,7,100' && result().endsWith('/daily/100.0/70.0'), 'committed');
+
+            // Edit synchronously after sending the refresh, before its
+            // response can replace the controls. Wait for the retried swap.
+            const before = field('scenarios.3.dose');
+            choose('scenarios.3.regimen', 'bid');
+            type('scenarios.3.dose', '11');
+            await until(() => !before.isConnected && result().endsWith('/bid/11.0/70.0') &&
+              new URLSearchParams(location.search).get('scenarios.3.dose') === '11', 'newer edit');
+            out.doses = doses();
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """; path)
+        @test outcome == Dict("unchanged"=>"true", "committed"=>"true", "doses"=>"7,7,11")
     end
 end
 

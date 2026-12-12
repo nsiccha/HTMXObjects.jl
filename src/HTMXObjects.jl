@@ -42738,15 +42738,21 @@ semantic_refresh_script() = h.script(Raw(raw"""
     });
     return found;
   }
-  // Compare the source's submitted value, not the fact that it emitted an
-  // event. Snapshots live on form owners, which survive controls refreshes.
+  // Compare the source's submitted value across events. Each card keeps its
+  // own history under local field names. Its number can change after Remove
+  // or Duplicate, but requests still use the full numbered names.
   var snapshots = new WeakMap();
-  function inputValues(form, submitted) {
+  function snapshotOwner(c) { return c.closest('.htmxo-record') || c.form; }
+  function inputName(owner, c) {
+    var name = fieldName(c);
+    return owner.matches('.htmxo-record') ? name.replace(/^[^.]+\.\d+\./, '') : name;
+  }
+  function inputValues(owner, submitted) {
     var values = new Map();
-    Array.prototype.forEach.call(form.elements || form.querySelectorAll('input, select, textarea'), function(c) {
+    Array.prototype.forEach.call(owner.elements || owner.querySelectorAll('input, select, textarea'), function(c) {
       if (!c.name || c.disabled || /^(submit|reset|button|image|file)$/.test(c.type)) return;
       if (submitted && c.hasAttribute(FOLLOWS)) return;
-      var name = fieldName(c);
+      var name = submitted ? fieldName(c) : inputName(owner, c);
       if (!values.has(name)) values.set(name, []);
       if (emptyMarker(c)) return;
       var v = values.get(name);
@@ -42762,32 +42768,42 @@ semantic_refresh_script() = h.script(Raw(raw"""
     return values;
   }
   function rememberInputs(e) {
-    var root = e && e.target || document, forms = new Map();
+    var root = e && e.target || document, owners = new Map();
     function remember(c) {
       if (!c.form || !c.name) return;
-      if (!forms.has(c.form)) forms.set(c.form, new Set());
-      forms.get(c.form).add(fieldName(c));
+      var owner = snapshotOwner(c);
+      if (!owners.has(owner)) owners.set(owner, new Set());
+      owners.get(owner).add(inputName(owner, c));
     }
     if (root.matches && root.matches('input, select, textarea')) remember(root);
     root.querySelectorAll('input, select, textarea').forEach(remember);
-    forms.forEach(function(names, form) {
-      var values = inputValues(form), old = snapshots.get(form);
-      if (!old) snapshots.set(form, values);
+    owners.forEach(function(names, owner) {
+      var values = inputValues(owner), old = snapshots.get(owner) || new Map();
       // A refreshed control establishes its new baseline. An unrelated
       // result load must not absorb a reader's still-uncommitted edit.
-      else names.forEach(function(name) { old.set(name, values.get(name)); });
+      names.forEach(function(name) { old.set(name, values.get(name)); });
+      snapshots.set(owner, old);
     });
   }
   document.addEventListener('DOMContentLoaded', rememberInputs);
   document.addEventListener('htmx:load', rememberInputs);
   if (document.readyState !== 'loading') rememberInputs();
+  // Initialize copies and newly drawn cards before the next change, even
+  // during htmx settle. Leave pending edits on surviving cards uncommitted.
+  function seedCards(root) {
+    root.querySelectorAll('.htmxo-record').forEach(function(card) {
+      if (!snapshots.has(card)) snapshots.set(card, inputValues(card));
+    });
+  }
   document.addEventListener('change', function(e) {
     var t = e.target, form = t && t.form;
+    if (t && t.matches && t.matches('[data-htmxo-records]')) return seedCards(t);
     if (!form || !t.name) return;
-    var old = snapshots.get(form), values = inputValues(form), value = values.get(fieldName(t));
-    if (!old) { snapshots.set(form, values); return; }
-    var previous = old.get(fieldName(t));
-    old.set(fieldName(t), value);
+    var owner = snapshotOwner(t), name = inputName(owner, t);
+    var old = snapshots.get(owner), values = inputValues(owner), value = values.get(name);
+    if (!old) { snapshots.set(owner, values); return; }
+    var previous = old.get(name);
+    old.set(name, value);
     if (previous === value) return;
     // Clear overrides before htmx's change listener collects any parameters.
     // Includes form-associated placed controls and operation forms that read
@@ -42829,7 +42845,13 @@ semantic_refresh_script() = h.script(Raw(raw"""
     var d = e.detail, config = d && d.requestConfig, target = d && d.target;
     if (!config || !/[?&]__htmxo_form=/.test(config.path || '') || !target ||
         !target.querySelector('[data-htmxo-resets], [data-htmxo-checked-records]')) return;
-    refreshInputs.set(d.xhr, {elt: d.elt, forms: sentForms(d.elt).map(function(form) {
+    // A redrawn card contains the resolved values. Keep track of which
+    // ones were defaults so the result and saved address omit them too.
+    var following = new Set();
+    target.querySelectorAll('.htmxo-record [' + FOLLOWS + ']').forEach(function(c) {
+      following.add(fieldName(c));
+    });
+    refreshInputs.set(d.xhr, {elt: d.elt, following: following, forms: sentForms(d.elt).map(function(form) {
       return {form: form, key: inputKey(form)};
     })});
   });
@@ -42844,6 +42866,15 @@ semantic_refresh_script() = h.script(Raw(raw"""
     // finishes. Both context-control and operation-form refreshes use it.
     window.htmx.trigger(prior.elt,
       prior.elt.getAttribute('hx-trigger') === 'htmxo-refresh' ? 'htmxo-refresh' : 'change');
+  });
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var prior = e.detail && refreshInputs.get(e.detail.xhr);
+    if (!prior) return;
+    seedCards(e.target);
+    if (!prior.following.size) return;
+    e.target.querySelectorAll('.htmxo-record [data-htmxo-resets]').forEach(function(c) {
+      if (prior.following.has(fieldName(c))) c.setAttribute(FOLLOWS, '');
+    });
   });
   // A redrawn region keeps the reader's place. htmx returns the focus after a
   // swap only to an element with the same id, and a generated field has none:
@@ -43347,6 +43378,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (key === 'on') { if (c.type === 'checkbox') rec.on = c.checked; return; }
       if (key === 'label') { rec.label = c.value; return; }
       if (c.closest('[hidden]')) return;
+      if (c.hasAttribute(FOLLOWS)) { rec.following = true; return; }
       if (emptyMarker(c)) { rec.fields[key] = []; return; }
       if (c.type === 'radio') { if (c.checked) rec.fields[key] = [c.value]; return; }
       if (c.type === 'checkbox') {
@@ -43370,7 +43402,8 @@ semantic_follow_script() = h.script(Raw(raw"""
     var defaults = recordDefaults(spec);
     if (!pinned && records.length === defaults.length && records.every(function(rec, i) {
       var row = defaults[i];
-      return (rec.on !== false) === row.on && rec.label === row.label &&
+      // Omitting the whole list would bring back a preset's override.
+      return !(spec.presets && rec.following) && (rec.on !== false) === row.on && rec.label === row.label &&
         Object.keys(rec.fields).every(function(k) { return atDefault(rec, row, k); });
     })) return;
     records.forEach(function(rec, j) {
