@@ -104,13 +104,13 @@ end
             await redrawn(old, 'list after Enter');
             out.enter = String(document.activeElement === field('samples.2.sample') &&
               document.activeElement.selectionStart === 1 && document.activeElement.selectionEnd === 1);
-            // Tab: `change` fires, then the focus moves to the next field, which is drawn again too.
+            // Tab moves to an unchanged field before the answer arrives.
             old = field('samples.1.sample');
             const next = field('samples.2.sample');
             old.focus(); old.value = 'E'; changed(old); next.focus();
-            await redrawn(next, 'list after Tab');
-            out.tabRedrawn = String(!old.isConnected);
-            out.tab = String(document.activeElement === field('samples.2.sample'));
+            await redrawn(old, 'list after Tab');
+            out.tabKept = String(next === field('samples.2.sample'));
+            out.tab = String(document.activeElement === next);
             // A focus the reader moved out of the list meanwhile stays where it is.
             old = field('samples.3.sample');
             const prefix = field('prefix');
@@ -122,7 +122,7 @@ end
           report(out);
         });
         """)
-        @test outcome == Dict("enter"=>"true", "tabRedrawn"=>"true", "tab"=>"true", "left"=>"true")
+        @test outcome == Dict("enter"=>"true", "tabKept"=>"true", "tab"=>"true", "left"=>"true")
     end
 end
 

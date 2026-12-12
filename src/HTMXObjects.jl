@@ -42804,6 +42804,11 @@ A link keeps focus by destination within its field, so the same glossary term
 in another `Records` card cannot take it. A focus that htmx returned, or that
 the reader moved elsewhere meanwhile, stays.
 
+When checked `Records` are revalidated, unchanged controls keep their identity.
+Text being entered while the answer arrives stays in its field. The checked
+values, server results and page address use the last committed edit until
+the field changes.
+
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
 generated form) on that default until the reader sets it: no request sends
@@ -42845,6 +42850,21 @@ semantic_refresh_script() = h.script(Raw(raw"""
   var FOLLOWS = 'data-htmxo-follows';
   function setByReader(e) {
     var t = e.target;
+    // Keep an unfinished edit out of controls requests, server results and
+    // saved links. The card's snapshot is from the last change, even if a
+    // second edit starts before the first one's answer arrives.
+    if (t && t.form && t.name && t.matches('textarea, input:not([type=hidden])') &&
+        !/^(radio|checkbox|file)$/.test(t.type) && t.closest('[data-htmxo-checked-records]')) {
+      if (e.type === 'input' && !e.htmxoReset) {
+        var card = snapshotOwner(t), old = snapshots.get(card);
+        var previous = old && old.get(inputName(card, t));
+        if (previous != null) {
+          if (t.__htmxoCommitted == null) t.__htmxoCommitted = JSON.parse(previous)[0];
+          return;
+        }
+      }
+      delete t.__htmxoCommitted;
+    }
     // The page's Reset announces the changes it makes (`htmxoReset`,
     // `semantic_follow_script`); a field it returned to its default follows it.
     if (e.htmxoReset || !t || !t.hasAttribute || !t.hasAttribute(FOLLOWS)) return;
@@ -42898,7 +42918,10 @@ semantic_refresh_script() = h.script(Raw(raw"""
         else if (c.value === 'true' && !c.closest('[data-htmxo-multiple]')) v.push('false');
       } else if (c.type === 'select-multiple') {
         Array.prototype.forEach.call(c.selectedOptions, function(o) { v.push(o.value); });
-      } else v.push(c.type === 'number' && c.value !== '' ? String(Number(c.value)) : c.value);
+      } else {
+        var value = c.__htmxoCommitted ?? c.value;
+        v.push(c.type === 'number' && value !== '' ? String(Number(value)) : value);
+      }
     });
     values.forEach(function(v, name) { values.set(name, JSON.stringify(v)); });
     return values;
@@ -42956,6 +42979,8 @@ semantic_refresh_script() = h.script(Raw(raw"""
       var fields = root.elements || root.querySelectorAll('input, select, textarea');
       Array.prototype.forEach.call(fields, function(c) {
         if (c.name) (c.hasAttribute(FOLLOWS) ? follows : set)[fieldName(c)] = true;
+        if (c.__htmxoCommitted != null && d.parameters[c.name] != null && /[?&]__htmxo_form=/.test(d.path || ''))
+          d.parameters[c.name] = c.__htmxoCommitted;
       });
     });
     Object.keys(follows).forEach(function(name) {
@@ -42991,11 +43016,91 @@ semantic_refresh_script() = h.script(Raw(raw"""
       return {form: form, key: inputKey(form)};
     })});
   });
+  // For outerHTML htmx inserts the answer immediately before the old
+  // region, then announces its cleanup. Move matching controls at that
+  // point, while both trees are connected, before htmx tears them down.
+  // The new markup still owns field visibility, choices, errors and labels.
+  var recordControls = '[data-htmxo-checked-records] .htmxo-record :is(input,textarea,select)[name]:not([type=hidden],[type=file])';
+  function controlKey(c) {
+    return JSON.stringify([c.name, c.type, /^(radio|checkbox)$/.test(c.type) ? c.value : null]);
+  }
+  // A browser without moveBefore, or a field whose markup really did
+  // change, can fire change while htmx removes the focused draft. Suppress
+  // just that synchronous event, before any form listener sees it.
+  function protectDraft(active) {
+    function duringSwap(e) {
+      if (e.target === active) e.stopImmediatePropagation();
+    }
+    window.addEventListener('change', duringSwap, true);
+    queueMicrotask(function() { window.removeEventListener('change', duringSwap, true); });
+  }
+  function finishDraft() {
+    // Refocusing starts a new native edit. If the reader leaves without
+    // typing again the browser sees no change, but the draft is still due.
+    if (this.__htmxoCommitted != null && this.value !== this.__htmxoCommitted)
+      this.dispatchEvent(new Event('change', {bubbles: true}));
+  }
+  function retainControls(target, xhr) {
+    var before = target.previousElementSibling, controls = new Map();
+    target.querySelectorAll(recordControls).forEach(function(c) {
+      var key = controlKey(c);
+      // Inserting a checked radio can already uncheck the old one.
+      controls.set(key, controls.has(key) ? null : {el: c, checked: c.checked});
+    });
+    if (!controls.size) return;
+    function keep() {
+      var next = target.previousElementSibling;
+      if (!next || next === before || !next.matches('.htmxo-semantic-controls, .htmxo-semantic-context-control')) return;
+      var active = document.activeElement;
+      if (active && active.__htmxoCommitted != null && target.contains(active)) protectDraft(active);
+      next.querySelectorAll(recordControls).forEach(function(c) {
+        var saved = controls.get(controlKey(c));
+        if (!saved) return;
+        var old = saved.el;
+        if (old.__htmxoCommitted != null && !c.disabled && !c.readOnly) {
+          // A genuine change to this field's markup still takes effect.
+          // Carry a newer draft across that change as well.
+          c.__htmxoCommitted = c.value;
+          c.value = old.value;
+        }
+        if (old.value !== c.value || saved.checked !== c.checked) return;
+        if (c.type === 'select-multiple' && Array.from(c.options).some(function(o, i) {
+          return !old.options[i] || old.options[i].selected !== o.selected;
+        })) return;
+        // Help ids are freshly allocated on each render. The palette is
+        // assigned by the browser on load, including after a fault.
+        var help = c.getAttribute('aria-describedby'), copy = old;
+        if (help !== old.getAttribute('aria-describedby')) {
+          copy = old.cloneNode(true);
+          if (help == null) copy.removeAttribute('aria-describedby');
+          else copy.setAttribute('aria-describedby', help);
+        }
+        if (old.closest('.htmxo-record-on')) {
+          if (copy === old) copy = old.cloneNode(true);
+          copy.style.removeProperty('--htmxo-series-color');
+          if (!copy.style.length) copy.removeAttribute('style');
+        }
+        if (!copy.isEqualNode(c)) return;
+        if (help !== old.getAttribute('aria-describedby')) {
+          if (help == null) old.removeAttribute('aria-describedby');
+          else old.setAttribute('aria-describedby', help);
+        }
+        if (c.parentNode.moveBefore) c.parentNode.moveBefore(old, c);
+        else c.parentNode.insertBefore(old, c);
+        c.remove();
+        if (old.type === 'radio') old.checked = saved.checked;
+      });
+    }
+    target.addEventListener('htmx:beforeCleanupElement', keep, {once: true});
+    xhr.addEventListener('loadend', function() {
+      target.removeEventListener('htmx:beforeCleanupElement', keep);
+    }, {once: true});
+  }
   document.addEventListener('htmx:beforeSwap', function(e) {
     var d = e.detail, prior = d && refreshInputs.get(d.xhr);
-    if (!prior || !d.shouldSwap || !prior.forms.some(function(v) {
-      return v.key !== inputKey(v.form);
-    })) return;
+    if (!prior || !d.shouldSwap) return;
+    if (!prior.forms.some(function(v) { return v.key !== inputKey(v.form); }))
+      return retainControls(d.target, d.xhr);
     d.shouldSwap = false;
     if (!prior.elt.isConnected) return;
     // htmx queues this on the requesting element until its current request
@@ -43084,18 +43189,34 @@ semantic_refresh_script() = h.script(Raw(raw"""
     if (!d.shouldSwap || !config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
     var active = document.activeElement;
     if (!active || active === document.body || !target.contains(active)) return;
-    places.set(d.xhr, placeIn(target, active));
+    var place = placeIn(target, active);
+    if (active.matches(recordControls)) {
+      // Moving a focused control can scroll it back into view, even
+      // without a focus event. Keep the viewport and enclosing panels.
+      place.control = active;
+      place.scroll = [];
+      for (var p = target.parentElement; p; p = p.parentElement) {
+        if (p === document.scrollingElement || p.scrollHeight > p.clientHeight || p.scrollWidth > p.clientWidth)
+          place.scroll.push({el: p, left: p.scrollLeft, top: p.scrollTop});
+      }
+    }
+    places.set(d.xhr, place);
   });
   document.addEventListener('htmx:afterSwap', function(e) {
     var d = e.detail, place = d && d.xhr && places.get(d.xhr);
     if (!place) return;
     var active = document.activeElement;
+    if (place.control === active) place.scroll.forEach(function(s) {
+      if (s.el.scrollLeft !== s.left || s.el.scrollTop !== s.top)
+        s.el.scrollTo({left: s.left, top: s.top, behavior: 'instant'});
+    });
     if (active && active !== document.body && active.isConnected) { places.delete(d.xhr); return; }
     // An outer swap of several top-level elements reports each; the field is in one.
     var el = e.target && found(e.target, place);
     if (!el) return;
     places.delete(d.xhr);
     el.focus({preventScroll: true});
+    if (el.__htmxoCommitted != null) el.addEventListener('blur', finishDraft, {once: true});
     if (place.start != null && el.setSelectionRange && el.value === place.value) {
       try { el.setSelectionRange(place.start, place.end, place.direction); } catch (_) {}
     }
@@ -43296,11 +43417,11 @@ semantic_follow_script() = h.script(Raw(raw"""
   // as `false`.
   var FOLLOWS = 'data-htmxo-follows';
   function pairsOf(region) {
-    var pairs = [];
+    var pairs = [], browser = region.hasAttribute('data-htmxo-browser');
     formsOf(region).forEach(function(form) {
       Array.prototype.forEach.call(form.elements, function(c) {
         if (!c.name || c.disabled || PRESSED.test(c.type)) return;
-        if (c.closest('[hidden]') || c.hasAttribute(FOLLOWS)) return;
+        if (c.closest('[hidden]') || (c.hasAttribute(FOLLOWS) && !(browser && c.__htmxoCommitted != null))) return;
         if (c.type === 'radio') { if (c.checked) pairs.push([c.name, c.value]); return; }
         if (c.type === 'checkbox') {
           pairs.push([c.name, c.checked ? c.value :
@@ -43313,7 +43434,7 @@ semantic_follow_script() = h.script(Raw(raw"""
           if (!c.selectedOptions.length) pairs.push(['__htmxo_empty', c.name]);
           return;
         }
-        pairs.push([c.name, c.value]);
+        pairs.push([c.name, browser ? c.value : (c.__htmxoCommitted ?? c.value)]);
       });
     });
     return pairs;
@@ -43536,7 +43657,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (!m) return;
       var i = Number(m[1]), key = m[2], rec = records[i] = records[i] || {fields: {}};
       if (key === 'on') { if (c.type === 'checkbox') rec.on = c.checked; return; }
-      if (key === 'label') { rec.label = c.value; return; }
+      if (key === 'label') { rec.label = c.__htmxoCommitted ?? c.value; return; }
       if (c.closest('[hidden]')) return;
       if (c.hasAttribute(FOLLOWS)) { rec.following = true; return; }
       if (emptyMarker(c)) { rec.fields[key] = []; return; }
@@ -43551,7 +43672,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         rec.fields[key] = Array.from(c.selectedOptions, function(o) { return o.value; });
         return;
       }
-      (rec.fields[key] = rec.fields[key] || []).push(c.value);
+      (rec.fields[key] = rec.fields[key] || []).push(c.__htmxoCommitted ?? c.value);
       rec.numeric = rec.numeric || {};
       if (c.type === 'number') rec.numeric[key] = true;
     });

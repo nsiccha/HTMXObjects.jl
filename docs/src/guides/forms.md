@@ -83,25 +83,25 @@ checks = (
 foreach(println, pairs(checks))
 ```
 
-`linput` supplies the label, input name and value. It does not infer an HTTP
-endpoint from that name. Here `get_form` owns the request and targets an element
-whose ID is `results`; the containing page must provide that element and the
-HTMX runtime, for example through its `htmx` page shell.
+`linput` supplies the label, name and value. Here `get_form` specifies the
+endpoint and target. Provide `#results` and the HTMX runtime (via `htmx`).
 
-Pass visible controls as positional children of `get_form` or `post_form`.
-They appear before the submit button. Extra non-attribute keyword arguments
-become hidden inputs; attributes such as `hx_target` configure the form.
-Use `obj=__self__` to forward an object's set `@param` values, with `skip` for
-parameters already supplied by visible controls.
+Positional children of `get_form` or `post_form` precede Submit. Attributes
+like `hx_target` configure the form. Other extra keywords become hidden inputs.
+`obj=__self__` forwards set `@param` values. Use `skip` for visible fields.
 
 ## Refreshing a tab
 
-Committing a valid edit (for example, on blur) refreshes the visible tab on the
-next browser turn once dependent controls settle. Results ready within the
-default 100 ms return inline. Otherwise, progress appears beside the previous
-result and replaces it after `progress_after` seconds (default 3). With
-Treebars 0.1.5 or later, ordinary HTML arrives on the page stream.
-The browser fetches responses carrying htmx headers or recorded errors over HTTP.
+Committing a valid edit refreshes the visible tab next turn once dependent
+controls settle. Changing a shared setting rechecks each `Records` card.
+Unchanged inputs keep focus and selection. If you type during validation,
+results and the address use the new setting with previously committed values
+until you leave the field.
+
+Results ready within 100 ms (default) return inline. Otherwise progress
+appears beside the previous result, replacing it after `progress_after`
+seconds (default 3). Treebars 0.1.5+ streams ordinary HTML. Responses with
+htmx headers or recorded errors use HTTP.
 
 ## Opening a result after a mutation
 

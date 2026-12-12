@@ -63,6 +63,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.274
+
+- When a shared setting changes, checked `Records` keep unchanged inputs,
+  focus, selection and scroll position through validation. A draft typed
+  during the request stays in the field until committed. Server results
+  and the page address still follow the last committed values.
+
 ## 0.1.273
 
 - When you Tab from a field to a glossary link and `semantic_app` redraws
