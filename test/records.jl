@@ -235,6 +235,7 @@ using TestItemRunner
                                        Dict{String,String}()
                 finally
                     process_exited(process) || kill(process)
+                    wait(process) # Chrome must finish writing before mktempdir removes its profile.
                 end
             end
         finally
@@ -333,6 +334,87 @@ end
     html = body_of(page)
     @test occursin("name=\"cards.1.quantity\"", html)
     @test !occursin("name=\"quantity\"", html)
+end
+
+@testitem "checked Records keep controls and unfinished edits across shared changes" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        route!(CheckedApp(); operation_policy=:blocking)
+        outcome = browser_outcome(RecordsFixtures.reset_helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const controls = () => Array.from(document.querySelectorAll('.htmxo-record [name]'))
+            .filter(c => c.getClientRects().length);
+          const address = () => new URLSearchParams(location.search);
+          try {
+            await until(() => result() === 'runA|runB|runC', 'initial series');
+            const original = controls(), sample = field('samples.1.sample'), label = field('samples.2.label');
+            let requests = 0;
+            document.addEventListener('htmx:beforeSend', e => {
+              if (e.detail.requestConfig.path.includes('__htmxo_form=')) requests++;
+            });
+            document.body.style.paddingTop = '200vh';
+            type('prefix', 'set');
+            sample.focus();
+            sample.setSelectionRange(0, 1, 'backward');
+            window.scrollTo(0, 0);
+            await until(() => result() === 'setA|setB|setC', 'shared change');
+            const fresh = controls();
+            out.identity = original.length === 9 && fresh.length === original.length &&
+              original.every((c, i) => c === fresh[i]);
+            out.place = document.activeElement === sample && sample.selectionStart === 0 &&
+              sample.selectionEnd === 1 && sample.selectionDirection === 'backward' && window.scrollY === 0;
+
+            // Edit synchronously after sending the next controls request. A
+            // retry with this unfinished sample would change the result.
+            type('prefix', 'pre');
+            sample.value = 'Draft';
+            sample.dispatchEvent(new Event('input', {bubbles: true}));
+            sample.setSelectionRange(1, 3, 'backward');
+            await until(() => result() === 'preA|preB|preC', 'committed sample');
+            out.draft = field(sample.name) === sample && sample.value === 'Draft' &&
+              document.activeElement === sample && sample.selectionStart === 1 &&
+              sample.selectionEnd === 3 && sample.selectionDirection === 'backward' &&
+              address().get(sample.name) !== 'Draft' && requests === 2;
+            sample.dispatchEvent(new Event('change', {bubbles: true}));
+            await until(() => result() === 'preDraft|preB|preC' && address().get(sample.name) === 'Draft',
+              'sample committed');
+            out.name = field('samples.1.label').placeholder === 'Draft';
+
+            // The server trims a committed label. Leave the space and
+            // caret alone during typing, even through a second validation.
+            type('prefix', 'new');
+            label.focus();
+            label.value = 'Group ';
+            label.dispatchEvent(new Event('input', {bubbles: true}));
+            label.setSelectionRange(6, 6);
+            await until(() => result() === 'newDraft|newB|newC', 'label pending');
+            // Exercise the refocus path on browsers without an atomic move.
+            Element.prototype.moveBefore = undefined;
+            type('prefix', 'last');
+            await until(() => result() === 'lastDraft|lastB|lastC', 'label still pending');
+            out.label = field(label.name) === label && label.value === 'Group ' &&
+              document.activeElement === label && label.selectionStart === 6 && label.selectionEnd === 6 &&
+              !address().get(label.name) && requests === 5;
+            label.blur();
+            await until(() => field(label.name).value === 'Group' && address().get(label.name) === 'Group',
+              'committed label');
+            out.checked = requests;
+            // A real commit during the refresh still supersedes its answer.
+            type('prefix', 'end');
+            type('samples.3.sample', 'Z');
+            await until(() => result() === 'endDraft|endB|endZ' &&
+              address().get('samples.3.sample') === 'Z', 'newer commit');
+            out.latest = field('samples.3.sample').value;
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """)
+        @test outcome == Dict("identity"=>"true", "place"=>"true", "draft"=>"true",
+                              "name"=>"true", "label"=>"true", "checked"=>"6", "latest"=>"Z")
+    end
 end
 
 @testitem "checked Records keep partial plots and their card colours in sync in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
