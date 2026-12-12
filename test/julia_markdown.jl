@@ -2,6 +2,17 @@ using TestItemRunner
 
 @testmodule JuliaMarkdownFixtures begin
     import HTMX
+    using Test
+
+    const gap = """
+    | Name | Rank | Status |
+    |:---|---:|:---:|
+    | Alpha | 2 | Ready |
+    | | | |
+    | Alpha detail |||
+    | Beta | 1 | Busy |
+    | Beta detail |||
+    """
 
     function nodes(node, tag)
         out = HTMX.Node[]
@@ -14,8 +25,33 @@ using TestItemRunner
         out
     end
 
-    # Model the approved upstream removal of policy, retaining every
-    # structural node, alignment, span and rich inline child.
+    # Validate each position before aligning generated IDs for exact projection
+    # comparisons. Leave every other attribute (including caller IDs) intact.
+    function check_pairs!(node, masters)
+        ids = String[]
+        bodies = nodes(node, :tbody)
+        @test length(bodies) == length(masters)
+        for (t, body) in enumerate(bodies)
+            rows = HTMX.children(body)
+            for (i, row) in enumerate(rows)
+                if i in masters[t]
+                    detail = rows[i + 1]
+                    id = HTMX.attrs(row)[:id]
+                    @test startswith(id, "row-")
+                    @test HTMX.attrs(detail)[:id] == "detail-" * id[5:end]
+                    push!(ids, id, HTMX.attrs(detail)[:id])
+                    HTMX.attrs(row)[:id] = "row-md-fixture-$t-$(i+1)"
+                    HTMX.attrs(detail)[:id] = "detail-md-fixture-$t-$(i+1)"
+                elseif !(i - 1 in masters[t])
+                    @test !haskey(HTMX.attrs(row), :id)
+                end
+            end
+        end
+        @test allunique(ids)
+        ids
+    end
+
+    # Model the structural converter on HTMX versions that decorate tables.
     function structural!(node)
         for table in nodes(node, :table)
             delete!(HTMX.attrs(table), :class)
@@ -44,19 +80,22 @@ end
         "| A | B |\n|---|---|\n| a | 1 |\n| detail ||\n\n| C | D |\n|---|---|\n| c | 2 |\n| more detail ||",
         "> | A | B |\n> |---|---|\n> | a | 1 |\n> | quoted detail ||",
     ]
-    for source in sources
+    # Primary body row numbers, by table. No other rows may carry IDs.
+    masters = [[], [Int[]], [Int[]], [Int[]], [[2, 5]], [Int[]], [[1], [1]], [[1]]]
+    for j in eachindex(sources, masters)
+        source, positions = sources[j], masters[j]
         ast = Markdown.parse(source)
         before = repr(ast)
         original = HTMX.md_to_node(ast)
         rendered = render_markdown(ast)
-        # Current decorated HTMX output retains its exact HTML and ids.
-        # After upstream drops policy, compare structure separately below.
+        @test repr("text/markdown", rendered) == repr("text/markdown", original)
+        JuliaMarkdownFixtures.check_pairs!(rendered, positions)
         tables = JuliaMarkdownFixtures.nodes(original, :table)
         if all(t -> "htmxo-sortable-table" in split(get(HTMX.attrs(t), :class, "")), tables)
+            JuliaMarkdownFixtures.check_pairs!(original, positions)
             @test repr("text/html", rendered) == repr("text/html", original)
             @test repr("application/vnd.hyperview+xml", rendered) == repr("application/vnd.hyperview+xml", original)
         end
-        @test repr("text/markdown", rendered) == repr("text/markdown", original)
         @test repr(ast) == before
         @test render_markdown(ast) !== rendered
 
@@ -66,26 +105,34 @@ end
             @test repr(mime, rendered_structure) == repr(mime, structural)
         end
         plain_md = repr("text/markdown", structural)
-        decorated = HTMXObjects._julia_markdown_tables!(structural, "fixture", Ref(0))
-        first_html = repr("text/html", decorated)
-        @test HTMXObjects._julia_markdown_tables!(decorated, "fixture", Ref(0)) === decorated
-        @test repr("text/html", decorated) == first_html
-        @test repr("text/markdown", decorated) == plain_md
-        without_ids(s) = replace(s, r"\bid=\"[^\"]*\"" => "id=\"pair\"")
-        @test without_ids(repr("application/vnd.hyperview+xml", decorated)) ==
-              without_ids(repr("application/vnd.hyperview+xml", rendered))
-        @test without_ids(repr("text/html", decorated)) == without_ids(repr("text/html", rendered))
-        @test repr("text/markdown", decorated) == repr("text/markdown", rendered)
-        for table in JuliaMarkdownFixtures.nodes(decorated, :table)
+        for (t, table) in enumerate(JuliaMarkdownFixtures.nodes(structural, :table))
+            HTMXObjects._julia_markdown_table!(table, "fixture-$t")
+            first_html = repr("text/html", table)
+            @test HTMXObjects._julia_markdown_table!(table, "fixture-$t") === table
+            @test repr("text/html", table) == first_html
             @test count(==("htmxo-sortable-table"), split(HTMX.attrs(table)[:class])) == 1
         end
-        for header in JuliaMarkdownFixtures.nodes(decorated, :th)
+        @test repr("text/markdown", structural) == plain_md
+        for mime in ("text/html", "text/markdown", "application/vnd.hyperview+xml")
+            @test repr(mime, structural) == repr(mime, rendered)
+        end
+        for header in JuliaMarkdownFixtures.nodes(structural, :th)
             if HTMXObjects._cell_span(header) == 1
                 @test count(==("u-pointer"), split(HTMX.attrs(header)[:class])) == 1
             else
                 @test !haskey(HTMX.attrs(header), :onclick)
             end
         end
+    end
+
+    ast = Markdown.parse(JuliaMarkdownFixtures.gap)
+    before = repr(ast)
+    original = HTMX.md_to_node(ast)
+    cards = h.div(h.article(render_markdown(ast)), h.article(render_markdown(ast)))
+    @test repr(ast) == before
+    @test length(JuliaMarkdownFixtures.check_pairs!(cards, [[4], [4]])) == 4
+    for card in HTMX.children(cards)
+        @test repr("text/markdown", only(HTMX.children(card))) == repr("text/markdown", original)
     end
 
     grouped = render_markdown(Markdown.parse(sources[3]))
@@ -112,6 +159,22 @@ end
     @test occursin("sortTable(3,this)", repr("text/html", description))
 end
 
+@testitem "Julia Markdown pairing does not pad columns to their widest cell" tags=[:unit, :markdown] begin
+    using HTMXObjects, Markdown
+    function allocated(width, detail)
+        text = "| Key | Value |\n|---|---|\n| a | " * repeat("x", width) * " |\n" *
+            repeat("| b | c |\n", 999) * detail
+        ast = Markdown.parse(text)
+        render_markdown(ast)
+        @allocated render_markdown(ast)
+    end
+    # One longer value must not allocate a 1 MB padded copy, even when
+    # the last two rows need a key. Allow ample room for string copies.
+    for detail in ("", "| detail ||\n")
+        @test allocated(1000, detail) < allocated(1, detail) + 500_000
+    end
+end
+
 @testitem "Julia Markdown tables keep companion rows through both browser sort directions" setup=[JuliaMarkdownFixtures, ChromeDump] tags=[:browser, :markdown] begin
     using HTMXObjects, Markdown
     import HTMX, JSON
@@ -122,18 +185,30 @@ end
         isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires Chrome")
         ast = Markdown.parse("| Name | Value | Status |\n|---|---:|---|\n| Beta | 2 | B |\n| beta detail |||\n| Alpha | 1 | A |\n| alpha detail |||")
         decorated = render_markdown(ast)
+        repeat_card = render_markdown(ast)
+        gap = render_markdown(Markdown.parse(JuliaMarkdownFixtures.gap))
         structural = HTMXObjects._julia_markdown_tables!(
-            JuliaMarkdownFixtures.structural!(HTMX.md_to_node(ast)), "future", Ref(0))
+            JuliaMarkdownFixtures.structural!(HTMX.md_to_node(ast)))
         spans = render_markdown(Markdown.parse("| Name | Group | | Last |\n|---|---|---|---:|\n| Beta | x | y | 2 |\n| Alpha | x | y | 1 |"))
         driver = h.script(Raw(raw"""
         window.addEventListener('load', () => {
           const out = {};
-          for (const id of ['decorated', 'structural', 'spans']) {
+          const ids = Array.from(document.querySelectorAll('tbody tr[id]'), r => r.id);
+          out.unique = ids.length === 14 && new Set(ids).size === ids.length;
+          for (const id of ['decorated', 'repeat', 'structural', 'spans', 'gap']) {
             const table = document.querySelector('#' + id + ' table');
             const headers = table.tHead.rows[0].cells;
             const header = headers[id === 'spans' ? 2 : 1];
             const order = () => Array.from(table.tBodies[0].rows).map(r => r.cells[0].textContent).join('|');
+            if (id === 'repeat') out.untouched = order();
+            if (id === 'gap') {
+              const [alpha, blank, orphan, beta, detail] = table.tBodies[0].rows;
+              out.gapIds = !alpha.id && !blank.id && !orphan.id && beta.id.startsWith('row-') &&
+                detail.id === 'detail-' + beta.id.slice(4);
+            }
             header.click(); out[id + 'Asc'] = order();
+            if (id === 'decorated') out.independent =
+              document.querySelector('#repeat tbody tr').cells[0].textContent === 'Beta';
             header.click(); out[id + 'Desc'] = order();
             out[id + 'Aria'] = header.getAttribute('aria-sort');
           }
@@ -142,7 +217,8 @@ end
           document.body.appendChild(result);
         });
         """))
-        page = repr("text/html", htmx(h.main(h.div(decorated; id="decorated"),
+        page = repr("text/html", htmx(h.main(h.article(decorated; id="decorated"),
+            h.article(repeat_card; id="repeat"), h.div(gap; id="gap"),
             h.div(structural; id="structural"), h.div(spans; id="spans"), driver);
             feedback=false, compose=false, thread=false, treebars_assets=false, preload_version=nothing))
         result = mktempdir() do dir
@@ -154,10 +230,19 @@ end
         @test !isnothing(result)
         if !isnothing(result)
             data = JSON.parse(replace(result[1], "&quot;" => "\"", "&amp;" => "&"))
-            for id in ("decorated", "structural")
+            @test data["unique"]
+            @test data["independent"]
+            @test data["untouched"] == "Beta|beta detail|Alpha|alpha detail"
+            @test data["gapIds"]
+            for id in ("decorated", "repeat", "structural")
                 @test data[id * "Asc"] == "Alpha|alpha detail|Beta|beta detail"
                 @test data[id * "Desc"] == "Beta|beta detail|Alpha|alpha detail"
                 @test data[id * "Aria"] == "descending"
+            end
+            @test endswith(data["gapAsc"], "Beta|Beta detail|Alpha")
+            @test occursin("Alpha|Beta|Beta detail", data["gapDesc"])
+            for order in ("gapAsc", "gapDesc")
+                @test sort(split(data[order], '|')) == ["", "Alpha", "Alpha detail", "Beta", "Beta detail"]
             end
             @test data["spansAsc"] == "Alpha|Beta"
             @test data["spansDesc"] == "Beta|Alpha"
