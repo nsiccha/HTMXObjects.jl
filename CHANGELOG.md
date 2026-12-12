@@ -63,6 +63,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.266
+
+- In `report_view(web, paper)`, a root's `__glossary__`, `link_terms` and
+  `glossary_terms` now see the web content. A table keeps its column help and
+  caption links when given a different layout for a report. The paper view
+  stays as supplied, and web-only uses leave later report links intact.
+
 ## 0.1.265
 
 - `render_markdown` and `markdown_parser` read a pipe-table cell's `\|` as a

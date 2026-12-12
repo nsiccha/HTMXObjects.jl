@@ -587,10 +587,15 @@ const _TERM_HEADINGS = Set{Symbol}([:h1, :h2, :h3, :h4, :h5, :h6])
 mutable struct _TermWalk
     glossary::Glossary
     seen::Set{String}       # terms linked in the current run
+    paper::Union{Nothing,Set{String}}  # shares seen until a report_view, nothing inside its web view
     token::String           # keeps the definitions' ids unique across fragments
     count::Int
 end
-_TermWalk(g::Glossary) = _TermWalk(g, Set{String}(), string(rand(UInt32); base=36), 0)
+_separate_runs(w::_TermWalk) = !isnothing(w.paper) && w.paper !== w.seen
+function _TermWalk(g::Glossary)
+    seen = Set{String}()
+    _TermWalk(g, seen, seen, string(rand(UInt32); base=36), 0)
+end
 
 """
     link_terms(value, glossary::Glossary)
@@ -612,6 +617,10 @@ containers and [`SemanticProse`](@ref); it leaves alone links, controls, code,
 headings, column headers, the text of an element marked `data-htmxo-no-terms`,
 attribute values (a `title` tooltip), and what is already rendered (`Raw`, an
 [`HTMLSnapshot`](@ref), a plot's own titles).
+
+In `report_view(web, paper)` (see [`report_view`](@ref)), the walk links `web` as if it appeared
+alone and leaves `paper` as supplied. A web-only use cannot take the first
+link from a later paragraph on paper.
 
 For cards with different glossaries on one page, link each card's structured
 content and then put it inside a node marked `data_htmxo_no_terms=""`:
@@ -651,6 +660,18 @@ _link_terms(x::HtmlOnly, w::_TermWalk) = HtmlOnly(_link_terms(x.content, w))
 _link_terms(r::HXResponse, w::_TermWalk) = HXResponse(_link_terms(r.value, w), r.headers)
 _link_terms(use::TermUse, w::_TermWalk) = _term_link(w, use.text, _glossary_entry(w.glossary, use))
 
+# The paper alternative is already authored. Keep its run at the point
+# before the web view, even across a heading or another report_view inside it.
+function _link_terms(view::ReportView, w::_TermWalk)
+    paper = w.paper === w.seen ? copy(w.seen) : w.paper
+    w.paper = nothing
+    try
+        report_view(_link_terms(view.content, w), view.report)
+    finally
+        w.paper = paper
+    end
+end
+
 # Text that is a value of its own (a container's child, not a node's) keeps its
 # place as one inline element.
 _link_child(x, w::_TermWalk) = _link_terms(x, w)
@@ -662,7 +683,10 @@ end
 function _link_terms(node::Node, w::_TermWalk)
     t = HTMX.tag(node)
     attrs = HTMX.attrs(node)
-    t in _TERM_HEADINGS && empty!(w.seen)
+    if t in _TERM_HEADINGS
+        empty!(w.seen)
+        isnothing(w.paper) || (w.paper = w.seen)
+    end
     t === :th && string(get(attrs, :scope, "")) != "row" && return _explained_th(node, w.glossary)
     (t in _TERM_SKIP || haskey(attrs, Symbol("data-htmxo-no-terms")) ||
      haskey(attrs, Symbol("data-htmxo-math")) || _is_term_link(attrs)) && return node
@@ -684,12 +708,13 @@ _is_term_link(attrs) = (c = get(attrs, :class, nothing); c isa AbstractString &&
 # after it as it was.
 function _term_scope(f, w::_TermWalk, fresh::Bool)
     fresh || return f()
-    outer = w.seen
+    outer, paper = w.seen, w.paper
     w.seen = Set{String}()
+    isnothing(paper) || (w.paper = w.seen)
     try
         f()
     finally
-        w.seen = outer
+        w.seen, w.paper = outer, paper
     end
 end
 
@@ -698,9 +723,14 @@ function _link_text(text::AbstractString, w::_TermWalk)
     pieces = Any[]
     last = firstindex(text)
     for (m, entry) in _glossary_matches(w.glossary, text)
-        (isnothing(entry) || entry.id in w.seen) && continue
+        isnothing(entry) && continue
+        web = !(entry.id in w.seen)
+        paper = _separate_runs(w) ? !(entry.id in w.paper) : web
+        (web || paper) || continue
         m.offset > last && push!(pieces, text[last:prevind(text, m.offset)])
-        push!(pieces, _term_link(w, m.match, entry))
+        link = _term_link(w, m.match, entry)
+        # A first use in just one projection stays plain text in the other.
+        push!(pieces, !web ? report_view(m.match, link) : !paper ? report_view(link, m.match) : link)
         last = m.offset + ncodeunits(m.match)
     end
     isempty(pieces) && return text
@@ -713,6 +743,7 @@ end
 # a link to the entry that shows once a tap has pinned the box open.
 function _term_link(w::_TermWalk, text::AbstractString, entry::GlossaryTerm)
     push!(w.seen, entry.id)
+    _separate_runs(w) && push!(w.paper, entry.id)
     w.count += 1
     id = string("htmxo-term-", entry.id, "-", w.token, "-", w.count)
     href = _glossary_href(w.glossary, entry)
@@ -745,11 +776,15 @@ _link_terms(alt::SemanticAlternatives, w::_TermWalk) = SemanticAlternatives(Any[
 # so it is linked then, as a run of its own.
 function _link_terms(p::Private, w::_TermWalk)
     before = copy(w.seen)
+    paper = _separate_runs(w) ? copy(w.paper) : isnothing(w.paper) ? nothing : before
     content = _link_private(p.content, w)
-    shown = w.seen
-    w.seen = before
+    shown, reported = w.seen, w.paper
+    w.seen, w.paper = before, paper
     public = _link_terms(p.public, w)
+    # A report_view in either alternative can split the runs.
+    reported !== shown && w.paper === w.seen && (w.paper = copy(w.seen))
     union!(w.seen, shown)
+    _separate_runs(w) && union!(w.paper, reported)
     Private(content, public, p.mark)
 end
 _link_private(content, w) = _link_terms(content, w)
@@ -785,6 +820,20 @@ Base.show(io::IO, ::MIME"text/markdown", prose::_LinkedProse) = print(io, _place
 Base.show(io::IO, ::MIME"text/plain", prose::_LinkedProse) = print(io, prose.markdown)
 
 function _link_terms(prose::SemanticProse, w::_TermWalk)
+    # Prose stores its Markdown eagerly. When the runs have split, write
+    # each from its own first uses so either render can read the same value.
+    if _separate_runs(w)
+        web, paper = w.seen, w.paper
+        w.paper = nothing
+        try
+            content = _link_terms(prose, w)
+            w.seen = paper
+            report = _link_terms(prose, w)
+            return content === report ? content : report_view(content, report)
+        finally
+            w.seen, w.paper = web, paper
+        end
+    end
     before = w.count
     node = _link_terms(_prose_node(_prose_ast(prose.markdown, prose.math)), w)
     w.count == before ? prose : _LinkedProse(node, strip(to_markdown_string(_md_escaped(node))), prose.math)
@@ -801,7 +850,8 @@ code, link text and control labels. A string is read as literal text; for Markdo
 pass `render_markdown(text)` so markup and link destinations are not matched.
 
 `audience` defaults to the current answer's reader (`:public` outside a request).
-Only that reader's visible content and entries participate. Private builders run
+Only that reader's visible content and entries participate. For a
+[`report_view`](@ref) the query reads the web content. Private builders run
 only for a private reader, under that audience. Raw HTML, snapshots, attributes,
 scripts, math, and generated definition boxes are not searched. A subtree marked
 `data_htmxo_no_terms=""` is excluded, preserving an embedded card's own glossary.
@@ -866,6 +916,7 @@ end
 _glossary_uses!(used, doc::HTMLDocument, g) = _glossary_uses!(used, doc.root, g)
 _glossary_uses!(used, response::HXResponse, g) = _glossary_uses!(used, response.value, g)
 _glossary_uses!(used, value::HtmlOnly, g) = _glossary_uses!(used, value.content, g)
+_glossary_uses!(used, value::ReportView, g) = _glossary_uses!(used, value.content, g)
 _glossary_uses!(used, value::Private, g) = _glossary_uses!(used, _shown(value), g)
 _glossary_uses!(used, value::_PrivateMark, g) = _glossary_uses!(used, value.content, g)
 _glossary_uses!(used, value::SemanticNode, g) = _glossary_uses!(used, _semantic_html_node(value), g)
