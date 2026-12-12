@@ -1,4 +1,4 @@
 using Pkg
 
 include("provision.jl")
-Pkg.test(; test_args=ARGS)
+Pkg.test(; checkout_test_options()..., test_args=ARGS)

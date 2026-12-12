@@ -64,11 +64,18 @@ julia --project=. test/select.jl --list
 julia --project=. test/select.jl --file=test/enum_params.jl
 ```
 
-The selector provisions missing unregistered dependencies before forwarding
-arguments to `Pkg.test`. After provisioning, the ordinary Julia package test
-command is also available. Filters for names, tags and files compose according
-to the selector's documented help; an unknown selector fails rather than
-reporting an empty success.
+The selector runs `test/provision.jl` before forwarding arguments to `Pkg.test`.
+When the checkout declares a Git source in `Project.toml`, setup replaces a
+registry copy or an older Git revision in the active manifest. It keeps local
+paths set by `Pkg.develop`. Run setup again after updating the checkout to
+pick up changes such as the CommonMark fix for duplicate heading links.
+
+Run `julia --project=. test/select.jl` without filters for the full suite.
+The selector keeps Git dependencies used only by tests available in the
+test sandbox. On Julia 1.10, calling `Pkg.test()` directly can discard the
+source for `SelectiveTests` and fail before running any tests.
+Filters for names, tags and files compose according to the selector's help.
+An unknown selector fails instead of reporting an empty success.
 
 ## Web runner
 
