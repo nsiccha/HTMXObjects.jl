@@ -872,6 +872,10 @@ function _dispatch_requests(queue::Channel{Task}, tid::Int)
         # Unlike schedule(task), yield(task) begins it on THIS thread before
         # the scheduler can run another task. Never claim a batch in advance.
         yield(task)
+        # The handoff requeues this dispatcher ahead of a request that
+        # yields. Give ready tasks a turn before claiming the next request,
+        # leaving it available to other threads if a resumed task blocks.
+        yield()
     end
     return nothing
 end

@@ -42,6 +42,23 @@ end
     dispatchers = copy(HTMXObjects._REQUEST_DISPATCHERS)
     @test length(dispatchers) == length(tids)
 
+    # Give one dispatcher a fixed backlog. The first request stays runnable
+    # when it yields. It must get a turn while the next request is still
+    # available to other threads, even if it then holds this one.
+    queue = Channel{Task}(2)
+    first_request = Task() do
+        yield()
+        isready(queue)
+    end
+    next_request = Task(() -> istaskdone(first_request))
+    put!(queue, first_request)
+    put!(queue, next_request)
+    close(queue)
+    probe_tid = first(tids)
+    wait(placement_pin(() -> HTMXObjects._dispatch_requests(queue, probe_tid), probe_tid))
+    @test fetch(first_request)
+    @test fetch(next_request)
+
     # A Task keeps its creator's dynamic context, even when a long-lived
     # dispatcher starts it. Nested operations can wait for their own children.
     scope = ScopedValue(:outside)
