@@ -141,6 +141,18 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
     (; descriptor, selected, properties)
 end
 
+function _service_resolve_lazy!(
+        inv_ref::Base.RefValue{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}},
+        root::Type, selection)
+    selection isa AbstractVector && isempty(selection) && return NamedTuple[]
+    inv = inv_ref[]
+    if inv === nothing
+        inv = _route_inventory(root)
+        inv_ref[] = inv
+    end
+    _service_routes(inv, selection)
+end
+
 """
     service_plan(root, slices; resources=[]) -> ServicePlan
 
@@ -163,18 +175,6 @@ retained alongside operation dependencies. `execution.unresolved` reports
 uncertain dynamic/nested reads; all definitions remain loaded conservatively,
 so an empty diagnostic list is not a whole-program or purity proof.
 """
-function _service_resolve_lazy!(
-        inv_ref::Base.RefValue{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}},
-        root::Type, selection)
-    selection isa AbstractVector && isempty(selection) && return NamedTuple[]
-    inv = inv_ref[]
-    if inv === nothing
-        inv = _route_inventory(root)
-        inv_ref[] = inv
-    end
-    _service_routes(inv, selection)
-end
-
 function service_plan(root::Type, slices; resources=[])
     names = Symbol[]
     seen_names = Set{Symbol}()
