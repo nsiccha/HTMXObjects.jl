@@ -4,7 +4,7 @@ using TestItemRunner
 @testmodule RecordsFixtures begin
     using HTMXObjects, HTTP, Sockets
     using HTMXObjects.DynamicObjects: option_domain
-    export ScenarioApp, PresetApp, CheckedApp, CatalogApp, ResetCardsApp, CheckedResetCardsApp,
+    export ScenarioApp, PresetApp, CheckedApp, LimitApp, CatalogApp, ResetCardsApp, CheckedResetCardsApp,
            sidebar_of, attrs_of, body_of, browser_outcome
 
     # Card fields that `@resets` on a shared input (`fit`, whose options the
@@ -109,6 +109,22 @@ using TestItemRunner
         end
         @get series() = h.p(join((r.value for r in checked_records(cards)), "|"))
         @get count_rows() = h.p(length(cards))
+        @get index() = semantic_app(__self__; presentation=:tabs, active=:series,
+                                    select=e -> e.name !== :index)
+    end
+
+    # A card whose count exceeds the shared limit shows its fault at that
+    # field (`aria-invalid`), keeping its value.
+    @htmx struct LimitApp
+        @param limit::Int = 10
+        @param count::Int = 5
+        @param note::String = "a"
+        @param items::Records = Records(:count, :note; check=:line, presets=[(count=5,), (count=2,)])
+        line = begin
+            count > limit && throw(CallerFault(400, "Over the limit"; param=:count))
+            string(limit, "/", count, "/", note)
+        end
+        @get series() = h.p(join((r.value for r in checked_records(items)), "|"))
         @get index() = semantic_app(__self__; presentation=:tabs, active=:series,
                                     select=e -> e.name !== :index)
     end
@@ -414,6 +430,67 @@ end
         """)
         @test outcome == Dict("identity"=>"true", "place"=>"true", "draft"=>"true",
                               "name"=>"true", "label"=>"true", "checked"=>"6", "latest"=>"Z")
+    end
+end
+
+# Snag changed-a-shared-afafa6d8, co-report 321fef98: a Playwright screenshot
+# hides the caret by setting each field's `caret-color` and restores it to
+# the empty value it had, which leaves `style=""` on every field. The next
+# shared change then drew every card field again; only the Include boxes,
+# whose comparison already dropped an empty style, were kept.
+@testitem "checked Records keep controls that the browser or a tool marked" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        route!(LimitApp(); operation_policy=:blocking)
+        outcome = browser_outcome(RecordsFixtures.reset_helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const controls = () => Array.from(document.querySelectorAll('.htmxo-record [name]'))
+            .filter(c => c.getClientRects().length);
+          const same = (a, b) => a.length > 0 && a.length === b.length && a.every((c, i) => c === b[i]);
+          // What a screenshot leaves (Playwright's caret hiding, then its
+          // restore) and an autofill marker (Edge's).
+          function mark() {
+            document.querySelectorAll('input, textarea').forEach(c => {
+              c.style.setProperty('caret-color', 'transparent', 'important');
+              c.style.setProperty('caret-color', '', '');
+              c.setAttribute('fdprocessedid', 'x');
+            });
+          }
+          try {
+            await until(() => result() === '10/5/a|10/2/a', 'initial series');
+            const original = controls();
+            mark();
+            // The Include boxes carry their plot colour as a style already.
+            out.marked = original.length === 8 && original.filter(c => !c.closest('.htmxo-record-on'))
+              .every(c => c.getAttribute('style') === '' && c.hasAttribute('fdprocessedid'));
+            type('limit', '20');
+            await until(() => result() === '20/5/a|20/2/a', 'first change');
+            out.kept = same(original, controls());
+            mark();
+            type('limit', '30');
+            await until(() => result() === '30/5/a|30/2/a', 'second change');
+            out.again = same(original, controls());
+            // The server draws the first card's count with its fault, then
+            // without it: the same value, a different control.
+            type('limit', '3');
+            await until(() => result() === '3/2/a' &&
+              field('items.1.count').getAttribute('aria-invalid') === 'true', 'fault');
+            const faulted = field('items.1.count'), others = controls().filter(c => c !== faulted);
+            mark();
+            type('limit', '40');
+            await until(() => result() === '40/5/a|40/2/a', 'fault cleared');
+            const count = field('items.1.count');
+            out.cleared = count !== faulted && !count.hasAttribute('aria-invalid') && count.value === '5';
+            out.others = same(others, controls().filter(c => c !== count));
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """)
+        @test outcome == Dict("marked"=>"true", "kept"=>"true", "again"=>"true",
+                              "cleared"=>"true", "others"=>"true")
     end
 end
 
