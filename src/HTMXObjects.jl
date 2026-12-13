@@ -46517,8 +46517,15 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    past its sides and two above its top, down to the foot of its rule (Pico's
    `--pico-border-width`): an `::after` box under every cell of the header
    (`z-index: -1` in the header's stacking context), so it covers no cell's
-   text or rule, only what lies behind them. The cell is `position: relative`
-   to hold it, with no specificity: a cell an app positions holds it as well.
+   text or rule, only what lies behind them. The box itself spans the cell
+   down to the foot of its rule; the pixel past its sides and the two above
+   are its shadow (`box-shadow: 0 -1px 0 1px`). A shadow is drawn but takes
+   no room, so the patch past the header's outer edges adds nothing to the
+   page's or a box's scroll width: as an inset, it scrolled a window one
+   pixel sideways when a table that fits ended at the window's edge, and a
+   wide table's box a pixel past its table (snag `opened-the-kb-s-230268d4`).
+   The cell is `position: relative` to hold it, with no specificity: a cell
+   an app positions holds it as well.
    A header that does not stick (in a cell, and not wide) has none. Header
    text is then drawn in subpixel colours throughout, as a plain header's
    already was. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
@@ -46534,7 +46541,7 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
 table[data-htmxo-sticky] { border-collapse: separate; border-spacing: 0; }
 table[data-htmxo-sticky] > thead { position: sticky; top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px)); z-index: 2; }
 :where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th { position: relative; }
-:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th::after { content: ""; position: absolute; inset: -2px -1px calc(-1 * var(--pico-border-width, 0px)) -1px; z-index: -1; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); pointer-events: none; }
+:where(table[data-htmxo-sticky]:not(:is(td, th) *), :is(td, th) .table-wrap[data-htmxo-width="wide"] > table[data-htmxo-sticky]) > thead > tr > th::after { content: ""; position: absolute; inset: 0 0 calc(-1 * var(--pico-border-width, 0px)) 0; z-index: -1; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); box-shadow: 0 -1px 0 1px var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); pointer-events: none; }
 table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + var(--htmxo-table-toolbar-h, 0px) + var(--htmxo-table-head-h, 0px)); }
 .table-wrap[data-htmxo-width="fits"] { overflow: visible; }
 .table-wrap[data-htmxo-width="wide"] { overflow: auto; max-height: calc(var(--htmxo-frame-height, 100vh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); max-height: calc(var(--htmxo-frame-height, 100dvh - var(--htmxo-sticky-top, 0px)) - var(--htmxo-table-toolbar-h, 0px)); }
