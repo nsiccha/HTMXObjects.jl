@@ -42861,9 +42861,12 @@ in another `Records` card cannot take it. A focus that htmx returned, or that
 the reader moved elsewhere meanwhile, stays.
 
 When checked `Records` are revalidated, unchanged controls keep their identity.
-Text being entered while the answer arrives stays in its field. The checked
-values, server results and page address use the last committed edit until
-the field changes.
+A control is unchanged when the server draws it as before: an attribute that
+the browser, an extension or a test tool added to the field (an autofill
+marker, the empty `style` a screenshot leaves after hiding the caret) is no
+change, while one the server drew and no longer draws is. Text being entered
+while the answer arrives stays in its field. The checked values, server
+results and page address use the last committed edit until the field changes.
 
 It also keeps a field that shows a default computed from other inputs
 (`@param threshold = criterion.threshold`, marked `data-htmxo-follows` by the
@@ -43080,6 +43083,21 @@ semantic_refresh_script() = h.script(Raw(raw"""
   function controlKey(c) {
     return JSON.stringify([c.name, c.type, /^(radio|checkbox)$/.test(c.type) ? c.value : null]);
   }
+  // The attributes the server drew on each control. The browser, an
+  // extension or a test tool can add its own to a field afterwards: an empty
+  // style once a screenshot restores the caret it hid, an autofill or
+  // password-manager marker. One the server drew neither then nor now does
+  // not make the control a different one.
+  var drawn = new WeakMap();
+  function noteDrawn(root) {
+    if (root && root.querySelectorAll) root.querySelectorAll(recordControls).forEach(function(c) {
+      if (!drawn.has(c)) drawn.set(c, c.getAttributeNames());
+    });
+  }
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', function() { noteDrawn(document); });
+  else noteDrawn(document);
+  document.addEventListener('htmx:afterSwap', function(e) { noteDrawn(e.target); });
   // A browser without moveBefore, or a field whose markup really did
   // change, can fire change while htmx removes the focused draft. Suppress
   // just that synchronous event, before any form listener sees it.
@@ -43110,6 +43128,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
       var active = document.activeElement;
       if (active && active.__htmxoCommitted != null && target.contains(active)) protectDraft(active);
       next.querySelectorAll(recordControls).forEach(function(c) {
+        drawn.set(c, c.getAttributeNames());
         var saved = controls.get(controlKey(c));
         if (!saved) return;
         var old = saved.el;
@@ -43124,19 +43143,18 @@ semantic_refresh_script() = h.script(Raw(raw"""
           return !old.options[i] || old.options[i].selected !== o.selected;
         })) return;
         // Help ids are freshly allocated on each render. The palette is
-        // assigned by the browser on load, including after a fault.
-        var help = c.getAttribute('aria-describedby'), copy = old;
-        if (help !== old.getAttribute('aria-describedby')) {
-          copy = old.cloneNode(true);
-          if (help == null) copy.removeAttribute('aria-describedby');
-          else copy.setAttribute('aria-describedby', help);
-        }
-        if (old.closest('.htmxo-record-on')) {
-          if (copy === old) copy = old.cloneNode(true);
-          copy.style.removeProperty('--htmxo-series-color');
-          if (!copy.style.length) copy.removeAttribute('style');
-        }
+        // assigned by the browser on load, including after a fault. An
+        // attribute the server drew and no longer draws is still a change.
+        var help = c.getAttribute('aria-describedby'), had = drawn.get(old), copy = old.cloneNode(true);
+        copy.getAttributeNames().forEach(function(name) {
+          if (had && had.indexOf(name) < 0 && !c.hasAttribute(name)) copy.removeAttribute(name);
+        });
+        if (help == null) copy.removeAttribute('aria-describedby');
+        else copy.setAttribute('aria-describedby', help);
+        if (old.closest('.htmxo-record-on')) copy.style.removeProperty('--htmxo-series-color');
+        if (copy.hasAttribute('style') && !copy.style.length) copy.removeAttribute('style');
         if (!copy.isEqualNode(c)) return;
+        drawn.set(old, drawn.get(c));
         if (help !== old.getAttribute('aria-describedby')) {
           if (help == null) old.removeAttribute('aria-describedby');
           else old.setAttribute('aria-describedby', help);
