@@ -21405,9 +21405,11 @@ end
 # (`prewarm_workload!` closes its server at once on a failure): throwing into
 # its task could interrupt HTTP.jl in the middle of I/O.
 function _prewarm_request(verb::Symbol, url::AbstractString, timeout::Real;
-        headers=Pair{String,String}[], browser=false, fragment_pages=nothing)
+        headers=Pair{String,String}[], browser=false, fragment_pages=nothing, body=UInt8[])
     request = @async try
-        resp = HTTP.request(string(verb), url, headers; connect_timeout=10,
+        # A bodyless request stays one on the wire (`_dispatch_request`).
+        args = isempty(body) ? (string(verb), url, headers) : (string(verb), url, headers, body)
+        resp = HTTP.request(args...; connect_timeout=10,
                             status_exception=false, retry=false, redirect=!browser)
         fault = browser ? HTTP.header(resp, "X-HTMXO-Error-Id", "") : ""
         handled = isempty(fault) || (fragment_pages !== nothing && _warm_caller_fault(fragment_pages, fault))
@@ -21588,9 +21590,14 @@ On a loopback URL served by this process, `browser=true` (the default with
 `operations=true`) also navigates each successful selected GET once. It
 attaches to the fragments the page starts and requests the initially open
 semantic tab with its rendered inputs. A pending answer uses the built-in
-push stream when enabled and polls otherwise. Each extra request adds a row
-with its concrete URL and transport `:browser` or `:stream`. Use
-`browser=false` to run just the original transport probes.
+push stream when enabled and polls otherwise. It then sends each control
+refresh the page draws, as the page does after an edit: each refreshable
+shared context control of [`semantic_app`](@ref), its `@help` note, and a
+tab form's controls, with the values their `hx-include` sends (a form body
+for a mutation carrying the control). A refresh never runs its operation.
+Each extra request adds a row with its concrete URL and transport
+`:browser`, `:stream` or `:form`. Use `browser=false` to run just the
+original transport probes.
 
 ```julia
 @compile_workload begin
@@ -21762,8 +21769,10 @@ and follows their operation stream or polls to completion. `fragments=:linked`
 includes those GETs by default. Use `fragments=:selected` to start only fragment
 addresses selected by `routes` or named in `urls` (including their query).
 The workload bounds fragment starts per navigation and only follows its own
-operation tokens. It accepts a fragment's rendered [`CallerFault`](@ref)
-as its answer, for example an empty-state panel. Unexpected fragment errors
+operation tokens. Either way it then sends the page's control refreshes, as
+[`prewarm_routes!`](@ref) describes; they never run an operation. It accepts a
+fragment's rendered [`CallerFault`](@ref) as its answer, for example an
+empty-state panel. Unexpected fragment errors
 and failed route checks throw. `operations=false` skips this pass. The
 workload exercises the spawned handler by default; `server_kwargs.parallel`
 overrides the pool, as in the live app.
@@ -36869,7 +36878,7 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
     records = value isa Records ? value : _editor_records(obj, param.name)
     name = string(param.name)
     texts = _error_texts(obj)
-    fields = NamedTuple[_record_field_param(obj, T, field) for field in records.fields]
+    fields = _SemanticParam[_record_field_param(obj, T, field) for field in records.fields]
     shared = _records_shared_help(fields)
     help_ids = Dict{Symbol,String}(help.name => help.id for help in shared)
     function draw(source, list)
@@ -36976,9 +36985,9 @@ function _record_field_param(obj, T, field::Symbol)
     base = (name=field, source=:query, type=info.type, required=info.required,
             default=info.default, doc=info.doc, inherited=false, kind=nothing, domain=nothing)
     promoted = _semantic_request_context_param(base, T)
-    param = promoted === nothing ?
+    param = _SemanticParam(promoted === nothing ?
         merge(base, (; kind=:context, context_source=(type=T, property=field),
-                       context_scope=:request)) : promoted
+                       context_scope=:request)) : promoted)
     _with_control(obj, _with_resets(obj, _with_help(obj, _with_relevance(obj, param))))
 end
 
@@ -37839,7 +37848,7 @@ function _semantic_lift_params(obj, route, names)
             context_source=(type=typeof(source), property=param.name),
             context_scope=:request))
     end
-    merge(route, (params=NamedTuple[params...],))
+    merge(route, (params=_semantic_params(params),))
 end
 
 """
@@ -37867,7 +37876,7 @@ function _semantic_tabs_route(obj, route, shared, own)
     end
     # `lifted` rides every refresh this route renders, so the refresh lifts
     # the same inputs (`_semantic_context_control`, `_operation_form_refresh`).
-    merge(route, (params=NamedTuple[params...], lifted=Set{Symbol}(own)))
+    merge(route, (params=_semantic_params(params), lifted=Set{Symbol}(own)))
 end
 
 # The control an input without a finite domain gets from its declared type.
@@ -37948,13 +37957,53 @@ function _semantic_context_inputs(route, values)
         for node in _hidden_input(name, value)]
 end
 
-function _semantic_runtime_param(obj, param)
+# A route parameter as the renderer reads it. Its descriptor is a NamedTuple
+# whose type differs from parameter to parameter, with its fields (`help`,
+# `resets`, `control`, …) and their values' types (a `Float64` default, a
+# `String` one). Every helper and closure that took one, and every `merge`
+# that added a field, compiled once per parameter and app: one app's first
+# edit compiled 29 copies of `_semantic_lookup_value` (snag
+# semantic-context-3e83dac6). The renderer reads every parameter through
+# this one concrete type instead, so each compiles once. It answers
+# `param.name`, `get`, `haskey` and `merge` as the NamedTuple did; its
+# conversions read fields with the `nfields`/`getfield` builtins, which
+# compile nothing per shape. `semantic_descriptor` keeps the NamedTuples.
+struct _SemanticParam
+    fields::Dict{Symbol,Any}
+end
+
+function _semantic_param_fields!(fields::Dict{Symbol,Any}, @nospecialize(more::NamedTuple))
+    names = fieldnames(typeof(more))
+    for i in 1:nfields(more)
+        fields[names[i]] = getfield(more, i)
+    end
+    fields
+end
+
+_SemanticParam(@nospecialize(param::NamedTuple)) =
+    _SemanticParam(_semantic_param_fields!(Dict{Symbol,Any}(), param))
+_SemanticParam(param::_SemanticParam) = param
+
+Base.getproperty(param::_SemanticParam, name::Symbol) = getfield(param, :fields)[name]
+Base.hasproperty(param::_SemanticParam, name::Symbol) = haskey(getfield(param, :fields), name)
+Base.propertynames(param::_SemanticParam) = Tuple(keys(getfield(param, :fields)))
+Base.haskey(param::_SemanticParam, name::Symbol) = haskey(getfield(param, :fields), name)
+Base.get(param::_SemanticParam, name::Symbol, default) = get(getfield(param, :fields), name, default)
+Base.merge(param::_SemanticParam, @nospecialize(more::NamedTuple)) =
+    _SemanticParam(_semantic_param_fields!(copy(getfield(param, :fields)), more))
+Base.:(==)(a::_SemanticParam, b::_SemanticParam) = getfield(a, :fields) == getfield(b, :fields)
+Base.hash(param::_SemanticParam, h::UInt) = hash(getfield(param, :fields), hash(_SemanticParam, h))
+
+_semantic_params(params) = _SemanticParam[_SemanticParam(param) for param in params]
+
+function _semantic_runtime_param(obj, @nospecialize(param))
+    param = _SemanticParam(param)
     _with_domain_reads(obj, _with_control(obj, _with_resets(obj,
         _with_default_reads(obj, _with_help(obj, _with_relevance(obj, param))))))
 end
 
 function _semantic_runtime_route(obj, route, param_cache=nothing)
-    params = NamedTuple[route.params...]
+    params = Any[route.params...]
     resolved_sources = Set{Symbol}()
     parent = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
     while parent !== nothing
@@ -38000,12 +38049,13 @@ function _semantic_runtime_route(obj, route, param_cache=nothing)
         end
         parent = hasproperty(parent, :__parent__) ? getproperty(parent, :__parent__) : nothing
     end
+    runtime = Vector{_SemanticParam}(undef, length(params))
     for i in eachindex(params)
         param = params[i]
-        params[i] = isnothing(param_cache) ? _semantic_runtime_param(obj, param) :
+        runtime[i] = isnothing(param_cache) ? _semantic_runtime_param(obj, param) :
             get!(() -> _semantic_runtime_param(obj, param), param_cache, param)
     end
-    merge(route, (; params))
+    merge(route, (; params=runtime))
 end
 
 # A mounted `@include` child resolves parent-supplied params through `__parent__`
@@ -38225,10 +38275,14 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
         (;)
     else
         url = _operation_marker_url(refresh_url, "__htmxo_help")
+        # Both requests include the group's inputs.
+        _warm_form_refresh!(obj, route.verb, url, route, current, shared_names)
         (; NamedTuple{(method_key,)}((url,))..., hx_trigger=join(triggers, ", "),
            hx_target="this", hx_swap="innerHTML", hx_sync="this:replace",
            (isempty(others) ? (;) : (; data_htmxo_help_depends=_semantic_names_attr(others)))...)
     end
+    isnothing(refresh_url) ||
+        _warm_form_refresh!(obj, route.verb, refresh_url, route, current, shared_names)
     control = _semantic_control(obj, route.owner, param, current; radio_max, heading, live, help_attrs)
     # A control placed outside the group's form (`semantic_app(…; place)`)
     # still belongs to it: its fields name the form (`form=`).
@@ -38512,9 +38566,16 @@ function _operation_form_controls(obj, route, current, action;
         Any[local_context..., _sectioned_controls(controls, sections)...]
     end
     refreshable || return children
-    region = h.div(children...; class="htmxo-semantic-controls",
-        _semantic_lifted_refresh_attrs(route, action, settings, shared_names,
-                                       context_selector)...)
+    region_attrs = _semantic_lifted_refresh_attrs(route, action, settings, shared_names,
+                                                  context_selector)
+    # Both refreshes include the form's own inputs and the group's.
+    if !isempty(region_attrs) || any(param -> param.name in refresh_dependencies, control_params)
+        names = union(Set{Symbol}(param.name for param in control_params), shared_names)
+        _warm_form_refresh!(obj, route.verb,
+            query_url(_operation_marker_url(string(action), "__htmxo_form"); settings...),
+            route, current, names)
+    end
+    region = h.div(children...; class="htmxo-semantic-controls", region_attrs...)
     fragment ? Any[region] : Any[region, file_controls...]
 end
 
@@ -39451,6 +39512,12 @@ end
 # current values of the inputs it is sent (`names`), leaving out a `@relevant`
 # input that does not apply, as the page's own requests do.
 function _semantic_follow_url(target, obj, route, current, names)
+    query = _semantic_follow_query(obj, route, current, names)
+    isempty(query) ? string(target) : string(target, '?', join(query, '&'))
+end
+
+# The encoded `key=value` pairs the page sends for the inputs `names`.
+function _semantic_follow_query(obj, route, current, names)
     query = String[]
     for param in route.params
         param.source === :path && continue
@@ -39479,7 +39546,7 @@ function _semantic_follow_url(target, obj, route, current, names)
             push!(query, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(wire))
         end
     end
-    isempty(query) ? string(target) : string(target, '?', join(query, '&'))
+    query
 end
 
 # A visible input of a `:tabs` page that its address keeps (`url_state`): a
@@ -40430,7 +40497,7 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
     selected = Int[]
     # Routes of one mount often repeat the same input declaration. Only the
     # form metadata is shared; values and options still resolve for each route.
-    mount_params = IdDict{Any,IdDict{NamedTuple,NamedTuple}}()
+    mount_params = IdDict{Any,IdDict{Any,_SemanticParam}}()
     for (index, route) in enumerate(descriptor.routes)
         identity = (route.verb, route.path)
         identity in seen && throw(ArgumentError(
@@ -40460,7 +40527,7 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
         operation_values = _semantic_app_setting(values, base_entry)
         operation_submit = _semantic_app_setting(submit, base_entry)
         operation_submit_attrs = _semantic_app_setting(submit_attrs, base_entry)
-        param_cache = get!(IdDict{NamedTuple,NamedTuple}, mount_params, mounted)
+        param_cache = get!(IdDict{Any,_SemanticParam}, mount_params, mounted)
         runtime_route = _semantic_runtime_route(mounted, local_route, param_cache)
         mounted, recovered, following = isempty(address) || req.method != "GET" ? (mounted, (), ()) :
             _semantic_page_choice_view(mounted, runtime_route, operation_values, address, choice_views)
