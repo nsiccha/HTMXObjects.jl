@@ -15589,7 +15589,8 @@ messages, a stalled operation's terminal (`run_again`, `progress`) and the page
 shell's
 failed-request toasts (`request_failed`, `no_response`, `timed_out`,
 `dismiss`, and `reasons` again), the status line over a part of the page
-that a running request will replace (`loading`, `loading_named`; see
+that a running request will replace (`loading`, `loading_named`, and for
+reopened tabs `updating_previous` and `previous_settings`; see
 [`request_feedback_script`](@ref)), and the search field of a long choice
 list (`choice_search`, its placeholder, and `choice_no_match`, shown when no
 option matches; see [`choice_list`](@ref)), and the button of a
@@ -15656,6 +15657,8 @@ struct ErrorTexts
     dismiss::String                    # accessible name of a toast's × button
     loading::String                    # status line: a part is being replaced
     loading_named::String              # ... by the option or link the reader chose
+    updating_previous::String          # a reopened tab still shows its earlier result
+    previous_settings::String          # retained after a failed refresh
     choice_search::String              # a long choice list's search field
     choice_no_match::String            # ... when no option matches the search
     choice_selected::String            # a multiple choice's selected count
@@ -15717,6 +15720,8 @@ const _ERROR_TEXT_LOCALES = (
         dismiss = "Dismiss",
         loading = "Loading…",
         loading_named = "Loading {label}…",
+        updating_previous = "Updating… Showing previous settings.",
+        previous_settings = "Showing previous settings.",
         choice_search = "Search…",
         choice_no_match = "No matching option",
         choice_selected = "{count} selected",
@@ -15765,6 +15770,8 @@ const _ERROR_TEXT_LOCALES = (
         dismiss = "Schließen",
         loading = "Wird geladen…",
         loading_named = "{label} wird geladen…",
+        updating_previous = "Wird aktualisiert… Ergebnis für frühere Einstellungen.",
+        previous_settings = "Ergebnis für frühere Einstellungen.",
         choice_search = "Suchen…",
         choice_no_match = "Keine passende Auswahl",
         choice_selected = "{count} ausgewählt",
@@ -15852,7 +15859,8 @@ _error_texts_value(texts) = throw(ArgumentError(string(
 # JSON object they read.
 _toast_texts_json(texts::ErrorTexts) = JSON.json((;
     (n => getfield(texts, n) for n in
-        (:request_failed, :no_response, :timed_out, :dismiss, :loading, :loading_named))...,
+        (:request_failed, :no_response, :timed_out, :dismiss, :loading, :loading_named,
+         :updating_previous, :previous_settings))...,
     reasons=JSON.Object(string(code) => phrase for (code, phrase) in texts.reasons)))
 
 # The `<html>` attributes that carry a page's toast texts; English is the
@@ -41515,7 +41523,11 @@ live_refresh_script() = _dom_membership_script(raw"""
   // The refresh the reporter ran is over: it empties, and it leaves the page
   // once htmx has finished the response at hand (its poll may be the one
   // answering). A reporter shown again meanwhile stays.
-  function rest(rep) {
+  function rest(rep, replaced) {
+    // A semantic refresh follows the result through diversion, including a
+    // pushed terminal (no request event on the result) and a vetoed swap.
+    if (rep.__htmxoFollow) rep.__htmxoFollow(replaced);
+    rep.__htmxoFollow = null;
     rep.__htmxoCycleKey = null;
     slotOf(rep).innerHTML = '';
     rep.hidden = true;
@@ -41766,7 +41778,7 @@ live_refresh_script() = _dom_membership_script(raw"""
       if (bareSwapStyle(rep.__htmxoSwapStyle || '') !== 'innerHTML') return;
       if (live.querySelector('.htmxo-sent-ahead')) return;
       live.replaceChildren.apply(live, Array.prototype.slice.call(rep.childNodes));
-      rest(rep);
+      rest(rep, true);
       live.removeAttribute(BUSY);
     }, after * 1000);
   }
@@ -41853,7 +41865,11 @@ live_refresh_script() = _dom_membership_script(raw"""
         // recovered either way, so a transient failure cannot pause
         // refreshes for good.
         var running = rep.isConnected && rep.querySelector('.treebar-poller-inner[hx-trigger]');
-        if (running && (n <= (rep.__htmxoCycleSeq || 0) || key === rep.__htmxoCycleKey)) return;
+        if (running && n <= (rep.__htmxoCycleSeq || 0)) return;
+        if (running && key === rep.__htmxoCycleKey) {
+          if (d.xhr.__htmxoFollow) rep.__htmxoFollow = d.xhr.__htmxoFollow;
+          return;
+        }
         target.removeAttribute(BUSY);
       }
       target.setAttribute(BUSY, '1');
@@ -41863,6 +41879,7 @@ live_refresh_script() = _dom_membership_script(raw"""
       rep.__htmxoSwapStyle = style;
       rep.__htmxoCycleSeq = n;
       rep.__htmxoCycleKey = key;
+      rep.__htmxoFollow = d.xhr.__htmxoFollow;
       showReporter(target, rep);
       slotOf(rep).innerHTML = resp;
       if (window.htmx && window.htmx.process) window.htmx.process(rep);
@@ -41895,13 +41912,13 @@ live_refresh_script() = _dom_membership_script(raw"""
       // replaces the element (in place for morph) while
       // `innerHTML`/`morph:innerHTML` reconciles its children — unless the
       // target's own `htmx:beforeSwap` gate skips it.
-      var content = term ? term.innerHTML : null;
+      var content = term ? term.innerHTML : null, offer;
       if (content != null) {
         var swap = rep2.__htmxoSwapStyle || live.getAttribute('hx-swap') || 'outerHTML';
-        var offer = offerTerminal(live, content, swap, d);
+        offer = offerTerminal(live, content, swap, d);
         if (offer) swapTerminal(live, offer.serverResponse, offer.swapOverride || swap);
       }
-      rest(rep2);
+      rest(rep2, !!offer);
       var still = live.id ? document.getElementById(live.id) : live;
       if (still && still.removeAttribute) still.removeAttribute(BUSY);
       return;
@@ -42731,6 +42748,8 @@ sent_ahead_script() = h.script(Raw(raw"""
     var rep = p.closest('.htmxo-live-reporter'), live = rep && rep.__htmxoLiveTarget;
     if (!live || !live.isConnected || STRUCTURAL.test(live.tagName)) return;
     live.replaceChildren(r);
+    if (rep.__htmxoFollow) rep.__htmxoFollow(true);
+    rep.__htmxoFollow = null;
   }
   // Part `n` of the operation whose poller `el` is in: parts land in order,
   // once each; one that arrives early waits for those before it. A table's
@@ -43377,6 +43396,10 @@ reads differ from those of its shown result. Reopening an unchanged tab or
 changing an input the operation does not read sends no request. A hidden
 `@relevant` input is omitted when comparing values.
 
+On reopening a tab that still shows a result for earlier inputs, request
+feedback immediately dims and labels it until a new result or full progress
+takes its place. If an error leaves it visible, the label identifies it as old.
+
 A hidden input is not sent, nor is one that shows its computed default until
 the reader sets it (`data-htmxo-follows`, see [`semantic_refresh_script`](@ref)),
 and an unchecked checkbox sends `false`. A new
@@ -43499,6 +43522,78 @@ semantic_follow_script() = h.script(Raw(raw"""
   function valid(region) {
     return formsOf(region).every(function(f) { return !f.checkValidity || f.checkValidity(); });
   }
+  // data-htmxo-shown suppresses duplicate requests as soon as one starts.
+  // __htmxoKey describes the content actually on screen. They can differ
+  // across a tab switch, even when the first request has already returned.
+  var pendingResults = new WeakMap(), revisiting = new WeakMap();
+  function feedback(region, state, key) {
+    if (state) revisiting.set(region, key); else revisiting.delete(region);
+    if (window.htmxoPreviousResult) window.htmxoPreviousResult(region, state);
+  }
+  function revisit(region, key, stopped) {
+    if (region.hasAttribute('data-htmxo-browser') || !window.htmx) return;
+    if (!visible(region) || region.__htmxoKey === undefined || !holdsResult(region)) {
+      if (revisiting.has(region)) feedback(region, null);
+      return;
+    }
+    if (key === undefined) key = keyOf(region, pairsOf(region));
+    if (key === region.__htmxoKey) {
+      // Back to the displayed inputs while another answer is on its way.
+      // Retire that request without asking for the same result again.
+      var pending = pendingResults.get(region);
+      if (pending && pending.key !== key && region.getAttribute('data-htmxo-shown') === pending.key) {
+        pendingResults.delete(region);
+        region.setAttribute('data-htmxo-shown', key);
+        if (pending.xhr) pending.xhr.abort();
+        if (window.htmxoLiveStartOver) window.htmxoLiveStartOver(region);
+      }
+      if (region.hasAttribute(STALE)) clearFault(region);
+      feedback(region, null);
+      return;
+    }
+    feedback(region, stopped || !valid(region) ? 'previous_settings' : 'updating_previous', key);
+  }
+  // Selection is synchronous. IntersectionObserver still owns scheduling,
+  // and merely focusing a tab never shows or requests its panel.
+  window.htmxoFollowTab = function(panel, on) {
+    panel.querySelectorAll('[data-htmxo-follow]').forEach(function(region) {
+      if (on) revisit(region);
+      else feedback(region, null);
+    });
+  };
+  function trackResult(region, key) {
+    var pending = {key: key};
+    pendingResults.set(region, pending);
+    pending.finish = function(replaced) {
+      if (replaced) region.__htmxoKey = key;
+      if (pendingResults.get(region) !== pending) return;
+      pendingResults.delete(region);
+      if (!replaced && region.getAttribute('data-htmxo-shown') === key) {
+        if (region.__htmxoKey !== undefined) region.setAttribute('data-htmxo-shown', region.__htmxoKey);
+        else region.removeAttribute('data-htmxo-shown');
+      }
+      if (revisiting.has(region)) {
+        // A value still being typed is not another committed refresh.
+        var current = revisiting.get(region);
+        revisit(region, current, !replaced && current === key);
+      }
+    };
+  }
+  document.addEventListener('htmx:beforeSend', function(e) {
+    var d = e.detail, region = d.target, pending = pendingResults.get(region);
+    if (!pending || pending.xhr || !d.requestConfig || d.requestConfig.elt !== region) return;
+    var xhr = pending.xhr = d.xhr;
+    xhr.__htmxoFollow = pending.finish;
+    xhr.addEventListener('loadend', function() {
+      // No swap (an abort, an error, a skipped answer). A diverted reply
+      // hands completion to the reporter instead.
+      if (pendingResults.get(region) === pending && !xhr.__htmxoLiveDropped) pending.finish(false);
+    }, {once: true});
+  });
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var d = e.detail, pending = pendingResults.get(e.target);
+    if (pending && pending.xhr && pending.xhr === d.xhr) pending.finish(true);
+  });
   // A slow controls refresh must finish before a result reads those controls.
   // Track their form owners (including controls placed outside their form),
   // and count overlapping refreshes independently. Unrelated forms keep working.
@@ -43529,6 +43624,8 @@ semantic_follow_script() = h.script(Raw(raw"""
         if (left) refreshing.set(f, left); else refreshing.delete(f);
         if (d.xhr.status >= 200 && d.xhr.status < 300) {
           followChanges(f);
+        } else if (!left) {
+          readers(f).forEach(function(r) { if (revisiting.has(r)) revisit(r, undefined, true); });
         }
       });
       if (touched && d.xhr.status >= 200 && d.xhr.status < 300) writeAddress();
@@ -43551,14 +43648,11 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (!window.htmx || !visible(region) || !valid(region) || formsOf(region).some(busy)) return;
     var pairs = pairsOf(region);
     var key = keyOf(region, pairs);
+    if (revisiting.has(region)) revisit(region, key);
     var opened = region.__htmxoOpened;
     delete region.__htmxoOpened;
     if (region.getAttribute('data-htmxo-shown') === key) return;
     region.setAttribute('data-htmxo-shown', key);
-    // The inputs of the result on screen, kept when a mutation marks every
-    // result to be asked for again.
-    var held = region.__htmxoKey;
-    region.__htmxoKey = key;
     // A result computed in the browser (`@browser`) asks nothing of the server.
     if (region.hasAttribute('data-htmxo-browser') && window.__htmxoBrowserCompute) {
       return window.__htmxoBrowserCompute(region, pairs);
@@ -43566,16 +43660,24 @@ semantic_follow_script() = h.script(Raw(raw"""
     // The tab a mutation's `open_tab` opens for other inputs shows its new
     // result as a tab opened for the first time does: what it showed belongs
     // to the old ones. With its inputs unchanged it keeps its result.
-    if (opened && Date.now() < opened.until && held !== key) {
+    if (opened && Date.now() < opened.until && region.__htmxoKey !== key) {
       if (window.htmxoLiveStartOver) window.htmxoLiveStartOver(region);
       region.replaceChildren();
+      feedback(region, null);
     }
+    trackResult(region, key);
     // A result asked for the first time shows that it is coming.
-    if (!region.children.length) region.appendChild(document.createElement('progress'));
+    if (!region.children.length && !holdsResult(region)) region.appendChild(document.createElement('progress'));
     var url = region.getAttribute('data-htmxo-follow');
     var query = new URLSearchParams(pairs).toString();
-    window.htmx.ajax('GET', query ? url + (url.indexOf('?') >= 0 ? '&' : '?') + query : url,
-                     {source: region, target: region, swap: 'innerHTML'});
+    var sent = window.htmx.ajax('GET', query ? url + (url.indexOf('?') >= 0 ? '&' : '?') + query : url,
+                                {source: region, target: region, swap: 'innerHTML'});
+    // htmx signals transport errors and aborts via events and rejects with
+    // no reason, including a request replaced by a newer edit or a reversion.
+    if (sent) sent.catch(function(err) { if (err !== undefined) throw err; });
+    // A listener can cancel the request before beforeSend, with no loadend.
+    var pending = pendingResults.get(region);
+    if (pending && !pending.xhr) pending.finish(false);
   }
   var timers = new Map();
   function later(region, committed) {
@@ -43611,6 +43713,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   }
   function followChanges(form) {
     readers(form).forEach(function(region) {
+      if (revisiting.has(region)) revisit(region);
       if (visible(region)) later(region, true);
     });
   }
@@ -43645,7 +43748,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     found.forEach(function(region) {
       if (seen.has(region)) return;
       seen.add(region);
-      if (region.children.length && !region.hasAttribute('data-htmxo-shown')) {
+      if ((region.children.length || holdsResult(region)) && !region.hasAttribute('data-htmxo-shown')) {
         region.__htmxoKey = keyOf(region, pairsOf(region));
         region.setAttribute('data-htmxo-shown', region.__htmxoKey);
       }
@@ -44014,7 +44117,10 @@ semantic_follow_script() = h.script(Raw(raw"""
   });
   function forget(e) {
     var t = e.target;
-    if (t && t.matches && t.matches('[data-htmxo-follow]')) t.removeAttribute('data-htmxo-shown');
+    // A tracked request that kept the previous result restores its key at
+    // loadend. An older request must never invalidate a newer one.
+    if (t && t.matches && t.matches('[data-htmxo-follow]') && !pendingResults.has(t))
+      t.removeAttribute('data-htmxo-shown');
   }
   document.addEventListener('htmx:responseError', forget);
   document.addEventListener('htmx:sendError', forget);
@@ -44089,7 +44195,8 @@ semantic_follow_script() = h.script(Raw(raw"""
   // load it), a running operation, or an error answer.
 """ * _awaits_first_answer_js() * raw"""
   function holdsResult(region) {
-    return Array.prototype.some.call(region.children, function(c) {
+    return Array.prototype.some.call(region.childNodes, function(c) {
+      if (c.nodeType !== 1) return c.nodeType === 3 && /\S/.test(c.nodeValue);
       if (awaitsFirstAnswer(c)) return false;
       if (c.matches('article[aria-invalid], ' + POLLING) || c.querySelector(POLLING)) return false;
       return !c.querySelector('article[aria-invalid]:first-child');
@@ -44162,6 +44269,9 @@ semantic_follow_script() = h.script(Raw(raw"""
     }
     if (!region.hasAttribute(STALE) && !document.querySelector('[' + ERROR_FOR + ']')) return;
     if (!d.shouldSwap || running(d.serverResponse)) return;
+    clearFault(region);
+  });
+  function clearFault(region) {
     region.removeAttribute(STALE);
     var reads = region.getAttribute('data-htmxo-reads');
     var names = reads === null ? null : reads.split(' ');
@@ -44173,7 +44283,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       });
     });
     clearField(invalid);
-  });
+  }
   // A list of records (`Records`): Add copies the last card, Duplicate the
   // card after itself, Remove drops one (never the last). A copy is renamed
   // and numbered before it joins the page, so its radio buttons never join
@@ -46584,6 +46694,7 @@ request_feedback_style() = h.style(Raw("""
    `data-htmxo-busy` only on a part without a `::before` of its own, so
    removing it here removes nothing else. */
 .htmxo-loading { opacity: 0.45; cursor: progress; }
+.htmxo-previous { opacity: 0.45; }
 [data-htmxo-busy][aria-busy="true"]::before { content: none; }
 @layer htmxo {
 .htmxo-loading-status {
@@ -46616,6 +46727,8 @@ request_feedback_style() = h.style(Raw("""
     animation: htmxo-loading-spin .8s linear infinite;
 }
 .htmxo-loading-status[data-htmxo-off] { opacity: 0; }
+.htmxo-loading-status[data-htmxo-compact] { padding-block: 0; line-height: 1.25; }
+.htmxo-loading-status[data-htmxo-previous]::before { content: none; }
 @keyframes htmxo-loading-spin { to { transform: rotate(360deg); } }
 @keyframes htmx-pulse {
     0%, 100% { outline-color: color-mix(in srgb, var(--htmxo-accent) 30%, transparent); }
@@ -46714,6 +46827,12 @@ request fails, times out or is aborted; a request that replaces a running one
 on the same part (`hx-sync="this:replace"`) keeps it marked without a gap.
 `aria-busy` is set only on a part without a `::before` of its own, since Pico
 draws a spinner there, which the style removes.
+
+When a reader reopens a tab that still shows an earlier result,
+[`semantic_follow_script`](@ref) starts the mark immediately. The status uses
+`updating_previous` until the replacement arrives. If a failure leaves the
+old result in place, the status uses `previous_settings` without a spinner
+or busy state.
 """
 request_feedback_script() = h.script(Raw("""
 document.addEventListener('DOMContentLoaded', function() {
@@ -46803,11 +46922,11 @@ document.addEventListener('DOMContentLoaded', function() {
     // status line over its visible box naming what is coming. The words are
     // the page's error texts (`htmx(...; error_texts)` puts them on <html>).
     var LOADING_DELAY = 300;
-    var ENGLISH = {loading: $(JSON.json(_EN_ERROR_TEXTS.loading)), loading_named: $(JSON.json(_EN_ERROR_TEXTS.loading_named))};
+    var ENGLISH = $(JSON.json((; (k => getfield(_EN_ERROR_TEXTS, k) for k in
+        (:loading, :loading_named, :updating_previous, :previous_settings))...)));
     function loadingTexts() {
         var raw = document.documentElement.getAttribute('data-htmxo-error-texts');
-        var t = raw ? JSON.parse(raw) : {};
-        return {loading: t.loading || ENGLISH.loading, loading_named: t.loading_named || ENGLISH.loading_named};
+        return raw ? Object.assign({}, ENGLISH, JSON.parse(raw)) : ENGLISH;
     }
     // Swaps that put new content in place of the part; `none`, the
     // insertions beside or inside it and `delete` leave nothing stale.
@@ -46831,25 +46950,45 @@ document.addEventListener('DOMContentLoaded', function() {
         return text.replace(/\\s+/g, ' ').trim();
     }
     var loading = new Map(), loadingByXhr = new WeakMap(), placing = 0;
+    function settingOf(elt) {
+        var own = elt.closest('[data-htmxo-loading]');
+        return own && own.getAttribute('data-htmxo-loading');
+    }
+    // The old result can outlive a request. One status belongs to the tab
+    // from selection to replacement, including the wait before a request.
+    window.htmxoPreviousResult = function(t, state) {
+        var prev = loading.get(t), setting = settingOf(t);
+        if (!state || setting === 'false') {
+            if (prev && (prev.state || !t.getClientRects().length)) stopLoading(prev);
+            return;
+        }
+        var text = (state === 'updating_previous' && setting) || loadingTexts()[state];
+        if (prev && prev.state === state && prev.text === text) return;
+        replaceLoading(t, text, state);
+    };
     function startLoading(e, elt) {
         var t = e.detail.target;
         if (!t || !t.isConnected || t === document.body || t === document.documentElement) return;
         if (t.matches('button, input, select, textarea, a, label, summary, option, optgroup')) return;
         if (!REPLACING.test(swapStyle(elt))) return;
-        var own = elt.closest('[data-htmxo-loading]');
-        var setting = own ? own.getAttribute('data-htmxo-loading') : null;
+        if (loading.get(t) && loading.get(t).state) return;
+        var setting = settingOf(elt);
         if (setting === 'false') return;
         var texts = loadingTexts(), label = chosenLabel(e);
         var text = setting || (label ? texts.loading_named.split('{label}').join(label) : texts.loading);
+        var entry = replaceLoading(t, text);
+        if (e.detail.xhr) loadingByXhr.set(e.detail.xhr, entry);
+    }
+    function replaceLoading(t, text, state) {
         // A request that replaces one still loading here (`hx-sync`'s
         // `replace`, a second pick) keeps the part marked without a gap.
         var prev = loading.get(t), status = prev && prev.status;
         if (prev) { prev.status = null; stopLoading(prev); }
-        var entry = {target: t, text: text, timer: null, status: null, busy: false};
+        var entry = {target: t, text: text, state: state, timer: null, status: null, busy: false};
         loading.set(t, entry);
-        if (e.detail.xhr) loadingByXhr.set(e.detail.xhr, entry);
-        if (status) showLoading(entry, status);
+        if (state || status) showLoading(entry, status);
         else entry.timer = setTimeout(function() { showLoading(entry); }, LOADING_DELAY);
+        return entry;
     }
     // `aria-busy` with nothing else about the part changed. Pico styles every
     // [aria-busy=true] element: a spinner before it (pushing its content a
@@ -46899,10 +47038,13 @@ document.addEventListener('DOMContentLoaded', function() {
             if (status) status.remove();
             return;
         }
-        t.classList.add('htmxo-loading');
-        if (!t.hasAttribute('aria-busy')) setBusy(entry);
+        var retained = entry.state === 'previous_settings';
+        t.classList.add(retained ? 'htmxo-previous' : 'htmxo-loading');
+        if (!retained && !t.hasAttribute('aria-busy')) setBusy(entry);
         var s = status;
-        if (s) s.textContent = entry.text;
+        if (s) {
+            if (s.textContent !== entry.text) s.textContent = entry.text;
+        }
         else {
             s = document.createElement('div');
             s.className = 'htmxo-loading-status';
@@ -46910,9 +47052,12 @@ document.addEventListener('DOMContentLoaded', function() {
             s.setAttribute('data-htmxo-off', '');
             document.body.appendChild(s);
             // Filled once the live region is in the page, so it is announced.
-            requestAnimationFrame(function() { if (!s.textContent) s.textContent = entry.text; });
+            if (entry.state) s.textContent = entry.text;
+            else requestAnimationFrame(function() { if (!s.textContent) s.textContent = entry.text; });
         }
         entry.status = s;
+        s.toggleAttribute('data-htmxo-previous', retained);
+        if (entry.state) place(entry);
         if (!placing) placing = requestAnimationFrame(placeAll);
     }
     // Over the middle of the part's visible box; hidden (yet still read)
@@ -46920,13 +47065,17 @@ document.addEventListener('DOMContentLoaded', function() {
     function place(entry) {
         var s = entry.status;
         if (!s) return;
+        if (!entry.target.isConnected) return stopLoading(entry);
         var r = entry.target.getBoundingClientRect();
         var left = Math.max(r.left, 0), right = Math.min(r.right, window.innerWidth);
         var top = Math.max(r.top, 0), bottom = Math.min(r.bottom, window.innerHeight);
         s.style.maxWidth = Math.max(right - left - 16, 0) + 'px';
         s.style.left = (left + right) / 2 + 'px';
         s.style.top = (top + bottom) / 2 + 'px';
-        var fits = s.textContent && right - left > 16 && bottom - top >= s.offsetHeight + 8;
+        // Even a single line of previous output needs a visible label.
+        if (entry.state) s.toggleAttribute('data-htmxo-compact', bottom - top < 52);
+        var fits = s.textContent && right - left > 16 &&
+            (entry.state ? bottom > top : bottom - top >= s.offsetHeight + 8);
         if (fits) s.removeAttribute('data-htmxo-off'); else s.setAttribute('data-htmxo-off', '');
     }
     function placeAll() {
@@ -46940,7 +47089,7 @@ document.addEventListener('DOMContentLoaded', function() {
         entry.status = null;
         if (loading.get(entry.target) !== entry) return;
         loading.delete(entry.target);
-        entry.target.classList.remove('htmxo-loading');
+        entry.target.classList.remove('htmxo-loading', 'htmxo-previous');
         if (entry.busy) clearBusy(entry);
     }
     function stopRequest(e) {
@@ -48191,8 +48340,12 @@ const _TABSET_SHOW = "(ts, a) => {" *
     "t.classList.toggle('secondary', !on);" *
     "t.setAttribute('aria-selected', String(on));" *
     "});" *
-    "ts.querySelectorAll(':scope > .tab-panel').forEach(p => " *
-    "p.classList.toggle('u-hidden', p.dataset.panel !== a.dataset.panel));" *
+    "ts.querySelectorAll(':scope > .tab-panel').forEach(p => {" *
+    "const on = p.dataset.panel === a.dataset.panel;" *
+    "if (on !== p.classList.contains('u-hidden')) return;" *
+    "p.classList.toggle('u-hidden', !on);" *
+    "if (window.htmxoFollowTab) window.htmxoFollowTab(p, on);" *
+    "});" *
     "}"
 
 """

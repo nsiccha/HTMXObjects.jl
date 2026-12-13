@@ -28,10 +28,9 @@ GET keywords come from the query string; POST keywords can come from the form
 body. Enum parameters use their named wire values. A string such as `active`
 selects that enum instance; its integer storage code is not the form value.
 
-A positional argument belongs to the route path. A keyword argument belongs to
-the request parameters, and a default makes it optional. Use a type annotation
-when the route needs a parsed value rather than a string. Declare `@param`
-inside an object when several of its routes share the same request parameter.
+Positional arguments specify paths. Keywords specify parameters, optional
+with defaults. Type annotations guide parsing. Declare `@param` inside an
+object to share a parameter across routes.
 
 ## JSON requests
 
@@ -89,6 +88,11 @@ endpoint and target. Provide `#results` and the HTMX runtime (via `htmx`).
 Positional children of `get_form` or `post_form` precede Submit. Attributes
 like `hx_target` configure the form. Other extra keywords become hidden inputs.
 `obj=__self__` forwards set `@param` values. Use `skip` for visible fields.
+
+## Reopening a tab
+
+If inputs changed, the previous result appears dimmed and labeled until
+replaced. Unchanged inputs reuse it without a request.
 
 ## Refreshing a tab
 

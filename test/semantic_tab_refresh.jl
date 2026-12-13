@@ -7,7 +7,7 @@ using TestItemRunner
     const gates = Dict{Int, Base.Event}()
     function reset_gates!()
         empty!(gates)
-        for i in 2:11
+        for i in 2:16
             gates[i] = Base.Event()
         end
     end
@@ -17,8 +17,9 @@ using TestItemRunner
     function answer(value)
         haskey(gates, value) && wait(gates[value])
         value == 11 && error("Tab fixture failed")
+        value == 14 && throw(CallerFault(422, "Choose another setting"; param=:setting))
         result = h.p("Result $value"; data_value=value)
-        value == 3 ? hx_response(result; trigger="tab-header") : result
+        value in (3, 13) ? hx_response(result; trigger="tab-header") : result
     end
 
     const driver = h.script(Raw(read(joinpath(@__DIR__, "support", "tab_refresh.js"), String)))
@@ -26,13 +27,15 @@ using TestItemRunner
         @param setting::Int = 0
         "Preview"
         @get tab_preview() = answer(setting)
+        "Other"
+        @get other() = h.p("Other $setting")
         # These trials follow a refresh that stays beside its result, one of
         # them for over three seconds: the result keeps its place throughout
         # (`progress_after`; test/semantic_first_result.jl covers the default).
-        @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name === :tab_preview,
-            progress_after=nothing)
+        @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name in (:tab_preview, :other),
+            active="tab_preview", progress_after=nothing)
         __page__(body) = htmx(h.main(body), driver; assets=:vendor, pico_version=nothing,
-            hyperscript_version=nothing, feedback=false, compose=false, overlay=false)
+            hyperscript_version=nothing, compose=false, overlay=false)
     end
 end
 
@@ -87,7 +90,14 @@ end
                     @test report["stream"]["deferred"] && report["stream"]["pushed"]
                     @test report["stream"]["polls"] == 0
                     @test report["stream"]["offers"] == 1
-                    @test report["headers"]["polls"] == 1 && report["headerEvents"] == 1
+                    @test report["headers"]["polls"] == 1 && report["headerEvents"] == 2
+                    @test report["reopen"]["pushed"]
+                    @test report["reopenPoll"]["polls"] == 1
+                    @test report["reopenNewer"]["pushed"]
+                    for name in ("reopen", "reopenPoll", "retained", "reopenOld", "reopenNewer")
+                        @test report[name]["requests"] == 1
+                    end
+                    @test report["unchanged"]["requests"] == 0
                     @test report["late"]["polls"] == 1 && report["late"]["pushed"]
                     for name in ("pause", "veto", "newer")
                         @test report[name]["pushed"] && report[name]["offers"] == 1

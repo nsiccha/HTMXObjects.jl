@@ -63,6 +63,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.277
+
+- Reopening a `semantic_app` tab after its inputs change immediately dims
+  the old result and announces that it shows previous settings. The label
+  stays until the result or its progress replaces it. Use `error_texts`
+  to customize `updating_previous` and `previous_settings`. Returning to
+  unchanged inputs still needs no request.
+
 ## 0.1.276
 
 - In `semantic_app(...; presentation=:tabs)`, opening a tab by click, tap,
