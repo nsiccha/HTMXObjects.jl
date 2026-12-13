@@ -124,10 +124,15 @@ function service_topology_view(plan_or_topology; observations=(), refresh="", st
     connections = [begin
         source, destination = names[_service_get(c, :source)], names[_service_get(c, :destination)]
         metric = get(forwards, (source, destination), nothing)
+        peer_gen = metric === nothing ? nothing : _service_get(metric, :peer_generation)
+        draining_active = metric === nothing ? 0 : _service_get(metric, :draining_active, 0)
         h.article(
             h.header(h.h3(h.a(source; href="#" * _service_get(c, :source)), " → ",
                 h.a(destination; href="#" * _service_get(c, :destination))),
                 h.p("Forwards · ", _service_observation_state(get(observed, destination, nothing), now, stale_after))),
+            peer_gen === nothing && draining_active == 0 ? "" : h.p(h.small(
+                (peer_gen === nothing ? Any["Unpinned peer"] : Any["Pinned generation ", h.code(peer_gen)])...,
+                draining_active > 0 ? string(" · ", draining_active, " draining") : "")),
             h.ul([h.li(h.code(string(_service_get(op, :verb), " ", _service_get(op, :path))))
                 for op in _service_get(c, :operations)]...),
             _service_metric_table(metric),

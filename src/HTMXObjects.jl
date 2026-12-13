@@ -67,6 +67,7 @@ export poll_trigger, process_rss_bytes, system_load_panel,
     collect_and_measure!, last_memory_collection, memory_collect_panel
 export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
+export service_peer, switch_service_peer!, drain_service_peer!
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
 export ReflectionRoutes, semantic_graph_view, application_descriptor,
     application_observations, application_explorer_view,

@@ -63,6 +63,29 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.278
+
+- `ServiceRuntime` now supports live peer-generation switching without
+  recreating the caller runtime or resetting its generation ID, `RootProvider`
+  cache, operation metrics, mounted monitor routes or unrelated peers.
+  `switch_service_peer!(runtime, peer, origin; ...)` validates the candidate's
+  HTTP origin, authenticated `service_observations` (token, contract, slice
+  name, `accepting == true` and optional `candidate_generation`) and optional
+  application `ready(candidate)` probes outside `runtime.lock` without
+  affecting live traffic or metrics, then atomically compare-and-swaps `peer`
+  (guarded by `expected_generation`/`expected_origin`) and pins the new target
+  to its verified generation. `drain_service_peer!(runtime, peer; ...)` waits
+  for caller-side leased calls on superseded generation(s)—including requests
+  selected before the switch that have not yet reached the old worker—to
+  complete before the supervisor drains the old process. `service_peer(runtime,
+  peer)` inspects the active target and any still-draining superseded targets
+  (bounded to live in-flight calls). `_service_forward` enforces
+  `X-HTMXO-Service-Generation` on pinned targets (502 on mismatch), `503`
+  draining and observation responses stamp `X-HTMXO-Service-Generation`, and
+  `service_observations` / `service_topology_view` report pinned peer
+  generations and draining call counts. Existing unpinned `endpoints` stay
+  backward-compatible, including same-port restarts.
+
 ## 0.1.277
 
 - Reopening a `semantic_app` tab after its inputs change immediately dims

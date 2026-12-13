@@ -117,19 +117,37 @@ configurable `request_timeout` (60 seconds by default; overall deadline on HTTP
 2; read timeout rounded up to whole seconds on HTTP 1). A transport failure returns 502; mutations are never
 retried automatically because a lost response may follow a committed write.
 
-Before replacement, call `drain_service!(runtime; timeout=30)`. It refuses new
-requests with 503 and waits for admitted requests to finish. `false` means work
-is still owned by that process; wait again or handle the uncertain outcome before
-terminating it. The runtime does not cancel or transfer outstanding operations.
-After a successful drain, stop the listener and start the replacement. Peers use
-the configured origin on their next call; no client poll token is reused.
+Before stopping a process, call `drain_service!(runtime; timeout=30)`. It refuses
+new requests with 503 (carrying `X-HTMXO-Service-Generation`) and waits for
+admitted work to finish. `false` means work is still owned by that process; wait
+again or handle the uncertain outcome before terminating it. The runtime never
+cancels or transfers outstanding operations. For same-origin replacement, close
+the listener after draining and start the replacement on that port.
+
+To replace one peer at a new HTTP origin without restarting the caller or
+resetting its generation ID, `RootProvider` cache, metrics or other peers, use
+[`switch_service_peer!`](@ref), [`drain_service_peer!`](@ref) and
+[`service_peer`](@ref). `switch_service_peer!(runtime, peer, origin; ready,
+expected_generation, candidate_generation, headers, timeout, drain_timeout)`
+probes `origin` through authenticated `service_observations` (enforcing token,
+contract, slice name and `accepting == true`) and runs any `ready(candidate)`
+callback outside `runtime.lock`, isolating candidate requests from live traffic
+and live metrics. On success, it atomically compare-and-swaps `peer`, pins the
+target to its verified generation (rejecting mismatched replies with 502) and
+tracks superseded targets while caller-side leases remain active. Wait on
+`drain_service_peer!(runtime, peer; generation=result.previous, timeout=30)`
+before draining the old worker so calls selected just before the switch finish
+there cleanly. Refused switches leave the active peer intact; switching back to
+a still-accepting previous origin rolls back. Unpinned static `endpoints` retain
+same-port restart compatibility.
 
 ## Generated system view
 
 Service topology and request observations require HTMXObjects 0.1.113 or newer.
-The plan is also the source for the system view; no separate diagram inventory is
-needed. [`service_topology`](@ref) projects its descriptor into service blocks,
-one connection per source/destination pair, and resource ownership:
+The plan generates the system view with no separate diagram inventory.
+[`service_topology`](@ref) projects `plan.descriptor` into `htmxobjects.service-topology/v1`
+service blocks, one connection per source/destination pair and resource
+ownership, with deterministic ordering and no property evaluation:
 
 ```@example service-plan
 topology = service_topology(plan)
@@ -137,21 +155,13 @@ topology = service_topology(plan)
  for c in topology.connections]
 ```
 
-`plan.descriptor` uses `htmxobjects.application-descriptor/v1`. Its
-`htmxobjects.services` fragment contains service and resource nodes. A service's
-`depends_on` edges to route nodes carry `role=:local` or `role=:forward`,
-`exposure=:public` or `exposure=:internal`, and a forward's `destination`.
-`owns` edges link services to resources; `guards` edges link resources to every
-declared operation that accesses them. `service_topology(plan)` returns the
-versioned `htmxobjects.service-topology/v1` projection, with stable IDs and
-deterministic ordering. Neither accessor evaluates application properties.
+Its `htmxobjects.services` fragment holds service and resource nodes, `depends_on`
+edges (`role=:local` or `:forward`, `exposure=:public` or `:internal`, forward
+`destination`), `owns` edges and `guards` edges. `application_explorer_view(plan.descriptor)`
+opens the compact Services view (`view=:map` or `selected` opens the full map);
+`ReflectionRoutes(; plan)` mounts both through `@include`.
 
-`application_explorer_view(plan.descriptor)` opens the compact Services view.
-Its Application map tab retains the full declaration explorer; `view=:map` or a
-`selected` node ID opens that view directly. Mount `ReflectionRoutes(; plan)`
-to expose the same tabs and descriptor JSON through an application's `@include`.
-
-For a runtime page with current observations, mount the monitor before serving:
+For a runtime page with live observations, mount the monitor before serving:
 
 ```@example service-plan
 import HTTP
@@ -165,78 +175,59 @@ mount_service_monitor!(runtime; path="/services", timeout=2)
 service_observations(runtime).snapshot.metrics
 ```
 
-This adds `/services`, `/services/topology` and `/services/observations`, all
-protected by runtime middleware. The page shows operations, resources, forward
-arrows and statistics; operation details expand in place. Refresh takes a new
-snapshot; there is no background polling.
-Peers are read concurrently with the supplied timeout. A peer without an endpoint
-stays visibly unconfigured. Access denied, contract mismatch, unavailable peers
-and stale supplied snapshots are distinct from a responding but idle service.
-Monitor routes remain readable while the runtime drains.
-Cold compilation counts toward the timeout; the process example allows 30 seconds.
+This adds middleware-protected `/services`, `/services/topology` and
+`/services/observations`, all readable while draining. Refresh reads peers
+concurrently without background polling; unconfigured, denied, incompatible,
+unavailable and stale peers stay distinct from an idle service. Cold compilation
+counts toward the timeout.
 
 ## Request statistics
 
-`ServiceRuntime` collects bounded statistics by default; pass `metrics=false`
-to disable collection. Read local data with `service_observations(runtime)` or
-a peer with `service_observations(runtime; peer=:assessment,
-headers=["X-Actor" => "operator"], timeout=2)`. Peer reads use the deployment
-token and contract plus the peer's application middleware. Within a request,
-identity headers, audience and language propagate automatically. A peer may read
-observations without having a forwarded business operation. The internal
-observation endpoint requires deployment authentication even when no monitor
-page is mounted.
+`ServiceRuntime` collects bounded statistics by default (`metrics=false` opts
+out). Read local data with `service_observations(runtime)` or a peer with
+`service_observations(runtime; peer=:assessment, headers=["X-Actor" => "operator"],
+timeout=2)`. Peer reads apply deployment authentication, contract checks and
+runtime middleware, inheriting request identity headers, audience and language.
+The internal observation endpoint requires deployment authentication even when
+no monitor page is mounted.
 
-Each result has a status, check time and optional snapshot. A snapshot carries
-the runtime's generation, start time, drain state, active requests, per-operation
-records and per-destination forward aggregates. Counters reset on restart; compare
-generation IDs before comparing totals. A failed peer read has no snapshot and
-does not manufacture zero counts. Remote snapshots have JSON string keys; local
-snapshots are named tuples. [`service_topology_view`](@ref) accepts a collection
-of either accessor's results when embedding a view yourself.
+Each result carries status, check time and optional snapshot (JSON string keys
+remotely, named tuples locally; failed reads omit the snapshot). Snapshots hold
+the runtime's generation, start time, drain state, active requests, per-route
+operations and per-destination forward aggregates (including pinned peer
+generation and draining call counts). Counters reset on restart.
+[`service_topology_view`](@ref) accepts observations from either accessor.
 
-Each operation records starts, completions, failures, active calls, last activity
-and latency (total, mean and maximum seconds). Counts include policy rejection,
-parameter errors, application failure and transport failure. A failure is an HTTP
-status of 400 or greater, or a thrown exception; client, server, exception and
-transport categories are also available. A transport failure returning 502 counts
-in both server and transport categories. Nested dispatch counts each operation it
-calls; totals are operation calls, not unique user requests. Failed deployment
-authentication, unknown routes and requests rejected by draining are outside the
-operation counters.
-
-Recent totals cover the current monotonic-clock second and preceding 59 seconds;
-starts and completions count in their respective seconds, so a long operation
-can complete in a window where it did not start. Latency covers middleware through buffered response creation, not
-socket delivery. Storage is fixed by selected route templates and 60 buckets per
-route, independent of request volume, URL parameters and body size. No raw URLs,
-bodies or identity headers are retained. Observation reads do not count themselves
-and never compute application properties.
+Operations record starts, completions, failures (HTTP >=400 or exceptions),
+client/server/exception/transport categories, active calls, last activity and
+latency (total, mean, maximum seconds; middleware through buffered response).
+Transport 502s count in both server and transport categories; nested dispatch
+counts each operation. Failed deployment authentication, unknown routes,
+draining rejections and candidate readiness probes stay outside operation
+counters. Recent totals cover the current monotonic second and preceding 59
+seconds. Storage is fixed by selected templates and 60 buckets per route; no raw
+URLs, bodies or identity headers are retained. Observation reads never count
+themselves or evaluate application properties.
 
 ## Runnable process example
 
-The repository's `examples/service_slices/application.jl` declares an ordered
-stream, assessment, forecast, shared pure computation and an omitted route. Its
-`server.jl` runs the same definition as `whole`, `writer` or `reader`. From the
-repository root, set the same deployment token in both shells and start:
+`examples/service_slices/application.jl` defines an ordered stream, assessment,
+forecast, shared pure computation and an omitted route; `server.jl` runs it as
+`whole`, `writer` or `reader`. Set `HTMXO_SERVICE_TOKEN` in both shells:
 
 ```sh
 julia --project=. -t2,1 examples/service_slices/server.jl writer 9181 /tmp/slice-writer
 julia --project=. -t2,1 examples/service_slices/server.jl reader 9182 /tmp/slice-reader http://127.0.0.1:9181
 ```
 
-The example's deliberately simple policy requires `X-Actor: demo`. Append with
-`POST /append?sequence=1&value=2` on the writer, then request
-`GET /forecast?scale=3` on the reader. A colocated baseline uses `whole` on
-another port. Each control directory receives `ready.json`; touching `drain`
-requests a graceful stop. Use a fresh control directory for each generation.
-Each process mounts `/services`; send `X-Actor: demo` to inspect it. The reader's
-page reads the writer through its configured origin. The writer shows the reader
-as unconfigured until an endpoint is supplied for it.
+The example requires `X-Actor: demo`. Append with `POST /append?sequence=1&value=2`
+on the writer, then request `GET /forecast?scale=3` on the reader (or run `whole`
+as a colocated baseline). Each control directory writes `ready.json`; touching
+`drain` stops gracefully. Use a fresh control directory per generation. Each
+process mounts `/services`.
 
-`test/service_processes.jl` verifies parity and reader replacement while the
-writer retains its PID, stream and cache. It records startup to listener readiness
-and process RSS after equivalent work. The split memory cost is the sum of writer
-and reader RSS; shared pages may be counted twice. These are observations under
-the test host's load, not peak-memory, PSS or speedup claims. Loading fewer routes
-does not imply loading fewer package definitions.
+`test/service_processes.jl` verifies parity, same-origin reader replacement and
+live multi-origin peer switching while preserving caller identity, state and
+metrics, recording startup readiness and RSS (which includes shared pages and is
+not PSS or peak memory). Loading fewer routes does not load fewer package
+definitions.

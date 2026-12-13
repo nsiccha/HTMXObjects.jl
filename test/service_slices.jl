@@ -550,3 +550,299 @@ end
     @test_throws ArgumentError ServiceRuntime(obs_plan, :only, ReservedObsApp();
         token="test", contract="v1")
 end
+
+@testitem "live peer switching validates candidates, pins generations, drains pre-admission calls and preserves caller state" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
+    import JSON
+    import Random
+    import ScopedValues
+
+    @htmx struct PeerSwitchFixture
+        dummy::Int
+        @state root_token = Random.randstring(16)
+        @state local_counter = Ref(0)
+
+        @fresh @get local_state() = begin
+            local_counter[] += 1
+            JSONResponse((; root_token, count=local_counter[]))
+        end
+        @fresh @get aux_ping() = JSONResponse((; aux=get(__req__.context, :peer_tag, "")))
+        @fresh @get worker_read() = JSONResponse((; worker=get(__req__.context, :peer_tag, ""),
+            actor=HTTP.header(__req__, "X-Actor", "")))
+        @fresh @get composite() = begin
+            res = dispatch(:GET, "/worker_read"; headers=["Accept" => "application/json"])
+            res.status == 200 || return res
+            data = JSON.parse(String(res.body))
+            JSONResponse((; root_token, worker=data["worker"], actor=data["actor"]))
+        end
+        @fresh @get worker_held() = begin
+            tag = get(__req__.context, :peer_tag, "")
+            entered = get(__req__.context, :peer_entered, nothing)
+            released = get(__req__.context, :peer_released, nothing)
+            entered === nothing || put!(entered, tag)
+            released === nothing || take!(released)
+            JSONResponse((; worker=tag))
+        end
+    end
+
+    plan = service_plan(PeerSwitchFixture, [
+        ServiceSlice(:front; routes=[:local_state, :worker_read, :composite, :worker_held, :aux_ping],
+            forwards=[:worker_read => :worker, :worker_held => :worker, :aux_ping => :aux]),
+        ServiceSlice(:worker; routes=[], internal=[:worker_read, :worker_held]),
+        ServiceSlice(:aux; routes=[], internal=[:aux_ping]),
+        ServiceSlice(:observer; routes=[]),
+    ])
+
+    policy = next -> req -> begin
+        HTTP.header(req, "X-Actor", "") == "demo" || return HTTP.Response(401)
+        next(req)
+    end
+    auth = ["X-Actor" => "demo", "Accept" => "application/json"]
+
+    # In-process runtimes of one @htmx struct type share ROUTE_ROOT[T], so distinguish
+    # peer instances through per-runtime middleware (real process isolation is tested in service_processes.jl).
+    tag_mw(tag; entered=nothing, released=nothing) = next -> req -> begin
+        req.context[:peer_tag] = tag
+        entered === nothing || (req.context[:peer_entered] = entered)
+        released === nothing || (req.context[:peer_released] = released)
+        next(req)
+    end
+    entered_a, released_a = Channel{String}(4), Channel{Nothing}(4)
+    entered_b, released_b = Channel{String}(4), Channel{Nothing}(4)
+    app = PeerSwitchFixture(0)
+    # Define the shared managed RootProvider before starting HTTP.serve! tasks so their
+    # world age includes its key closure, and key worker routes distinctly from "shared-front".
+    provider = RootProvider(; scope=:job,
+        key=req -> get(req.context, :peer_tag, nothing) === nothing ? "shared-front" :
+            string(req.context[:peer_tag], ":", HTTP.URI(req.target).path),
+        retention=RootRetention(; max_entries=16))
+
+    rt_aux = ServiceRuntime(plan, :aux, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("aux-1")], identity_headers=["X-Actor", "X-Request-ID"])
+    rt_a = ServiceRuntime(plan, :worker, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("worker-A"; entered=entered_a, released=released_a)],
+        identity_headers=["X-Actor", "X-Request-ID"])
+    rt_b = ServiceRuntime(plan, :worker, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("worker-B"; entered=entered_b, released=released_b)],
+        identity_headers=["X-Actor", "X-Request-ID"])
+    rt_bad_token = ServiceRuntime(plan, :worker, app; token="wrong-tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("bad-token")], identity_headers=["X-Actor", "X-Request-ID"])
+    rt_bad_contract = ServiceRuntime(plan, :worker, app; token="tok", contract="v2", root_provider=provider,
+        middleware=[policy, tag_mw("bad-contract")], identity_headers=["X-Actor", "X-Request-ID"])
+    rt_draining = ServiceRuntime(plan, :worker, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("draining")], identity_headers=["X-Actor", "X-Request-ID"])
+    @test drain_service!(rt_draining; timeout=1)
+    rt_imposter = ServiceRuntime(plan, :worker, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy, tag_mw("imposter")], identity_headers=["X-Actor", "X-Request-ID"])
+
+    port_aux = free_port()
+    port_a = free_port()
+    port_b = free_port()
+    port_bad_tok = free_port()
+    port_bad_con = free_port()
+    port_draining = free_port()
+    port_invalid = free_port()
+    port_dead = free_port()
+
+    origin_aux = "http://127.0.0.1:$port_aux"
+    origin_a = "http://127.0.0.1:$port_a"
+    origin_b = "http://127.0.0.1:$port_b"
+
+    unpinned_front = ServiceRuntime(plan, :front, app; token="tok", contract="v1",
+        endpoints=Dict(:worker => origin_a, :aux => origin_aux), root_provider=provider,
+        middleware=[policy], identity_headers=["X-Actor", "X-Request-ID"])
+    obs_rt = ServiceRuntime(plan, :observer, app; token="tok", contract="v1", root_provider=provider,
+        middleware=[policy], identity_headers=["X-Actor", "X-Request-ID"])
+    front = ServiceRuntime(plan, :front, app; token="tok", contract="v1",
+        endpoints=Dict(:worker => origin_a, :aux => origin_aux),
+        root_provider=provider, middleware=[policy], identity_headers=["X-Actor", "X-Request-ID"])
+    mount_service_monitor!(front; path="/services", timeout=10)
+
+    active_a_handler = Ref{ServiceRuntime}(rt_a)
+    srv_aux = HTTP.serve!(rt_aux, "127.0.0.1", port_aux; verbose=false)
+    srv_a = HTTP.serve!(req -> active_a_handler[](req), "127.0.0.1", port_a; verbose=false)
+    srv_b = HTTP.serve!(rt_b, "127.0.0.1", port_b; verbose=false)
+    srv_bad_tok = HTTP.serve!(rt_bad_token, "127.0.0.1", port_bad_tok; verbose=false)
+    srv_bad_con = HTTP.serve!(rt_bad_contract, "127.0.0.1", port_bad_con; verbose=false)
+    srv_draining = HTTP.serve!(rt_draining, "127.0.0.1", port_draining; verbose=false)
+    srv_invalid = HTTP.serve!(_ -> HTTP.Response(200, "not-json"), "127.0.0.1", port_invalid; verbose=false)
+
+    caller_gen = front.generation
+    caller_started = front.started_at
+    try
+        # Initial unpinned peer works; caller root cache and unrelated peer stay intact.
+        st0 = JSON.parse(String(front(HTTP.Request("GET", "/local_state", auth)).body))
+        @test st0["count"] == 1
+        root_tok = st0["root_token"]
+        @test JSON.parse(String(front(HTTP.Request("GET", "/aux_ping", auth)).body))["aux"] == "aux-1"
+        p0 = service_peer(front, :worker)
+        @test p0.configured == true && p0.origin == origin_a && p0.generation === nothing && p0.active == 0 && isempty(p0.draining)
+        @test service_peer(front, :observer).configured == false
+
+        r0 = front(HTTP.Request("GET", "/worker_read", auth))
+        @test r0.status == 200
+        @test JSON.parse(String(r0.body))["worker"] == "worker-A"
+        @test HTTP.header(r0, "X-HTMXO-Service-Generation") == caller_gen
+
+        # Qualify and pin A via switch_service_peer!; ready probes must not pollute live metrics.
+        metrics_before_qualify = service_observations(front).snapshot.operations
+        qual_a = switch_service_peer!(front, :worker, origin_a; headers=auth, timeout=30,
+            ready=c -> c.generation == rt_a.generation &&
+                c(:GET, "/worker_read").status == 200 &&
+                JSON.parse(String(c(:GET, "/composite").body))["worker"] == "worker-A")
+        @test qual_a.switched == true && qual_a.status == :ok
+        @test qual_a.current.generation == rt_a.generation
+        @test qual_a.previous.generation === nothing
+        @test service_peer(front, :worker).generation == rt_a.generation
+        @test service_observations(front).snapshot.operations == metrics_before_qualify
+
+        # Argument validation errors throw ArgumentError before I/O.
+        @test_throws ArgumentError switch_service_peer!(front, :unknown, origin_b)
+        @test_throws ArgumentError switch_service_peer!(front, :front, origin_b)
+        @test_throws ArgumentError switch_service_peer!(front, :worker, "http://127.0.0.1:$port_b/path")
+        @test_throws ArgumentError switch_service_peer!(front, :worker, origin_b; timeout=0)
+        @test_throws ArgumentError switch_service_peer!(front, :worker, origin_b; drain_timeout=-1)
+        @test_throws ArgumentError switch_service_peer!(front, :worker, origin_b; headers=["X-HTMXO-Service-Token" => "x"])
+        @test_throws ArgumentError switch_service_peer!(front, :worker, origin_b; headers=auth, ready=_ -> "yes")
+        @test_throws ArgumentError service_peer(front, :front)
+        @test_throws ArgumentError drain_service_peer!(front, :front)
+        @test_throws ArgumentError drain_service_peer!(front, :worker; generation=123)
+
+        # Refusals leave worker A active and live metrics untouched.
+        refuse_dead = switch_service_peer!(front, :worker, "http://127.0.0.1:$port_dead"; headers=auth, timeout=2)
+        @test !refuse_dead.switched && refuse_dead.status == :unavailable
+        refuse_tok = switch_service_peer!(front, :worker, "http://127.0.0.1:$port_bad_tok"; headers=auth, timeout=10)
+        @test !refuse_tok.switched && refuse_tok.status == :denied
+        refuse_auth = switch_service_peer!(front, :worker, origin_b; timeout=10) # missing X-Actor
+        @test !refuse_auth.switched && refuse_auth.status == :denied
+        refuse_con = switch_service_peer!(front, :worker, "http://127.0.0.1:$port_bad_con"; headers=auth, timeout=10)
+        @test !refuse_con.switched && refuse_con.status == :incompatible
+        refuse_inv = switch_service_peer!(front, :worker, "http://127.0.0.1:$port_invalid"; headers=auth, timeout=10)
+        @test !refuse_inv.switched && refuse_inv.status == :invalid
+        refuse_drain = switch_service_peer!(front, :worker, "http://127.0.0.1:$port_draining"; headers=auth, timeout=10)
+        @test !refuse_drain.switched && refuse_drain.status == :draining
+        refuse_gen = switch_service_peer!(front, :worker, origin_b; headers=auth, candidate_generation="wrong-gen", timeout=10)
+        @test !refuse_gen.switched && refuse_gen.status == :generation_mismatch
+        refuse_ready = switch_service_peer!(front, :worker, origin_b; headers=auth, ready=_ -> false, timeout=10)
+        @test !refuse_ready.switched && refuse_ready.status == :not_ready
+        @test_throws ErrorException switch_service_peer!(front, :worker, origin_b; headers=auth, ready=_ -> error("probe boom"), timeout=10)
+        refuse_cas = switch_service_peer!(front, :worker, origin_b; headers=auth, expected_generation="stale-gen", timeout=10)
+        @test !refuse_cas.switched && refuse_cas.status == :conflict
+        refuse_cas_orig = switch_service_peer!(front, :worker, origin_b; headers=auth, expected_origin=origin_b, timeout=10)
+        @test !refuse_cas_orig.switched && refuse_cas_orig.status == :conflict
+        @test service_peer(front, :worker).generation == rt_a.generation
+        @test service_observations(front).snapshot.operations == metrics_before_qualify
+
+        # Held request on A stays on A across A -> B cutover while new requests go to B.
+        held_task = @async front(HTTP.Request("GET", "/worker_held", auth))
+        @test timedwait(() -> isready(entered_a) || istaskdone(held_task), 10; pollint=0.01) === :ok
+        @test isready(entered_a) && take!(entered_a) == "worker-A"
+        @test service_peer(front, :worker).active == 1
+
+        # Concurrent CAS race: two tasks both expect rt_a.generation; exactly one wins.
+        gate_ready = Channel{Nothing}(2)
+        release_ready = Channel{Nothing}(2)
+        t_sw1 = @async switch_service_peer!(front, :worker, origin_b; headers=auth,
+            expected_generation=rt_a.generation, timeout=30,
+            ready=c -> (put!(gate_ready, nothing); take!(release_ready); c(:GET, "/worker_read").status == 200))
+        t_sw2 = @async switch_service_peer!(front, :worker, origin_b; headers=auth,
+            expected_generation=rt_a.generation, timeout=30,
+            ready=c -> (put!(gate_ready, nothing); take!(release_ready); c(:GET, "/worker_read").status == 200))
+        take!(gate_ready); take!(gate_ready)
+        # Neither switcher holds service.lock during I/O / ready, so live traffic keeps flowing on A.
+        @test JSON.parse(String(front(HTTP.Request("GET", "/worker_read", auth)).body))["worker"] == "worker-A"
+        put!(release_ready, nothing); put!(release_ready, nothing)
+        r_sw1, r_sw2 = fetch(t_sw1), fetch(t_sw2)
+        @test count(r -> r.switched, (r_sw1, r_sw2)) == 1
+        @test count(r -> !r.switched && r.status == :conflict, (r_sw1, r_sw2)) == 1
+        win = r_sw1.switched ? r_sw1 : r_sw2
+        @test win.previous.generation == rt_a.generation && win.previous.active >= 1
+        @test win.current.generation == rt_b.generation
+
+        # Active peer is now B; A is draining with active == 1; caller identity/state/metrics preserved.
+        peer_mid = service_peer(front, :worker)
+        @test peer_mid.origin == origin_b && peer_mid.generation == rt_b.generation
+        @test length(peer_mid.draining) == 1 && only(peer_mid.draining).generation == rt_a.generation && only(peer_mid.draining).active == 1
+        @test !drain_service_peer!(front, :worker; generation=win.previous, timeout=0.05)
+        @test !drain_service_peer!(front, :worker; generation=rt_a.generation, timeout=0.05)
+        @test JSON.parse(String(front(HTTP.Request("GET", "/worker_read", auth)).body))["worker"] == "worker-B"
+        comp_b = JSON.parse(String(front(HTTP.Request("GET", "/composite", auth)).body))
+        @test comp_b["worker"] == "worker-B" && comp_b["root_token"] == root_tok
+        st1 = JSON.parse(String(front(HTTP.Request("GET", "/local_state", auth)).body))
+        @test st1["root_token"] == root_tok && st1["count"] == 2
+        @test JSON.parse(String(front(HTTP.Request("GET", "/aux_ping", auth)).body))["aux"] == "aux-1"
+        @test front.generation == caller_gen && front.started_at == caller_started
+
+        # Observations and /services monitor reflect B and draining A while retaining caller totals.
+        snap_mid = service_observations(front).snapshot
+        @test snap_mid.generation == caller_gen && snap_mid.started_at == caller_started
+        fwd_worker = only(filter(f -> f.destination == :worker, snap_mid.forwards))
+        @test fwd_worker.peer_generation == rt_b.generation
+        @test fwd_worker.draining_active == 1 && fwd_worker.draining_generations == 1
+        @test fwd_worker.lifetime.requests >= 4
+        @test service_observations(front; peer=:worker, headers=auth, timeout=10).snapshot["generation"] == rt_b.generation
+        mon_html = String(front(HTTP.Request("GET", "/services", auth)).body)
+        @test occursin(rt_b.generation, mon_html) && occursin("1 draining", mon_html)
+
+        # Release held request on A; it completes with A's answer and drains cleanly.
+        put!(released_a, nothing)
+        held_res = fetch(held_task)
+        @test held_res.status == 200 && JSON.parse(String(held_res.body))["worker"] == "worker-A"
+        @test drain_service_peer!(front, :worker; generation=win.previous, timeout=5)
+        @test isempty(service_peer(front, :worker).draining)
+
+        # Pre-admission race: request selected for B BEFORE switch, paused BEFORE TCP/HTTP reaches B.
+        pre_selected = Channel{String}(1)
+        pre_proceed = Channel{Nothing}(1)
+        pre_task = @async ScopedValues.with(HTMXObjects._SERVICE_BEFORE_FORWARD_IO =>
+                (p, orig, gen) -> (p === :worker && (put!(pre_selected, something(gen, "")); take!(pre_proceed)))) do
+            front(HTTP.Request("GET", "/worker_read", auth))
+        end
+        @test take!(pre_selected) == rt_b.generation
+        @test rt_b.active == 0 # Worker B has NOT seen the request yet!
+        @test service_peer(front, :worker).active == 1
+
+        # Roll back B -> A while pre_task is selected for B but not yet admitted by B.
+        rb = switch_service_peer!(front, :worker, origin_a; headers=auth,
+            expected_generation=rt_b.generation, timeout=30,
+            ready=c -> c(:GET, "/worker_read").status == 200)
+        @test rb.switched && rb.current.generation == rt_a.generation && rb.previous.generation == rt_b.generation
+        @test JSON.parse(String(front(HTTP.Request("GET", "/worker_read", auth)).body))["worker"] == "worker-A"
+        @test !drain_service_peer!(front, :worker; generation=rb.previous, timeout=0.05) # still held pre-admission!
+        @test rt_b.active == 0
+        # Unblock pre_task: worker B is still accepting because caller waited on drain_service_peer!
+        put!(pre_proceed, nothing)
+        pre_res = fetch(pre_task)
+        @test pre_res.status == 200 && JSON.parse(String(pre_res.body))["worker"] == "worker-B"
+        @test drain_service_peer!(front, :worker; generation=rb.previous, timeout=5)
+        @test drain_service!(rt_b; timeout=5)
+        @test rt_b(HTTP.Request("GET", "/worker_read", auth)).status == 503
+        @test HTTP.header(rt_b(HTTP.Request("GET", "/worker_read", auth)), "X-HTMXO-Service-Generation") == rt_b.generation
+
+        # Pinned generation enforcement: same-port replacement with a new generation returns 502 on pinned front,
+        # while unpinned static endpoint keeps same-port restart compatibility.
+        active_a_handler[] = rt_imposter
+        mismatch_res = front(HTTP.Request("GET", "/worker_read", auth))
+        @test mismatch_res.status == 502
+        @test occursin("generation mismatch", String(mismatch_res.body))
+        @test HTTP.header(mismatch_res, "X-HTMXO-Service-Generation") == caller_gen
+        @test only(filter(f -> f.destination == :worker, service_observations(front).snapshot.forwards)).lifetime.transport_errors >= 1
+        unpinned_res = unpinned_front(HTTP.Request("GET", "/worker_read", auth))
+        @test unpinned_res.status == 200 && JSON.parse(String(unpinned_res.body))["worker"] == "imposter"
+
+        # Switching an unconfigured observation-only peer works; caller drain blocks later switches.
+        @test service_observations(obs_rt; peer=:aux, headers=auth).status == :unconfigured
+        sw_obs = switch_service_peer!(obs_rt, :aux, origin_aux; headers=auth, timeout=10)
+        @test sw_obs.switched && sw_obs.previous === nothing && sw_obs.current.generation == rt_aux.generation
+        @test service_observations(obs_rt; peer=:aux, headers=auth).status == :ok
+
+        @test drain_service!(front; timeout=5)
+        draining_sw = switch_service_peer!(front, :worker, origin_a; headers=auth, timeout=5)
+        @test !draining_sw.switched && draining_sw.status == :caller_draining
+    finally
+        try put!(released_a, nothing) catch end
+        try put!(released_b, nothing) catch end
+        for srv in (srv_aux, srv_a, srv_b, srv_bad_tok, srv_bad_con, srv_draining, srv_invalid)
+            try close(srv) catch end
+        end
+    end
+end
