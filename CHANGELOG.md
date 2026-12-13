@@ -71,6 +71,16 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.279
+
+- In `semantic_app`, a shared control whose `@help` text reads another shared
+  input keeps its field when that input changes: only the help text under it
+  is drawn again, so the reader's focus, selection and a value being typed
+  there stay. Before, the whole control was drawn again (web-sim's `dose_mg`,
+  whose help reads the scenario cards). A control whose options, relevance,
+  default or resets read that input is still drawn again whole. A result no
+  longer waits for a help text's request.
+
 ## 0.1.278
 
 - `ServiceRuntime` now supports live peer-generation switching without

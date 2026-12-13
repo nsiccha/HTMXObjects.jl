@@ -38076,18 +38076,18 @@ end
 # What one input's control reads, or `nothing` when it cannot change for a
 # given type: what its declared domain reads (through the properties it reads,
 # `_semantic_domain_closure`), and what its `@relevant` condition reads when
-# the browser cannot evaluate that condition.
-function _semantic_param_dependencies(param)
+# the browser cannot evaluate that condition. `help=false` leaves out what
+# only its `@help` text reads.
+function _semantic_param_dependencies(param; help::Bool=true)
     domain = _semantic_domain_closure(param)
     # A hidden input (no kind) renders no control to show, hide or explain.
     shown = get(param, :kind, nothing) !== nothing
     relevance = shown ? get(param, :relevance, nothing) : nothing
     read = isnothing(relevance) || isempty(relevance.dependencies) ? nothing :
            Set{Symbol}(relevance.dependencies)
-    # What its `@help` text reads draws it again too.
-    help = shown ? get(param, :help, nothing) : nothing
-    explained = isnothing(help) || isempty(help.dependencies) ? nothing :
-                Set{Symbol}(help.dependencies)
+    # What its `@help` text reads draws it again too (a shared context
+    # control draws that text alone again, `_semantic_context_control`).
+    explained = help ? _semantic_help_dependencies(param) : nothing
     # So does what its computed default reads, which a control showing that
     # default follows (`_with_default_reads`).
     defaulted = shown ? get(param, :default_reads, nothing) : nothing
@@ -38096,6 +38096,15 @@ function _semantic_param_dependencies(param)
     checked = shown ? get(param, :record_check_reads, nothing) : nothing
     found = filter(!isnothing, Any[domain, read, explained, defaulted, reset, checked])
     isempty(found) ? nothing : union(found...)
+end
+
+# What one input's `@help` text reads, or `nothing` when that text cannot
+# change for a given type (none, or one reading no input). A hidden input
+# shows no help.
+function _semantic_help_dependencies(param)
+    get(param, :kind, nothing) === nothing && return nothing
+    help = get(param, :help, nothing)
+    isnothing(help) || isempty(help.dependencies) ? nothing : Set{Symbol}(help.dependencies)
 end
 
 # What one input's declared domain reads, or `nothing` when its options cannot
@@ -38184,6 +38193,10 @@ through `route`, the operation carrying it, without running that operation.
 changes and after a mutation of the surface finishes. The request includes the
 whole group, and the operation's hidden request context rides the URL, so the
 domain is evaluated exactly as the operation's own form would evaluate it.
+
+What only the control's `@help` text reads is left out of `data-htmxo-depends`:
+the help text's note names it in `data-htmxo-help-depends` and asks for that
+text alone (`__htmxo_help`), so the field stays the same element.
 """
 function _semantic_context_control(obj, route, param, current, action, shared_names;
         radio_max::Int=_RADIO_MAX, placed=nothing, heading=nothing, live::Bool=false)
@@ -38191,19 +38204,30 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
         _semantic_context_refresh_url(route, param, current, action, shared_names; radio_max, placed, heading, live) :
         nothing
     method_key = Symbol("hx_" * lowercase(string(route.verb)))
-    # The group deliberately skips the control containing the edit. Let its
-    # note listen there directly, inheriting the group's hx-include. Only
-    # the note's contents change, so the field and its description id stay.
-    help = get(param, :help, nothing)
+    # The help text under the control is drawn again alone when only it reads
+    # the input that changed: the field, and the reader's place in it, stay.
+    # Only the note's contents change, so its description id stays too. The
+    # note inherits the group's hx-include.
+    help = _semantic_help_dependencies(param)
     # A Records editor already refreshes its cards together on a check.
-    help_attrs = if !isnothing(refresh_url) && !isnothing(help) &&
-                    param.name in help.dependencies && !(param.type isa Type && param.type <: Records)
-        url = _operation_marker_url(refresh_url, "__htmxo_help")
-        (; NamedTuple{(method_key,)}((url,))...,
-           hx_trigger="change from:closest .htmxo-semantic-context-control target::valid",
-           hx_target="this", hx_swap="innerHTML", hx_sync="this:replace")
-    else
+    explains = isnothing(refresh_url) || isnothing(help) ||
+               (param.type isa Type && param.type <: Records) ? Set{Symbol}() : help
+    # The group deliberately skips the control containing the edit, so the
+    # note listens there directly when its text reads its own input.
+    own = param.name in explains
+    # What else it reads, unless that draws the whole control again anyway.
+    redraws = something(_semantic_param_dependencies(param; help=false), ())
+    others = intersect(setdiff(explains, redraws, (param.name,)), shared_names)
+    triggers = String[]
+    own && push!(triggers, "change from:closest .htmxo-semantic-context-control target::valid")
+    isempty(others) || push!(triggers, "htmxo-refresh-help")
+    help_attrs = if isempty(triggers)
         (;)
+    else
+        url = _operation_marker_url(refresh_url, "__htmxo_help")
+        (; NamedTuple{(method_key,)}((url,))..., hx_trigger=join(triggers, ", "),
+           hx_target="this", hx_swap="innerHTML", hx_sync="this:replace",
+           (isempty(others) ? (;) : (; data_htmxo_help_depends=_semantic_names_attr(others)))...)
     end
     control = _semantic_control(obj, route.owner, param, current; radio_max, heading, live, help_attrs)
     # A control placed outside the group's form (`semantic_app(…; place)`)
@@ -38212,7 +38236,10 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
     isnothing(refresh_url) && return control
     dependencies = _semantic_param_dependencies(param)
     # Placed controls also receive group changes by form id, even their own.
-    isempty(help_attrs) || delete!(dependencies, param.name)
+    own && delete!(dependencies, param.name)
+    # A control that draws its help text itself (`semantic_control`) without
+    # the note is drawn again whole, as before.
+    _carries_attr(control, :data_htmxo_help_depends) && setdiff!(dependencies, others)
     h.div(control; class="htmxo-semantic-context-control",
           data_htmxo_depends=_semantic_names_attr(intersect(dependencies, shared_names)),
           NamedTuple{(method_key,)}((refresh_url,))..., hx_trigger="htmxo-refresh",
@@ -38235,6 +38262,16 @@ function _semantic_context_refresh_url(route, param, current, action, shared_nam
         # The refreshed control is drawn under its section's heading again.
         (isnothing(heading) ? (;) : (; __htmxo_heading=heading))...,
         _semantic_hidden_values(route, current)...)
+end
+
+# Whether `node` or an element inside it has the attribute `key`
+# (`:data_htmxo_x` and `Symbol("data-htmxo-x")` name the same one).
+_carries_attr(node, key) = false
+_carries_attr(node::HtmlOnly, key) = _carries_attr(node.content, key)
+function _carries_attr(node::Node, key)
+    name = replace(string(key), '_' => '-')
+    any(k -> replace(string(k), '_' => '-') == name, keys(HTMX.attrs(node))) ||
+        any(child -> _carries_attr(child, key), HTMX.children(node))
 end
 
 # `node` with each field named `name` owned by the form `form_id` (`form=`),
@@ -42849,6 +42886,12 @@ receives `htmxo-refresh`. This script sends that event:
 A region keeps the current choice when it is still offered, so a value an
 import just made valid appears without a page reload.
 
+A control whose `@help` text reads the changed input, and nothing else of the
+control does, keeps its field: only the help text under it is drawn again
+(its note names what it reads in `data-htmxo-help-depends` and receives
+`htmxo-refresh-help`), so the reader's focus, selection and a value being
+typed there stay. A result does not wait for a help text.
+
 A redrawn region keeps the reader's place: the field that had the keyboard
 focus when its region was drawn again (a committed edit: Enter, Tab to the
 next field, an arrow key on a radio pill, a checked `Records` card) takes it
@@ -43311,12 +43354,45 @@ semantic_refresh_script() = h.script(Raw(raw"""
     var group = t.closest('.htmxo-semantic-context[id]') ||
       (form && form.matches('.htmxo-semantic-context[id]') ? form : null);
     if (!group) return;
-    var reads = '[data-htmxo-depends~=' + quoted(name) + ']';
+    var reads = '[data-htmxo-depends~=' + quoted(name) + ']', redrawn = [];
+    function redraw(el) { redrawn.push(el); send(el); }
     group.querySelectorAll('.htmxo-semantic-context-control' + reads).forEach(function(el) {
-      if (records || !el.contains(t)) send(el);
+      if (records || !el.contains(t)) redraw(el);
     });
-    document.querySelectorAll('[data-htmxo-context=' + quoted(group.id) + ']' + reads)
-      .forEach(send);
+    var placed = '[data-htmxo-context=' + quoted(group.id) + ']';
+    document.querySelectorAll(placed + reads).forEach(redraw);
+    // A help text that reads it, under a control that stays, is drawn again alone.
+    var explains = ' [data-htmxo-help-depends~=' + quoted(name) + ']', notes = new Set();
+    group.querySelectorAll('.htmxo-semantic-context-control' + explains).forEach(function(n) { notes.add(n); });
+    document.querySelectorAll('.htmxo-semantic-context-control' + placed + explains)
+      .forEach(function(n) { notes.add(n); });
+    notes.forEach(function(note) {
+      if (redrawn.indexOf(note.closest('.htmxo-semantic-context-control')) < 0) explain(note);
+    });
+  });
+  // A region whose answer is still to come draws its help text from the
+  // inputs it sent, so a help text asked for meanwhile is asked for again
+  // from the region that answer draws.
+  var regions = new WeakMap();
+  document.addEventListener('htmx:beforeSend', function(e) {
+    var d = e.detail, elt = d && d.elt, xhr = d && d.xhr;
+    if (!xhr || !elt || !elt.matches || !elt.matches('.htmxo-semantic-context-control')) return;
+    regions.set(elt, xhr);
+    xhr.addEventListener('loadend', function() {
+      if (regions.get(elt) === xhr) regions.delete(elt);
+    }, {once: true});
+  });
+  function explain(note) {
+    var xhr = regions.get(note.closest('.htmxo-semantic-context-control'));
+    if (xhr) { xhr.__htmxoExplain = true; return; }
+    if (!window.htmx || !note.isConnected) return;
+    window.htmx.process(note);
+    window.htmx.trigger(note, 'htmxo-refresh-help');
+  }
+  document.addEventListener('htmx:afterSwap', function(e) {
+    var d = e.detail;
+    if (!d || !d.xhr || !d.xhr.__htmxoExplain || !e.target || !e.target.querySelectorAll) return;
+    e.target.querySelectorAll('[data-htmxo-help-depends]').forEach(explain);
   });
   // A mutation's answer lands in its result host, directly or through a
   // progress poller whose polls are GETs naming the mutation verb. Only the
@@ -43622,6 +43698,8 @@ semantic_follow_script() = h.script(Raw(raw"""
   document.addEventListener('htmx:beforeSend', function(e) {
     var d = e.detail, config = d && d.requestConfig, target = d && d.target;
     if (!config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    // A help text alone (`__htmxo_help`) changes no value a result reads.
+    if (/[?&]__htmxo_help=/.test(config.path)) return;
     // A redraw can hide a field even when only the server knows its
     // relevance. Keep each card's edits across the swap, except inputs
     // following their defaults (including a reset by this very change).
