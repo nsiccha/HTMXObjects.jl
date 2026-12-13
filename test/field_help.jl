@@ -3,7 +3,9 @@ using TestItemRunner
 
 @testmodule FieldHelpFixtures begin
     using HTMXObjects, HTTP, Sockets
-    export HelpPage, GlossedPage, schedule_of, sidebar_of, tab_of, attrs_of, browser_outcome
+    using HTMXObjects.DynamicObjects: option_domain
+    export HelpPage, GlossedPage, SharedHelpOnlyPage, RacingHelpPage, schedule_of, sidebar_of,
+           tab_of, attrs_of, browser_outcome, warm_page
 
     function schedule_of(regimen)
         m = match(r"^(\d+)% q (\d+) x (\d+)$", strip(regimen))
@@ -39,6 +41,50 @@ using TestItemRunner
             select=entry -> entry.name !== :index)
     end
 
+    # Every input is shared by both views, so each is a control of the
+    # sidebar's context group (web-sim's `dose_mg`, snag
+    # `a-control-whose-a759bf49`): the dose's help text alone reads the
+    # regimen, while the regimen sets the options of `shown`.
+    @htmx struct SharedHelpOnlyPage
+        "Regimen"
+        @param regimen::String = "100% q 24 x 14"
+        "Dose (mg)"
+        @param dose_mg::Float64 = 60.0
+        @help(dose_mg) = let s = schedule_of(regimen)
+            "$(s.doses) doses of $(dose_mg * s.percent / 100) mg every $(s.every) h"
+        end
+        plan = schedule_of(regimen)
+        "Doses shown"
+        @param shown::Int = 1
+        @options(shown) = option_domain([i => string(i) for i in 1:plan.doses])
+        @help(shown) = "of $(plan.doses)"
+        "Time course"
+        @get timecourse() = h.p("timecourse:", plan.doses, ":", dose_mg, ":", shown; class="result")
+        "Summary"
+        @get summary() = h.p("summary:", plan.doses, ":", dose_mg, ":", shown; class="result")
+        @get index() = semantic_app(__self__; presentation=:tabs, title="Simulator",
+            select=entry -> entry.name !== :index)
+    end
+
+    # `c`'s options read `a`, slowly for "slow", and its help text reads `b`.
+    @htmx struct RacingHelpPage
+        "A"
+        @param a::String = "x"
+        "B"
+        @param b::Int = 1
+        choices_for(k::String) = (k == "slow" && sleep(1.5); ["p" => "P", "q" => "Q"])
+        "C"
+        @param c::String = "p"
+        @options(c) = option_domain(choices_for(a))
+        @help(c) = "b is $b"
+        "One"
+        @get one() = h.p("one:", a, ":", b, ":", c; class="result")
+        "Two"
+        @get two() = h.p("two:", a, ":", b, ":", c; class="result")
+        @get index() = semantic_app(__self__; presentation=:tabs, title="Racing",
+            select=entry -> entry.name !== :index)
+    end
+
     # The same inputs under a root with a glossary whose term the fault's
     # message uses (snag `on-web-sim-s-gen-fa2a5324`: web-sim's "regimen").
     const DOSING = Glossary([GlossaryTerm("regimen",
@@ -64,8 +110,9 @@ using TestItemRunner
 
     # The app page at "/" with `driver` appended, served with the vendored htmx
     # to headless Chrome; the page's requests go to the routes registered last.
-    # What the driver reported to `/complete`, or `nothing` if it never did.
-    function browser_outcome(driver)
+    # What the driver reported to `/complete`, or `nothing` if it never did
+    # within `timeout` seconds.
+    function browser_outcome(driver; timeout=60)
         chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
         isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
         receipt = Channel{String}(1)
@@ -95,7 +142,7 @@ using TestItemRunner
                 cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=$profile http://127.0.0.1:$port/`
                 process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
                 try
-                    timedwait(() -> isready(receipt) || process_exited(process), 60; pollint=0.05)
+                    timedwait(() -> isready(receipt) || process_exited(process), timeout; pollint=0.05)
                     isready(receipt) ? Dict(HTTP.URIs.queryparams(HTTP.URI(take!(receipt)))) : nothing
                 finally
                     process_exited(process) || kill(process)
@@ -104,6 +151,22 @@ using TestItemRunner
         finally
             close(server)
         end
+    end
+
+    # Ask, in process, for what the page at "/" asks for after an edit (its
+    # results and its controls' and help texts' refreshes, with the inputs
+    # `query`), so a slow host compiles those routes before a browser's clock
+    # starts.
+    function warm_page(query)
+        hx = ["HX-Request" => "true"]
+        html = String(dispatch(:GET, "/"; headers=hx).body)
+        for m in eachmatch(r"hx-get=\"([^\"]*__htmxo_form=1[^\"]*)\"", html)
+            dispatch(:GET, replace(m.captures[1], "&amp;" => "&") * "&" * query; headers=hx)
+        end
+        for m in eachmatch(r"data-htmxo-follow=\"([^\"?]+)\"", html)
+            dispatch(:GET, m.captures[1] * "?" * query; headers=hx)
+        end
+        nothing
     end
 
     sidebar_of(html) = match(r"<form id=\"htmxo-semantic-context-[^\"]*\" class=\"htmxo-semantic-context htmxo-semantic-sidebar\".*?</form>"s, html).match
@@ -276,7 +339,11 @@ end
             out.kept = dose === field('dose') && help(dose) === d && document.activeElement === amount;
             edit(field('scenarios.1.count'), 7);
             await settled('2:76:7');
+            // Only the dose's help text reads the cards: it is drawn again
+            // alone, and the result does not wait for it.
+            await until(() => help(field('dose')).textContent === '7 doses of 76 mg', 'records help');
             out.records = help(field('dose')).textContent;
+            out.recordsKept = String(field('dose') === dose && help(dose) === d);
             edit(field('fit'), 50);
             await settled('2:50:7');
             out.reset = field('dose').value + '/' + help(field('dose')).textContent;
@@ -286,7 +353,7 @@ end
         """)
         @test outcome == Dict("self"=>"2", "focus"=>"true", "65"=>"14 doses of 65 mg",
             "70"=>"14 doses of 70 mg", "latest"=>"14 doses of 76 mg", "kept"=>"true",
-            "records"=>"7 doses of 76 mg", "reset"=>"50/7 doses of 50 mg")
+            "records"=>"7 doses of 76 mg", "recordsKept"=>"true", "reset"=>"50/7 doses of 50 mg")
     end
 end
 
@@ -520,5 +587,119 @@ end
         finally
             close(server)
         end
+    end
+end
+
+@testitem "a shared control whose help text alone reads another input asks for that text alone" setup=[FieldHelpFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects
+
+    route!(SharedHelpOnlyPage(); operation_policy=:blocking)
+    page(url="/") = String(dispatch(:GET, url; headers=["HX-Request" => "true"]).body)
+    region_of(html, name) = match(Regex("<div class=\"htmxo-semantic-context-control\"[^>]*" *
+        "__htmxo_context_control=$(name)[^>]*>.*?</small>", "s"), html).match
+    sidebar = sidebar_of(page())
+    dose = region_of(sidebar, "dose_mg")
+    # The region holding the field no longer redraws on a regimen change (it
+    # read the regimen only through the help text)...
+    region = attrs_of(dose, r"<div class=\"htmxo-semantic-context-control\"[^>]*>")
+    @test region["data-htmxo-depends"] == ""
+    # ...its help text does, alone, as it already did on the dose's own change.
+    note = attrs_of(dose, r"<small[^>]*class=\"htmxo-help\"[^>]*>")
+    @test note["data-htmxo-help-depends"] == "regimen"
+    @test note["hx-trigger"] ==
+        "change from:closest .htmxo-semantic-context-control target::valid, htmxo-refresh-help"
+    @test contains(note["hx-get"], "__htmxo_help=1")
+    @test contains(note["hx-get"], "__htmxo_context_control=dose_mg")
+    @test (note["hx-target"], note["hx-swap"], note["hx-sync"]) == ("this", "innerHTML", "this:replace")
+    # The field names the note, and the answer is that note's new text.
+    @test contains(dose, "aria-describedby=\"$(note["id"])\"")
+    answer = page(note["hx-get"] * "&regimen=50%25%20q%2012%20x%203&dose_mg=40")
+    @test answer == "<span>3 doses of 20.0 mg every 12 h</span>"
+
+    # A control whose options read the regimen is drawn again whole, its help
+    # text with it: the note asks for nothing itself.
+    shown = region_of(sidebar, "shown")
+    @test attrs_of(shown, r"<div class=\"htmxo-semantic-context-control\"[^>]*>")["data-htmxo-depends"] == "regimen"
+    shown_note = attrs_of(shown, r"<small[^>]*class=\"htmxo-help\"[^>]*>")
+    @test !haskey(shown_note, "hx-get") && !haskey(shown_note, "data-htmxo-help-depends")
+
+    # A `semantic_control` that draws the help text itself, without the note,
+    # is drawn again whole as before.
+    HTMXObjects.semantic_control(::SharedHelpOnlyPage, ::Val{:dose_mg}, c) =
+        h.label(c.label, h.input(; name="dose_mg", value=c.value), h.p(c.help; class="own-help"))
+    try
+        own = match(Regex("<div class=\"htmxo-semantic-context-control\"[^>]*" *
+            "__htmxo_context_control=dose_mg[^>]*>"), sidebar_of(page())).match
+        @test attrs_of(own, r"<div[^>]*>")["data-htmxo-depends"] == "regimen"
+    finally
+        Base.delete_method(which(HTMXObjects.semantic_control, (SharedHelpOnlyPage, Val{:dose_mg}, Any)))
+    end
+end
+
+@testitem "changing an input a shared control's help text alone reads keeps that control's field, in a browser" setup=[FieldHelpFixtures, ControlFocusFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+
+        route!(SharedHelpOnlyPage(); operation_policy=:blocking)
+        warm_page("regimen=50%25%20q%2012%20x%203&dose_mg=60&shown=1")
+        outcome = browser_outcome(h.script(Raw(FOCUS_PRELUDE * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const help = el => document.getElementById(el.getAttribute('aria-describedby'));
+          // The help text under a choice, whose fieldset names it, in its region.
+          const noteOf = name => field(name).closest('.htmxo-semantic-context-control')
+            .querySelector('.htmxo-help');
+          try {
+            await until(() => result('timecourse:').startsWith('timecourse:14:'), 'first result');
+            const dose = field('dose_mg'), note = help(dose), shown = field('shown');
+            // The reader changes the regimen, then types in the dose field
+            // before the answers arrive.
+            const regimen = field('regimen');
+            regimen.value = '50% q 12 x 3'; changed(regimen);
+            dose.focus(); dose.value = '75';
+            // Read the field on the page now, so a redrawn one reports itself.
+            await until(() => help(field('dose_mg')).textContent === '3 doses of 30.0 mg every 12 h', 'dose help');
+            await until(() => !shown.isConnected, 'shown redrawn');
+            await until(() => result('timecourse:').startsWith('timecourse:3:'), 'new result');
+            out.help = help(field('dose_mg')).textContent;
+            out.kept = String(field('dose_mg') === dose && help(dose) === note && note.isConnected);
+            out.typed = field('dose_mg').value;
+            out.focus = String(document.activeElement === field('dose_mg'));
+            out.shown = noteOf('shown').textContent;
+          } catch (e) { out.error = String(e); }
+          report(out);
+        });
+        """)); timeout=120)
+        @test outcome == Dict("help"=>"3 doses of 30.0 mg every 12 h", "kept"=>"true",
+            "typed"=>"75", "focus"=>"true", "shown"=>"of 3")
+
+        # A help text asked for while its control's own answer is still to
+        # come is asked for again once that answer is in: the answer was
+        # drawn from the inputs sent before the change.
+        route!(RacingHelpPage(); operation_policy=:blocking)
+        warm_page("a=x&b=2&c=p")
+        raced = browser_outcome(h.script(Raw(FOCUS_PRELUDE * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          const noteOf = name => field(name).closest('.htmxo-semantic-context-control')
+            .querySelector('.htmxo-help');
+          try {
+            await until(() => result('one:').startsWith('one:x:1:'), 'first result');
+            const c = field('c');
+            const a = field('a'); a.value = 'slow'; changed(a);
+            await sleep(150);
+            const b = field('b'); b.value = '2'; changed(b);
+            await until(() => !c.isConnected, 'c redrawn');
+            const end = Date.now() + 5000;
+            while (noteOf('c').textContent !== 'b is 2' && Date.now() < end) await sleep(25);
+            await sleep(500);
+            out.help = noteOf('c').textContent;
+          } catch (e) { out.error = String(e); }
+          report(out);
+        });
+        """)); timeout=120)
+        @test raced == Dict("help"=>"b is 2")
     end
 end
