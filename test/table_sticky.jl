@@ -358,6 +358,121 @@ end
     end
 end
 
+@testitem "a stuck header's background patch adds no sideways scroll to the page or a wide table's box" setup=[TabsetBrowser] tags=[:browser] begin
+    # Snag opened-the-kb-s-230268d4 (reporter Claude): the KB's published
+    # branches table fits its column, which runs to the window's edge, and the
+    # page scrolled one pixel sideways at 980 and 1400 px. The last header
+    # cell's background patch (the item above) reached a pixel past the table's
+    # edge, and a table that fits has no scroll box to hold it.
+    using HTMXObjects, HTTP
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        # Two header rows, both ending at the table's edges, in a table that
+        # fits a column as wide as the window; and a 2400 px table in its box.
+        fits = sortable_table(["Branch", "Tip", "Landed", "Published", "Approval"],
+            [h.tr(h.td("kb-impl/lane-$i"), h.td("93f7085"), h.td("yes"), h.td("no"), h.td(h.a(; href="#")("approve")))
+             for i in 1:60]; header_groups=["State" => 3:5])
+        wide = sortable_table(["Column $j" for j in 1:16], [h.tr((h.td("$i.$j") for j in 1:16)...) for i in 1:20])
+        style = h.style(Raw("""
+            body > main { margin: 0; padding-inline: 0; max-width: none; }
+            #s-wide table { width: 2400px; }"""))
+        content = h.main(style, h.section(; id="s-fits")(fits), h.section(; id="s-wide")(wide), h.p(repeat("Platz. ", 400)))
+        mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            page = joinpath(directory, "page.html")
+            write(page, repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing)))
+            profile = joinpath(directory, "profile")
+            process = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`;
+                stdout=devnull, stderr=devnull); wait=false)
+            try
+                active = joinpath(profile, "DevToolsActivePort")
+                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
+                debug_port = strip(first(readlines(active)))
+                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
+                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
+                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
+                    b = Browser(ws, Ref(0))
+                    # `geometry()`: whether both tables are where the snag needs
+                    # them, the patch is drawn, and the page is not wider.
+                    # `widths()`: the page's scroll width, window width, how far
+                    # the page moves when asked to scroll sideways, and the wide
+                    # box's scroll width.
+                    helpers = raw"""
+                        (() => {
+                            const f = document.querySelector('#s-fits .table-wrap > table');
+                            const w = document.querySelector('#s-wide .table-wrap > table');
+                            window.geometry = () => {
+                                const r = f.getBoundingClientRect(), cells = f.tHead.querySelectorAll('th');
+                                const patch = getComputedStyle(cells[cells.length - 1], '::after');
+                                return String(f.parentElement.dataset.htmxoWidth === 'fits'
+                                    && w.parentElement.dataset.htmxoWidth === 'wide' && w.offsetWidth === 2400
+                                    && f.tHead.rows.length === 2 && Math.abs(r.left) < 0.5 && Math.abs(r.right - innerWidth) < 0.5
+                                    && patch.content !== 'none' && patch.boxShadow !== 'none'
+                                    && document.documentElement.clientWidth === innerWidth);
+                            };
+                            window.widths = () => {
+                                const rtl = document.documentElement.dir === 'rtl';
+                                window.scrollTo(rtl ? -5 : 5, scrollY);
+                                const moved = Math.abs(scrollX);
+                                window.scrollTo(0, scrollY);
+                                return [document.documentElement.scrollWidth, innerWidth, moved, w.parentElement.scrollWidth].join(' ');
+                            };
+                            return 'ready';
+                        })()
+                        """
+                    # The patch as it was before this snag: inset past the cell.
+                    control = raw"""
+                        (() => {
+                            const s = document.createElement('style'); s.id = 'control';
+                            s.textContent = 'table[data-htmxo-sticky] > thead > tr > th::after { inset: -2px -1px calc(-1 * var(--pico-border-width, 0px)) -1px !important; box-shadow: none !important; }';
+                            document.head.append(s);
+                            return 'control';
+                        })()
+                        """
+                    for width in (980, 1400), scheme in ("light", "dark")
+                        @testset "$width $scheme" begin
+                            TabsetBrowser.call(b, "Emulation.setDeviceMetricsOverride",
+                                "{\"width\":$width,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}")
+                            TabsetBrowser.call(b, "Emulation.setEmulatedMedia",
+                                "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"$scheme\"}]}")
+                            @test open_page(b, "file://$page"; ready="document.querySelectorAll('.table-wrap[data-htmxo-width]').length >= 2")
+                            @test evaluate(b, "String(matchMedia('(prefers-color-scheme: dark)').matches)") == string(scheme == "dark")
+                            @test evaluate(b, helpers) == "ready"
+                            for dir in ("ltr", "rtl")
+                                @testset "$dir" begin
+                                    evaluate(b, "document.documentElement.dir = '$dir'; 'dir'")
+                                    @test wait_for(b, "geometry() === 'true'")
+                                    page_w, window_w, moved, box_w = parse.(Int, split(evaluate(b, "widths()")))
+                                    @test window_w == width
+                                    @test page_w == width
+                                    @test moved == 0
+                                    @test box_w == 2400
+                                    # Control: the inset patch scrolls both by a pixel on this page.
+                                    @test evaluate(b, control) == "control"
+                                    page_w, window_w, moved, box_w = parse.(Int, split(evaluate(b, "widths()")))
+                                    @test page_w == width + 1
+                                    @test moved == 1
+                                    @test box_w == 2401
+                                    evaluate(b, "document.getElementById('control').remove(); 'removed'")
+                                end
+                            end
+                        end
+                    end
+                end
+            finally
+                kill(process)
+                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                wait(process)
+            end
+        end
+    end
+end
+
 @testitem "a wide table's header stays below its line when the page scrolls past the box's top" setup=[TabsetBrowser] tags=[:browser] begin
     # Snag recipes-consumer-73045290, co-reports 6bb54ddf and 154c750f (Recipes:
     # nutrition): a wide table's header sticks at its box's top and the box

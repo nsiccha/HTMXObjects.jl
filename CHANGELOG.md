@@ -32,6 +32,14 @@
   where they were; a `header_groups` header's text is now drawn in subpixel
   colours, as a plain header's already was.
 
+- A table whose stuck header ends at the window's edge no longer scrolls the
+  page one pixel sideways. The background a stuck header cell lays beneath
+  itself reached a pixel past the table's outer edge, and a table that fits
+  its column has no scroll box to hold that pixel, so the page did (the KB's
+  published branches table at 980 and 1400 px). It now covers the same pixels
+  as a shadow, which takes no room: a table that fits leaves the page's width
+  alone, and a wide table's box scrolls no further than its table.
+
 - Error logs no longer print a request body's content as `body_params:`. A
   body that is not a form, such as a file uploaded with curl's
   `--data-binary @file` (labelled `application/x-www-form-urlencoded` by
