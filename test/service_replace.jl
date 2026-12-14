@@ -239,8 +239,13 @@ end
             launch=counter(build=true, env=["HTMXO_SERVICE_TOKEN" => token,
                                              "REPLACE_EXAMPLE_RELEASE" => "2"]),
             token, contract, headers=actor, warm=["/status", "/total"], timeout=60,
+            # The build precompiles the whole test environment, which on a
+            # slow host with a cold depot left too little of 600 s to start.
+            launch_timeout=1800,
             ready=candidate -> candidate("GET", "/status").status == 200)
         final[] = replaced
+        replaced.outcome === :replaced ||
+            @error "the replacement did not succeed" replaced.failed_phase replaced.error replaced.phases replaced.targets
         new_pid = replaced.new === nothing ? nothing : replaced.new.pid
         @test timedwait(() -> get(added, new_pid, 0) >= 5, 60) === :ok
         running[] = false

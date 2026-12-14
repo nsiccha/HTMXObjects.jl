@@ -96,11 +96,7 @@ function _service_control(service::ServiceRuntime, req)
     end
 end
 
-function _service_write_json(path, value)
-    temporary = string(path, ".", getpid(), ".tmp")
-    write(temporary, JSON.json(value))
-    mv(temporary, path; force=true)
-end
+_service_write_json(path, value) = _replace_file!(path, JSON.json(value))
 
 """
     run_service(runtime; tasks=nothing, start_tasks=nothing, host="127.0.0.1", port=0,
@@ -428,7 +424,8 @@ function _replace_request(ctx::_ReplaceContext, method, url, fields=nothing; tim
         HTTP.request(method, url, headers, body; status_exception=false, retry=false,
             redirect=false, _service_http_timeouts(timeout)...)
     catch err
-        err isa HTTP.Exceptions.HTTPError || rethrow()
+        # A reset counts as reached: the process may still be running.
+        _service_transport_error(err) || rethrow()
         return (; status=nothing, value=nothing, unreachable=err isa HTTP.ConnectError,
             message=sprint(showerror, err))
     end
@@ -644,7 +641,7 @@ function _replace_rollback!(ctx, old, candidate, spawned, switched, stopped_old;
             _replace_switch(t, ctx, old.origin; expected_origin=candidate.origin,
                 candidate_generation=old.generation)
         catch err
-            err isa Union{ArgumentError,HTTP.Exceptions.HTTPError} || rethrow()
+            err isa ArgumentError || _service_transport_error(err) || rethrow()
             (; switched=false, status=:error)
         end
         (; target=_replace_label(t), switched=result.switched, status=result.status)
@@ -815,7 +812,7 @@ function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, c
                 response = try
                     probe(verb, target; body)
                 catch err
-                    err isa HTTP.Exceptions.HTTPError || rethrow()
+                    _service_transport_error(err) || rethrow()
                     fail("warm request $verb $target failed: $(sprint(showerror, err))")
                 end
                 response.status >= 500 && fail("warm request $verb $target answered $(response.status)")

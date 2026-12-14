@@ -57,10 +57,11 @@ function compactor(data_dir)
         try
             while service_task_sleep(0.05)
                 values = read_values(data_dir)
-                temporary = summary_path(data_dir) * ".$(getpid())"
-                write(temporary, JSON.json((; total=sum(values; init=0), count=length(values),
-                    pid=getpid(), at=time())))
-                mv(temporary, summary_path(data_dir); force=true)
+                # Readers see the old or the new summary, never none or part
+                # of one: a temporary file is renamed over it. (`mv(...;
+                # force=true)` removes the old file first.)
+                HTMXObjects._replace_file!(summary_path(data_dir), JSON.json((;
+                    total=sum(values; init=0), count=length(values), pid=getpid(), at=time())))
             end
         finally
             append_line(owners_path(data_dir), "stop $(getpid()) $(time())")
