@@ -34,6 +34,25 @@ function _service_metric_table(metric)
         end for (key, label) in ((:recent, "Last 60 s"), (:lifetime, "This generation"))]...))
 end
 
+function _service_task_table(snapshot)
+    tasks = _service_get(snapshot, :tasks, ())
+    isempty(tasks) && return ""
+    h.div(h.h4("Tasks"), h.table(
+        h.thead(h.tr(h.th("Task"), h.th("Resource"), h.th("State"), h.th("Started"),
+            h.th("Ended"), h.th("Starts"))),
+        h.tbody([begin
+            failure = _service_get(task, :error)
+            h.tr(h.th(h.code(string(_service_get(task, :name))); scope="row"),
+                h.td(string(_service_get(task, :resource))),
+                h.td(string(_service_get(task, :state)),
+                    failure === nothing ? "" : h.details(h.summary("Error"), h.pre(failure))),
+                h.td(_service_task_time(_service_get(task, :started_at))),
+                h.td(_service_task_time(_service_get(task, :ended_at))),
+                h.td(_service_get(task, :starts, 0)))
+        end for task in tasks]...)))
+end
+_service_task_time(seconds) = seconds === nothing ? "—" : _service_time(seconds)
+
 function _service_operation_detail(operation, metric, names)
     destination = _service_get(operation, :destination)
     role = string(_service_get(operation, :role))
@@ -117,6 +136,7 @@ function service_topology_view(plan_or_topology; observations=(), refresh="", st
                 "Generation ", h.code(_service_get(snapshot, :generation)), " · started ",
                 _service_time(_service_get(snapshot, :started_at)), " · ",
                 _service_get(snapshot, :metrics, false) ? "Statistics enabled" : "Statistics disabled")),
+            snapshot === nothing ? "" : _service_task_table(snapshot),
             h.h4("Operations"),
             [_service_operation_detail(op,
                 get(operation_metrics, (string(_service_get(op, :verb)), _service_get(op, :path)), nothing), names)

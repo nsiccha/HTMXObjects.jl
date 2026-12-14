@@ -13,8 +13,9 @@ include other, unexposed operations. `owns` names application resources whose
 initialization and writes belong to this service alone. `@ws` and `@sse`
 routes may be public `routes` (and compiled), never `internal` or forwarded:
 those are buffered calls. `tasks` declares the service's background tasks as
-`task_name => resource` pairs; each resource must be one this slice owns, and
-the declaration appears in its [`service_manifest`](@ref).
+`task_name => resource` pairs; each resource must be one this slice owns, a
+task name belongs to one service of a plan, and the declaration appears in its
+[`service_manifest`](@ref). [`start_service_tasks!`](@ref) starts them.
 
 Selections may overlap and need not cover the application. Pure Julia property
 calls remain local; this does not rewrite arbitrary calls into RPC. Use
@@ -178,7 +179,8 @@ resources used by effectful reads too.
 The plan preserves full mount/parameter descriptors, distinguishes public,
 internal, forwarded and compile-only routes, and retains all package definitions.
 It neither constructs the root nor executes a property. Unknown selections,
-missing destinations and conflicting owners are errors.
+missing destinations, conflicting owners and a task name declared by two
+services are errors.
 
 Each slice's `execution` and `compilation` fields are DynamicObjects declaration
 selections: required IDs, external boundaries, containing context, original
@@ -243,6 +245,7 @@ function service_plan(root::Type, slices; resources=[])
                        local_routes, forwards, forward_routes, compile, owns=copy(slice.owns),
                        tasks=[(; name=t, resource=r) for (t, r) in slice.tasks]))
     end
+    _service_check_task_names(plans)
     local_keys = Dict{Symbol,Set{Tuple{Symbol,String}}}()
     for p in plans
         local_keys[p.name] = _service_keys(p.local_routes)
@@ -359,6 +362,19 @@ function service_topology(descriptor::NamedTuple)
             operations=sort!(connections[key]; by=order)) for key in sort!(collect(keys(connections)))],
         resources=[(; id=n.id, name=n.metadata.name, owner=owners[n.id],
             routes=sort!(guarded[n.id])) for n in resources])
+end
+
+# One implementation table serves every process (`start_service_tasks!`), so a
+# task name belongs to one service of a plan.
+function _service_check_task_names(slices)
+    owner = Dict{Symbol,Symbol}()
+    for slice in slices, task in slice.tasks
+        other = get(owner, task.name, nothing)
+        other === nothing || other === slice.name || throw(ArgumentError(
+            "services $other and $(slice.name) both declare task $(task.name); task names are unique in a plan"))
+        owner[task.name] = slice.name
+    end
+    nothing
 end
 
 function _service_slice(plan::ServicePlan, name)
@@ -518,6 +534,25 @@ function _service_measure(f, service, key, req)
     end
 end
 
+# One declared background task of a runtime's slice. `state`, the times, the
+# error and `task` change under the runtime's lock; `stop` is read lock-free by
+# the task itself (`service_task_stopping`).
+mutable struct _ServiceTaskState
+    const name::Symbol
+    const resource::Symbol
+    state::Symbol
+    task::Union{Nothing,Task}
+    @atomic stop::Bool
+    const wake::Threads.Condition
+    started_at::Union{Nothing,Float64}
+    ended_at::Union{Nothing,Float64}
+    error::Union{Nothing,String}
+    starts::Int
+end
+_ServiceTaskState(name::Symbol, resource::Symbol) =
+    _ServiceTaskState(name, resource, :declared, nothing, false, Threads.Condition(),
+                      nothing, nothing, nothing, 0)
+
 """
     ServiceRuntime(plan, service, app; endpoints=Dict(), token,
                    contract, middleware=[], root_provider=nothing,
@@ -581,6 +616,8 @@ mutable struct ServiceRuntime
     streams::Dict{Int,Any}
     next_stream::Int
     ending_streams::Bool
+    # The slice's declared background tasks (`start_service_tasks!`).
+    tasks::Dict{Symbol,_ServiceTaskState}
 end
 
 struct _ServiceStaticResponse
@@ -784,7 +821,8 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         Dict{Symbol,HTTP.Router}(), addresses, peers, String(token), String(contract),
         Random.randstring(24), collect(middleware), String[h for h in identity_headers],
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
-        Dict{String,Function}(), Dict{Int,Any}(), 0, false)
+        Dict{String,Function}(), Dict{Int,Any}(), 0, false,
+        Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks))
     # Unknown routes still pass through application policy, but never allocate
     # a metric keyed by an arbitrary caller-controlled URL.
     service.public = _service_empty_router(service)
@@ -1126,7 +1164,8 @@ function _service_snapshot(service)
             accepting=service.accepting, active=service.active,
             streams=length(service.streams),
             metrics=service.metrics !== nothing, window_seconds=60,
-            manifest=slice.manifest.contract, operations, forwards)
+            manifest=slice.manifest.contract, tasks=_service_task_records(service),
+            operations, forwards)
     end
 end
 
@@ -1154,7 +1193,9 @@ function _service_valid_snapshot(snapshot)
         (!haskey(snapshot, "streams") || (snapshot["streams"] isa Integer &&
             !(snapshot["streams"] isa Bool) && snapshot["streams"] >= 0)) &&
         get(snapshot, "window_seconds", nothing) == 60 &&
-        (!haskey(snapshot, "manifest") || snapshot["manifest"] isa AbstractString) || return false
+        (!haskey(snapshot, "manifest") || snapshot["manifest"] isa AbstractString) &&
+        (!haskey(snapshot, "tasks") || (snapshot["tasks"] isa AbstractVector &&
+            all(_service_valid_task, snapshot["tasks"]))) || return false
     operations, forwards = get(snapshot, "operations", nothing), get(snapshot, "forwards", nothing)
     operations isa AbstractVector && forwards isa AbstractVector || return false
     all(op -> _service_valid_metric(op) && get(op, "verb", nothing) isa AbstractString &&
@@ -1236,7 +1277,10 @@ Snapshots contain the process `generation`, `started_at`, `accepting`, `active`,
 `streams` (open `@ws` sessions and `@sse` streams, which also count as active;
 absent from older peers), `metrics`, `manifest` (the contract hash of the
 service's [`service_manifest`](@ref); absent from older peers), per-route
-`operations` and per-destination `forwards`. A stream route's latency is the
+`operations`, per-destination `forwards` and `tasks`: each declared background
+task's `name`, `resource`, `state` (`declared`, `running`, `stopping`,
+`stopped`, `finished` or `failed`), `started_at`, `ended_at`, `starts` and
+`error` (absent from older peers; see [`start_service_tasks!`](@ref)). A stream route's latency is the
 length of its sessions, and a finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
 (HTTP >=400 or thrown exceptions), client/server/exception/transport categories,

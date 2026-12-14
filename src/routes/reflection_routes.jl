@@ -303,6 +303,19 @@ function _descriptor_declaration(properties::Vector{NamedTuple}, @nospecialize(d
     n
 end
 
+# Route declarations carry HTMXObjects' injected `__verb__::Verb{V}` positional
+# input so multiple HTTP verbs and a same-named `@include` mount can coexist on
+# one bundle (e.g. `@get index`, `@post index`, `@include index(id)`). A mount
+# node reads only its own construction property, never sibling route handlers.
+function _is_route_property_descriptor(@nospecialize(property))
+    for input in get(property, :inputs, ())
+        input.name === :__verb__ || continue
+        type = get(input, :type, nothing)
+        type isa DataType && type <: Verb && return true
+    end
+    false
+end
+
 function _htmx_declaration_fragment_graph(@nospecialize(root_node), @nospecialize(declaration::NamedTuple))
     nodes = NamedTuple[]
     edges = NamedTuple[]
@@ -335,6 +348,7 @@ function _htmx_declaration_fragment_graph(@nospecialize(root_node), @nospecializ
             push!(edges, _architecture_edge(:contains, parent_mount, mount_id;
                                             metadata=(; path=node.path)))
 
+        route_properties = Set{String}()
         for route in node.routes
             route_id = _route_node_id(mount_id, route)
             route_count[] += 1
@@ -357,9 +371,11 @@ function _htmx_declaration_fragment_graph(@nospecialize(root_node), @nospecializ
             push!(edges, _architecture_edge(:serves, mount_id, route_id;
                                             metadata=(; verb=route.verb,
                                                        path=route.path)))
-            property_id === nothing ||
+            if property_id !== nothing
+                push!(route_properties, property_id)
                 push!(edges, _architecture_edge(:reads, route_id, property_id;
                                                 metadata=(; declaration=declaration_index)))
+            end
         end
 
         occurrences = Dict{Symbol,Int}()
@@ -388,14 +404,16 @@ function _htmx_declaration_fragment_graph(@nospecialize(root_node), @nospecializ
 
         for child in node.children
             child_name = child.name::Symbol
-            declarations = 0
-            for p in node.properties
-                p.name === child_name && (declarations += 1)
-            end
             child_properties = String[]
-            for i in 1:declarations
-                push!(child_properties,
-                      _do_declaration_node_id(declaration, node.type, child_name; declaration=i))
+            occurrence = 0
+            for p in node.properties
+                p.name === child_name || continue
+                occurrence += 1
+                (get(p, :fixed, false) || _is_route_property_descriptor(p)) && continue
+                property_id = _do_declaration_node_id(declaration, node.type, child_name;
+                                                      declaration=occurrence)
+                (property_id === nothing || property_id in route_properties) && continue
+                push!(child_properties, property_id)
             end
             walk(child, [ancestry; child_name], mount_id, child_properties)
         end

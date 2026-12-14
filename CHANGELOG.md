@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- An `@include` mount that shares a property name with sibling HTTP route
+  declarations on the same bundle (such as `@get index`, `@post index`, and
+  `@include index(id)`) now records `:reads` edges and `property_nodes` only
+  for its own mount construction property in `application_descriptor` and
+  `service_plan`, rather than for every same-named declaration on the parent
+  type. A read-only `ServiceSlice` serving routes under that mount no longer
+  falsely requires sibling mutation routes guarded by another service's
+  resource.
+
 - `openapi` reflection of `JSONResponse{T}` payload structs no longer mutates
   undocumented modules or breaks downstream incremental precompilation:
   `_type_docstr` now queries `Base.Docs.meta(mod; autoinit=false)` and returns
@@ -101,7 +110,7 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
-## 0.1.283
+## 0.1.284
 
 - `ServiceFront(plan; default, targets, token, contract, …)` and
   `serve(front; port)` give the processes of a service plan one public
@@ -140,6 +149,28 @@
 - `examples/service_slices/front.jl` runs a front before the example's writer
   and reader. The reader gains `progress` (`@sse`), `calibrated` (`@ws`) and
   `note` routes.
+
+## 0.1.283
+
+- A service starts the background tasks it owns, and no others.
+  `start_service_tasks!(runtime, [name => f, …])` starts each task the
+  runtime's slice declares (`ServiceSlice(...; tasks=[name => resource])` or a
+  manifest's `tasks`) as its own task running `f()`. Every process can pass
+  the same table; one refuses a declared task without an implementation, a
+  name no service of the plan declares, and a second start of a running task.
+  Starting is separate from `serve`, so a standby process can warm without
+  starting writers.
+- `stop_service_tasks!(runtime; timeout)` asks the runtime's tasks to stop and
+  returns `true` once none runs. Stopping is cooperative: inside a task,
+  `service_task_sleep(seconds)` returns `false` as soon as a stop is requested
+  (`while service_task_sleep(interval) … end`), and `service_task_stopping()`
+  answers without waiting.
+- Observation snapshots list each declared task's state (`declared`,
+  `running`, `stopping`, `stopped`, `finished`, `failed`), its start and end
+  times, number of starts and error; the services monitor page shows them. A
+  task that throws is logged and stays `failed`.
+- A task name now belongs to one service of a plan: `service_plan` refuses two
+  services declaring the same task name, from slices or from manifests.
 
 ## 0.1.282
 

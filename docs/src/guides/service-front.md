@@ -7,7 +7,7 @@ application's own router matches them, and forwarded to the process of the
 service that serves that route. Services restart, or move to new processes,
 behind it; clients keep one origin, their cookies and their WebSockets.
 
-This requires HTMXObjects 0.1.283 or newer and HTTP.jl 2.
+This requires HTMXObjects 0.1.284 or newer and HTTP.jl 2.
 
 ```@example service-front
 using HTMXObjects
