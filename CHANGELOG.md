@@ -101,6 +101,45 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.283
+
+- `ServiceFront(plan; default, targets, token, contract, …)` and
+  `serve(front; port)` give the processes of a service plan one public
+  address; the front needs the plan, not an application instance, and also
+  takes a plan composed from service manifests. A request goes to the service
+  whose public routes include its route, matched on the raw path with the
+  application's own templates. A request no route matches
+  goes to `default`, which answers 404; a path requested with another method
+  goes to the service of that path, which answers 405. Request and response
+  bodies, event streams and WebSocket messages stream through; end-to-end
+  headers and trailers pass unchanged. The client address is appended to
+  `X-Forwarded-For`; `X-Forwarded-Proto` and `-Host` are added only when
+  absent (`forwarded_defaults=false` turns that off). A hop header refuses a
+  request that loops back with 508.
+- The front's own answers are refusals: a `STATUS: <status>` body and the
+  headers `X-HTMXO-Front-Status` and `X-HTMXO-Front-Outcome` (`known-clean`
+  with 503, `unknown` with 502). A request is retried only when its connection
+  failed and its service's target was switched meanwhile.
+- Three policies decide from the front's own counts: `read_bounds(req)`
+  returns `ReadBound(after; cap, every, extend, status)`s (none by default),
+  `admit(req, activity)` refuses a request before forwarding it, and
+  `refusal(req, status, outcome, observations)` writes a refusal's body.
+  `front_activity` and `front_observations` expose the first-byte waits, the
+  last response head and the last byte from any service.
+- `switch_front_target!`, `drain_front_target!` and `front_target` move one
+  service to a new process with the checks, refusals and generation pinning of
+  `switch_service_peer!`, which now shares their code; `mount_front_admin!`
+  offers them as authenticated routes. `drain_front!` prepares the front's own
+  replacement. `mount_front_route!` answers a literal path on the front, and
+  `mount_front_monitor!` mounts a monitor page. Reading a service's
+  observations (to check a switch's candidate or for the monitor) sends the
+  asking request's `identity_headers`, so the services' middleware admits it.
+- A `@ws` body called without a request ends quietly again; 0.1.281 made it
+  throw a `MethodError`.
+- `examples/service_slices/front.jl` runs a front before the example's writer
+  and reader. The reader gains `progress` (`@sse`), `calibrated` (`@ws`) and
+  `note` routes.
+
 ## 0.1.282
 
 - A service slice can be built from its own package. `service_manifest(Root;

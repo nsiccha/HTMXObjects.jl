@@ -7,7 +7,7 @@ application's own router matches them, and forwarded to the process of the
 service that serves that route. Services restart, or move to new processes,
 behind it; clients keep one origin, their cookies and their WebSockets.
 
-This requires HTMXObjects 0.1.282 or newer and HTTP.jl 2.
+This requires HTMXObjects 0.1.283 or newer and HTTP.jl 2.
 
 ```@example service-front
 using HTMXObjects
@@ -47,8 +47,9 @@ it.
 
 ## Routing
 
-The front registers every route of the plan's root, with the registrar the
-runtimes use, so the same template wins: a literal path before a path
+The front registers every route of the plan's root (of a plan composed from
+service manifests, every route its services' packages define), with the
+registrar the runtimes use, so the same template wins: a literal path before a path
 parameter, a `@ws` or `@sse` route at its full path. Templates match the raw
 path, and the raw target is forwarded byte for byte, so an id such as
 `repo:feature` or `a@b%25c` is decoded once, by the service.
