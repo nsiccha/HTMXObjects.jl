@@ -226,9 +226,14 @@ end
 
 # A struct's docstring and its field docstrings (`"…" field::T` lines), as
 # the docs system holds them. A NamedTuple type carries none of its own.
+# Pass `autoinit=false` so reflection stays read-only: default `autoinit=true`
+# evaluates a `__META__` binding into any undocumented module, mutating it at
+# run time and breaking downstream incremental precompilation.
 function _type_docstr(::Type{T}) where {T}
     mod = parentmodule(T)
-    multidoc = get(Base.Docs.meta(mod), Base.Docs.Binding(mod, nameof(T)), nothing)
+    docs_meta = Base.Docs.meta(mod; autoinit=false)
+    docs_meta === nothing && return nothing
+    multidoc = get(docs_meta, Base.Docs.Binding(mod, nameof(T)), nothing)
     multidoc === nothing ? nothing : get(multidoc.docs, Union{}, nothing)
 end
 _type_docstr(::Type{<:NamedTuple}) = nothing

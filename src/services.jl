@@ -2,7 +2,7 @@
 # has separate public and internal routers; loading a definition never exposes it.
 
 """
-    ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[])
+    ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[], tasks=[])
 
 Select a service's public routes and additional internally callable operations.
 Collections use the same descriptors, names, URLs and regexes as
@@ -12,7 +12,9 @@ locally. `compile` defaults to the local public and internal routes and may
 include other, unexposed operations. `owns` names application resources whose
 initialization and writes belong to this service alone. `@ws` and `@sse`
 routes may be public `routes` (and compiled), never `internal` or forwarded:
-those are buffered calls.
+those are buffered calls. `tasks` declares the service's background tasks as
+`task_name => resource` pairs; each resource must be one this slice owns, and
+the declaration appears in its [`service_manifest`](@ref).
 
 Selections may overlap and need not cover the application. Pure Julia property
 calls remain local; this does not rewrite arbitrary calls into RPC. Use
@@ -25,14 +27,22 @@ struct ServiceSlice
     forwards::Vector{Pair}
     compile::Any
     owns::Vector{Symbol}
+    tasks::Vector{Pair{Symbol,Symbol}}
 end
-ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[]) =
+ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[], tasks=[]) =
     ServiceSlice(Symbol(name), routes, internal, Pair[p for p in forwards],
-                 compile, Symbol[x for x in owns])
+                 compile, Symbol[x for x in owns], _service_task_pairs(tasks))
 
-"Resolved service routes, ownership and the authored application's descriptor."
+"""
+    ServicePlan
+
+Resolved service routes, ownership and a service descriptor. A plan built by
+`service_plan(root, slices)` keeps its single authored `root`; one composed by
+`service_plan(manifests)` from [`ServiceManifest`](@ref)s has `root === nothing`
+and each slice names its own root type in `slice.root`.
+"""
 struct ServicePlan
-    root::Type
+    root::Union{Type,Nothing}
     slices::Vector{NamedTuple}
     resources::Vector{NamedTuple}
     descriptor::NamedTuple
@@ -193,6 +203,7 @@ function service_plan(root::Type, slices; resources=[])
         public = _service_resolve_lazy!(inv_ref, root, slice.routes)
         internal = _service_resolve_lazy!(inv_ref, root, slice.internal)
         forwards = Dict{Tuple{Symbol,String},Symbol}()
+        forward_routes = NamedTuple[]
         for (selection, destination) in slice.forwards
             destination = Symbol(destination)
             destination in seen_names || throw(ArgumentError("unknown destination service $destination"))
@@ -203,6 +214,7 @@ function service_plan(root::Type, slices; resources=[])
                 key = _service_route_key(route)
                 haskey(forwards, key) && throw(ArgumentError("duplicate forwarding boundary $key"))
                 forwards[key] = destination
+                push!(forward_routes, route)
             end
         end
         local_routes = NamedTuple[]
@@ -221,8 +233,15 @@ function service_plan(root::Type, slices; resources=[])
             route.verb in (:SSE, :WEBSOCKET) && throw(ArgumentError(
                 "$(route.verb) $(route.path) can only be a public route of service $(slice.name): internal operations are buffered dispatch calls"))
         end
-        push!(plans, (; name=slice.name, public, internal, local_routes,
-                       forwards, compile, owns=copy(slice.owns)))
+        for (task, resource) in slice.tasks
+            resource in slice.owns || throw(ArgumentError(
+                "service $(slice.name) declares task $task for $resource, which it does not own"))
+        end
+        length(unique(first.(slice.tasks))) == length(slice.tasks) ||
+            throw(ArgumentError("service $(slice.name) declares a task name twice"))
+        push!(plans, (; name=slice.name, root=_service_root_name(root), public, internal,
+                       local_routes, forwards, forward_routes, compile, owns=copy(slice.owns),
+                       tasks=[(; name=t, resource=r) for (t, r) in slice.tasks]))
     end
     local_keys = Dict{Symbol,Set{Tuple{Symbol,String}}}()
     for p in plans
@@ -279,7 +298,9 @@ function service_plan(root::Type, slices; resources=[])
             end
         end
     end
-    ServicePlan(root, selected, resource_plans, descriptor)
+    manifested = NamedTuple[merge(slice, (; manifest=_service_slice_manifest(slice, resource_plans)))
+                            for slice in selected]
+    ServicePlan(root, manifested, resource_plans, descriptor)
 end
 service_plan(root, slices; kwargs...) = service_plan(typeof(root), slices; kwargs...)
 
@@ -365,15 +386,22 @@ end
 
 Compile this slice's selected handler shapes without executing their bodies.
 Compile-only operations remain absent from both public and internal routers.
+A plan composed from manifests holds no root type: call
+[`precompile_service`](@ref) with the slice package's own root instead.
 """
-precompile_routes!(plan::ServicePlan, name) =
+function precompile_routes!(plan::ServicePlan, name)
+    plan.root === nothing && throw(ArgumentError(
+        "a plan composed from service manifests loads no root type; " *
+        "call precompile_service(Root, manifest) in the service's own package"))
     precompile_routes!(plan.root, _service_slice(plan, name).compile)
+end
 
 const _SERVICE_SCOPE = ScopedValues.ScopedValue{Any}(nothing)
 const _SERVICE_PEER_OVERRIDE = ScopedValues.ScopedValue{Any}(nothing)
 const _SERVICE_PROBE = ScopedValues.ScopedValue{Bool}(false)
 const _SERVICE_BEFORE_FORWARD_IO = ScopedValues.ScopedValue{Any}(nothing)
 const _SERVICE_OBSERVATIONS_PATH = "/__htmxobjects/services/observations"
+const _SERVICE_MANIFEST_PATH = "/__htmxobjects/services/manifest"
 
 mutable struct _ServicePeerTarget
     id::Int
@@ -497,7 +525,10 @@ end
                    request_timeout=60, metrics=true)
 
 Build isolated public and internal routers using the ordinary route registrar.
-`app` is an instance of the plan's root. Run one instance of each application
+`app` is an instance of the plan's root. For a plan composed from
+[`ServiceManifest`](@ref)s, `app` is an instance of the root the service's own
+manifest names, and its routes must still match that manifest; the other
+services' code is never loaded. Run one instance of each application
 type per process. Both local and forwarded `dispatch` calls pass through the
 provided application `middleware`, as do public requests.
 
@@ -703,19 +734,24 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         contract, middleware=[], root_provider=nothing,
         identity_headers=["Authorization", "Cookie", "X-Request-ID"], request_timeout::Real=60,
         metrics::Bool=true)
-    typeof(app) === plan.root || throw(ArgumentError("app type differs from the service plan"))
+    slice = _service_slice(plan, name)
+    if plan.root === nothing
+        # A manifest names its root and routes; the loaded package must match.
+        _service_check_manifest_root(slice.manifest, typeof(app))
+    else
+        typeof(app) === plan.root || throw(ArgumentError("app type differs from the service plan"))
+    end
     isempty(token) && throw(ArgumentError("a service deployment token must not be empty"))
     isempty(contract) && throw(ArgumentError("an explicit service contract version is required"))
     isfinite(request_timeout) && request_timeout > 0 ||
         throw(ArgumentError("request_timeout must be finite and positive"))
     any(_service_header, identity_headers) && throw(ArgumentError(
         "identity_headers must not contain reserved service headers"))
-    slice = _service_slice(plan, name)
     for node in plan.descriptor.nodes
         node.kind === :route && get(node, :fragment, "") == "htmxobjects" &&
-            node.metadata.path == _SERVICE_OBSERVATIONS_PATH &&
+            node.metadata.path in (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH) &&
             throw(ArgumentError(
-                "$(_SERVICE_OBSERVATIONS_PATH) is reserved for authenticated service observations"))
+                "$(node.metadata.path) is reserved for authenticated service operations"))
     end
     addresses = Dict{Symbol,String}()
     for (peer, url) in endpoints
@@ -731,7 +767,7 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
     end
     (; provider, policy) = _configure_route_root!(app; root_provider,
                                                  operation_policy=OperationPolicy(:blocking))
-    local_router = _service_local_router(plan.root, slice.local_routes, provider, policy)
+    local_router = _service_local_router(typeof(app), slice.local_routes, provider, policy)
     metrics_map = if metrics
         d = Dict{Tuple{Symbol,String},_ServiceMetric}()
         for route in slice.local_routes
@@ -757,12 +793,10 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         key = _service_route_key(route)
         _service_register_route!(service.calls, route, _ServiceLocalCall(service, key))
     end
-    if !isempty(slice.forwards)
-        inventory = reflect(plan.root)
-        for (key, peer) in slice.forwards
-            routes = NamedTuple[r for r in inventory if _service_route_key(r) == key]
-            _service_register!(service.calls, routes, _ServiceForwardCall(service, peer, key))
-        end
+    for route in slice.forward_routes
+        key = _service_route_key(route)
+        _service_register_route!(service.calls, route,
+            _ServiceForwardCall(service, slice.forwards[key], key))
     end
     dispatch_call = _ServiceDispatchCall(service)
     _service_register!(service.public, slice.public, dispatch_call)
@@ -938,11 +972,14 @@ end
 
 function (service::ServiceRuntime)(req::HTTP.Request)
     path = HTTP.URI(req.target).path
-    if path == _SERVICE_OBSERVATIONS_PATH
+    if path == _SERVICE_OBSERVATIONS_PATH || path == _SERVICE_MANIFEST_PATH
         caller = _service_authenticate!(service, req; observations=true)
         caller isa HTTP.Response && return caller
+        read_state = path == _SERVICE_MANIFEST_PATH ?
+            () -> _service_manifest_value(_service_slice(service.plan, service.name).manifest) :
+            () -> service_observations(service)
         answer = _service_run(service, request -> request.method == "GET" ?
-            _service_json(service_observations(service)) : HTTP.Response(405), req)
+            _service_json(read_state()) : HTTP.Response(405), req)
         response = typeof(answer)(map(fieldnames(typeof(answer))) do name
             name === :headers ? copy(answer.headers) : getfield(answer, name)
         end...)
@@ -1089,7 +1126,7 @@ function _service_snapshot(service)
             accepting=service.accepting, active=service.active,
             streams=length(service.streams),
             metrics=service.metrics !== nothing, window_seconds=60,
-            operations, forwards)
+            manifest=slice.manifest.contract, operations, forwards)
     end
 end
 
@@ -1116,7 +1153,8 @@ function _service_valid_snapshot(snapshot)
         get(snapshot, "active", nothing) isa Integer && snapshot["active"] >= 0 &&
         (!haskey(snapshot, "streams") || (snapshot["streams"] isa Integer &&
             !(snapshot["streams"] isa Bool) && snapshot["streams"] >= 0)) &&
-        get(snapshot, "window_seconds", nothing) == 60 || return false
+        get(snapshot, "window_seconds", nothing) == 60 &&
+        (!haskey(snapshot, "manifest") || snapshot["manifest"] isa AbstractString) || return false
     operations, forwards = get(snapshot, "operations", nothing), get(snapshot, "forwards", nothing)
     operations isa AbstractVector && forwards isa AbstractVector || return false
     all(op -> _service_valid_metric(op) && get(op, "verb", nothing) isa AbstractString &&
@@ -1196,9 +1234,10 @@ records (string keys); local snapshots are named tuples. Both share the schema.
 
 Snapshots contain the process `generation`, `started_at`, `accepting`, `active`,
 `streams` (open `@ws` sessions and `@sse` streams, which also count as active;
-absent from older peers), `metrics`, per-route `operations` and per-destination
-`forwards`. A stream route's latency is the length of its sessions, and a
-finished `@ws` session counts as status 101. Each metric
+absent from older peers), `metrics`, `manifest` (the contract hash of the
+service's [`service_manifest`](@ref); absent from older peers), per-route
+`operations` and per-destination `forwards`. A stream route's latency is the
+length of its sessions, and a finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
 (HTTP >=400 or thrown exceptions), client/server/exception/transport categories,
 and total/mean/maximum latency in seconds. Operations also retain active calls,
@@ -1494,7 +1533,7 @@ function mount_service_monitor!(service::ServiceRuntime; path="/services", timeo
         throw(ArgumentError("monitor path is already reserved or mounted"))
     # Match through the normal registrar, so parameterized routes conflict too.
     probe = HTTP.Router(_ -> false, _ -> true)
-    _service_register!(probe, reflect(service.plan.root), _ -> true)
+    _service_register!(probe, _service_plan_routes(service.plan), _ -> true)
     any(p -> probe(HTTP.Request("GET", p)), paths) && throw(ArgumentError("monitor path shadows an application route"))
     topology = service_topology(service.plan)
     service.monitors[path * "/topology"] = _ -> _service_json(topology)

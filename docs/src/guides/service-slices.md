@@ -35,7 +35,8 @@ targets in the forecast process; it does not expose or execute `/assess` there.
 Collections accept route descriptors, names, concrete URLs and regular
 expressions, as in [`precompile_routes!`](@ref). Use route descriptors or URLs
 to distinguish the same operation mounted at different paths. Inherited mount
-parameters and typed request parameters keep their ordinary route semantics.
+parameters and typed request parameters keep their ordinary route semantics. To
+build each service from its own package, see [Service packages](service-packages.md).
 
 ## Local work and forwarding
 

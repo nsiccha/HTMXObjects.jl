@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `openapi` reflection of `JSONResponse{T}` payload structs no longer mutates
+  undocumented modules or breaks downstream incremental precompilation:
+  `_type_docstr` now queries `Base.Docs.meta(mod; autoinit=false)` and returns
+  `nothing` when the module defines no docstrings, instead of calling
+  `Base.Docs.meta(mod)` (`autoinit=true`), which evaluated a `__META__`
+  binding into closed foreign modules.
+
 - A `semantic_app(…; url_state=true)` form that joins the page through an
   htmx swap (such as a queued initial page load whose progress shell swaps the
   rendered page in, or a `lazy` fragment) now applies the page's URL query
@@ -93,6 +100,42 @@
 
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
+
+## 0.1.282
+
+- A service slice can be built from its own package. `service_manifest(Root;
+  name, routes, internal, forwards, owns, resources, tasks, streams)` describes
+  one service as a `ServiceManifest`: every route it executes (verb, path
+  template, kind `:http`/`:ws`/`:sse`/`:stream`, public or internal, the
+  resources it touches), the peer routes it forwards to (`"GET /assess"`,
+  optionally `=> :writer`), its owned resources and background tasks, the
+  HTMXObjects version, and a SHA-256 contract hash of that interface.
+  `write_service_manifest` and `read_service_manifest` store it as JSON; a file
+  whose content no longer matches its hash is refused. A manifest refuses an
+  internal `@ws` or `@sse` route, as `service_plan` does.
+- `service_plan(manifests; resources)` composes the manifests of several
+  packages without loading their code. It refuses duplicate services, two
+  definitions of one route, templates the router cannot tell apart, a mutation
+  executing in two services, resources with no owner or two owners, a
+  non-owner executing a resource's route, and forwards that resolve to no
+  service or to several. Such a plan has `root === nothing`; `ServiceRuntime`
+  runs it with an instance of the service's own root and refuses a root whose
+  routes no longer match its manifest.
+- `service_manifest(plan, name)` derives the same manifest from a single-root
+  plan, so an application can run a slice from its whole package and move it
+  into its own package later. `ServiceSlice(...; tasks=[name => resource])`
+  declares background tasks on an owned resource.
+- A running service answers authenticated peers with its manifest at
+  `/__htmxobjects/services/manifest`; `service_manifest(runtime; peer, origin)`
+  reads it, and observation snapshots carry its `manifest` contract hash.
+- `precompile_service(Root, manifest)` is the compile half of a service
+  package's PrecompileTools workload: it checks the manifest against `Root` and
+  compiles every executed route without running a body.
+  `service_warm_routes(Root, manifest)` selects the public `GET` routes that
+  touch no declared resource, for `prewarm_routes!` once the service listens.
+- `examples/service_packages/` has a shared-core package and two service
+  packages; each process loads only its own package, and editing one service
+  package leaves the other and the shared core built.
 
 ## 0.1.281
 

@@ -170,6 +170,22 @@ function _precompile_service_paths()
         writer_runtime = ServiceRuntime(split, :writer, app;
             token="precompile-token", contract="precompile/1")
         drain_service!(writer_runtime; timeout=1) || error("writer service workload did not drain")
+        # Manifests: derive, serialize, read back and compose without the root.
+        manifests = [_service_manifest_from_json(JSON.parse(
+                         _schema_json(_service_manifest_value(service_manifest(split, name)))))
+                     for name in (:reader, :writer)]
+        composed = service_plan(manifests)
+        composed_runtime = ServiceRuntime(composed, :reader, app;
+            endpoints=Dict(:writer => "http://127.0.0.1:1"),
+            token="precompile-token", contract="precompile/1")
+        composed_runtime(HTTP.Request("GET", "/group/child/plain/ok")).status == 200 ||
+            error("composed service workload failed")
+        service_manifest(composed_runtime).status === :ok || error("service manifest read failed")
+        own = service_manifest(_PrecompileServiceApp; name=:whole, owns=[:state],
+            resources=[:state => [:update]], tasks=[:sweeper => :state])
+        precompile_service(_PrecompileServiceApp, own)
+        service_warm_routes(_PrecompileServiceApp, own)
+        drain_service!(composed_runtime; timeout=1) || error("composed service workload did not drain")
         # Deeper `@include` chains hit `Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry}`
         # with `NTuple{D,DataType}` keys; precompile depths 3–4 once here.
         D = Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry}
