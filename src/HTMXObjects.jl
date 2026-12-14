@@ -70,6 +70,7 @@ export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, dr
 export service_peer, switch_service_peer!, drain_service_peer!
 export ServiceManifest, service_manifest, write_service_manifest, read_service_manifest,
     precompile_service, service_warm_routes
+export start_service_tasks!, stop_service_tasks!, service_task_stopping, service_task_sleep
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
 export ReflectionRoutes, semantic_graph_view, application_descriptor,
     application_observations, application_explorer_view,
@@ -50653,6 +50654,7 @@ end
 include("routes/editor_routes.jl")
 include("services.jl")
 include("service_manifests.jl")
+include("service_tasks.jl")
 include("routes/service_topology_view.jl")
 
 function __init__()

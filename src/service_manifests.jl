@@ -371,10 +371,10 @@ loading their code. The result is the same `ServicePlan` a single-root plan is:
 Composition checks that service names are unique; that no two services define
 the same route differently, or define templates the router cannot tell apart
 (`/x/{a}` and `/x/{b}`); that a mutation (`POST`, `PUT`, `PATCH`, `DELETE`)
-executes in at most one service; and that every resource has exactly one
-owner. `resources` names further resources that must have an owner. A forward
-resolves to the one other service that executes its route, or to its named
-`destination`, which must execute it.
+executes in at most one service; that every resource has exactly one owner;
+and that no two services declare the same task name. `resources` names further
+resources that must have an owner. A forward resolves to the one other service
+that executes its route, or to its named `destination`, which must execute it.
 
 Each slice has the fields of a single-root plan's slices, plus its `root` name
 and `manifest`. `execution` and `compilation` are `nothing`: the declaration
@@ -393,6 +393,7 @@ function service_plan(manifests::AbstractVector{ServiceManifest}; resources=[])
     for m in manifests
         _service_check_reserved(m.service, m.routes)
     end
+    _service_check_task_names([(; name=m.service, m.tasks) for m in manifests])
     for m in manifests, route in m.routes
         key = _service_route_key(route)
         others = get!(Vector{Tuple{Symbol,NamedTuple}}, executors, key)
