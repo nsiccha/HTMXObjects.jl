@@ -35,6 +35,17 @@ runtime-only variants need `image`, whose build they reuse). `run.jl` builds
 with `JULIA_IMAGE_THREADS` set to `--image-threads` (default
 `$KB_COMPUTE_CPUS`).
 
+To split the variants over several held runs, give each run `WORK=DIR`: the
+first run with that directory generates, develops and compiles everything (with
+the `--pkgimages=no` caches too) and writes `DIR/setup.done`; a later run with
+the same `CORE` and `SLICES` prints `SETUP_REUSED` and starts measuring at
+once. Runs that may be measured side by side each need their own `DIR`.
+
+A run of a size takes 20–60 minutes plus its queue wait, longer than an agent
+session's background command lives. Start it detached (`setsid`, with the
+compute token taken inside), so that neither the session's end nor a background
+time limit stops it, and watch its exit marker.
+
 ## What is generated
 
 The code imitates the KnowledgeBase's route code: `@htmx` bundles of about 20
