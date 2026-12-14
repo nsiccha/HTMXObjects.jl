@@ -103,14 +103,17 @@ holds the precompile workload level (`const WORKLOAD = :none | :routes |
 | `startup_requests` | reuses `image`'s | `-t1,1` | every GET route once, in process |
 | `standby` | reuses `image`'s | pre-started with dependencies loaded; `using Slice…` on `go` | none |
 | `compile_min` | reuses `image`'s | `--compile=min` | none |
+| `standby_compile_min` | reuses `image`'s | pre-started standby with `--compile=min` | none |
 | `threads4` | reuses `image`'s | `-t4,1` | none |
 | `image_threads1` | slice image, `JULIA_IMAGE_THREADS=1` | `-t1,1` | none |
 | `workload_routes` | slice image with `precompile_routes!` in `@compile_workload` | `-t1,1` | none |
 | `workload_requests` | slice image with every GET route requested in `@compile_workload` | `-t1,1` | none |
 | `no_pkgimages` | `--pkgimages=no` cache | `--pkgimages=no` | none |
 | `source` | none: the slice is `include`d as a plain module | `-t1,1` | none |
+| `source_compile_min` | none: `include`d as a plain module | `--compile=min` | none |
 | `module_compile_min` | slice image with `@compiler_options compile=min infer=false` in the slice module | `-t1,1` | none |
 | `module_optimize0` | slice image with `@compiler_options optimize=0` in the slice module | `-t1,1` | none |
+| `compiled_existing` | reuses `image`'s | `--compiled-modules=existing` (Julia 1.11+ only; omitted on Julia 1.10) | none |
 
 Variants are interleaved inside one run and rotated per repetition, so their
 ratios compare under the same host load; absolute times depend on the host and

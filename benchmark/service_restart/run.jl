@@ -48,17 +48,23 @@ const VARIANTS = [
     Variant("startup_requests", "", :reuse, :none, 0, ["-t1,1"], :requests, :image),
     Variant("standby", "", :reuse, :none, 0, ["-t1,1"], :none, :standby),
     Variant("compile_min", "", :reuse, :none, 0, ["-t1,1", "--compile=min"], :none, :image),
+    Variant("standby_compile_min", "", :reuse, :none, 0, ["-t1,1", "--compile=min"], :none, :standby),
     Variant("threads4", "", :reuse, :none, 0, ["-t4,1"], :none, :image),
     Variant("image_threads1", "", :image, :none, 1, ["-t1,1"], :none, :image),
     Variant("workload_routes", "", :image, :routes, 0, ["-t1,1"], :none, :image),
     Variant("workload_requests", "", :image, :requests, 0, ["-t1,1"], :none, :image),
     Variant("no_pkgimages", "", :noimage, :none, 0, ["-t1,1", "--pkgimages=no"], :none, :image),
     Variant("source", "", :none, :none, 0, ["-t1,1"], :none, :source),
+    Variant("source_compile_min", "", :none, :none, 0, ["-t1,1", "--compile=min"], :none, :source),
     # Per-module compiler options: only the slice's own code is affected.
     Variant("module_compile_min", "Base.Experimental.@compiler_options compile=min infer=false",
         :image, :none, 0, ["-t1,1"], :none, :image),
     Variant("module_optimize0", "Base.Experimental.@compiler_options optimize=0",
         :image, :none, 0, ["-t1,1"], :none, :image),
+    # Julia 1.11+ only: Julia 1.10 accepts only --compiled-modules={yes|no}.
+    (VERSION >= v"1.11" ?
+        [Variant("compiled_existing", "", :reuse, :none, 0,
+            ["-t1,1", "--compiled-modules=existing"], :none, :image)] : Variant[])...,
 ]
 
 function parse_args(args)
@@ -257,11 +263,12 @@ function main()
         order = circshift(builders, rep - 1)
         for bv in order
             group = bv.name == "image" ? [bv; circshift(reusers, rep - 1)] : [bv]
-            standby = nothing
-            if any(v -> v.mode === :standby, group)
-                sv = first(v for v in group if v.mode === :standby)
-                standby = start_server(sv; mode=:standby)
-                await_file(standby, "standby.json")
+            standbys = Dict{String,Server}()
+            for sv in group
+                sv.mode === :standby || continue
+                s = start_server(sv; mode=:standby)
+                await_file(s, "standby.json")
+                standbys[sv.name] = s
             end
             serial += 1
             rev = "rev-$rep-$serial-$(bv.name)"
@@ -272,7 +279,9 @@ function main()
                 bv.build in (:image, :noimage) ? build!(bv) : (; wall=0.0, inner=0.0, threads=0)
             catch err
                 record_error(bv, rep, rev, err)
-                standby === nothing || stop_server!(standby)
+                for s in values(standbys)
+                    stop_server!(s)
+                end
                 continue
             end
             t_built = time()
@@ -282,9 +291,10 @@ function main()
                 cand = nothing
                 try
                     cand = if v.mode === :standby
-                        standby.launched = time()
-                        write(joinpath(standby.dir, "go"), string(standby.launched))
-                        standby
+                        s = standbys[v.name]
+                        s.launched = time()
+                        write(joinpath(s.dir, "go"), string(s.launched))
+                        s
                     else
                         start_server(v)
                     end
