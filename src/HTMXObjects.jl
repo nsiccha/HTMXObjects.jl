@@ -68,6 +68,8 @@ export poll_trigger, process_rss_bytes, system_load_panel,
 export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export service_peer, switch_service_peer!, drain_service_peer!
+export ServiceManifest, service_manifest, write_service_manifest, read_service_manifest,
+    precompile_service, service_warm_routes
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
 export ReflectionRoutes, semantic_graph_view, application_descriptor,
     application_observations, application_explorer_view,
@@ -50650,6 +50652,7 @@ end
 
 include("routes/editor_routes.jl")
 include("services.jl")
+include("service_manifests.jl")
 include("routes/service_topology_view.jl")
 
 function __init__()

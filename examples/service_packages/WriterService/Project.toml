@@ -1,0 +1,8 @@
+name = "WriterService"
+uuid = "909c123d-7c78-4b9a-afb9-2d34c5202c07"
+version = "0.1.0"
+
+[deps]
+HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+SharedCore = "74d49a5c-15f6-429b-be30-f8ba6caf191b"
