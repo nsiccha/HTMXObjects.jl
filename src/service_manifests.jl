@@ -133,7 +133,7 @@ end
 # route at a reserved path; a manifest is checked where it is built or composed.
 function _service_check_reserved(service, routes)
     for route in routes
-        route.path in (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH) && throw(ArgumentError(
+        route.path in _SERVICE_RESERVED_PATHS && throw(ArgumentError(
             "service $service: $(route.path) is reserved for authenticated service operations"))
     end
 end
