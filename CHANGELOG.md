@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- A `semantic_app(…; url_state=true)` form that joins the page through an
+  htmx swap (such as a queued initial page load whose progress shell swaps the
+  rendered page in, or a `lazy` fragment) now applies the page's URL query
+  parameters to its controls once on `htmx:load` (tracked per form so partial
+  control refreshes never re-apply stale URL values over reader edits). Hidden
+  `@relevant` choice controls whose server-side render ignored the URL parameter
+  now also receive the URL value on load, and updating controls that remain
+  hidden no longer triggers spurious dependent-control refreshes or duplicate
+  initial result requests.
+
 - A crowded table no longer breaks ordinary words every few letters to fit its
   pane. Below its preferred width (16rem, or 40% of the room) a long text
   column now narrows only while it keeps half of that width and every ordinary
