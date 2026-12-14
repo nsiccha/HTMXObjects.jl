@@ -393,6 +393,7 @@ function service_plan(manifests::AbstractVector{ServiceManifest}; resources=[])
     for m in manifests
         _service_check_reserved(m.service, m.routes)
     end
+    _service_check_task_names([(; name=m.service, m.tasks) for m in manifests])
     for m in manifests, route in m.routes
         key = _service_route_key(route)
         others = get!(Vector{Tuple{Symbol,NamedTuple}}, executors, key)
