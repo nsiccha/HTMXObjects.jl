@@ -6,6 +6,10 @@ mutable struct _WarmPages
     tokens::Dict{String,String}  # token => concrete GET address
     caller_faults::Set{String}  # recorded ids of application-declared 4xx answers
     initial_views::Union{Nothing,Dict{String,String}}  # rendered semantic GET => region id
+    # The page's control refreshes (`__htmxo_form=1`), as `(verb, url, values)`
+    # in the order the page drew them; `values` is what the request's
+    # `hx-include` sends with them (`_warm_form_refresh!`).
+    form_refreshes::Vector{Tuple{Symbol,String,String}}
     remaining::Int
     closed::Bool
 end
@@ -15,9 +19,30 @@ const _warm_pages = Dict{String,_WarmPages}()
 function _open_warm_page(selected, fresh_views)
     key = bytes2hex(rand(Random.RandomDevice(), UInt8, 24))
     pages = _WarmPages(key, selected, Dict{String,String}(), Set{String}(),
-                       fresh_views ? Dict{String,String}() : nothing, _PRESTART_LIMIT, false)
+                       fresh_views ? Dict{String,String}() : nothing,
+                       Tuple{Symbol,String,String}[], _PRESTART_LIMIT, false)
     lock(() -> _warm_pages[key] = pages, _operation_poll_lock)
     pages
+end
+
+# A control refresh the page drew (`__htmxo_form=1`): a shared context
+# control, its help note, or an operation form's controls. The page sends it
+# after an edit, so a warm navigation sends it too, with the values of the
+# inputs `names` that its `hx-include` sends (`_semantic_follow_query`). Only
+# the page's own drawing records: a refresh answer draws the same control again.
+function _warm_form_refresh!(obj, verb::Symbol, url::AbstractString, route, current, names)
+    req = _req_of(obj)
+    req isa HTTP.Request || return nothing
+    pages = get(req.context, :htmxo_warm_page, nothing)
+    pages === nothing && return nothing
+    occursin("__htmxo_form=", req.target) && return nothing
+    startswith(url, "/") && !startswith(url, "//") || return nothing
+    values = join(_semantic_follow_query(obj, route, current, names), '&')
+    entry = (verb, String(url), values)
+    lock(_operation_poll_lock) do
+        pages.closed || entry in pages.form_refreshes || push!(pages.form_refreshes, entry)
+    end
+    nothing
 end
 
 # Keep the same concrete URL used by the initially open semantic tab's lazy
@@ -84,6 +109,7 @@ function _close_warm_page!(pages::_WarmPages)
         end
         empty!(pages.tokens)
         empty!(pages.caller_faults)
+        empty!(pages.form_refreshes)
     end
     _record_operation_ends!(dropped, :abandoned)
 end
@@ -155,7 +181,8 @@ function _warm_followups(pages, html)
 end
 
 # Each extra row corresponds to a request attempted by this navigation.
-function _warm_page_get!(rows, row, url, transport, headers, pages, timeout, clock; fragment=false)
+function _warm_page_get!(rows, row, url, transport, headers, pages, timeout, clock;
+        fragment=false, verb::Symbol=:GET, body=UInt8[])
     spent = _prewarm_elapsed(clock)
     remaining = timeout - spent.busy
     if remaining <= 0
@@ -163,10 +190,32 @@ function _warm_page_get!(rows, row, url, transport, headers, pages, timeout, clo
         push!(rows, merge(row, (; url, transport=:browser, requests=0, status=nothing, error)))
         return nothing
     end
-    r = _prewarm_request(:GET, url, remaining; headers, browser=true,
+    r = _prewarm_request(verb, url, remaining; headers, browser=true, body,
                          fragment_pages=fragment ? pages : nothing)
     push!(rows, merge(row, (; url, transport, requests=1, r.status, r.error)))
     _prewarm_ok(r) ? String(r.body) : nothing
+end
+
+# Send each control refresh the page drew, once, as htmx sends it: a GET
+# carries the included values in its query, any other verb as a form body.
+function _warm_form_refreshes!(rows, pages, row, page_url, headers, timeout, clock)
+    i = 0
+    while true
+        i += 1
+        entry = lock(_operation_poll_lock) do
+            i <= length(pages.form_refreshes) ? pages.form_refreshes[i] : nothing
+        end
+        entry === nothing && return true
+        verb, url, values = entry
+        target = verb === :GET && !isempty(values) ?
+            url * (occursin('?', url) ? "&" : "?") * values : url
+        context = verb === :GET ? headers :
+            [headers; "Content-Type" => "application/x-www-form-urlencoded"]
+        answer = _warm_page_get!(rows, row, _prewarm_resolve(page_url, target), :form,
+                                 context, pages, timeout, clock; fragment=true, verb,
+                                 body=verb === :GET ? UInt8[] : Vector{UInt8}(values))
+        answer === nothing && return false
+    end
 end
 
 # The built-in SSE encoder writes one data line per line of HTML. A ready
@@ -222,4 +271,6 @@ function _warm_navigation!(rows, pages, row, timeout)
         answer === nothing && return
         append!(pending, _warm_followups(pages, answer))
     end
+    _warm_form_refreshes!(rows, pages, row, url, headers, timeout, clock)
+    nothing
 end

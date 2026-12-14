@@ -549,3 +549,140 @@ end
         terminate()
     end
 end
+
+@testmodule ControlRefreshWarmFixture begin
+    using HTMXObjects
+    using HTMXObjects.DynamicObjects: option_domain
+    export WarmControls, ColdControls, PostControls
+    # Two apps alike in everything but their type: only one is warmed.
+    for name in (:WarmControls, :ColdControls)
+        @eval @htmx struct $name
+            "Basis"
+            @param basis::String = "typical"
+            @options(basis) = option_domain(["typical" => "Typical", "cohort" => "Cohort"])
+            "Dose (mg)"
+            @param dose_mg::Float64 = 60.0
+            @help(dose_mg) = "$(dose_mg) mg for the $(basis) basis"
+            "Target"
+            @param target::String = "a"
+            @options(target) = option_domain(basis == "typical" ? ["a" => "A", "b" => "B"] :
+                                             ["a" => "A", "c" => "C"])
+            "Fit"
+            @param fit::Int = 60
+            "Dose"
+            @param dose::Int = fit
+            @resets(dose) = fit
+            "Time course"
+            @get timecourse() = h.p("tc:", basis, ":", dose_mg, ":", target; class="result")
+            "Dose response"
+            @get doseresponse() = h.p("dr:", basis, ":", dose_mg, ":", target, ":", dose;
+                                      class="result")
+            @get index() = semantic_app(__self__; presentation=:tabs, active=:timecourse,
+                select=e -> e.name !== :index)
+        end
+    end
+    # A shared control whose only carriers are mutations refreshes through one.
+    @htmx struct PostControls
+        @param model::String = "a"
+        @options(model) = option_domain(["a" => "A", "b" => "B"])
+        @param variant::String = "x"
+        @options(variant) = option_domain(model == "a" ? ["x" => "X"] : ["y" => "Y"])
+        "Save"
+        @post save() = h.p("saved:", model, ":", variant)
+        "Store"
+        @post store() = h.p("stored:", model, ":", variant)
+        @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
+    end
+end
+
+@testitem "warm navigation sends each control refresh the page draws" setup=[HTMXOTestImports, ControlRefreshWarmFixture] tags=[:integration, :server] begin
+    # Snag semantic-context-3e83dac6: after an edit the page refreshes its
+    # shared context controls, their help notes and a tab form's controls
+    # (`__htmxo_form=1`). A warmed process must not compile them then.
+    forms = NamedTuple[]
+    Base.cumulative_compile_timing(true)
+    function observe(handler)
+        function (req)
+            form = occursin("__htmxo_form=1", String(req.target))
+            started = Base.cumulative_compile_time_ns()[1]
+            response = handler(req)
+            form && push!(forms, (; method=req.method, target=String(req.target),
+                warm=haskey(req.context, :htmxo_warm_page),
+                htmx=HTTP.header(req, "HX-Request", "") == "true",
+                type=HTTP.header(req, "Content-Type", ""), response.status,
+                compiled=Base.cumulative_compile_time_ns()[1] - started))
+            response
+        end
+    end
+    query(f) = HTTP.queryparams(HTTP.URI(f.target))
+    kind(f) = haskey(query(f), "__htmxo_help") ? (:help, query(f)["__htmxo_context_control"]) :
+              haskey(query(f), "__htmxo_controls") ? (:controls, HTTP.URI(f.target).path) :
+              (:context, query(f)["__htmxo_context_control"])
+    edit(target) = replace(target, "basis=typical" => "basis=cohort", "dose_mg=60.0" => "dose_mg=70.0")
+    function serving(f, app)
+        route!(app)
+        server = serve(; port=0, listenany=true, async=true, middleware=[observe], access_log=nothing)
+        try
+            f("http://127.0.0.1:$(HTTP.port(server))")
+        finally
+            close(server)
+        end
+    end
+
+    warm = serving(WarmControls()) do base
+        empty!(forms)
+        rows = prewarm_routes!(base, ["/"]; operations=true)
+        @test all(r -> r.error === nothing && r.status in (200, 286), rows)
+        sent = filter(f -> f.warm, forms)
+        @test count(r -> r.transport === :form, rows) == length(sent) == 4
+        @test Set(kind.(sent)) == Set([(:context, "dose_mg"), (:help, "dose_mg"),
+                                       (:context, "target"), (:controls, "/doseresponse")])
+        @test all(f -> f.method == "GET" && f.htmx && f.status == 200, sent)
+        # Each sends the inputs its `hx-include` sends, once, beside the
+        # hidden context its address already carries.
+        for f in sent
+            @test allunique(first.(split.(split(HTTP.URI(f.target).query, '&'), '=')))
+            @test query(f)["basis"] == "typical" && query(f)["dose_mg"] == "60.0"
+        end
+        # An edit's refreshes then compile nothing.
+        empty!(forms)
+        for f in sent
+            @test HTTP.get(base * edit(f.target), ["HX-Request" => "true"]; retry=false).status == 200
+        end
+        @test length(forms) == 4 && all(f -> f.status == 200 && f.compiled == 0, forms)
+        # Without browser navigation there is no page to refresh.
+        empty!(forms)
+        @test all(r -> r.transport !== :form, prewarm_routes!(base, ["/"]; operations=true, browser=false))
+        @test isempty(forms)
+        sent
+    end
+
+    # Positive control: the same refreshes of an app not warmed compile.
+    serving(ColdControls()) do base
+        @test HTTP.get(base * "/", ["Accept" => "text/html"]; retry=false).status == 200
+        empty!(forms)
+        for f in warm
+            @test HTTP.get(base * edit(f.target), ["HX-Request" => "true"]; retry=false).status == 200
+        end
+        @test length(forms) == 4 && all(f -> f.status == 200, forms)
+        @test sum(f -> f.compiled, forms) > 0
+    end
+
+    # The package workload's navigation sends them too.
+    empty!(forms)
+    route!(WarmControls())
+    prewarm_workload!(WarmControls; routes=[:index], operations=true,
+                      server_kwargs=(; middleware=[observe]))
+    @test Set(kind.(filter(f -> f.warm, forms))) == Set(kind.(warm))
+
+    # A mutation carrying the control refreshes it with its inputs as a form body.
+    serving(PostControls()) do base
+        empty!(forms)
+        rows = prewarm_routes!(base, ["/"]; operations=true)
+        @test all(r -> r.error === nothing, rows)
+        refresh = only(filter(f -> f.warm, forms))
+        @test kind(refresh) == (:context, "variant")
+        @test refresh.method == "POST" && refresh.type == "application/x-www-form-urlencoded"
+        @test refresh.status == 200
+    end
+end

@@ -84,6 +84,29 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.280
+
+- A warm browser navigation (`prewarm_routes!(...; operations=true)` and
+  `prewarm_workload!(...; operations=true)`) also sends each control refresh
+  the page draws, as the page sends it after an edit: every refreshable
+  shared context control of `semantic_app`, its `@help` note, and a tab
+  form's controls. Each carries the values its `hx-include` sends; a
+  mutation carrying the control receives them as a form body. A refresh
+  never runs its operation. The navigation's rows include one `:form` row
+  per refresh, and an unexpected error in one fails `prewarm_workload!`.
+  A process warmed this way has these requests compiled before a reader's
+  first edit; a value that takes a branch the page's values did not, such as
+  the first checked box, still compiles that branch. `browser=false` sends
+  none.
+
+- A `semantic_app` page compiles less before it is warm: its renderer reads
+  every route parameter, the fields of a `Records` card included, through one
+  concrete type, so each of its helpers compiles once per app instead of once
+  for each parameter's descriptor type. In one app with eleven parameters,
+  four of them the fields of its record cards, a cold page compiled 688
+  statements instead of 976, and the first refreshes of its controls 25
+  instead of 56. `semantic_descriptor` and `reflect` still return NamedTuples.
+
 ## 0.1.279
 
 - In `semantic_app`, a shared control whose `@help` text reads another shared
