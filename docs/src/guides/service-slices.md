@@ -109,9 +109,11 @@ and X-Request-ID). Audience, language and request ID propagate; deployment
 credentials are removed before application middleware runs. Application-specific
 objects in request context are not serialized across processes.
 
-Operations are buffered and blocking. SSE, WebSockets, speculative preload, polling policies and
-cross-process `StaticExport` requests are unsupported. Automatic page prestart,
-the process-global operation stream and Revise are disabled. Progress tokens
+Operations are blocking. A slice's own public `@ws` and `@sse` routes and
+streamed Markdown answers stream to their client (see [Streams](#Streams)
+below); calls between services stay buffered. Speculative preload, polling
+policies and cross-process `StaticExport` requests are unsupported. Automatic
+page prestart, the process-global operation stream and Revise are disabled. Progress tokens
 and cancellation handles do not migrate to a new process. A peer request has a
 configurable `request_timeout` (60 seconds by default; overall deadline on HTTP
 2; read timeout rounded up to whole seconds on HTTP 1). A transport failure returns 502; mutations are never
@@ -121,7 +123,8 @@ Before stopping a process, call `drain_service!(runtime; timeout=30)`. It refuse
 new requests with 503 (carrying `X-HTMXO-Service-Generation`) and waits for
 admitted work to finish. `false` means work is still owned by that process; wait
 again or handle the uncertain outcome before terminating it. The runtime never
-cancels or transfers outstanding operations. For same-origin replacement, close
+cancels or transfers outstanding operations. Open streams are the exception:
+after `stream_grace` seconds they are ended, as [Streams](#Streams) describes. For same-origin replacement, close
 the listener after draining and start the replacement on that port.
 
 To replace one peer at a new HTTP origin without restarting the caller or
@@ -140,6 +143,50 @@ before draining the old worker so calls selected just before the switch finish
 there cleanly. Refused switches leave the active peer intact; switching back to
 a still-accepting previous origin rolls back. Unpinned static `endpoints` retain
 same-port restart compatibility.
+
+## Streams
+
+A slice serves its own `@ws` and `@sse` routes, and its streamed Markdown
+answers (`send_ahead(…; keep=true)`), on the public connection, exactly as
+[`serve`](@ref) does: list them in the slice's public `routes`. They run under
+the runtime's middleware, count in its statistics and stop being admitted when
+it drains. Request bodies, chunked ones included, reach a route whole.
+
+```@example service-plan
+import HTTP
+
+@htmx struct Feed
+    @ws echo() = for message in __ws__
+        HTTP.WebSockets.send(__ws__, message)
+    end
+    @sse ticks(; n::Int=3) = foreach(i -> HTTP.WebSockets.send(__sse__, "tick $i"), 1:n)
+    @get status() = "ok"
+end
+
+feed_plan = service_plan(Feed, [ServiceSlice(:feed; routes=[:echo, :ticks, :status])])
+[(r.verb, r.path) for r in only(feed_plan.slices).public]
+```
+
+A stream belongs to the connection that opened it, so it cannot cross a service
+boundary: a stream route can be neither `internal` nor forwarded, and
+`service_plan` refuses both. Calls between services, local or forwarded
+[`dispatch`](@ref), remain buffered requests.
+
+An event stream and a streamed answer carry the runtime's
+`X-HTMXO-Service-Generation` and `X-Request-ID` on the head they write. The
+statistics count an `@ws` route as status 101 once its session ends; a stream
+route's latency is the length of its sessions. `service_observations` reports
+open streams as `streams` (they also count as `active`).
+
+[`drain_service!`](@ref) refuses new stream connections at once and gives open
+`@ws` sessions and `@sse` streams `stream_grace` seconds (5 by default, at most
+`timeout`) to end on their own. Then it ends each one still open: a WebSocket
+receives close code 1001 (Going Away), and an event stream ends without the
+framework's `close` event, so the browser's `EventSource` reconnects, through a
+front to the replacement process. A stream's body notices at its next `send` or
+`isopen(__sse__)` check, and its request counts as active until the body
+returns. Buffered requests and streamed Markdown answers are never cut: they
+are finite work, and `drain_service!` waits for them.
 
 ## Generated system view
 

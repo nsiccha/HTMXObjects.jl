@@ -12874,11 +12874,42 @@ end
 # push loop normally ends, not a route error, so it is not reported as one.
 function _run_websocket(handler, ws, req)
     try
-        handler(ws, req)
+        _with_stream_session(() -> handler(ws, req), req,
+            () -> close(ws, HTTP.WebSockets.CloseFrameBody(1001, "Service draining")))
     catch err
         err isa HTTP.WebSockets.WebSocketError || rethrow()
     end
     nothing
+end
+
+# --- Streams of an admitting service runtime ---------------------------------
+# A `ServiceRuntime` (services.jl) records itself as `req.context[:htmxo_streams]`
+# when it admits a request. A route that writes its own response head (`@sse`,
+# a streamed Markdown answer) stamps the runtime's provenance headers on it,
+# as the runtime stamps a returned response. An `@ws` session or `@sse` stream
+# registers how to end it early for as long as it runs, so a draining runtime
+# can end it after its grace period (`drain_service!`). Elsewhere these do
+# nothing.
+_stream_owner(req::HTTP.Request) = get(req.context, :htmxo_streams, nothing)
+
+function _stamp_stream_head!(stream, req::HTTP.Request)
+    owner = _stream_owner(req)
+    owner === nothing && return nothing
+    for header in _stream_head_headers(owner, req)
+        HTTP.setheader(stream, header)
+    end
+    nothing
+end
+
+function _with_stream_session(f, req::HTTP.Request, end_early)
+    owner = _stream_owner(req)
+    owner === nothing && return f()
+    id = _stream_session_open!(owner, end_early)
+    try
+        f()
+    finally
+        _stream_session_close!(owner, id)
+    end
 end
 
 # Transport pseudo-methods and the HTTP method their routes register under.
@@ -13173,12 +13204,15 @@ function _serve_sse(req::HTTP.Request, body; error_obj=nothing)
     end
     gzip = _sse_gzip_headers!(stream, req)
     _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
+    _stamp_stream_head!(stream, req)
     HTTP.startwrite(stream)
     sse = SSEStream(stream, req; gzip)
     heartbeat = _start_sse_heartbeat(sse)
     try
-        final = _run_sse_body(body, sse, req, error_obj)
-        _finish_sse_body(sse, final, req, error_obj)
+        _with_stream_session(req, () -> _end_sse_early!(sse, stream)) do
+            final = _run_sse_body(body, sse, req, error_obj)
+            _finish_sse_body(sse, final, req, error_obj)
+        end
     finally
         heartbeat === nothing || close(heartbeat)
         close(sse)
@@ -13186,6 +13220,17 @@ function _serve_sse(req::HTTP.Request, body; error_obj=nothing)
         _end_sse_response(stream)
     end
     HTTP.Response(200)
+end
+
+# Ends a running event stream from outside its body, as `close(__sse__)` does
+# from inside: the body's later sends return `false`, and the response ends
+# now, without the `close` event, so the browser's EventSource reconnects. A
+# body blocked elsewhere keeps running until it next sends or checks `isopen`;
+# `_serve_sse`'s own ending afterwards finds this one done.
+function _end_sse_early!(sse::SSEStream, stream)
+    close(sse)
+    _end_sse_gzip!(sse)
+    _end_sse_response(stream)
 end
 
 # `serve(; compress)` (`_stream_handler` records it on the request) for an
