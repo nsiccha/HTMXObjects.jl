@@ -94,6 +94,25 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.281
+
+- A service slice serves its own `@ws` and `@sse` routes and streamed Markdown
+  answers. List them in the slice's public `routes` (or `compile`);
+  `service_plan` no longer refuses them there, and still refuses them as
+  `internal` operations or forwarding boundaries, because calls between
+  services stay buffered. On a `ServiceRuntime` they run under its middleware
+  and statistics: a finished `@ws` session counts as status 101, and a stream
+  route's latency is the length of its sessions. An event stream or streamed
+  answer carries the runtime's `X-HTMXO-Service-Generation` and `X-Request-ID`
+  on the head it writes. `service_observations` snapshots add `streams`, the
+  open `@ws` sessions and `@sse` streams, and the monitor shows them.
+- `drain_service!(runtime; timeout, stream_grace=min(5, timeout))` refuses new
+  stream connections at once and gives open `@ws` sessions and `@sse` streams
+  `stream_grace` seconds to end. Then it ends each one: a WebSocket gets close
+  code 1001 (Going Away), and an event stream ends without the `close` event,
+  so the browser reconnects. Buffered requests and streamed answers are still
+  never cut.
+
 ## 0.1.280
 
 - A warm browser navigation (`prewarm_routes!(...; operations=true)` and

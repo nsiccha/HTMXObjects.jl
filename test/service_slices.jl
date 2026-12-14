@@ -846,3 +846,152 @@ end
         end
     end
 end
+
+@testitem "service slices serve their own streams, keep dispatch buffered and end streams on drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server, :sse, :ws] begin
+    const KEPT_GATE = Base.Event()
+    const FOREVER_EXITED = Ref(false)
+    @htmx struct SliceStreamFixture
+        @ws echo(; suffix::String="") = for msg in __ws__
+            HTTP.WebSockets.send(__ws__, String(msg) * suffix)
+        end
+        @sse ticks(; n::Int=2) = begin
+            for i in 1:n
+                HTTP.WebSockets.send(__sse__, "tick $i")
+            end
+            "done $n"
+        end
+        @sse forever() = begin
+            while isopen(__sse__)
+                HTTP.WebSockets.send(__sse__, "beat")
+                sleep(0.02)
+            end
+            FOREVER_EXITED[] = true
+            nothing
+        end
+        @fresh @get kept() = begin
+            send_ahead("first part"; keep=true)
+            wait(KEPT_GATE)
+            "last part\n"
+        end
+        @post upload(; text::String) = string(ncodeunits(text))
+        @fresh @get status() = "ok"
+    end
+
+    # A stream answers its own public connection; a buffered call cannot.
+    @test_throws ArgumentError service_plan(SliceStreamFixture,
+        [ServiceSlice(:a; routes=[:status], internal=[:ticks])])
+    @test_throws ArgumentError service_plan(SliceStreamFixture, [
+        ServiceSlice(:a; routes=[:status], forwards=[:echo => :b]),
+        ServiceSlice(:b; routes=[:echo])])
+    plan = service_plan(SliceStreamFixture, [
+        ServiceSlice(:streams; routes=[:echo, :ticks, :forever, :kept, :upload, :status],
+            compile=[:echo, :ticks, :status]),
+        ServiceSlice(:caller; routes=[:upload], forwards=[:upload => :streams])])
+    app = SliceStreamFixture()
+    streams = ServiceRuntime(plan, :streams, app; token="secret", contract="v1")
+    precompile_routes!(plan, :streams)
+    port = free_port()
+    base = "http://127.0.0.1:$port"
+    caller = ServiceRuntime(plan, :caller, app; token="secret", contract="v1",
+        endpoints=Dict(:streams => base))
+    serve(streams; port, async=true, access_log=nothing, operation_log=nothing,
+        runtime_tracking=false)
+    frames(body) = filter(f -> !isempty(f) && !startswith(f, ":"), split(body, "\n\n"))
+    read_limit = pkgversion(HTTP) >= v"2" ? (; request_timeout=30) : (; readtimeout=30)
+    within(f, seconds) = (task = @async f(); timedwait(() -> istaskdone(task), seconds) === :ok ?
+        fetch(task) : error("timed out after $seconds s"))
+    try
+        received = HTTP.WebSockets.open("ws://127.0.0.1:$port/echo?suffix=!") do ws
+            HTTP.WebSockets.send(ws, "ping")
+            String(HTTP.WebSockets.receive(ws))
+        end
+        @test received == "ping!"
+        # The event stream's own head carries the runtime's provenance.
+        r = HTTP.get("$base/ticks?n=2"; retry=false, read_limit...)
+        @test r.status == 200
+        @test HTTP.header(r, "X-HTMXO-Service-Generation") == streams.generation
+        @test !isempty(HTTP.header(r, "X-Request-ID", ""))
+        @test frames(String(r.body)) == ["data: tick 1", "data: tick 2",
+            "event: done\ndata: done 2", "event: close\ndata: "]
+        # A streamed Markdown answer arrives part by part.
+        early = Channel{String}(1)
+        kept_text = Ref("")
+        kept = @async HTTP.open("GET", "$base/kept", ["Accept" => "text/markdown"]) do io
+            response = HTTP.startread(io)
+            seen = UInt8[]
+            while !eof(io)
+                append!(seen, readavailable(io))
+                if isempty(kept_text[]) && occursin("first part", String(copy(seen)))
+                    kept_text[] = String(copy(seen))
+                    put!(early, HTTP.header(response, "X-HTMXO-Service-Generation", ""))
+                end
+            end
+            kept_text[] = String(seen)
+        end
+        @test within(() -> take!(early), 30) == streams.generation
+        @test !istaskdone(kept)
+        @test !occursin("last part", kept_text[])
+        notify(KEPT_GATE)
+        @test within(() -> fetch(kept), 30).status == 200
+        @test occursin("last part", kept_text[])
+        # A chunked request body reaches the route whole; a forwarded call
+        # to the owning service stays a buffered request.
+        uploaded = HTTP.open("POST", "$base/upload",
+                ["Content-Type" => "application/x-www-form-urlencoded"]) do io
+            write(io, "text=")
+            write(io, "hello")
+        end
+        @test uploaded.status == 200
+        forwarded = caller(HTTP.Request("POST", "/upload",
+            ["Content-Type" => "application/x-www-form-urlencoded"], "text=abcdef"))
+        @test forwarded.status == 200
+        @test String(forwarded.body) == "6"
+        operations = service_observations(streams).snapshot.operations
+        socket = only(filter(o -> o.path == "/echo", operations))
+        @test socket.verb === :WEBSOCKET
+        @test socket.lifetime.completed == 1
+        @test socket.lifetime.failures == 0
+        @test only(filter(o -> o.path == "/upload", operations)).lifetime.completed == 2
+
+        # Draining refuses new streams and ends open ones after the grace.
+        opened = Channel{Symbol}(2)
+        socket_end = @async HTTP.WebSockets.open("ws://127.0.0.1:$port/echo") do ws
+            HTTP.WebSockets.send(ws, "hi")
+            HTTP.WebSockets.receive(ws)
+            put!(opened, :ws)
+            try
+                HTTP.WebSockets.receive(ws)
+                :message
+            catch err
+                err isa HTTP.WebSockets.WebSocketError || rethrow()
+                err.message.code
+            end
+        end
+        event_text = Ref("")
+        event_end = @async HTTP.open("GET", "$base/forever") do io
+            HTTP.startread(io)
+            seen = UInt8[]
+            append!(seen, readavailable(io))
+            put!(opened, :sse)
+            while !eof(io)
+                append!(seen, readavailable(io))
+            end
+            event_text[] = String(seen)
+        end
+        @test sort!([within(() -> take!(opened), 30) for _ in 1:2]) == [:sse, :ws]
+        @test timedwait(() -> service_observations(streams).snapshot.streams == 2, 10) === :ok
+        @test drain_service!(streams; timeout=20, stream_grace=0.2)
+        @test within(() -> fetch(socket_end), 30) == 1001
+        @test within(() -> fetch(event_end), 30).status == 200
+        # Ended without the `close` event, so a browser's EventSource reconnects.
+        @test "data: beat" in frames(event_text[])
+        @test !occursin("event: close", event_text[])
+        @test timedwait(() -> FOREVER_EXITED[], 10) === :ok
+        @test service_observations(streams).snapshot.streams == 0
+        @test HTTP.get("$base/status"; retry=false, status_exception=false, read_limit...).status == 503
+        @test_throws Exception HTTP.WebSockets.open(_ -> nothing, "ws://127.0.0.1:$port/echo")
+    finally
+        notify(KEPT_GATE)
+        terminate()
+    end
+end

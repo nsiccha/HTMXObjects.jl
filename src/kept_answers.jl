@@ -257,6 +257,7 @@ function _start_kept_response!(s::_KeptStream)
         HTTP.setheader(stream, "Content-Type" => _MARKDOWN_CONTENT_TYPE)
         gzip = _sse_gzip_headers!(stream, s.request)
         _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
+        _stamp_stream_head!(stream, s.request)
         HTTP.startwrite(stream)
         s.writer = SSEStream(stream, s.request; gzip)
         true

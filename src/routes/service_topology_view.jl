@@ -11,8 +11,10 @@ function _service_observation_state(observation, now, stale_after)
         "incompatible" => "Contract mismatch", "invalid" => "Invalid observation"), status, status)
     now - _service_get(observation, :checked_at, 0) > stale_after && return "Stale observation"
     snapshot = _service_get(observation, :snapshot)
-    _service_get(snapshot, :accepting, false) || return "Responding · draining"
-    _service_get(snapshot, :active, 0) > 0 ? "Responding · active" : "Responding · idle"
+    streams = _service_get(snapshot, :streams, 0)
+    suffix = streams > 0 ? string(" · ", streams, streams == 1 ? " open stream" : " open streams") : ""
+    _service_get(snapshot, :accepting, false) || return "Responding · draining" * suffix
+    (_service_get(snapshot, :active, 0) > 0 ? "Responding · active" : "Responding · idle") * suffix
 end
 
 function _service_metric_table(metric)

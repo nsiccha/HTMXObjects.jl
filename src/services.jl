@@ -10,7 +10,9 @@ Collections use the same descriptors, names, URLs and regexes as
 pairs: calls to these routes cross an explicit HTTP boundary instead of running
 locally. `compile` defaults to the local public and internal routes and may
 include other, unexposed operations. `owns` names application resources whose
-initialization and writes belong to this service alone.
+initialization and writes belong to this service alone. `@ws` and `@sse`
+routes may be public `routes` (and compiled), never `internal` or forwarded:
+those are buffered calls.
 
 Selections may overlap and need not cover the application. Pure Julia property
 calls remain local; this does not rewrite arbitrary calls into RPC. Use
@@ -213,9 +215,11 @@ function service_plan(root::Type, slices; resources=[])
         end
         compile = slice.compile === nothing ? copy(local_routes) :
                   _service_resolve_lazy!(inv_ref, root, slice.compile)
-        for group in (public, internal, compile), route in group
+        # A stream answers its own public connection; `dispatch`, local or
+        # from a peer, is a buffered call and cannot consume one.
+        for route in internal
             route.verb in (:SSE, :WEBSOCKET) && throw(ArgumentError(
-                "service slices currently support buffered HTTP operations, not $(route.verb) $(route.path)"))
+                "$(route.verb) $(route.path) can only be a public route of service $(slice.name): internal operations are buffered dispatch calls"))
         end
         push!(plans, (; name=slice.name, public, internal, local_routes,
                        forwards, compile, owns=copy(slice.owns)))
@@ -470,6 +474,10 @@ function _service_measure(f, service, key, req)
         end
         status = response.status
         response
+    catch err
+        # A finished `@ws` session: the connection switched protocols.
+        err isa _WebSocketClosed && (status = 101)
+        rethrow()
     finally
         seconds = (time_ns() - started) / 1.0e9
         lock(service.lock) do
@@ -497,9 +505,11 @@ provided application `middleware`, as do public requests.
 share a nonempty deployment `token` and an explicit `contract` version. The
 reserved service headers are accepted only with that token; a peer may call
 only the boundaries its slice declares. Identity headers propagate through
-nested dispatch, along with audience, language and request ID. A service is
-buffered and blocking: no poll token can outlive its process. HTTP failures
-surface as 502 and mutations are never retried automatically.
+nested dispatch, along with audience, language and request ID. Operations are
+blocking: no poll token can outlive its process. A slice's public `@ws` and
+`@sse` routes and streamed Markdown answers stream on the public connection;
+calls between services, local or forwarded `dispatch`, stay buffered. HTTP
+failures surface as 502 and mutations are never retried automatically.
 `request_timeout` bounds each peer call (overall deadline on HTTP 2; read timeout
 rounded up to whole seconds on HTTP 1). Arbitrary application context and
 `StaticExport` do not cross peers.
@@ -536,6 +546,10 @@ mutable struct ServiceRuntime
     metrics::Union{Nothing,Dict{Tuple{Symbol,String},_ServiceMetric}}
     started_at::Float64
     monitors::Dict{String,Function}
+    # Open `@ws` sessions and `@sse` streams: how to end each one early.
+    streams::Dict{Int,Any}
+    next_stream::Int
+    ending_streams::Bool
 end
 
 struct _ServiceStaticResponse
@@ -643,19 +657,26 @@ function _service_parent_path(p::String)::String
 end
 
 function _service_register_route!(router, @nospecialize(route), handler)
-    # Include the same trailing-default URL variants as the registrar.
-    path_params = NamedTuple[]
-    for p in route.params
-        p.source === :path && !p.inherited && push!(path_params, p)
-    end
-    paths = String[route.path::String]
-    for idx in lastindex(path_params):-1:firstindex(path_params)
-        p = path_params[idx]
-        p.required && break
-        endswith(last(paths), "/{" * string(p.name) * "}") || break
-        push!(paths, _service_parent_path(last(paths)))
-    end
+    # Include the same URLs as the registrar: `@ws` and `@sse` routes answer
+    # GET requests at their full path, other routes also at the paths that
+    # leave out trailing path parameters with defaults.
     verb = string(route.verb::Symbol)
+    stream_verb = get(_TRANSPORT_HTTP_METHODS, verb, nothing)
+    paths = String[route.path::String]
+    if stream_verb === nothing
+        path_params = NamedTuple[]
+        for p in route.params
+            p.source === :path && !p.inherited && push!(path_params, p)
+        end
+        for idx in lastindex(path_params):-1:firstindex(path_params)
+            p = path_params[idx]
+            p.required && break
+            endswith(last(paths), "/{" * string(p.name) * "}") || break
+            push!(paths, _service_parent_path(last(paths)))
+        end
+    else
+        verb = stream_verb
+    end
     for path in paths
         HTTP.register!(router, verb, isempty(path) ? "/" : path, handler)
     end
@@ -725,7 +746,7 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         Dict{Symbol,HTTP.Router}(), addresses, peers, String(token), String(contract),
         Random.randstring(24), collect(middleware), String[h for h in identity_headers],
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
-        Dict{String,Function}())
+        Dict{String,Function}(), Dict{Int,Any}(), 0, false)
     # Unknown routes still pass through application policy, but never allocate
     # a metric keyed by an arbitrary caller-controlled URL.
     service.public = _service_empty_router(service)
@@ -930,6 +951,8 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         ["Retry-After" => "1", "X-HTMXO-Service-Generation" => service.generation],
         "Service is draining.\n")
     try
+        # A stream route stamps its own head and registers its session here.
+        req.context[:htmxo_streams] = service
         router = service.public
         if any(h -> _service_header(first(h)), req.headers)
             caller = _service_authenticate!(service, req)
@@ -954,6 +977,37 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         end
     end
 end
+
+# The provenance a stream route stamps on the head it writes itself.
+function _stream_head_headers(service::ServiceRuntime, req::HTTP.Request)
+    headers = ["X-HTMXO-Service-Generation" => service.generation]
+    id = HTTP.header(req, "X-Request-ID", "")
+    isempty(id) || push!(headers, "X-Request-ID" => String(id))
+    headers
+end
+
+# A session that opens after `drain_service!` ended the open ones is ended at
+# once: it was admitted before draining began, so it gets no grace of its own.
+function _stream_session_open!(service::ServiceRuntime, end_early)
+    id, ending = lock(service.lock) do
+        id = (service.next_stream += 1)
+        service.streams[id] = end_early
+        id, service.ending_streams
+    end
+    ending && _service_end_stream(end_early)
+    id
+end
+
+_stream_session_close!(service::ServiceRuntime, id::Int) =
+    lock(() -> (delete!(service.streams, id); nothing), service.lock)
+
+# Ending a WebSocket waits up to five seconds for the client's close frame, so
+# each stream ends on its own task.
+_service_end_stream(end_early) = errormonitor(@async try
+    end_early()
+catch err
+    @debug "Ending a draining service stream failed" exception=(err, catch_backtrace())
+end)
 
 function _service_dispatch(req)
     scope = _SERVICE_SCOPE[]
@@ -1019,6 +1073,7 @@ function _service_snapshot(service)
         end for peer in sort!(collect(keys(grouped)))]
         (; generation=service.generation, started_at=service.started_at,
             accepting=service.accepting, active=service.active,
+            streams=length(service.streams),
             metrics=service.metrics !== nothing, window_seconds=60,
             operations, forwards)
     end
@@ -1045,6 +1100,8 @@ function _service_valid_snapshot(snapshot)
         _service_number(get(snapshot, "started_at", nothing)) &&
         get(snapshot, "accepting", nothing) isa Bool && get(snapshot, "metrics", nothing) isa Bool &&
         get(snapshot, "active", nothing) isa Integer && snapshot["active"] >= 0 &&
+        (!haskey(snapshot, "streams") || (snapshot["streams"] isa Integer &&
+            !(snapshot["streams"] isa Bool) && snapshot["streams"] >= 0)) &&
         get(snapshot, "window_seconds", nothing) == 60 || return false
     operations, forwards = get(snapshot, "operations", nothing), get(snapshot, "forwards", nothing)
     operations isa AbstractVector && forwards isa AbstractVector || return false
@@ -1124,7 +1181,10 @@ never interpreted as zero traffic. Successful remote snapshots are plain JSON
 records (string keys); local snapshots are named tuples. Both share the schema.
 
 Snapshots contain the process `generation`, `started_at`, `accepting`, `active`,
-`metrics`, per-route `operations` and per-destination `forwards`. Each metric
+`streams` (open `@ws` sessions and `@sse` streams, which also count as active;
+absent from older peers), `metrics`, per-route `operations` and per-destination
+`forwards`. A stream route's latency is the length of its sessions, and a
+finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
 (HTTP >=400 or thrown exceptions), client/server/exception/transport categories,
 and total/mean/maximum latency in seconds. Operations also retain active calls,
@@ -1422,29 +1482,52 @@ function mount_service_monitor!(service::ServiceRuntime; path="/services", timeo
 end
 
 """
-    drain_service!(service; timeout=30) -> Bool
+    drain_service!(service; timeout=30, stream_grace=min(5, timeout)) -> Bool
 
-Refuse new requests, then wait at most `timeout` seconds for active requests to
-finish. Return `true` only when no work remains. A `false` result leaves the
-service draining; outstanding requests retain ownership until they finish or
-their process exits. Calling this again continues waiting.
+Refuse new requests, including new `@ws` and `@sse` connections, then wait at
+most `timeout` seconds for active requests to finish. Return `true` only when
+no work remains. A `false` result leaves the service draining; outstanding
+requests retain ownership until they finish or their process exits. Calling
+this again continues waiting.
+
+Open `@ws` sessions and `@sse` streams get `stream_grace` seconds to end on
+their own. Then each one still open is ended: a WebSocket gets close code 1001
+(Going Away), and an event stream ends without the framework's `close` event,
+so a browser's `EventSource` reconnects (through a front, to the service's
+replacement). The stream's body sees the end at its next `send` or `isopen`
+check; until it returns, its request stays active. Buffered requests and
+streamed Markdown answers are never cut.
 """
-function drain_service!(service::ServiceRuntime; timeout::Real=30)
+function drain_service!(service::ServiceRuntime; timeout::Real=30,
+        stream_grace::Real=min(5, timeout))
     isfinite(timeout) && timeout >= 0 || throw(ArgumentError("timeout must be finite and nonnegative"))
+    isfinite(stream_grace) && 0 <= stream_grace <= timeout ||
+        throw(ArgumentError("stream_grace must be between 0 and timeout"))
+    started = time()
     lock(service.lock) do
         service.accepting = false
     end
-    timedwait(() -> lock(() -> service.active == 0, service.lock), timeout;
-              pollint=0.01) === :ok
+    idle() = lock(() -> service.active == 0, service.lock)
+    timedwait(idle, stream_grace; pollint=0.01) === :ok && return true
+    ending = lock(service.lock) do
+        service.ending_streams = true
+        collect(values(service.streams))
+    end
+    foreach(_service_end_stream, ending)
+    timedwait(idle, max(0.0, timeout - (time() - started)); pollint=0.01) === :ok
 end
 
 """
     serve(service::ServiceRuntime; kwargs...)
 
 Listen with this service's isolated router and the normal HTMXObjects HTTP
-pipeline. Service operations are blocking and buffered; automatic page prestart
-and the process-global operation stream are disabled. Put application policy in
-the runtime's `middleware`, so it applies to internal calls as well.
+pipeline. Service operations are blocking; automatic page prestart and the
+process-global operation stream are disabled. The slice's public `@ws` and
+`@sse` routes and streamed Markdown answers stream to their client, with the
+runtime's middleware, metrics and draining; `check_origin` applies to its
+WebSocket handshakes as for [`serve`](@ref). Request bodies, also chunked ones,
+reach a route whole. Put application policy in the runtime's `middleware`, so
+it applies to internal calls as well.
 """
 function serve(service::ServiceRuntime; prestart=false, operation_stream=false,
         revise=nothing, middleware=[], kwargs...)
