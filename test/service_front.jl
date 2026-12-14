@@ -87,6 +87,57 @@ end
     end
 end
 
+@testitem "a service front answers a backend's connection reset as a refusal" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    using Sockets
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontReset
+        @get status() = "ok"
+    end
+    plan = service_plan(FrontReset, [ServiceSlice(:writer; routes=[:status])])
+    # The backend accepts each connection, leaves the request unread and
+    # closes it: closing with unread input answers with a reset (RST), which
+    # HTTP.jl raises as a `SystemError`, not as an `HTTP.HTTPError`.
+    backend_port, front_port = free_port(), free_port()
+    listener = listen(Sockets.localhost, backend_port)
+    accepted = Threads.Atomic{Int}(0)
+    backend = @async while isopen(listener)
+        local connection = try
+            accept(listener)
+        catch
+            break
+        end
+        Threads.atomic_add!(accepted, 1)
+        @async (sleep(0.5); close(connection))
+    end
+    front = ServiceFront(plan; default=:writer, token="token", contract="v1",
+        targets=Dict(:writer => "http://127.0.0.1:$backend_port"))
+    refusal(response) = (response.status, HTTP.header(response, "X-HTMXO-Front-Status"),
+        HTTP.header(response, "X-HTMXO-Front-Outcome"))
+    request(method, headers=[], body=UInt8[]) = HTTP.request(method,
+        "http://127.0.0.1:$front_port/reset", headers, body;
+        retry=false, status_exception=false, request_timeout=30)
+    try
+        serve(front; port=front_port, async=true)
+        # The request reached the backend, so an unsafe one may have run.
+        @test refusal(request("POST", ["Content-Type" => "text/plain"], "text")) ==
+            (502, "backend_gone", "unknown")
+        @test refusal(request("GET")) == (503, "backend_gone", "known-clean")
+        upgrade = ["Connection" => "Upgrade", "Upgrade" => "websocket",
+            "Sec-WebSocket-Version" => "13", "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="]
+        @test refusal(request("GET", upgrade)) == (503, "backend_gone", "known-clean")
+        @test accepted[] >= 3
+        counts = front_observations(front).services[1].front
+        @test (counts.unknown, counts.known_clean) == (1, 2)
+    finally
+        close(front)
+        close(listener)
+        wait(backend)
+    end
+    end
+end
+
 @testitem "a service front gives writer and reader processes one address: routing, streams, read bounds, failures, live switch and drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import JSON
 
@@ -352,10 +403,13 @@ end
         end
         @test taken(socket_ready, socket) == "6.0"
         # A safe read is bounded at 2 s, extended while other requests are
-        # answered: keep the writer answering, so the bound waits for the kill.
+        # answered: keep the writer answering, so the bound waits for the kill
+        # and for the dead reader's refused connection, which takes about 2 s
+        # on Windows. `/overlap` is the reader's; a path no route matches goes
+        # to the default service, the writer, which answers 404.
         busy[] = true
         traffic = @async while busy[]
-            call("GET", "/overlap?x=1")
+            call("GET", "/unrouted")
             sleep(0.1)
         end
         safe = @async call("GET", "/held")
@@ -363,8 +417,6 @@ end
         kill(reader.process, Base.SIGKILL)
         @test timedwait(() -> process_exited(reader.process), 30) === :ok
         safe_answer = fetch(safe)
-        busy[] = false
-        wait(traffic)
         @test safe_answer.status == 503
         @test HTTP.header(safe_answer, "X-HTMXO-Front-Status") in ("backend_gone", "backend_unavailable")
         @test HTTP.header(safe_answer, "X-HTMXO-Front-Outcome") == "known-clean"
@@ -373,6 +425,8 @@ end
         @test !(cut_stream.text[] isa String && occursin("event: done", cut_stream.text[]))
         @test fetch(socket) == 1001
         @test refusal(call("GET", "/forecast")) == (503, "backend_unavailable", "known-clean")
+        busy[] = false
+        wait(traffic)
         counts = only(s for s in json(call("GET", "/services/observations"))["front"]["services"]
                       if s["service"] == "reader")["front"]
         @test counts["cut"] >= 1 && counts["unknown"] >= 1 && counts["websockets"] >= 2

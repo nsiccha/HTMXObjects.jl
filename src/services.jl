@@ -965,6 +965,13 @@ _service_credentials(service::ServiceRuntime, peer) =
     (service.token, service.contract, string(service.name))
 _service_identity_headers(service::ServiceRuntime) = service.identity_headers
 
+# A failure of the connection to a peer. HTTP.jl raises its own errors, but
+# passes a reset (RST) on a plain connection through as a `SystemError`.
+# HTTP.jl 2 names its error type `HTTP.HTTPError` and deprecates the 1.x name.
+const _SERVICE_HTTP_ERROR = isdefined(HTTP, :HTTPError) ? HTTP.HTTPError : HTTP.Exceptions.HTTPError
+_service_transport_error(err) = err isa _SERVICE_HTTP_ERROR ||
+    err isa SystemError || err isa Base.IOError || err isa EOFError
+
 function _service_forward_origin(service, peer, origin, expected_generation, req;
         request_timeout=service.request_timeout, generation_out::Union{Nothing,Base.RefValue{String}}=nothing)
     haskey(req.context, :htmxo_static_export) && throw(ArgumentError(
@@ -996,7 +1003,7 @@ function _service_forward_origin(service, peer, origin, expected_generation, req
         end
         HTTP.Response(response.status, _service_headers(response), response.body)
     catch err
-        err isa HTTP.Exceptions.HTTPError || rethrow()
+        _service_transport_error(err) || rethrow()
         scope = _SERVICE_SCOPE[]
         scope === nothing || (scope.transport[] = true)
         # No automatic retry: after a lost response a mutation may have committed.
