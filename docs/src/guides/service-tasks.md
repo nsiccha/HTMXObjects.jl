@@ -38,9 +38,9 @@ body. Every process can pass the same table: each runtime starts only the
 tasks its own slice declares, so the reader above starts nothing.
 [`start_service_tasks!`](@ref) refuses a declared task without an
 implementation, a name no service of the plan declares, and a second start
-while a task still runs. A task name belongs to one service of a plan, and its
-resource must be one that service owns; manifests carry the same declaration
-([Service packages](service-packages.md)).
+while a task still runs. A task on a resource belongs to one service of a
+plan, and its resource must be one that service owns; manifests carry the same
+declaration ([Service packages](service-packages.md)).
 
 ## Stopping
 
@@ -62,6 +62,47 @@ stopped = stop_service_tasks!(writer; timeout=10)
 
 Before another process starts the same tasks, wait for `true`: a resource must
 never have two running owners. A stopped task can be started again.
+
+## Local tasks
+
+Some background work writes no shared resource: a per-process health probe,
+or a refresher that rebuilds a service's in-memory caches. Declare such a task
+with its bare name, or as `name => nothing`. Any service may declare a local
+task, even one that owns nothing, and several services may declare the same
+name: each runs its own copy, and the monitor shows one row per service. A
+name cannot be a local task in one service and a resource's task in another.
+
+```@example service-tasks
+plan = service_plan(Journal, [
+    ServiceSlice(:writer; routes=[:append], owns=[:journal],
+        tasks=[:compactor => :journal, :watchdog]),
+    ServiceSlice(:reader; routes=[:latest], tasks=[:watchdog, :cache_refresher]),
+]; resources=[:journal => [:append]])
+
+writer = ServiceRuntime(plan, :writer, Journal(); token="t", contract="c")
+reader = ServiceRuntime(plan, :reader, Journal(); token="t", contract="c")
+idle = () -> while service_task_sleep(0.01) end
+tasks = [:compactor => idle, :watchdog => idle, :cache_refresher => idle]
+(writer=start_service_tasks!(writer, tasks), reader=start_service_tasks!(reader, tasks))
+```
+
+## The process's runtime
+
+Code outside any request, such as a data-layer write or a loop, often needs
+to know whether its process owns a resource, without a runtime passed to it. A
+process that runs one service registers its runtime once, with
+[`default_service_runtime!`](@ref), and such code asks
+`service_owns(default_service_runtime(), resource)`.
+[`default_service_runtime`](@ref) is `nothing` until a runtime is set, for
+example while the application still runs unsplit, and `service_owns` refuses
+`nothing`.
+
+```@example service-tasks
+default_service_runtime!(reader)
+owns_journal = service_owns(default_service_runtime(), :journal)
+default_service_runtime!(nothing)
+(owns_journal, stopped=stop_service_tasks!(writer; timeout=10) && stop_service_tasks!(reader; timeout=10))
+```
 
 ## Status and failures
 

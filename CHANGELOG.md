@@ -110,6 +110,24 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.284
+
+- A service can run background tasks that write no shared resource: local
+  tasks, declared by bare name (`ServiceSlice(...; tasks=[:watchdog,
+  :compactor => :journal])`, or `name => nothing`), in slices and manifests
+  alike. A service that owns nothing may declare them, and several services
+  may declare the same local task: each runs its own copy under that name, and
+  the monitor shows one row per service. A task on a resource still belongs to
+  one service of a plan, and one name cannot be both. Observation snapshots
+  and manifests record a local task's `resource` as `nothing` (JSON `null`).
+- `service_owns(runtime, resource)` answers ownership for the runtime's own
+  service.
+- `default_service_runtime!(runtime)` registers the process's runtime, and
+  `default_service_runtime()` returns it (`nothing` until set), so code that
+  runs outside any request asks `service_owns(default_service_runtime(),
+  resource)` without a runtime passed to it. `service_owns(nothing, resource)`
+  is an error naming the missing registration.
+
 ## 0.1.283
 
 - A service starts the background tasks it owns, and no others.
