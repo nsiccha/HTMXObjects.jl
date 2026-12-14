@@ -28,8 +28,17 @@ using TestItemRunner
         end
         seen_stopping[] = service_task_stopping()
     end
+    # A task the body starts itself sees the same stop request (documented on
+    # `service_task_stopping`).
+    child_saw_stop = Threads.Atomic{Bool}(false)
+    flusher() = wait(Threads.@spawn begin
+        while service_task_sleep(0.01)
+            Threads.atomic_add!(ticks[:flusher], 1)
+        end
+        child_saw_stop[] = service_task_stopping()
+    end)
     # One table for every process: each runtime starts only its own tasks.
-    table = [:compactor => loop(:compactor), :flusher => loop(:flusher), :refresher => loop(:refresher)]
+    table = [:compactor => loop(:compactor), :flusher => flusher, :refresher => loop(:refresher)]
 
     # Refusals start nothing.
     @test_throws ArgumentError start_service_tasks!(writer, [:compactor => loop(:compactor)])
@@ -50,6 +59,7 @@ using TestItemRunner
     @test stop_service_tasks!(writer; timeout=30)
     @test time() - started < 10
     @test seen_stopping[]
+    @test child_saw_stop[]
     @test states(writer) == Dict("compactor" => :stopped, "flusher" => :stopped)
     record = only(filter(t -> t.name === :compactor, service_observations(writer).snapshot.tasks))
     @test record.resource === :stream && record.starts == 1 && record.error === nothing
