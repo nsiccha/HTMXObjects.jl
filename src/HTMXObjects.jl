@@ -68,6 +68,9 @@ export poll_trigger, process_rss_bytes, system_load_panel,
 export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export service_peer, switch_service_peer!, drain_service_peer!
+export ServiceFront, ReadBound, front_target, switch_front_target!, drain_front_target!,
+    drain_front!, front_observations, front_activity, mount_front_route!, mount_front_monitor!,
+    mount_front_admin!
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
 export ReflectionRoutes, semantic_graph_view, application_descriptor,
     application_observations, application_explorer_view,
@@ -50652,6 +50655,7 @@ end
 include("routes/editor_routes.jl")
 include("services.jl")
 include("routes/service_topology_view.jl")
+include("service_front.jl")
 
 function __init__()
     # Per-process error log dir for caught route exceptions.
