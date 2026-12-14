@@ -49,7 +49,8 @@ Start the background tasks this runtime's service declares, and no others.
 `implementations` holds `task_name => f` pairs, where `f()` is the task's body,
 run in its own task (`Threads.@spawn`). One table can serve every process of a
 deployment: each runtime starts only the tasks its own slice declares (in
-`ServiceSlice(...; tasks)` or its manifest), on resources that slice owns. The
+`ServiceSlice(...; tasks)` or its manifest), on resources that slice owns, and
+its local tasks; a local task several services declare runs once in each. The
 call is separate from `serve`, so a standby process can load and warm without
 starting writers.
 
@@ -169,7 +170,7 @@ const _SERVICE_TASK_STATES = ("declared", "running", "stopping", "stopped", "fin
 
 function _service_valid_task(task)
     task isa AbstractDict && get(task, "name", nothing) isa AbstractString &&
-        get(task, "resource", nothing) isa AbstractString &&
+        haskey(task, "resource") && (task["resource"] === nothing || task["resource"] isa AbstractString) &&
         get(task, "state", nothing) in _SERVICE_TASK_STATES &&
         all(k -> haskey(task, k) && _service_optional_number(task[k]), ("started_at", "ended_at")) &&
         get(task, "starts", nothing) isa Integer && !(task["starts"] isa Bool) && task["starts"] >= 0 &&
