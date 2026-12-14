@@ -179,7 +179,8 @@ resources used by effectful reads too.
 The plan preserves full mount/parameter descriptors, distinguishes public,
 internal, forwarded and compile-only routes, and retains all package definitions.
 It neither constructs the root nor executes a property. Unknown selections,
-missing destinations and conflicting owners are errors.
+missing destinations, conflicting owners and a task name declared by two
+services are errors.
 
 Each slice's `execution` and `compilation` fields are DynamicObjects declaration
 selections: required IDs, external boundaries, containing context, original
