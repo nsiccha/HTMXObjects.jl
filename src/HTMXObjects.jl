@@ -41498,33 +41498,308 @@ number_control_script() = h.script(Raw(raw"""
 })();
 """))
 
-# An answer's first element as its opening tag alone builds it, for the page
-# scripts that tell a Treebars poller or terminal answer from any other by that
-# element's class (`live_refresh_script`, `auto_terminal_script`). Parsing the
-# whole answer to read one element was a full HTML parse of every swapped
-# answer on top of htmx's own parse of the same string — 95–166 ms for a 4–8 MB
-# answer at 4× CPU throttle, up to twice per swap (snag
-# `serve-a-large-ag-b3caa84b`). An HTML parser builds an element from its start
-# tag whatever follows it, so parsing that tag alone yields the element the
-# whole answer opens with. The tag is matched strictly: HTML whitespace, then a
-# start tag whose attribute names hold no quote and whose values are quoted, or
-# unquoted without quotes, `=`, `<`, `>` or a backtick — where the tokenizer
-# ends the tag at the same `>`. Anything else (text, a comment or a doctype
-# first, a malformed tag) gives `null`, and so does a `table`, before which a
-# parser moves misnested content: the caller then parses the whole answer. So
-# does a tag longer than `OPENING_TAG_MAX`: the pattern keeps backtracking
-# state per attribute, and an opening tag of millions of attributes overflowed
-# V8's regular-expression stack (measured on Chrome 151).
+# An answer's first element as its opening tag alone builds it, and a fast
+# HTML5-sound unwrapper for its inner markup, for the page scripts that tell a
+# Treebars poller or terminal answer from any other by that element's class and
+# unwrap a single-root terminal without a throwaway `<template>` DOM parse plus
+# `.innerHTML` serialization (`live_refresh_script`, `auto_terminal_script`).
+# Parsing the whole answer to read or unwrap one element was a full HTML parse
+# on top of htmx's own parse of the same string — 95–166 ms for a 4–8 MB answer
+# at 4× CPU throttle, and ~12–14 ms for a 1.28 MB simulator push (snags
+# `serve-a-large-ag-b3caa84b`, `live-refresh-ter-a3a15a04`). An HTML parser
+# builds an element from its start tag whatever follows it, so parsing that tag
+# alone yields the element the whole answer opens with. The tag is matched
+# strictly: HTML whitespace, then a start tag whose attribute names hold no
+# quote and whose values are quoted, or unquoted without quotes, `=`, `<`, `>`
+# or a backtick — where the tokenizer ends the tag at the same `>`. Anything
+# else (text, a comment or a doctype first, a malformed tag) gives `null`, and
+# so does a `table`, before which a parser moves misnested content: the caller
+# then parses the whole answer. So does a tag longer than `OPENING_TAG_MAX`:
+# the pattern keeps backtracking state per attribute, and an opening tag of
+# millions of attributes overflowed V8's regular-expression stack (measured on
+# Chrome 151).
+#
+# `unwrapOpening(s, head)` slices between `head.end` and the matching trailing
+# `</tag>` ONLY after proving that the opening tag stays open all the way to
+# that closing tag with no trailing siblings (including OOB siblings placed
+# outside the wrapper), no unclosed comments/rawtext/scripts, no implicit-close
+# or foster-parenting divergence, and no HTML5 scoping mismatch — using a
+# zero-regex attribute scanner (O(1) stack on arbitrary attribute counts) and
+# single-pass nesting verification. Any shape outside the verified well-nested
+# subset returns `null`, so the caller falls back to full `<template>` parsing.
 _opening_element_js() = raw"""
   var OPENING_TAG = /^[\t\n\f\r ]*<[A-Za-z][^\t\n\f\r \/>]*(?:[\t\n\f\r ]+[^\t\n\f\r "'>\/=]+(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r "'=<>`]+))?)*[\t\n\f\r ]*\/?>/;
   var OPENING_TAG_MAX = 65536;
-  function openingElement(s) {
+  function openingTag(s) {
     var m = typeof s === 'string' ? OPENING_TAG.exec(s.slice(0, OPENING_TAG_MAX)) : null;
     if (!m) return null;
     var t = document.createElement('template');
     t.innerHTML = m[0];
     var el = t.content.firstElementChild;
-    return el && el.localName !== 'table' ? el : null;
+    return el && el.localName !== 'table' ? { el: el, end: m[0].length } : null;
+  }
+  function openingElement(s) {
+    var h = openingTag(s);
+    return h ? h.el : null;
+  }
+  var UNWRAP_TAGS = { div:1, section:1, article:1, main:1, aside:1, header:1, footer:1, nav:1, tbody:1, tr:1, colgroup:1 };
+  var VOID_TAGS = { area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1 };
+  var RAW_TAGS = { style:1, textarea:1, title:1, xmp:1, iframe:1, noembed:1, noframes:1 };
+  var BAIL_TAGS = { plaintext:1, frameset:1, frame:1, body:1, html:1, head:1, noscript:1, math:1, applet:1, marquee:1, object:1, basefont:1, bgsound:1, keygen:1, image:1, isindex:1 };
+  var NON_NEST = { button:1, a:1, nobr:1, form:1, select:1 };
+  var TABLE_CHILD = { tbody:1, thead:1, tfoot:1, caption:1, colgroup:1 };
+  var TABLE_CONTEXT = { table:1, tbody:1, thead:1, tfoot:1, tr:1, colgroup:1 };
+  var SVG_UNSAFE = {
+    svg:1, math:1, foreignobject:1, desc:1, title:1, style:1, script:1, template:1,
+    b:1, big:1, blockquote:1, body:1, br:1, center:1, code:1, dd:1, div:1, dl:1, dt:1,
+    em:1, embed:1, font:1, h1:1, h2:1, h3:1, h4:1, h5:1, h6:1, head:1, hr:1, i:1,
+    img:1, li:1, listing:1, menu:1, meta:1, nobr:1, ol:1, p:1, pre:1, ruby:1, s:1,
+    small:1, span:1, strong:1, strike:1, sub:1, sup:1, table:1, tt:1, u:1, ul:1, var:1,
+    html:1, frameset:1, plaintext:1, textarea:1, xmp:1, iframe:1, noembed:1, noframes:1, noscript:1
+  };
+  var COMMENT_END_RE = /--!?>/g;
+  // Built dynamically so an inline `<script>` never contains a literal end-script tag.
+  var SCRIPT_CLOSE_RE = new RegExp('<' + '/script(?=[\\t\\n\\f\\r \\/>])', 'gi');
+  var RAW_CLOSE_RES = {};
+  Object.keys(RAW_TAGS).forEach(function(k) {
+    RAW_CLOSE_RES[k] = new RegExp('<' + '/' + k + '(?=[\\t\\n\\f\\r \\/>])', 'gi');
+  });
+  function isHtmlWs(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12;
+  }
+  var tagSelfClosed = false;
+  function scanStartTagEnd(s, pos, limit) {
+    tagSelfClosed = false;
+    var c = s.charCodeAt(pos);
+    if (c === 62) return pos + 1;
+    var i = pos;
+    while (i < limit) {
+      c = s.charCodeAt(i);
+      if (c === 62) return i + 1;
+      if (isHtmlWs(c)) { i++; continue; }
+      if (c === 47) {
+        if (i + 1 < limit && s.charCodeAt(i + 1) === 62) {
+          tagSelfClosed = true;
+          return i + 2;
+        }
+        return -1;
+      }
+      if (c === 34 || c === 39) return -1;
+      i++;
+      while (i < limit) {
+        c = s.charCodeAt(i);
+        if (c === 61 || c === 62 || isHtmlWs(c) || c === 47) break;
+        if (c === 34 || c === 39) return -1;
+        i++;
+      }
+      while (i < limit && isHtmlWs(s.charCodeAt(i))) i++;
+      if (i < limit && s.charCodeAt(i) === 61) {
+        i++;
+        while (i < limit && isHtmlWs(s.charCodeAt(i))) i++;
+        if (i >= limit) return -1;
+        c = s.charCodeAt(i);
+        if (c === 34) {
+          var q = s.indexOf('"', i + 1);
+          if (q === -1 || q >= limit) return -1;
+          i = q + 1;
+        } else if (c === 39) {
+          var q = s.indexOf("'", i + 1);
+          if (q === -1 || q >= limit) return -1;
+          i = q + 1;
+        } else {
+          var vStart = i;
+          while (i < limit) {
+            c = s.charCodeAt(i);
+            if (c === 62 || isHtmlWs(c)) break;
+            if (c === 34 || c === 39 || c === 61 || c === 60 || c === 96) return -1;
+            i++;
+          }
+          if (i === vStart) return -1;
+        }
+      }
+    }
+    return -1;
+  }
+  function scanRawEnd(s, re, pos, limit) {
+    re.lastIndex = pos;
+    var m = re.exec(s);
+    if (!m) return -1;
+    var j = re.lastIndex;
+    while (j < limit && isHtmlWs(s.charCodeAt(j))) j++;
+    if (j >= limit || s.charCodeAt(j) !== 62) return -1;
+    return j + 1;
+  }
+  function unwrapOpening(s, head) {
+    if (!head || !head.el) return null;
+    var tag = head.el.localName;
+    if (!UNWRAP_TAGS[tag]) return null;
+    var openEnd = head.end;
+    var end = s.length;
+    while (end > openEnd && isHtmlWs(s.charCodeAt(end - 1))) end--;
+    if (end <= openEnd || s.charCodeAt(end - 1) !== 62) return null;
+    var j = end - 1;
+    while (j > openEnd && isHtmlWs(s.charCodeAt(j - 1))) j--;
+    var closeStart = j - tag.length - 2;
+    if (closeStart < openEnd) return null;
+    if (s.charCodeAt(closeStart) !== 60 || s.charCodeAt(closeStart + 1) !== 47) return null;
+    if (s.slice(closeStart + 2, j).toLowerCase() !== tag) return null;
+    var rootTable = !!TABLE_CONTEXT[tag];
+    var stack = [tag];
+    var nonNestCount = {};
+    var svgDepth = 0;
+    var i = openEnd;
+    while (true) {
+      var lt = s.indexOf('<', i);
+      var top = stack[stack.length - 1];
+      if (rootTable && stack.length === 1) {
+        var textEnd = (lt === -1 || lt > closeStart) ? closeStart : lt;
+        for (var t = i; t < textEnd; t++) {
+          if (!isHtmlWs(s.charCodeAt(t))) return null;
+        }
+      }
+      if (lt === -1 || lt >= closeStart) break;
+      i = lt;
+      var c = s.charCodeAt(i + 1);
+      if (c === 47) {
+        var nc = s.charCodeAt(i + 2);
+        if (!((nc >= 97 && nc <= 122) || (nc >= 65 && nc <= 90))) return null;
+        var upper = nc <= 90;
+        var k = i + 3;
+        while (k < closeStart) {
+          var ch = s.charCodeAt(k);
+          if (ch === 62 || isHtmlWs(ch) || ch === 47) break;
+          if (ch >= 65 && ch <= 90) upper = true;
+          k++;
+        }
+        var ename = s.slice(i + 2, k);
+        if (upper) ename = ename.toLowerCase();
+        while (k < closeStart && isHtmlWs(s.charCodeAt(k))) k++;
+        if (k >= closeStart || s.charCodeAt(k) !== 62) return null;
+        if (stack.length <= 1 || top !== ename) return null;
+        stack.pop();
+        if (svgDepth > 0) {
+          if (ename === 'svg') svgDepth--;
+        } else if (NON_NEST[ename]) {
+          nonNestCount[ename]--;
+        }
+        i = k + 1;
+        continue;
+      }
+      if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) {
+        var upper = c <= 90;
+        var k = i + 2;
+        while (k < closeStart) {
+          var ch = s.charCodeAt(k);
+          if (ch === 62 || isHtmlWs(ch) || ch === 47) break;
+          if (ch >= 65 && ch <= 90) upper = true;
+          k++;
+        }
+        var name = s.slice(i + 1, k);
+        if (upper) name = name.toLowerCase();
+        var nextIdx = scanStartTagEnd(s, k, closeStart);
+        if (nextIdx === -1) return null;
+        if (svgDepth > 0) {
+          if (SVG_UNSAFE[name]) return null;
+          if (!tagSelfClosed) stack.push(name);
+          i = nextIdx;
+          continue;
+        }
+        if (VOID_TAGS[name]) {
+          if (name === 'col') {
+            if (top !== 'colgroup' && top !== 'template') return null;
+          } else if (TABLE_CONTEXT[top]) {
+            return null;
+          }
+          i = nextIdx;
+          continue;
+        }
+        if (BAIL_TAGS[name]) return null;
+        if (name === 'script') {
+          if (top === 'colgroup') return null;
+          var scEnd = scanRawEnd(s, SCRIPT_CLOSE_RE, nextIdx, closeStart);
+          if (scEnd === -1) return null;
+          var esc = s.indexOf('<!--', nextIdx);
+          if (esc !== -1 && esc < scEnd) return null;
+          i = scEnd;
+          continue;
+        }
+        if (RAW_TAGS[name]) {
+          if (TABLE_CONTEXT[top]) return null;
+          var rawEnd = scanRawEnd(s, RAW_CLOSE_RES[name], nextIdx, closeStart);
+          if (rawEnd === -1) return null;
+          i = rawEnd;
+          continue;
+        }
+        if (name === 'svg') {
+          if (TABLE_CONTEXT[top]) return null;
+          if (!tagSelfClosed) {
+            stack.push('svg');
+            svgDepth++;
+          }
+          i = nextIdx;
+          continue;
+        }
+        if (NON_NEST[name]) {
+          if (nonNestCount[name] > 0) return null;
+          nonNestCount[name] = (nonNestCount[name] || 0) + 1;
+        }
+        if (top === 'select') {
+          if (name !== 'option' && name !== 'optgroup' && name !== 'hr' && name !== 'template') return null;
+        } else if (top === 'optgroup') {
+          if (name !== 'option' && name !== 'template') return null;
+        } else if (top === 'option') {
+          if (name === 'option' || name === 'optgroup' || name === 'select') return null;
+        }
+        if (name === 'option') {
+          if (top !== 'select' && top !== 'optgroup' && top !== 'datalist' && top !== 'template') return null;
+        } else if (name === 'optgroup') {
+          if (top !== 'select' && top !== 'template') return null;
+        } else if (name === 'td' || name === 'th') {
+          if (top !== 'tr' && top !== 'template') return null;
+        } else if (name === 'tr') {
+          if (top !== 'tbody' && top !== 'thead' && top !== 'tfoot' && top !== 'table' && top !== 'template') return null;
+        } else if (TABLE_CHILD[name]) {
+          if (top !== 'table' && top !== 'template') return null;
+        } else if (name === 'li') {
+          if (top !== 'ul' && top !== 'ol' && top !== 'menu' && top !== 'template') return null;
+        } else if (name === 'dt' || name === 'dd') {
+          var gp = stack.length >= 2 ? stack[stack.length - 2] : '';
+          if (top !== 'dl' && !(top === 'div' && gp === 'dl') && top !== 'template') return null;
+        } else if (name === 'rp' || name === 'rt') {
+          if (top !== 'ruby' && top !== 'rtc' && top !== 'template') return null;
+        } else if (name === 'rb' || name === 'rtc') {
+          if (top !== 'ruby' && top !== 'template') return null;
+        } else if (name === 'table') {
+          if (TABLE_CONTEXT[top]) return null;
+        }
+        if (TABLE_CONTEXT[top]) {
+          if (top === 'colgroup') {
+            if (name !== 'template') return null;
+          } else if (name !== 'tr' && name !== 'td' && name !== 'th' && !TABLE_CHILD[name] && name !== 'template') {
+            return null;
+          }
+        }
+        stack.push(name);
+        i = nextIdx;
+        continue;
+      }
+      if (c === 33) {
+        if (s.charCodeAt(i + 2) === 45 && s.charCodeAt(i + 3) === 45) {
+          var c4 = s.charCodeAt(i + 4);
+          if (c4 === 62 || (c4 === 45 && s.charCodeAt(i + 5) === 62)) return null;
+          COMMENT_END_RE.lastIndex = i + 4;
+          var cm = COMMENT_END_RE.exec(s);
+          if (!cm || cm.index >= closeStart) return null;
+          i = COMMENT_END_RE.lastIndex;
+          continue;
+        }
+        return null;
+      }
+      if (c === 63) return null;
+      i++;
+    }
+    if (stack.length !== 1) return null;
+    return s.slice(openEnd, closeStart);
   }
 """
 
@@ -41602,7 +41877,9 @@ inherit, unlike `hx-swap`, so it is safe on aggregate wrappers). Detection
 uses the same Treebars markers the poller/terminal already carry
 (`treebar-poller` vs `treebar-terminal-content`), on the answer's first
 element as its opening tag reads, so telling a large answer apart costs no
-parse of it; a diverted terminal is parsed once, to take out its content.
+parse of it; a single-root diverted terminal is unwrapped directly without a
+throwaway DOM parse before `htmx.swap` parses it once, falling back to full
+parsing only for nested wrappers, trailing siblings or non-well-nested HTML.
 Include once per page; the `htmx()` shell installs it alongside the Treebars
 assets.
 
@@ -41672,16 +41949,16 @@ live_refresh_script() = _dom_membership_script(raw"""
   // the answer is parsed, and the verdict hands that parsed first element on
   // (`el`), so a caller that needs the content does not parse it a second time.
   function classify(s, own, cls) {
-    var el = openingElement(s), v;
-    if (el) {
-      v = own(el);
-      if (v !== undefined) return { is: v, el: null };
-      if (s.indexOf(cls) === -1) return { is: false, el: null };
+    var head = openingTag(s), v;
+    if (head) {
+      v = own(head.el);
+      if (v !== undefined) return { is: v, el: null, head: head };
+      if (s.indexOf(cls) === -1) return { is: false, el: null, head: null };
     }
-    el = firstEl(s);
-    if (!el) return { is: false, el: null };
+    var el = firstEl(s);
+    if (!el) return { is: false, el: null, head: null };
     v = own(el);
-    return { is: v !== undefined ? v : !!el.querySelector('.' + cls), el: el };
+    return { is: v !== undefined ? v : !!el.querySelector('.' + cls), el: el, head: null };
   }
   // A running Treebars poller (chrome present, not yet terminal).
   function isPoller(s) {
@@ -42125,19 +42402,27 @@ live_refresh_script() = _dom_membership_script(raw"""
       var stale = cyc > 0 && cyc < (rep2.__htmxoLandedSeq || 0);
       if (!stale && cyc > 0) rep2.__htmxoLandedSeq = cyc;
       // The terminal node is the answer's first element or the first one
-      // below it. The answer is parsed for its content only when it lands,
-      // and at most once: the classification read the opening tag, or hands
-      // over the parse it needed.
-      var first = stale ? null : (found.el || firstEl(resp));
-      var term = !first ? null :
-        first.classList.contains('treebar-terminal-content') ? first :
-        first.querySelector('.treebar-terminal-content');
+      // below it. When the opening tag itself carries `.treebar-terminal-content`,
+      // unwrap its inner HTML directly (no throwaway `<template>` DOM parse or
+      // `.innerHTML` serialization before `htmx.swap` parses it once); fall back
+      // to `firstEl` (reusing any parse classification already needed) for nested
+      // wrappers, trailing siblings or non-well-nested markup.
+      var content = null, offer;
+      if (!stale) {
+        if (found.head) content = unwrapOpening(resp, found.head);
+        if (content === null) {
+          var first = found.el || firstEl(resp);
+          var term = !first ? null :
+            first.classList.contains('treebar-terminal-content') ? first :
+            first.querySelector('.treebar-terminal-content');
+          content = term ? term.innerHTML : null;
+        }
+      }
       // The result content the route rendered, applied to the live target with
       // the diverted request's swap style — so `outerHTML`/`morph:outerHTML`
       // replaces the element (in place for morph) while
       // `innerHTML`/`morph:innerHTML` reconciles its children — unless the
       // target's own `htmx:beforeSwap` gate skips it.
-      var content = term ? term.innerHTML : null, offer;
       if (content != null) {
         var swap = rep2.__htmxoSwapStyle || live.getAttribute('hx-swap') || 'outerHTML';
         offer = offerTerminal(live, content, swap, d);
@@ -42525,10 +42810,21 @@ auto_terminal_script() = h.script(Raw(raw"""
     if (d.htmxoLiveTerminal) return;
     var r = d.xhr && d.xhr.__htmxoRetire;
     if (!r) { recordOrigin(d); return; }
-    // Parsed only when its opening tag is a marked terminal, for its content.
-    var head = openingElement(d.serverResponse);
-    var term = head && !marked(head) ? null : firstElement(d.serverResponse);
-    if (marked(term)) d.serverResponse = term.innerHTML;
+    // Unwrapped without a full parse when its opening tag is a marked terminal;
+    // falls back to `firstElement` for trailing siblings or non-well-nested HTML.
+    var head = openingTag(d.serverResponse);
+    if (head && marked(head.el)) {
+      var inner = unwrapOpening(d.serverResponse, head);
+      if (inner !== null) {
+        d.serverResponse = inner;
+      } else {
+        var term = firstElement(d.serverResponse);
+        if (marked(term)) d.serverResponse = term.innerHTML;
+      }
+    } else if (!head) {
+      var term = firstElement(d.serverResponse);
+      if (marked(term)) d.serverResponse = term.innerHTML;
+    }
     // HX-Reselect, which htmx reads after this event, still applies.
     d.selectOverride = 'unset';
     var origin = r.origin;

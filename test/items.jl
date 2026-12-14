@@ -45,6 +45,7 @@ export TestApp, IndexApp, AllDefaultsApp, PostApp, WarmupSelectApp,
     PreloadApp, reset_preload!, release_preload!, preload_count,
     LiveMorphApp, LiveMorphNoExtApp, reset_live_morph!, live_morph_interims,
     LiveParseApp, reset_live_parse!, live_parse_interims,
+    LiveUnwrapEdgeApp, reset_live_unwrap!, live_unwrap_interims, live_unwrap_raw_poll,
     LiveGateApp, reset_live_gate!, live_gate_interims,
     LiveEventMorphApp, reset_event_morph!, event_morph_interims,
     LiveRaceApp, reset_race!, race_interim!, race_release!, race_status,
@@ -865,6 +866,162 @@ end
     @get index() = h.section("rows n=0"; id="live-parse", hx_get="panel?n=0",
         hx_trigger="every 60s", hx_swap="outerHTML")
     @get panel(; n::Int=1) = live_parse_panel(n)
+end
+
+# Live-refresh + auto-terminal zero-parse unwrap and fallback controls (snag
+# live-refresh-ter-a3a15a04): exercises (1) a rich single-root `_auto_terminal_node`
+# with nested divs/scripts/styles/templates/tables/svg/comments + internal OOB
+# (0 parses), (2) a hand-crafted terminal with a trailing sibling after `</div>`
+# (1 fallback parse, no corruption), (3) a nested `.treebar-terminal` wrapper
+# (1 fallback parse), (4) an adversarial `</script foo></div>` inside `<script>`
+# (1 fallback parse), (5) a `<tbody>`-wrapped table-row `:auto` terminal (0 parses),
+# and (6) an `HX-Retarget`/`HX-Reswap` finalized poll terminal in
+# `auto_terminal_script` (0 parses).
+const live_unwrap_interims = Ref(0)
+
+reset_live_unwrap!() = (live_unwrap_interims[] = 0; nothing)
+
+function live_unwrap_driver()
+    h.script(Raw("""
+    (function() {
+      var big = $(_LIVE_PARSE_PAYLOAD), phase = 0, parses = [0, 0, 0, 0, 0, 0, 0];
+      var native = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+      Object.defineProperty(HTMLTemplateElement.prototype, 'innerHTML', {
+        configurable: true,
+        get: function() { return native.get.call(this); },
+        set: function(v) {
+          if (typeof v === 'string' && v.length >= big) parses[phase] += 1;
+          native.set.call(this, v);
+        }
+      });
+      function live() { return document.getElementById('unwrap-live'); }
+      function text(id) { var e = document.getElementById(id); return e ? e.textContent : ''; }
+      function start(p) {
+        phase = p;
+        if (p === 1) {
+          htmx.ajax('GET', 'rich', {target: live(), swap: 'outerHTML', source: live()});
+        } else if (p === 2) {
+          htmx.ajax('GET', 'raw_panel?kind=sibling', {target: live(), swap: 'outerHTML', source: live()});
+        } else if (p === 3) {
+          htmx.ajax('GET', 'raw_panel?kind=nested', {target: live(), swap: 'outerHTML', source: live()});
+        } else if (p === 4) {
+          htmx.ajax('GET', 'raw_panel?kind=script_trap', {target: live(), swap: 'outerHTML', source: live()});
+        } else if (p === 5) {
+          var row = document.getElementById('unwrap-row');
+          htmx.ajax('GET', 'row', {target: row, swap: 'outerHTML', source: row});
+        } else if (p === 6) {
+          var src = document.getElementById('retarget-src');
+          htmx.ajax('GET', 'retarget', {target: src, swap: 'innerHTML', source: src});
+        }
+      }
+      window.addEventListener('load', function() {
+        var iv = setInterval(function() {
+          if (phase === 0 && live() && live().hasAttribute('data-htmxo-live-settled')) {
+            start(1);
+          } else if (phase === 1 && text('unwrap-live').indexOf('mode=rich') !== -1 &&
+                     text('unwrap-oob') === 'oob-1' && window.__richRan === '</div>') {
+            document.body.dataset.unwrapRichOob = text('unwrap-oob');
+            start(2);
+          } else if (phase === 2 && text('unwrap-live').indexOf('mode=sibling') !== -1) {
+            document.body.dataset.unwrapSiblingOob = text('unwrap-oob');
+            start(3);
+          } else if (phase === 3 && text('unwrap-live').indexOf('mode=nested') !== -1) {
+            start(4);
+          } else if (phase === 4 && text('unwrap-live').indexOf('mode=script-trap') !== -1) {
+            start(5);
+          } else if (phase === 5 && text('unwrap-row').indexOf('row-updated') !== -1) {
+            start(6);
+          } else if (phase === 6 && text('retarget-box').indexOf('retargeted-ok') !== -1 &&
+                     text('retarget-src').indexOf('src-init') !== -1) {
+            clearInterval(iv);
+            document.body.dataset.unwrapClean =
+              document.querySelectorAll('.treebar-terminal-content, .treebar-terminal').length === 0 ? '1' : '0';
+            document.body.dataset.unwrapParses = parses.slice(1).join(',');
+            document.body.dataset.unwrapDone = '1';
+          }
+        }, 50);
+      });
+    })();
+    """))
+end
+
+function live_unwrap_rich()
+    while live_unwrap_interims[] < 1
+        sleep(0.01)
+    end
+    big = repeat("payload ", _LIVE_PARSE_PAYLOAD ÷ 8 + 1)
+    [
+        h.section(
+            h.p("mode=rich"),
+            h.div(h.span("nested")),
+            h.script(Raw("window.__richRan = '</div>';")),
+            h.style(".unwrap-test{color:inherit}"),
+            h.template(h.tr(h.td("tpl"))),
+            h.table(h.tbody(h.tr(h.td("cell")))),
+            Raw("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\"/></svg><!-- </div> -->"),
+            h.p(big);
+            id="unwrap-live", data_htmxo_live="", hx_swap="outerHTML"),
+        h.span("oob-1"; id="unwrap-oob", hx_swap_oob="true"),
+    ]
+end
+
+function live_unwrap_row()
+    while live_unwrap_interims[] < 2
+        sleep(0.01)
+    end
+    big = repeat("payload ", _LIVE_PARSE_PAYLOAD ÷ 8 + 1)
+    h.tr(h.td("row-updated ", big); id="unwrap-row", data_htmxo_live="", hx_swap="outerHTML")
+end
+
+function live_unwrap_retarget()
+    while live_unwrap_interims[] < 3
+        sleep(0.01)
+    end
+    big = repeat("payload ", _LIVE_PARSE_PAYLOAD ÷ 8 + 1)
+    HTTP.Response(200,
+        ["Content-Type" => "text/html",
+         "HX-Retarget" => "#retarget-box",
+         "HX-Reswap" => "innerHTML"],
+        "<p>retargeted-ok</p><p>$big</p>")
+end
+
+function live_unwrap_raw_poll(kind::String)
+    big = repeat("payload ", _LIVE_PARSE_PAYLOAD ÷ 8 + 1)
+    body = if kind == "sibling"
+        "<div class=\"treebar-poller-inner treebar-terminal-content\" data-htmxo-auto-terminal=\"\">" *
+        "<section id=\"unwrap-live\" data-htmxo-live=\"\" hx-swap=\"outerHTML\"><p>mode=sibling</p><p>$big</p></section>" *
+        "</div><span id=\"unwrap-oob\" hx-swap-oob=\"true\">oob-outside</span>"
+    elseif kind == "nested"
+        "<div class=\"treebar-terminal\"><div class=\"treebar-terminal-content\">" *
+        "<section id=\"unwrap-live\" data-htmxo-live=\"\" hx-swap=\"outerHTML\"><p>mode=nested</p><p>$big</p></section>" *
+        "</div></div>"
+    else
+        "<div class=\"treebar-poller-inner treebar-terminal-content\" data-htmxo-auto-terminal=\"\">" *
+        "<section id=\"unwrap-live\" data-htmxo-live=\"\" hx-swap=\"outerHTML\"><p>mode=script-trap</p><p>$big</p>" *
+        "<script>var z=\"</script foo></div>\";</script></section></div>"
+    end
+    HTTP.Response(286, ["Content-Type" => "text/html"], body)
+end
+
+@htmx struct LiveUnwrapEdgeApp
+    __page__(content) =
+        htmx(content; hyperscript_version=nothing, feedback=false, compose=false,
+             thread=false, overlay=false, extra_head=(live_unwrap_driver(),))
+    @get index() = h.div(
+        h.section(h.p("mode=init"); id="unwrap-live", data_htmxo_live="", hx_swap="outerHTML"),
+        h.span("oob-0"; id="unwrap-oob"),
+        h.table(h.tbody(h.tr(h.td("row-init"); id="unwrap-row", data_htmxo_live="", hx_swap="outerHTML"))),
+        h.div("retarget-init"; id="retarget-box"),
+        h.div("src-init"; id="retarget-src"),
+    )
+    @get rich() = live_unwrap_rich()
+    @get row() = live_unwrap_row()
+    @get retarget() = live_unwrap_retarget()
+    @direct @get raw_panel(; kind::String="sibling") = h.div(
+        h.div("running…"; class="treebar-poller-inner",
+              hx_get="raw_poll?kind=$kind&__htmxo_poll=1",
+              hx_trigger="every 50ms", hx_target="this", hx_swap="outerHTML");
+        class="treebar-poller")
 end
 
 # Live-refresh consumer swap gate (snag live-refresh-ter-4ec4fe63): the same
@@ -4311,8 +4468,17 @@ end
     # the poll-retire listener leave the offer alone.
     @test contains(html, "'htmx:beforeSwap', d)")
     @test contains(html, "htmxoLiveTerminal")
-    @test contains(repr("text/html", HTMXObjects.auto_terminal_script()),
-                   "htmxoLiveTerminal")
+    auto_html = repr("text/html", HTMXObjects.auto_terminal_script())
+    @test contains(auto_html, "htmxoLiveTerminal")
+    # Both scripts unwrap single-root terminals without a throwaway `<template>`
+    # DOM parse + `.innerHTML` round-trip, and never embed a literal end-script
+    # tag inside their inline `<script>` body.
+    @test contains(html, "function unwrapOpening(")
+    @test contains(auto_html, "function unwrapOpening(")
+    for rendered in (html, auto_html)
+        inner_js = replace(rendered, r"^<script[^>]*>" => "", r"</script>$" => "")
+        @test !occursin(r"</script"i, inner_js)
+    end
 end
 
 @testitem "auto terminal unwrap keeps bare single-run live content" setup=[HTMXOTestFixtures, HTMXOTestImports, ChromeDump] tags=[:browser] begin
@@ -4911,10 +5077,80 @@ end
             @test contains(dom, "rows n=3")
             @test length(collect(eachmatch(r"id=\"live-parse\"", dom))) == 1
             # Whole-answer parses by the page scripts, per refresh: none for
-            # the answer that settles the section or for the one that swaps
-            # straight into it, one for the diverted terminal, to take out its
-            # content (before the opening-tag read: 1, 2 and 2).
-            @test contains(dom, "data-live-parses=\"0,0,1\"")
+            # the answer that settles the section, none for the one that swaps
+            # straight into it, and none for the diverted single-root terminal
+            # (before the opening-tag read: 1, 2 and 2; before direct unwrap:
+            # 0, 0 and 1).
+            @test contains(dom, "data-live-parses=\"0,0,0\"")
+        finally
+            close(server)
+            _clear_operation_polls!()
+        end
+    end
+end
+
+@testitem "live-refresh unwraps single-root terminals without reparsing and falls back on siblings" setup=[HTMXOTestFixtures, HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using Sockets
+        import HTMXObjects: _clear_operation_polls!
+
+        chrome = Sys.which("google-chrome")
+        isnothing(chrome) && (chrome = Sys.which("chromium"))
+        isnothing(chrome) && error(
+            "HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+
+        reset_live_unwrap!()
+        _clear_operation_polls!()
+        route!(LiveUnwrapEdgeApp(); operation_policy=OperationPolicy(:auto))
+        router = HTMXObjects.ROUTER
+
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2])
+        close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            target = String(req.target)
+            uri = HTTP.URI(target)
+            path = uri.path
+            # Serve `/raw_poll` directly so HTMXObjects' `:auto` poll wrapper
+            # does not double-wrap our raw sibling / nested / trap payloads.
+            if path == "/raw_poll"
+                kind = get(HTTP.queryparams(uri), "kind", "sibling")
+                return live_unwrap_raw_poll(kind)
+            end
+            handler = first(HTTP.Handlers.gethandler(router, req))
+            handler === HTTP.Handlers.default404 && return HTTP.Response(404)
+            resp = handler(req)
+            if (path == "/rich" || path == "/row" || path == "/retarget") &&
+                    !contains(target, "__htmxo_poll") &&
+                    contains(String(resp.body), "__htmxo_poll")
+                live_unwrap_interims[] += 1
+            end
+            resp
+        end
+
+        try
+            dom = mktempdir() do profile
+                url = "http://127.0.0.1:$port/"
+                warm_browser_page(url)
+                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=20000 --dump-dom --user-data-dir=$profile $url`
+                dump_dom(cmd)
+            end
+            @test contains(dom, "data-unwrap-done=\"1\"")
+            @test contains(dom, "data-unwrap-clean=\"1\"")
+            @test live_unwrap_interims[] == 3
+            # Phase 1: internal OOB inside `_auto_terminal_node` landed.
+            @test contains(dom, "data-unwrap-rich-oob=\"oob-1\"")
+            # Phase 2: trailing sibling outside `</div>` fell back to `firstEl`
+            # without corrupting HTML or applying the dropped outside sibling.
+            @test contains(dom, "data-unwrap-sibling-oob=\"oob-1\"")
+            @test contains(dom, "row-updated")
+            @test contains(dom, "retargeted-ok")
+            # Whole-answer `<template>` parses per phase:
+            # 0 (rich + internal OOB), 1 (trailing sibling), 1 (nested wrapper),
+            # 1 (malformed `</script foo>`), 0 (`<tbody>` row), 0 (`HX-Retarget`).
+            @test contains(dom, "data-unwrap-parses=\"0,1,1,1,0,0\"")
         finally
             close(server)
             _clear_operation_polls!()
