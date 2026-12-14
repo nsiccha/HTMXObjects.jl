@@ -995,3 +995,122 @@ end
         terminate()
     end
 end
+
+@testitem "same-named @include mounts read only their own property, not sibling verb routes" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    @htmx struct SameNameExternalChild
+        did::String
+        @get index() = "ext:" * did
+    end
+    @htmx struct SameNameInlineBundle
+        @get index(; show::String="open") = "list:" * show
+        @post index(; question::String="") = "create:" * question
+        @delete index(; did::String="") = "delete:" * did
+        @include index(did::String) = begin
+            @get index() = "inline:" * did
+            @post resolve(; choice::String="") = "resolve:" * did * ":" * choice
+        end
+    end
+    @htmx struct SameNameExternalBundle
+        @get index() = "ext-list"
+        @post index(; title::String="") = "ext-create:" * title
+        @include index(did::String) = SameNameExternalChild(did)
+    end
+    @htmx struct SameNameIncludeFirstBundle
+        @include index(did::String) = begin
+            @get index() = "first:" * did
+        end
+        @get index() = "first-list"
+        @post index(; title::String="") = "first-create:" * title
+    end
+    @htmx struct SameNameNamedBundle
+        @get item() = "item-list"
+        @post item(; x::String="") = "item-create:" * x
+        @include item(key::String) = begin
+            @get detail() = "item-detail:" * key
+        end
+    end
+    @htmx struct SameNameMountApp
+        @include decisions = SameNameInlineBundle()
+        @include ext_decisions = SameNameExternalBundle()
+        @include first_decisions = SameNameIncludeFirstBundle()
+        @include named = SameNameNamedBundle()
+    end
+
+    base = DynamicObjects.declaration_graph(SameNameMountApp)
+    (; htmx_fragment) = HTMXObjects._application_descriptor_parts(SameNameMountApp)
+    descriptor = application_descriptor(SameNameMountApp)
+
+    mount_node(id) = only(filter(n -> n.id == id, htmx_fragment.nodes))
+    mount_reads(id) = [e.to for e in htmx_fragment.edges if e.kind === :reads && e.from == id]
+
+    inline_get = DynamicObjects.declaration_node_id(base, SameNameInlineBundle, :index; declaration=1)
+    inline_post = DynamicObjects.declaration_node_id(base, SameNameInlineBundle, :index; declaration=2)
+    inline_delete = DynamicObjects.declaration_node_id(base, SameNameInlineBundle, :index; declaration=3)
+    inline_mount = DynamicObjects.declaration_node_id(base, SameNameInlineBundle, :index; declaration=4)
+    @test mount_reads("htmx:mount:decisions/index") == [inline_mount]
+    @test mount_node("htmx:mount:decisions/index").metadata.property_nodes == [inline_mount]
+    @test !(inline_get in mount_reads("htmx:mount:decisions/index"))
+    @test !(inline_post in mount_reads("htmx:mount:decisions/index"))
+    @test !(inline_delete in mount_reads("htmx:mount:decisions/index"))
+
+    ext_post = DynamicObjects.declaration_node_id(base, SameNameExternalBundle, :index; declaration=2)
+    ext_mount = DynamicObjects.declaration_node_id(base, SameNameExternalBundle, :index; declaration=3)
+    @test mount_reads("htmx:mount:ext_decisions/index") == [ext_mount]
+    @test mount_node("htmx:mount:ext_decisions/index").metadata.property_nodes == [ext_mount]
+    @test !(ext_post in mount_reads("htmx:mount:ext_decisions/index"))
+
+    first_mount = DynamicObjects.declaration_node_id(base, SameNameIncludeFirstBundle, :index; declaration=1)
+    first_post = DynamicObjects.declaration_node_id(base, SameNameIncludeFirstBundle, :index; declaration=3)
+    @test mount_reads("htmx:mount:first_decisions/index") == [first_mount]
+    @test mount_node("htmx:mount:first_decisions/index").metadata.property_nodes == [first_mount]
+    @test !(first_post in mount_reads("htmx:mount:first_decisions/index"))
+
+    named_post = DynamicObjects.declaration_node_id(base, SameNameNamedBundle, :item; declaration=2)
+    named_mount = DynamicObjects.declaration_node_id(base, SameNameNamedBundle, :item; declaration=3)
+    @test mount_reads("htmx:mount:named/item") == [named_mount]
+    @test mount_node("htmx:mount:named/item").metadata.property_nodes == [named_mount]
+    @test !(named_post in mount_reads("htmx:mount:named/item"))
+
+    @test descriptor == application_descriptor(SameNameMountApp)
+
+    routes = reflect(SameNameMountApp)
+    get_routes = select_routes(routes; verb=:GET)
+    mut_routes = vcat(select_routes(routes; verb=:POST), select_routes(routes; verb=:DELETE))
+    plan = service_plan(SameNameMountApp, [
+        ServiceSlice(:readfront; routes=get_routes),
+        ServiceSlice(:control; routes=mut_routes, owns=[:state]),
+    ]; resources=[:state => mut_routes])
+    readfront = only(filter(s -> s.name === :readfront, plan.slices))
+    for prop in (inline_mount, ext_mount, first_mount, named_mount)
+        @test prop in readfront.execution.required
+    end
+    for prop in (inline_post, inline_delete, ext_post, first_post, named_post)
+        @test !(prop in readfront.execution.required)
+    end
+
+    runtime = ServiceRuntime(plan, :readfront, SameNameMountApp(); token="tok", contract="same-name/v1")
+    @test String(runtime(HTTP.Request("GET", "/decisions/d1")).body) == "inline:d1"
+    @test String(runtime(HTTP.Request("GET", "/ext_decisions/e1")).body) == "ext:e1"
+    @test String(runtime(HTTP.Request("GET", "/first_decisions/f1")).body) == "first:f1"
+    @test String(runtime(HTTP.Request("GET", "/named/item/k1/detail")).body) == "item-detail:k1"
+    @test runtime(HTTP.Request("POST", "/decisions")).status == 405
+    @test runtime(HTTP.Request("POST", "/decisions/d1/resolve")).status == 404
+
+    # Positive control: when an @include mount's own body actually reads an
+    # owned-resource operation, service_plan still rejects a non-owner slice.
+    @htmx struct LeakyIncludeBundle
+        @get owned_read() = "owned"
+        @post index(; question::String="") = question
+        @include index(did::String) = SameNameExternalChild(string(did, ":", owned_read()))
+    end
+    @htmx struct LeakyMountApp
+        @include leaky = LeakyIncludeBundle()
+    end
+    leaky_routes = reflect(LeakyMountApp)
+    leaky_read = filter(r -> r.verb === :GET && r.path == "/leaky/{did}", leaky_routes)
+    leaky_owned = filter(r -> !(r.verb === :GET && r.path == "/leaky/{did}"), leaky_routes)
+    @test_throws ArgumentError service_plan(LeakyMountApp, [
+        ServiceSlice(:readfront; routes=leaky_read),
+        ServiceSlice(:control; routes=leaky_owned, owns=[:state]),
+    ]; resources=[:state => leaky_owned])
+end

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- An `@include` mount that shares a property name with sibling HTTP route
+  declarations on the same bundle (such as `@get index`, `@post index`, and
+  `@include index(id)`) now records `:reads` edges and `property_nodes` only
+  for its own mount construction property in `application_descriptor` and
+  `service_plan`, rather than for every same-named declaration on the parent
+  type. A read-only `ServiceSlice` serving routes under that mount no longer
+  falsely requires sibling mutation routes guarded by another service's
+  resource.
+
 - `openapi` reflection of `JSONResponse{T}` payload structs no longer mutates
   undocumented modules or breaks downstream incremental precompilation:
   `_type_docstr` now queries `Base.Docs.meta(mod; autoinit=false)` and returns
