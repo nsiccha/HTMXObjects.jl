@@ -318,6 +318,43 @@ end
     @test only(observations.forwards).lifetime.transport_errors == 1
 end
 
+@testitem "a service call answers a peer's connection reset as a transport failure" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    using Sockets
+    @htmx struct SliceResetFixture
+        @get identity() = "owner"
+        @get view() = dispatch(:GET, "/identity")
+    end
+    plan = service_plan(SliceResetFixture, [
+        ServiceSlice(:front; routes=[:view], forwards=[:identity => :owner]),
+        ServiceSlice(:owner; routes=[], internal=[:identity]),
+    ])
+    # The peer accepts each connection, leaves the request unread and closes
+    # it: closing with unread input answers with a reset (RST), which HTTP.jl
+    # raises as a `SystemError`, not as an `HTTP.HTTPError`.
+    port = free_port()
+    listener = listen(Sockets.localhost, port)
+    peer = @async while isopen(listener)
+        local connection = try
+            accept(listener)
+        catch
+            break
+        end
+        @async (sleep(0.5); close(connection))
+    end
+    front = ServiceRuntime(plan, :front, SliceResetFixture(); token="secret", contract="v1",
+        endpoints=Dict(:owner => "http://127.0.0.1:$port"))
+    try
+        response = front(HTTP.Request("GET", "/view"))
+        @test response.status == 502
+        @test occursin("is unavailable", String(response.body))
+        @test service_observations(front; peer=:owner, timeout=30).status == :unavailable
+        @test only(service_observations(front).snapshot.forwards).lifetime.transport_errors == 1
+    finally
+        close(listener)
+        wait(peer)
+    end
+end
+
 @testitem "malformed service observations remain distinct from idle peers" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
     import JSON
     @htmx struct ObservationFixture

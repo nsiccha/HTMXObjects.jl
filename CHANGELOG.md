@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A `ServiceFront` answers a service connection that resets (RST) as a
+  `backend_gone` refusal: 503 `known-clean` for a safe method, 502 `unknown`
+  otherwise. Before, the reset escaped as an unhandled 500 without the front's
+  headers, because HTTP.jl raises it as a `SystemError`. Windows resets the
+  connections of a process that is killed, and every platform does when a
+  service closes a connection with request bytes unread. The WebSocket
+  handshake and relay handle the reset the same way. A service runtime's call
+  to a peer that resets answers its usual 502 ("the operation outcome may be
+  unknown"), and `service_observations` reports that peer `:unavailable`.
+  The `ServiceFront` docstring now says that HTTP.jl itself sends a safe
+  request once more, to the same target, when its kept-alive connection fails
+  before the answer.
+
 - An `@include` mount that shares a property name with sibling HTTP route
   declarations on the same bundle (such as `@get index`, `@post index`, and
   `@include index(id)`) now records `:reads` edges and `property_nodes` only

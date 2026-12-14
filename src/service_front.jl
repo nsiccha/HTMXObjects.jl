@@ -97,7 +97,10 @@ with 508.
 The target is chosen per request, so after [`switch_front_target!`](@ref) the
 next request of a kept-alive connection reaches the new target. A request is
 retried only when provably nothing reached a backend: its connection failed,
-and the target changed meanwhile. Otherwise a failure is answered as a refusal:
+and the target changed meanwhile. The exception is HTTP.jl's own: a safe
+request whose kept-alive connection fails before its answer is sent once more,
+to the same target, although the service may have received it. Otherwise a
+failure is answered as a refusal:
 503 when the outcome is known-clean (nothing was forwarded, or the method is
 safe), 502 when it is unknown. Each refusal carries `X-HTMXO-Front-Outcome:
 known-clean` or `unknown`, `X-HTMXO-Front-Status` and a body starting with
@@ -808,7 +811,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                     _front_mark_transport!()
                     rethrow()
                 end
-                err isa HTTP.HTTPError || err isa _FrontMismatch || rethrow()
+                _service_transport_error(err) || err isa _FrontMismatch || rethrow()
                 _front_mark_transport!()
                 if attempt.fired !== nothing
                     outcome = attempt.fired.status
@@ -860,7 +863,7 @@ function _front_ws_pump(front::ServiceFront, from, to; upstream::Bool)
     catch err
         if err isa HTTP.WebSockets.WebSocketError
             body = err.message
-        elseif !(err isa HTTP.HTTPError || err isa Base.IOError || err isa EOFError)
+        elseif !_service_transport_error(err)
             rethrow()
         end
     finally
@@ -901,7 +904,7 @@ function _front_websocket(front::ServiceFront, stream, req, service::Symbol, rou
             HTTP.WebSockets.open(url; headers, subprotocols=protocols, redirect=false,
                 cookies=false, connect_timeout=front.connect_timeout, suppress_close_error=true)
         catch err
-            err isa HTTP.HTTPError || rethrow()
+            _service_transport_error(err) || rethrow()
             _front_mark_transport!()
             outcome = _front_not_sent(err) ? "backend_unavailable" : "backend_gone"
             status = _front_ws_status(err)

@@ -99,7 +99,7 @@ cannot loop. Each answer the front makes itself has a body starting with
 | `loop_detected` | 508 | known-clean | The request already passed this front. |
 | `front_restarting` | 503 | known-clean | The front drains; the connection closes. |
 | `backend_unavailable` | 503 | known-clean | No connection to the service could be opened. |
-| `backend_gone` | 503 or 502 | known-clean for safe methods, else unknown | The service closed the connection before answering. |
+| `backend_gone` | 503 or 502 | known-clean for safe methods, else unknown | The service closed or reset the connection before answering. |
 | `generation_mismatch` | 502 | as `backend_gone` | A switched target answered from another process. |
 | a read bound's status | 503 or 502 | as `backend_gone` | A [`ReadBound`](@ref) fired. |
 | an `admit` status | 503 | known-clean | The `admit` policy refused the request. |
@@ -110,7 +110,9 @@ cannot loop. Each answer the front makes itself has a body starting with
 again. The front retries a request only when that is provable: its connection
 attempt failed and the service's target was switched meanwhile. Requests with
 unsafe methods or with bodies use a connection of their own, so a failed
-connection proves nothing was sent. A response whose head was already sent is
+connection proves nothing was sent. HTTP.jl itself sends a safe request once
+more, to the same target, when the kept-alive connection it went out on fails
+before the answer. A response whose head was already sent is
 never replaced: when its service dies, the body stays unterminated and the
 connection closes.
 
