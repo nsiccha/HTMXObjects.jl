@@ -12,6 +12,7 @@ pages = [
         "Response views" => "guides/views.md",
         "Operations" => "guides/operations.md",
         "Service slices" => "guides/service-slices.md",
+        "Service streams" => "guides/service-streams.md",
         "Testing" => "guides/testing.md",
     ],
     "Examples" => ["Sample browser" => "examples/sample-browser.md"],
