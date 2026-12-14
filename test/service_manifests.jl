@@ -369,9 +369,12 @@ end
         isfile(joinpath(project, file)) && cp(joinpath(project, file), joinpath(env, file))
     end
     depot = joinpath(root, "depot")
-    child_env = ["JULIA_LOAD_PATH" => "@:@stdlib", "JULIA_PKG_PRECOMPILE_AUTO" => "0",
-                 # New package images go to a private depot; everything else is read from the usual ones.
-                 "JULIA_DEPOT_PATH" => depot * (Sys.iswindows() ? ";" : ":"),
+    child_env = ["JULIA_LOAD_PATH" => HTMXObjects._test_load_path(Sys.iswindows()),
+                 "JULIA_PKG_PRECOMPILE_AUTO" => "0",
+                 # New package images go to a private depot; packages and registries are read from
+                 # this process's depots. They are listed: from Julia 1.11 on, a trailing empty
+                 # entry expands without the user depot, which holds the registries.
+                 "JULIA_DEPOT_PATH" => join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':'),
                  "HTMXO_SERVICE_TOKEN" => Random.randstring(32)]
     julia(args...) = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$env $args`, child_env...)
     function run_logged(cmd, name)
