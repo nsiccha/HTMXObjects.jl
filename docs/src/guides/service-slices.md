@@ -199,8 +199,9 @@ no monitor page is mounted.
 Each result carries status, check time and optional snapshot (JSON string keys
 remotely, named tuples locally; failed reads omit the snapshot). Snapshots hold
 the runtime's generation, start time, drain state, active requests, per-route
-operations and per-destination forward aggregates (including pinned peer
-generation and draining call counts). Counters reset on restart.
+operations and per-destination forward aggregates (including the pinned
+`peer_generation`, and `draining_active` and `draining_generations` for
+superseded targets still in use). Counters reset on restart.
 [`service_topology_view`](@ref) accepts observations from either accessor.
 
 Operations record starts, completions, failures (HTTP >=400 or exceptions),

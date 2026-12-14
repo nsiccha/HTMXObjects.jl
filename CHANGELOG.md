@@ -110,6 +110,36 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.286
+
+- `replace_service!(targets, name; launch, warm, ready, …)` replaces the
+  process that serves one service and returns a receipt. `targets` are the
+  callers to switch: a `ServiceFront` or `ServiceRuntime` in this process, or
+  a `RemoteFront` (through the routes of `mount_front_admin!`) or
+  `RemoteRuntime` in another. The phases build and start the candidate, wait
+  for its announcement, warm it, check its observations, contract, manifest
+  and `ready(candidate)`, switch every target, hand the service's tasks over
+  (the old process stops them before the candidate starts them), drain the
+  old process and ask it to exit. A failure up to the handover rolls back:
+  the old process restarts its tasks, the targets switch back and the
+  candidate stops. The receipt has the outcome, the failed phase and its
+  error, seconds per phase, each target's switch status, the task handover,
+  and the old and new processes.
+- `ServiceLaunch(project, entry, role; args, env, julia_args, build, dir)`
+  describes how to start a service process; `launch_service` starts one and
+  returns a `LaunchedService` with its origin, generation, pid, log and
+  start-up timings, or throws a `ServiceLaunchError` naming the phase and the
+  log. `stop_service!` asks a launched process to drain and exit.
+- `run_service(runtime; tasks)` is the body of a service process: it serves
+  on an ephemeral port, announces itself to its launcher, starts its tasks
+  (a replacement candidate waits for the handover), answers authenticated
+  control requests at `/__htmxobjects/services/control`, and drains, stops
+  its tasks and closes when asked to exit. That path is now reserved, like
+  the observation and manifest paths.
+- `examples/service_replace/` replaces a counter service, which owns a
+  journal and runs a compactor task, behind a front while requests keep
+  arriving.
+
 ## 0.1.285
 
 - `ServiceFront(plan; default, targets, token, contract, …)` and

@@ -1,0 +1,164 @@
+# Replacing a service process
+
+A [service front](service-front.md) and [peer runtimes](service-slices.md) can
+switch a service to another process. [`replace_service!`](@ref) does the
+whole deployment step in one call: it builds and starts the new process,
+warms and checks it, switches every caller, hands the service's
+[tasks](service-tasks.md) over, and drains and stops the old process. A
+failure before the new process takes over rolls everything back, and the
+receipt says which phase failed and how long each one took.
+
+This requires HTMXObjects 0.1.286 or newer.
+
+## The service process
+
+A replaceable process is a script that builds its runtime and passes it to
+[`run_service`](@ref), with the implementations of its tasks:
+`examples/service_replace/service.jl` takes a role and a data directory and
+ends in `run_service(runtime; tasks)`.
+
+`run_service` binds an ephemeral port and serves until it is asked to exit;
+then it drains, stops the tasks and closes the listener. Started by a
+[`ServiceLaunch`](@ref), it writes an announcement with its origin,
+generation, deployment contract and manifest hash for the launcher to read.
+It starts its tasks once the port is bound, except as a replacement
+candidate, which waits for the handover.
+
+A process run this way also answers control requests at
+`/__htmxobjects/services/control`: start or stop its tasks, read, switch or
+drain one of its peers, and exit. They need the deployment token and contract
+and the identity headers its middleware asks for, like observation reads. A
+runtime served any other way refuses them.
+
+## Launching
+
+A [`ServiceLaunch`](@ref) says how to start one process: the project, the
+script, the role and its arguments, extra environment variables, and Julia
+options such as `--threads=2,1` or `--compile=min`. [`launch_service`](@ref)
+starts it and returns a [`LaunchedService`](@ref) once the process has
+announced itself; [`stop_service!`](@ref) asks it to drain and exit.
+
+```@example service-replace
+using HTMXObjects
+
+@htmx struct Counter
+    @post add(; value::Int) = "added"
+    @get total() = "0"
+    @get report() = "report"
+end
+
+plan = service_plan(Counter, [
+    ServiceSlice(:counter; routes=[:add, :total], owns=[:journal], tasks=[:compactor => :journal]),
+    ServiceSlice(:pages; routes=[:report], forwards=[:total => :counter]),
+]; resources=[:journal => [:add, :total]])
+
+example = joinpath(pkgdir(HTMXObjects), "examples", "service_replace")
+launch = ServiceLaunch(pkgdir(HTMXObjects), joinpath(example, "service.jl"), "counter";
+    args=["/srv/counter"], env=Dict("REPLACE_EXAMPLE_RELEASE" => "2"),
+    julia_args=`--threads=2,1`, build=false)
+```
+
+With `build=true`, the default, the project is precompiled in its own process
+first, so a compile error fails the `build` phase and its time is measured
+apart from the start.
+
+## Replacing
+
+`replace_service!(targets, name; launch, …)` takes the callers to switch: a
+[`ServiceFront`](@ref) or [`ServiceRuntime`](@ref) in this process, or a
+[`RemoteFront`](@ref) (through [`mount_front_admin!`](@ref)'s routes) or a
+[`RemoteRuntime`](@ref) (through the control requests) in another. All of
+them must send `name` to the same process; that process is replaced. The
+phases, in order:
+
+1. `targets`: read where each target sends the service.
+2. `build`, `start`, `bind`: precompile, start the candidate, and wait for
+   its announcement. `start` ends when the script reaches `run_service`;
+   `bind` covers the bind and the announcement.
+3. `warm`: send the `warm` requests to the candidate alone. A refused
+   connection or a 5xx answer fails the phase.
+4. `check`: the candidate's observations must show it accepting requests with
+   the announced generation, its contract must be the deployment's, and its
+   manifest the one the targets' plans route by. Then `ready(candidate)` must
+   return `true`; `candidate(method, target)` sends one request to the
+   candidate.
+5. `switch`: switch each target, guarded by the old origin and pinned to the
+   candidate's generation.
+6. `handover`: the old process stops the tasks and waits up to
+   `task_timeout` for them to return. Only then does the candidate start them.
+7. `drain`: wait for requests the targets had already sent to the old process.
+8. `stop`: ask the old process to drain and exit, and wait for it to go.
+
+`timeout` bounds each request the replacement sends (10 s by default). A
+process's first requests compile their paths, so a loaded host may need more.
+`warm` defaults to nothing: a candidate's first requests compile their
+routes, and warming every route of a large slice can take longer than the
+compilation it saves. Name the routes callers will hit first.
+
+## Failures and rollback
+
+A failure up to and including the handover rolls back: the old process
+restarts the tasks it stopped, the switched targets switch back to it, and
+the candidate is stopped. The old process serves throughout, since nothing
+drains it before the handover has succeeded. After the handover the candidate
+serves and owns the tasks, so a `drain` or `stop` that does not finish is
+reported and not undone.
+
+Here the front and the pages runtime send the counter to different
+processes, so the replacement stops in its first phase, before anything is
+started:
+
+```@example service-replace
+front = ServiceFront(plan; default=:pages, token="t", contract="c",
+    targets=Dict(:counter => "http://127.0.0.1:9201", :pages => "http://127.0.0.1:9202"))
+pages = ServiceRuntime(plan, :pages, Counter(); token="t", contract="c",
+    endpoints=Dict(:counter => "http://127.0.0.1:9211"))
+receipt = replace_service!([front, pages], :counter; launch)
+(receipt.outcome, receipt.failed_phase, receipt.error)
+```
+
+The receipt also holds the old process (`origin`, `generation`), the new one
+as a `LaunchedService` (or `nothing` if it never announced itself), each
+target's switch status, which tasks were stopped and started, whether the old
+process drained and stopped, and what the rollback restored:
+
+```@example service-replace
+receipt.phases
+```
+
+Phases that did not run are `nothing`; `total` includes the time between
+phases.
+
+## Tasks change owner once
+
+A task's resource never has two running owners. The candidate's tasks wait
+until the old process reports its own as stopped; a task that ignores the
+stop request for `task_timeout` fails the handover, which then rolls back.
+The rollback waits another `task_timeout` for the old tasks to return, then
+restarts them; the receipt's `rollback.old_tasks_restarted` is `false` if it
+could not. An old process that
+refuses connections runs no tasks. One that answers but takes no control
+requests, because it was not started by `run_service`, fails the handover if
+its observations show running tasks.
+
+## Process example
+
+`examples/service_replace/` has a counter service, which owns a journal
+directory and runs a compactor task, and a pages service that asks it for the
+total. `replace.jl` launches both, serves a front in its own process, and
+replaces the counter with release 2 while requests keep arriving:
+
+```sh
+julia --project=. -t2,1 examples/service_replace/replace.jl
+```
+
+It prints the receipt's phases, the answers the front gave during the
+replacement, and the compactor's runs by process. `test/service_replace.jl`
+runs the same services and checks a replacement under load with no failed
+request and no lost write, a rollback from each phase from `build` to
+`handover` with the old process still serving, and that the compactor never
+ran in two processes at once.
+
+The candidate is a child of the calling process; it keeps running when its
+launcher exits. Its log, and the build's, go to the launch's `dir`, which is
+kept.

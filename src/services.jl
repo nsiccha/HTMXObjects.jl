@@ -436,6 +436,9 @@ const _SERVICE_PROBE = ScopedValues.ScopedValue{Bool}(false)
 const _SERVICE_BEFORE_FORWARD_IO = ScopedValues.ScopedValue{Any}(nothing)
 const _SERVICE_OBSERVATIONS_PATH = "/__htmxobjects/services/observations"
 const _SERVICE_MANIFEST_PATH = "/__htmxobjects/services/manifest"
+# Task, peer and exit requests a process run by `run_service` answers.
+const _SERVICE_CONTROL_PATH = "/__htmxobjects/services/control"
+const _SERVICE_RESERVED_PATHS = (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH, _SERVICE_CONTROL_PATH)
 
 mutable struct _ServicePeerTarget
     id::Int
@@ -636,6 +639,9 @@ mutable struct ServiceRuntime
     ending_streams::Bool
     # The slice's declared background tasks (`start_service_tasks!`).
     tasks::Dict{Symbol,_ServiceTaskState}
+    # What `run_service` lets control requests do: task implementations and
+    # the process's exit request; `nothing` refuses control requests.
+    control::Any
 end
 
 struct _ServiceStaticResponse
@@ -804,7 +810,7 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         "identity_headers must not contain reserved service headers"))
     for node in plan.descriptor.nodes
         node.kind === :route && get(node, :fragment, "") == "htmxobjects" &&
-            node.metadata.path in (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH) &&
+            node.metadata.path in _SERVICE_RESERVED_PATHS &&
             throw(ArgumentError(
                 "$(node.metadata.path) is reserved for authenticated service operations"))
     end
@@ -840,7 +846,8 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         Random.randstring(24), collect(middleware), String[h for h in identity_headers],
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
-        Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks))
+        Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
+        nothing)
     # Unknown routes still pass through application policy, but never allocate
     # a metric keyed by an arbitrary caller-controlled URL.
     service.public = _service_empty_router(service)
@@ -1088,6 +1095,8 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         end...)
         HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
         return response
+    elseif path == _SERVICE_CONTROL_PATH
+        return _service_control_answer(service, req)
     elseif haskey(service.monitors, path)
         if any(h -> _service_header(first(h)), req.headers)
             caller = _service_authenticate!(service, req; observations=true)
@@ -1585,6 +1594,20 @@ generation so `_service_forward` rejects mismatched replies with 502. Any
 superseded target with active caller-side leases moves to the draining set until
 those calls finish; pass `drain_timeout` or call [`drain_service_peer!`](@ref)
 to wait for them before draining the old worker process.
+
+Returns `(; switched, status, peer, previous, current, observation, drained)`.
+A refusal has `switched == false` and keeps the active peer. Its `status` is
+one of the following.
+
+- A failed observation read: `:unavailable`, `:denied`, `:incompatible` or
+  `:invalid` (see [`service_observations`](@ref)).
+- `:draining`: the candidate does not accept requests.
+- `:generation_mismatch`: it reports a generation other than
+  `candidate_generation`.
+- `:not_ready` or `:conflict`, as above.
+- `:caller_draining`: `service` itself is draining.
+
+Switching back to the previous origin undoes a switch.
 """
 function switch_service_peer!(service::ServiceRuntime, peer, origin;
         expected_generation=nothing, expected_origin=nothing, candidate_generation=nothing,
@@ -1639,7 +1662,7 @@ function mount_service_monitor!(service::ServiceRuntime; path="/services", timeo
         !occursin(r"[?#{\s]", path) || throw(ArgumentError("monitor path must be a literal absolute path"))
     isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
     paths = [path, path * "/topology", path * "/observations"]
-    any(p -> p == _SERVICE_OBSERVATIONS_PATH || haskey(service.monitors, p), paths) &&
+    any(p -> p in _SERVICE_RESERVED_PATHS || haskey(service.monitors, p), paths) &&
         throw(ArgumentError("monitor path is already reserved or mounted"))
     # Match through the normal registrar, so parameterized routes conflict too.
     probe = HTTP.Router(_ -> false, _ -> true)

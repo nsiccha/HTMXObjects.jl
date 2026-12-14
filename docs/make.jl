@@ -16,6 +16,7 @@ pages = [
         "Service packages" => "guides/service-packages.md",
         "Service tasks" => "guides/service-tasks.md",
         "Service front" => "guides/service-front.md",
+        "Replacing a service process" => "guides/service-replace.md",
         "Testing" => "guides/testing.md",
     ],
     "Examples" => ["Sample browser" => "examples/sample-browser.md"],
