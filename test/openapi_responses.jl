@@ -328,6 +328,7 @@ end
     @test other != "#/components/schemas/JRAlarm"
     @test endswith(other, ".JRAlarm")
     @test haskey(schemas, last(split(other, "/")))
+    @test !isdefined(JROther, Base.Docs.META)
     # Every other route keeps the plain `200: OK`.
     @test doc.paths["/html"]["get"].responses == Dict("200" => (description="OK",))
 
@@ -350,4 +351,106 @@ end
     body = String(response.body)
     @test contains(body, "\"components\":{\"schemas\":{")
     @test contains(body, "\"application/json\":{\"schema\":{\"\$ref\":\"#/components/schemas/JRAlarms\"}}")
+end
+
+@testitem "openapi reflects docless payload modules without initializing Base.Docs.META" tags=[:unit] begin
+    using HTMXObjects
+    module DoclessPayloadMod
+        struct Payload
+            id::Int
+            label::Union{String,Nothing}
+        end
+        struct Wrapper{X}
+            value::X
+        end
+    end
+    @test !isdefined(DoclessPayloadMod, Base.Docs.META)
+
+    @htmx struct DoclessPayloadApp
+        @get item()::JSONResponse{DoclessPayloadMod.Payload} = (; id=1, label=nothing)
+        @get items()::JSONResponse{Vector{DoclessPayloadMod.Payload}} = [(; id=1, label="ok")]
+        @get wrapped()::JSONResponse{DoclessPayloadMod.Wrapper{String}} = (; value="ok")
+    end
+
+    @test HTMXObjects._type_docstr(DoclessPayloadMod.Payload) === nothing
+    doc = openapi(DoclessPayloadApp)
+    @test !isdefined(DoclessPayloadMod, Base.Docs.META)
+
+    schemas = doc.components.schemas
+    @test haskey(schemas, "Payload")
+    @test !haskey(schemas["Payload"], :description)
+    @test schemas["Payload"].properties.id == (type="integer",)
+    @test schemas["Payload"].properties.label == (type=["string", "null"],)
+    @test haskey(schemas, "Wrapper_String")
+    @test !haskey(schemas["Wrapper_String"], :description)
+    @test schemas["Wrapper_String"].properties.value == (type="string",)
+    @test doc.paths["/item"]["get"].responses["200"].description == "OK"
+end
+
+@testitem "openapi reflects docless payload modules while a package image is written" tags=[:integration, :precompile] begin
+    # Snag `openapi-type-doc-269b0bc4`: `_type_docstr` called `Base.Docs.meta(mod)`
+    # with default `autoinit=true`, which `Core.eval`s `__META__` into any module
+    # defining no docstrings. Reflecting a `JSONResponse{T}` payload from a closed
+    # dependency package during `@compile_workload` therefore failed with
+    # `Evaluation into the closed module ... breaks incremental compilation`.
+    mktempdir() do dir
+        write(joinpath(dir, "OpenAPIDoclessPayload.jl"), """
+        module OpenAPIDoclessPayload
+        struct Payload
+            id::Int
+            label::Union{String,Nothing}
+        end
+        struct Wrapper{X}
+            value::X
+        end
+        end
+        """)
+        write(joinpath(dir, "OpenAPIDoclessConsumer.jl"), """
+        module OpenAPIDoclessConsumer
+        using HTMXObjects, OpenAPIDoclessPayload
+        using PrecompileTools: @compile_workload
+        @htmx struct App
+            @get item()::JSONResponse{OpenAPIDoclessPayload.Payload} = (; id=1, label=nothing)
+            @get wrapped()::JSONResponse{Vector{OpenAPIDoclessPayload.Wrapper{String}}} =
+                [OpenAPIDoclessPayload.Wrapper("ok")]
+        end
+        @compile_workload begin
+            doc = openapi(App)
+            haskey(doc.components.schemas, "Payload") || error("missing Payload schema")
+            haskey(doc.components.schemas, "Wrapper_String") || error("missing Wrapper_String schema")
+            isdefined(OpenAPIDoclessPayload, Base.Docs.META) &&
+                error("OpenAPIDoclessPayload gained Base.Docs.META during openapi")
+            println(stderr, "[fixture] openapi workload ok")
+        end
+        end
+        """)
+        code = """
+        pushfirst!(LOAD_PATH, $(repr(dir)))
+        using OpenAPIDoclessPayload, OpenAPIDoclessConsumer
+        println(stderr, "[fixture] runtime meta=", isdefined(OpenAPIDoclessPayload, Base.Docs.META))
+        """
+        cmd = detach(`$(Base.julia_cmd()) --startup-file=no
+                      --project=$(Base.active_project()) -e $code`)
+        out = Pipe()
+        process = run(pipeline(cmd; stdout=out, stderr=out); wait=false)
+        close(out.in)
+        log = IOBuffer()
+        reader = @async while !eof(out)
+            write(log, readavailable(out))
+        end
+        finished = timedwait(() -> process_exited(process), 600; pollint=1) === :ok
+        if !finished
+            pid = getpid(process)
+            run(Sys.iswindows() ? `taskkill /F /T /PID $pid` : `kill -KILL -- -$pid`)
+        end
+        timedwait(() -> istaskdone(reader), 30; pollint=0.5) === :ok || close(out)
+        text = String(take!(log))
+        ok = finished && success(process)
+        ok || @info "Fixture precompile log" log=Text(text)
+        @test finished
+        @test ok
+        @test !contains(text, "closed module")
+        @test contains(text, "[fixture] openapi workload ok")
+        @test contains(text, "[fixture] runtime meta=false")
+    end
 end

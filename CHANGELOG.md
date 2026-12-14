@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `openapi` reflection of `JSONResponse{T}` payload structs no longer mutates
+  undocumented modules or breaks downstream incremental precompilation:
+  `_type_docstr` now queries `Base.Docs.meta(mod; autoinit=false)` and returns
+  `nothing` when the module defines no docstrings, instead of calling
+  `Base.Docs.meta(mod)` (`autoinit=true`), which evaluated a `__META__`
+  binding into closed foreign modules.
+
 - A `semantic_app(…; url_state=true)` form that joins the page through an
   htmx swap (such as a queued initial page load whose progress shell swaps the
   rendered page in, or a `lazy` fragment) now applies the page's URL query
