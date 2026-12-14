@@ -29,6 +29,8 @@ names = [
     "browser_module",
     "checked_records",
     "create_app",
+    "default_service_runtime",
+    "default_service_runtime!",
     "dispatch",
     "drain_front!",
     "drain_front_target!",

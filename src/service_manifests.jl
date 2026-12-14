@@ -3,8 +3,14 @@
 
 const _SERVICE_MANIFEST_SCHEMA = "htmxobjects.service-manifest/v1"
 
-_service_task_pairs(tasks) =
-    Pair{Symbol,Symbol}[Symbol(first(t)) => Symbol(last(t)) for t in tasks]
+# A task is declared as `name => owned_resource`, or as `name` (or
+# `name => nothing`) when it writes no shared resource: a local task.
+_service_task_pair(t::Pair) =
+    Symbol(first(t)) => (last(t) === nothing ? nothing : Symbol(last(t)))
+_service_task_pair(t::Union{Symbol,AbstractString}) = Symbol(t) => nothing
+_service_task_pair(t) = throw(ArgumentError(
+    "declare a task as `name => owned_resource`, or as `name` when it writes no shared resource; got $(repr(t))"))
+_service_task_pairs(tasks) = Pair{Symbol,Union{Nothing,Symbol}}[_service_task_pair(t) for t in tasks]
 
 # A root's stable, module-qualified name. `string(T)` depends on what `Main`
 # imports, so it can differ between the process writing and the one reading.
@@ -47,7 +53,8 @@ Its fields are:
 - `forwards` — each route the service calls on a peer, as `(; verb, path,
   destination, exposure)`; `destination` is `nothing` until a plan resolves it;
 - `owns` — the resources only this service initializes and writes;
-- `tasks` — its background tasks, as `(; name, resource)`;
+- `tasks` — its background tasks, as `(; name, resource)`; `resource` is
+  `nothing` for a local task;
 - `contract` — a SHA-256 over everything above except `root` and `htmxobjects`,
   so it changes exactly when the service's interface or ownership does.
 
@@ -116,7 +123,7 @@ function _service_validate_manifest(service, routes, forwards, owns, tasks)
     for task in tasks
         task.name in names && throw(ArgumentError("service $service declares task $(task.name) twice"))
         push!(names, task.name)
-        task.resource in owns || throw(ArgumentError(
+        task.resource === nothing || task.resource in owns || throw(ArgumentError(
             "service $service declares task $(task.name) for $(task.resource), which it does not own"))
     end
     nothing
@@ -172,9 +179,11 @@ without a destination is resolved when a plan composes the manifests.
 `resources` maps each resource to the routes of `Root` that touch it
 (`resource => collection`), as in `service_plan`. A service may execute such a
 route only for a resource it owns. `tasks` declares background tasks as
-`task_name => owned_resource` pairs. `streams` marks executed HTTP routes whose
-response is streamed (kind `:stream`); `@ws` and `@sse` routes are `:ws` and
-`:sse`. A selection over `Root` that names an unknown route is an error.
+`task_name => owned_resource` pairs, or as a bare `task_name` for a local task
+that writes no shared resource (see [`ServiceSlice`](@ref)). `streams` marks
+executed HTTP routes whose response is streamed (kind `:stream`); `@ws` and
+`@sse` routes are `:ws` and `:sse`. A selection over `Root` that names an
+unknown route is an error.
 
 The second form derives the manifest of one slice of a single-root plan, so an
 application can first run a slice from its whole package and later move that
@@ -307,7 +316,7 @@ function _service_manifest_from_json(d::AbstractDict)
         destination=f["destination"] === nothing ? nothing : sym(f["destination"]),
         exposure=sym(f["exposure"])) for f in _service_json_field(d, "forwards", AbstractVector)]
     owns = Symbol[sym(x) for x in _service_json_field(d, "owns", AbstractVector)]
-    tasks = NamedTuple[(; name=sym(t["name"]), resource=sym(t["resource"]))
+    tasks = NamedTuple[(; name=sym(t["name"]), resource=t["resource"] === nothing ? nothing : sym(t["resource"]))
                        for t in _service_json_field(d, "tasks", AbstractVector)]
     service = sym(_service_json_field(d, "service", AbstractString))
     manifest = _service_build_manifest(service,
@@ -372,7 +381,8 @@ Composition checks that service names are unique; that no two services define
 the same route differently, or define templates the router cannot tell apart
 (`/x/{a}` and `/x/{b}`); that a mutation (`POST`, `PUT`, `PATCH`, `DELETE`)
 executes in at most one service; that every resource has exactly one owner;
-and that no two services declare the same task name. `resources` names further
+and that no two services declare the same task on a resource (a local task may
+repeat; see [`ServiceSlice`](@ref)). `resources` names further
 resources that must have an owner. A forward resolves to the one other service
 that executes its route, or to its named `destination`, which must execute it.
 

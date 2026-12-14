@@ -140,6 +140,103 @@ end
     @test_throws ArgumentError service_plan([one, two])
     other = service_manifest(TaskNameApp; name=:two, routes=[:b], owns=[:y], tasks=[:reaper => :y])
     @test [t.name for s in service_plan([one, other]).slices for t in s.tasks] == [:sweeper, :reaper]
+
+    # A local task (no resource) may repeat across services; one name cannot be
+    # a local task in one service and a resource's task in another.
+    plan = service_plan(TaskNameApp, [
+        ServiceSlice(:one; routes=[:a], owns=[:x], tasks=[:sweeper => :x, :probe]),
+        ServiceSlice(:two; routes=[:b], tasks=[:probe => nothing, "refresher"]),
+    ]; resources=[:x => []])
+    @test [(s.name, t.name, t.resource) for s in plan.slices for t in s.tasks] ==
+        [(:one, :sweeper, :x), (:one, :probe, nothing), (:two, :probe, nothing), (:two, :refresher, nothing)]
+    @test_throws ArgumentError service_plan(TaskNameApp, [
+        ServiceSlice(:one; routes=[:a], owns=[:x], tasks=[:probe => :x]),
+        ServiceSlice(:two; routes=[:b], tasks=[:probe]),
+    ]; resources=[:x => []])
+    @test_throws ArgumentError service_plan(TaskNameApp, [
+        ServiceSlice(:one; routes=[:a], tasks=[:probe]),
+        ServiceSlice(:two; routes=[:b], owns=[:y], tasks=[:probe => :y]),
+    ]; resources=[:y => []])
+    @test_throws ArgumentError service_plan(TaskNameApp, [
+        ServiceSlice(:one; routes=[:a], tasks=[:probe, :probe => nothing]),
+    ])
+    @test_throws ArgumentError ServiceSlice(:one; routes=[:a], tasks=[1])
+
+    # Manifests carry local tasks through JSON, and compose the same way.
+    local_one = service_manifest(TaskNameApp; name=:one, routes=[:a], owns=[:x],
+        tasks=[:sweeper => :x, :probe])
+    local_two = service_manifest(TaskNameApp; name=:two, routes=[:b], tasks=[:probe])
+    @test local_two.tasks == [(; name=:probe, resource=nothing)]
+    path = tempname() * ".json"
+    write_service_manifest(path, local_one)
+    @test occursin("\"resource\":null", read(path, String))
+    reread = read_service_manifest(path)
+    @test reread.tasks == local_one.tasks && reread.contract == local_one.contract
+    # The single-root plan derives the same manifest.
+    @test service_manifest(plan, :one).tasks == local_one.tasks
+    @test service_manifest(plan, :one).contract == local_one.contract
+    rm(path)
+    composed = service_plan([reread, local_two])
+    @test [(s.name, t.name, t.resource) for s in composed.slices for t in s.tasks] ==
+        [(:one, :probe, nothing), (:one, :sweeper, :x), (:two, :probe, nothing)]
+    @test_throws ArgumentError service_plan([
+        service_manifest(TaskNameApp; name=:one, routes=[:a], owns=[:x], tasks=[:probe => :x]),
+        local_two])
+end
+
+@testitem "local tasks run in each service that declares them, and the process has one default runtime" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    @htmx struct LocalTaskApp
+        @get page() = "page"
+        @post write(; value::Int) = string(value)
+    end
+    plan = service_plan(LocalTaskApp, [
+        ServiceSlice(:control; routes=[:write], owns=[:state],
+            tasks=[:writer => :state, :watchdog]),
+        # The read front owns nothing but refreshes its own memos.
+        ServiceSlice(:front; routes=[:page], tasks=[:watchdog, :memo_refresher]),
+    ]; resources=[:state => [:write]])
+    control = ServiceRuntime(plan, :control, LocalTaskApp(); token="t", contract="c")
+    front = ServiceRuntime(plan, :front, LocalTaskApp(); token="t", contract="c")
+    runs = Dict(name => Threads.Atomic{Int}(0) for name in (:writer, :watchdog, :memo_refresher))
+    body(name) = () -> while service_task_sleep(0.01)
+        Threads.atomic_add!(runs[name], 1)
+    end
+    table = [:writer => body(:writer), :watchdog => body(:watchdog), :memo_refresher => body(:memo_refresher)]
+    try
+        @test start_service_tasks!(control, table) == [:watchdog, :writer]
+        @test start_service_tasks!(front, table) == [:memo_refresher, :watchdog]
+        records(rt) = Dict(t.name => t for t in service_observations(rt).snapshot.tasks)
+        @test timedwait(() -> all(r -> r[] > 2, values(runs)), 30) === :ok
+        @test records(control)[:watchdog].resource === nothing
+        @test records(front)[:watchdog].state === :running
+        @test records(front)[:memo_refresher].resource === nothing
+        # Each service's copy stops with its own runtime.
+        @test stop_service_tasks!(front; timeout=30)
+        @test records(front)[:watchdog].state === :stopped
+        @test records(control)[:watchdog].state === :running
+        @test stop_service_tasks!(control; timeout=30)
+        @test records(control)[:watchdog].state === :stopped
+
+        # The runtime answers ownership itself.
+        @test service_owns(control, :state) && !service_owns(front, :state)
+        @test_throws ArgumentError service_owns(front, :unknown)
+
+        # One process-wide default runtime, for code outside any request.
+        @test default_service_runtime() === nothing
+        @test_throws ArgumentError service_owns(default_service_runtime(), :state)
+        @test default_service_runtime!(front) === front
+        @test default_service_runtime() === front
+        @test !service_owns(default_service_runtime(), :state)
+        @test fetch(Threads.@spawn service_owns(default_service_runtime(), :state)) == false
+        default_service_runtime!(control)
+        @test service_owns(default_service_runtime(), :state)
+        @test default_service_runtime!(nothing) === nothing
+        @test default_service_runtime() === nothing
+    finally
+        stop_service_tasks!(control; timeout=5)
+        stop_service_tasks!(front; timeout=5)
+        default_service_runtime!(nothing)
+    end
 end
 
 @testitem "remote observations and the monitor page show a peer's tasks" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
@@ -149,7 +246,7 @@ end
         @get read() = "r"
     end
     plan = service_plan(TaskPeerApp, [
-        ServiceSlice(:owner; routes=[:status], owns=[:journal], tasks=[:journaler => :journal]),
+        ServiceSlice(:owner; routes=[:status], owns=[:journal], tasks=[:journaler => :journal, :probe]),
         ServiceSlice(:front; routes=[:read]),
     ]; resources=[:journal => []])
     owner = ServiceRuntime(plan, :owner, TaskPeerApp(); token="t", contract="c")
@@ -158,13 +255,18 @@ end
     front = ServiceRuntime(plan, :front, TaskPeerApp(); token="t", contract="c",
         endpoints=Dict(:owner => "http://127.0.0.1:$port"))
     try
-        start_service_tasks!(owner, [:journaler => () -> while service_task_sleep(0.05) end])
+        start_service_tasks!(owner, [:journaler => () -> while service_task_sleep(0.05) end,
+                                     :probe => () -> while service_task_sleep(0.05) end])
         observed = service_observations(front; peer=:owner, timeout=30)
         @test observed.status === :ok
-        task = only(observed.snapshot["tasks"])
+        task, probe = observed.snapshot["tasks"]
         @test task["name"] == "journaler" && task["resource"] == "journal"
         @test task["state"] == "running" && task["starts"] == 1 && task["error"] === nothing
         @test HTMXObjects._service_valid_task(task)
+        # A local task's resource is null.
+        @test probe["name"] == "probe" && probe["resource"] === nothing && probe["state"] == "running"
+        @test HTMXObjects._service_valid_task(probe)
+        @test !HTMXObjects._service_valid_task(delete!(Dict{String,Any}(probe), "resource"))
         snapshot = Dict{String,Any}(observed.snapshot)
         @test !HTMXObjects._service_valid_task(merge(Dict{String,Any}(task), Dict("state" => "sleeping")))
         @test !HTMXObjects._service_valid_snapshot(merge(snapshot, Dict("tasks" => [Dict("name" => 1)])))
@@ -174,6 +276,7 @@ end
         mount_service_monitor!(front; timeout=30)
         page = String(front(HTTP.Request("GET", "/services")).body)
         @test occursin("Tasks", page) && occursin("journaler", page) && occursin("running", page)
+        @test occursin("<td>local</td>", page)
         @test stop_service_tasks!(owner; timeout=30)
         page = String(front(HTTP.Request("GET", "/services")).body)
         @test occursin("stopped", page)

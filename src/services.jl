@@ -12,10 +12,16 @@ locally. `compile` defaults to the local public and internal routes and may
 include other, unexposed operations. `owns` names application resources whose
 initialization and writes belong to this service alone. `@ws` and `@sse`
 routes may be public `routes` (and compiled), never `internal` or forwarded:
-those are buffered calls. `tasks` declares the service's background tasks as
-`task_name => resource` pairs; each resource must be one this slice owns, a
-task name belongs to one service of a plan, and the declaration appears in its
-[`service_manifest`](@ref). [`start_service_tasks!`](@ref) starts them.
+those are buffered calls. `tasks` declares the service's background tasks: a
+`task_name => resource` pair is a task on a resource this slice owns, and its
+name belongs to this service alone. A bare `task_name` (or
+`task_name => nothing`) is a local task, which writes no shared resource, such
+as a per-process health probe or a refresher of in-memory caches. Any service
+may declare a local task, and several services may declare the same one: each
+runs its own copy, under the same name. A name cannot be a local task in one
+service and a resource's task in another. The declaration appears in the
+slice's [`service_manifest`](@ref); [`start_service_tasks!`](@ref) starts the
+tasks.
 
 Selections may overlap and need not cover the application. Pure Julia property
 calls remain local; this does not rewrite arbitrary calls into RPC. Use
@@ -28,7 +34,7 @@ struct ServiceSlice
     forwards::Vector{Pair}
     compile::Any
     owns::Vector{Symbol}
-    tasks::Vector{Pair{Symbol,Symbol}}
+    tasks::Vector{Pair{Symbol,Union{Nothing,Symbol}}}
 end
 ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[], tasks=[]) =
     ServiceSlice(Symbol(name), routes, internal, Pair[p for p in forwards],
@@ -179,8 +185,8 @@ resources used by effectful reads too.
 The plan preserves full mount/parameter descriptors, distinguishes public,
 internal, forwarded and compile-only routes, and retains all package definitions.
 It neither constructs the root nor executes a property. Unknown selections,
-missing destinations, conflicting owners and a task name declared by two
-services are errors.
+missing destinations, conflicting owners and a task on a resource declared by
+two services are errors; a local task may repeat (see [`ServiceSlice`](@ref)).
 
 Each slice's `execution` and `compilation` fields are DynamicObjects declaration
 selections: required IDs, external boundaries, containing context, original
@@ -236,7 +242,7 @@ function service_plan(root::Type, slices; resources=[])
                 "$(route.verb) $(route.path) can only be a public route of service $(slice.name): internal operations are buffered dispatch calls"))
         end
         for (task, resource) in slice.tasks
-            resource in slice.owns || throw(ArgumentError(
+            resource === nothing || resource in slice.owns || throw(ArgumentError(
                 "service $(slice.name) declares task $task for $resource, which it does not own"))
         end
         length(unique(first.(slice.tasks))) == length(slice.tasks) ||
@@ -365,14 +371,26 @@ function service_topology(descriptor::NamedTuple)
 end
 
 # One implementation table serves every process (`start_service_tasks!`), so a
-# task name belongs to one service of a plan.
+# task on a resource belongs to one service of a plan. A local task (no
+# resource) may be declared by several services, each running its own copy, but
+# one name never means both.
 function _service_check_task_names(slices)
-    owner = Dict{Symbol,Symbol}()
+    first_seen = Dict{Symbol,Tuple{Symbol,Union{Nothing,Symbol}}}()
     for slice in slices, task in slice.tasks
-        other = get(owner, task.name, nothing)
-        other === nothing || other === slice.name || throw(ArgumentError(
-            "services $other and $(slice.name) both declare task $(task.name); task names are unique in a plan"))
-        owner[task.name] = slice.name
+        seen = get(first_seen, task.name, nothing)
+        if seen === nothing
+            first_seen[task.name] = (slice.name, task.resource)
+            continue
+        end
+        other, resource = seen
+        other === slice.name && continue
+        resource === nothing && task.resource === nothing && continue
+        resource !== nothing && task.resource !== nothing && throw(ArgumentError(
+            "services $other and $(slice.name) both declare task $(task.name); a task on a resource belongs to one service of a plan"))
+        local_in, bound_in, bound = resource === nothing ?
+            (other, slice.name, task.resource) : (slice.name, other, resource)
+        throw(ArgumentError(
+            "task $(task.name) is a local task in service $local_in but a task on $bound in service $bound_in; give them different names"))
     end
     nothing
 end
@@ -539,7 +557,7 @@ end
 # the task itself (`service_task_stopping`).
 mutable struct _ServiceTaskState
     const name::Symbol
-    const resource::Symbol
+    const resource::Union{Nothing,Symbol}  # `nothing`: a local task
     state::Symbol
     task::Union{Nothing,Task}
     @atomic stop::Bool
@@ -549,7 +567,7 @@ mutable struct _ServiceTaskState
     error::Union{Nothing,String}
     starts::Int
 end
-_ServiceTaskState(name::Symbol, resource::Symbol) =
+_ServiceTaskState(name::Symbol, resource::Union{Nothing,Symbol}) =
     _ServiceTaskState(name, resource, :declared, nothing, false, Threads.Condition(),
                       nothing, nothing, nothing, 0)
 
@@ -848,6 +866,53 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         _service_register!(router, allowed, dispatch_call)
         service.incoming[caller.name] = router
     end
+    service
+end
+
+"""
+    service_owns(runtime::ServiceRuntime, resource) -> Bool
+
+Whether the service this runtime runs owns `resource`:
+`service_owns(runtime.plan, runtime.name, resource)`. Code that runs outside any
+request, such as a data-layer write or a loop, asks
+`service_owns(default_service_runtime(), resource)` (see
+[`default_service_runtime`](@ref)).
+"""
+service_owns(service::ServiceRuntime, resource) = service_owns(service.plan, service.name, resource)
+service_owns(::Nothing, resource) = throw(ArgumentError(
+    "no service runtime to ask about $(repr(resource)): set this process's runtime with default_service_runtime!(runtime) first"))
+
+mutable struct _ServiceDefaultRuntime
+    @atomic runtime::Union{Nothing,ServiceRuntime}
+end
+const _SERVICE_DEFAULT_RUNTIME = _ServiceDefaultRuntime(nothing)
+
+"""
+    default_service_runtime() -> Union{ServiceRuntime,Nothing}
+
+The [`ServiceRuntime`](@ref) of this process, for code that runs outside any
+request and has no runtime passed to it: data-layer writes, background loops
+and event publication. A process that runs one service sets it once at startup
+with [`default_service_runtime!`](@ref); then
+`service_owns(default_service_runtime(), resource)` answers whether this
+process owns a resource, without threading the runtime through every call site.
+Returns `nothing` until it is set, for example while an application runs
+unsplit; `service_owns(nothing, resource)` is an error, so a process that must
+be split fails visibly when no runtime was set.
+"""
+default_service_runtime() = @atomic _SERVICE_DEFAULT_RUNTIME.runtime
+
+"""
+    default_service_runtime!(runtime) -> runtime
+
+Set this process's [`default_service_runtime`](@ref), replacing any earlier
+one; `default_service_runtime!(nothing)` clears it. Nothing else changes: the
+runtime is neither started nor served, and its tasks start only with
+[`start_service_tasks!`](@ref). Several runtimes in one process, as in tests,
+each remain usable directly.
+"""
+function default_service_runtime!(service::Union{Nothing,ServiceRuntime})
+    @atomic _SERVICE_DEFAULT_RUNTIME.runtime = service
     service
 end
 
@@ -1278,9 +1343,10 @@ Snapshots contain the process `generation`, `started_at`, `accepting`, `active`,
 absent from older peers), `metrics`, `manifest` (the contract hash of the
 service's [`service_manifest`](@ref); absent from older peers), per-route
 `operations`, per-destination `forwards` and `tasks`: each declared background
-task's `name`, `resource`, `state` (`declared`, `running`, `stopping`,
-`stopped`, `finished` or `failed`), `started_at`, `ended_at`, `starts` and
-`error` (absent from older peers; see [`start_service_tasks!`](@ref)). A stream route's latency is the
+task's `name`, `resource` (`nothing` for a local task), `state` (`declared`,
+`running`, `stopping`, `stopped`, `finished` or `failed`), `started_at`,
+`ended_at`, `starts` and `error` (absent from older peers; see
+[`start_service_tasks!`](@ref)). A stream route's latency is the
 length of its sessions, and a finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
 (HTTP >=400 or thrown exceptions), client/server/exception/transport categories,

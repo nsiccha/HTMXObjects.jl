@@ -42,8 +42,9 @@ function _service_task_table(snapshot)
             h.th("Ended"), h.th("Starts"))),
         h.tbody([begin
             failure = _service_get(task, :error)
+            resource = _service_get(task, :resource)
             h.tr(h.th(h.code(string(_service_get(task, :name))); scope="row"),
-                h.td(string(_service_get(task, :resource))),
+                h.td(resource === nothing ? "local" : string(resource)),
                 h.td(string(_service_get(task, :state)),
                     failure === nothing ? "" : h.details(h.summary("Error"), h.pre(failure))),
                 h.td(_service_task_time(_service_get(task, :started_at))),
