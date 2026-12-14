@@ -103,14 +103,16 @@ end
         routes=[:status], internal=[:ticks])
     @test_throws ArgumentError service_manifest(ManifestStreams; name=:s,
         routes=[:status], forwards=["SSE /ticks"])
+    # `streams` marks executed HTTP routes only.
+    @test_throws ArgumentError service_manifest(ManifestStreams; name=:s, streams=[:ticks])
     @test_throws ArgumentError service_manifest(ManifestStreams; name=:s,
-        routes=[:status], streams=[:ticks])
-    # The reserved service routes cannot appear in a manifest.
+        routes=[:status], streams=[:status, :echo])
+    # A manifest naming a reserved service route is refused when composed.
     reserved = HTMXObjects._service_manifest_route(
         (; verb=:GET, path="/__htmxobjects/services/manifest", name=:m, params=NamedTuple[]),
         :public, Symbol[], :http)
-    @test_throws ArgumentError HTMXObjects._service_build_manifest(:s, manifest.root,
-        [reserved], NamedTuple[], Symbol[], NamedTuple[])
+    @test_throws ArgumentError service_plan([HTMXObjects._service_build_manifest(:s, manifest.root,
+        [reserved], NamedTuple[], Symbol[], NamedTuple[])])
     @test [r.name for r in service_warm_routes(ManifestStreams, manifest)] == [:status]
 
     plan = service_plan([manifest])
@@ -257,6 +259,15 @@ end
     slice = only(filter(s -> s.name === :caller, resolved.slices))
     @test slice.forwards == Dict((:GET, "/read") => :d)
     @test only(slice.manifest.forwards).destination === :d
+    # A route at a reserved service path cannot be described.
+    @htmx struct ManifestReservedApp
+        @include __htmxobjects = begin
+            @include services = begin
+                @get manifest() = "collision"
+            end
+        end
+    end
+    @test_throws ArgumentError service_manifest(ManifestReservedApp; name=:r)
 end
 
 @testitem "a runtime from a composed plan loads only its own root and checks peers' manifests" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin

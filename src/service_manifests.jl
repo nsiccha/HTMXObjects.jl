@@ -96,8 +96,6 @@ function _service_validate_manifest(service, routes, forwards, owns, tasks)
         # connection, while internal operations are buffered dispatch calls.
         route.kind in (:ws, :sse) && route.exposure === :internal && throw(ArgumentError(
             "$key can only be a public route of service $service: internal operations are buffered dispatch calls"))
-        route.path in (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH) && throw(ArgumentError(
-            "$(route.path) is reserved for authenticated service operations"))
         for resource in route.resources
             resource in owns || throw(ArgumentError(
                 "service $service executes $resource operation $key but does not own $resource; " *
@@ -122,6 +120,15 @@ function _service_validate_manifest(service, routes, forwards, owns, tasks)
             "service $service declares task $(task.name) for $(task.resource), which it does not own"))
     end
     nothing
+end
+
+# A single-root plan leaves this to `ServiceRuntime`, which refuses any root
+# route at a reserved path; a manifest is checked where it is built or composed.
+function _service_check_reserved(service, routes)
+    for route in routes
+        route.path in (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH) && throw(ArgumentError(
+            "service $service: $(route.path) is reserved for authenticated service operations"))
+    end
 end
 
 # A peer route named without its package: `(:GET, "/path")` or `"GET /path"`.
@@ -165,8 +172,9 @@ without a destination is resolved when a plan composes the manifests.
 `resources` maps each resource to the routes of `Root` that touch it
 (`resource => collection`), as in `service_plan`. A service may execute such a
 route only for a resource it owns. `tasks` declares background tasks as
-`task_name => owned_resource` pairs. `streams` marks routes whose response is
-streamed (kind `:stream`); `@ws` and `@sse` routes are `:ws` and `:sse`.
+`task_name => owned_resource` pairs. `streams` marks executed HTTP routes whose
+response is streamed (kind `:stream`); `@ws` and `@sse` routes are `:ws` and
+`:sse`. A selection over `Root` that names an unknown route is an error.
 
 The second form derives the manifest of one slice of a single-root plan, so an
 application can first run a slice from its whole package and later move that
@@ -215,6 +223,10 @@ function service_manifest(root::Type; name, routes=nothing, internal=[], forward
         end
         push!(records, _service_manifest_route(route, exposure, get(touched, key, Symbol[]), kind))
     end
+    for key in streamed
+        key in seen || throw(ArgumentError("service $service marks $key as a stream but does not execute it"))
+    end
+    _service_check_reserved(service, records)
     _service_build_manifest(service, _service_root_name(root), records, forward_records,
         Symbol[Symbol(o) for o in owns],
         [(; name=t, resource=r) for (t, r) in _service_task_pairs(tasks)])
@@ -378,6 +390,9 @@ function service_plan(manifests::AbstractVector{ServiceManifest}; resources=[])
     end
     executors = Dict{Tuple{Symbol,String},Vector{Tuple{Symbol,NamedTuple}}}()
     shapes = Dict{Tuple{Symbol,String},Tuple{String,Symbol}}()
+    for m in manifests
+        _service_check_reserved(m.service, m.routes)
+    end
     for m in manifests, route in m.routes
         key = _service_route_key(route)
         others = get!(Vector{Tuple{Symbol,NamedTuple}}, executors, key)
