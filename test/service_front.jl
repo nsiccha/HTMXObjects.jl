@@ -50,6 +50,43 @@ using TestItemRunner
     end
 end
 
+@testitem "a service front matches raw path ids and forwards the target byte for byte" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontRawIds
+        @get status() = "ok"
+        @get item(id::String) = id
+    end
+    plan = service_plan(FrontRawIds, [ServiceSlice(:writer; routes=[:status]),
+        ServiceSlice(:reader; routes=[:item])])
+    # Each backend echoes the target it received, so a decoded or re-encoded
+    # id shows as a changed target.
+    echo(name) = req -> HTTP.Response(200, "$name $(req.target)")
+    writer_port, reader_port, front_port = free_port(), free_port(), free_port()
+    writer = HTTP.serve!(echo("writer"), "127.0.0.1", writer_port; verbose=false)
+    reader = HTTP.serve!(echo("reader"), "127.0.0.1", reader_port; verbose=false)
+    front = ServiceFront(plan; default=:writer, token="token", contract="v1",
+        targets=Dict(:writer => "http://127.0.0.1:$writer_port",
+                     :reader => "http://127.0.0.1:$reader_port"))
+    try
+        serve(front; port=front_port, async=true)
+        relayed(target) = String(HTTP.request("GET", "http://127.0.0.1:$front_port$target";
+            retry=false, status_exception=false).body)
+        # Ids such as `repo:feature` and `<id>@<model>%25<host>` reach the
+        # service as sent, so the service decodes them exactly once.
+        for target in ("/item/repo:feature", "/item/a@b%25c", "/item/x%2541?q=%2F&r=a%20b")
+            @test relayed(target) == "reader $target"
+        end
+        @test relayed("/no/such%2Fpage") == "writer /no/such%2Fpage"
+    finally
+        close(front)
+        close(writer)
+        close(reader)
+    end
+    end
+end
+
 @testitem "a service front gives writer and reader processes one address: routing, streams, read bounds, failures, live switch and drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import JSON
 
