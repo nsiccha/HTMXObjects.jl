@@ -43199,7 +43199,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     if (!old) { snapshots.set(owner, values); return; }
     var previous = old.get(name);
     old.set(name, value);
-    if (previous === value) return;
+    if (previous === value || e.htmxoHiddenAddress) return;
     // Clear overrides before htmx's change listener collects any parameters.
     // Includes form-associated placed controls and operation forms that read
     // a shared sidebar; an unrelated form with the same names stays untouched.
@@ -43474,7 +43474,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
   });
   document.addEventListener('change', function(e) {
     var t = e.target;
-    if (!t || !t.closest) return;
+    if (e.htmxoHiddenAddress || !t || !t.closest) return;
     var records = t.closest('[data-htmxo-checked-records]');
     // A card field that `@resets` on the changed one follows its default
     // (the listener above): its cards are drawn again, as a checked list's are.
@@ -43653,8 +43653,9 @@ An empty collection that differs from its default uses `__htmxo_empty=name`;
 an empty string item stays `name=`. Other parameters, such as the tab's `?tab=`,
 stay. The page shows the values its address names, so a reload or a shared
 link reopens the same inputs and results: the server applies them to a page
-it renders, and the script applies them to the controls when the page loads,
-which is what a static page (`export_site`) needs. A single choice the
+it renders, and the script applies them to the controls when the page loads
+or when a form joins the page through an htmx swap (such as a queued page load
+or a lazy fragment), which is also what a static page (`export_site`) needs. A single choice the
 address names but its controls no longer offer keeps the choice the page
 drew: the default the server recovered for it, as its results use.
 
@@ -44267,9 +44268,38 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (!choice || offered) return wanted;
     return equivalent === null ? null : [equivalent];
   }
-  function applyAddress() {
-    var params = addressParams(location.search), changed = [];
-    document.querySelectorAll('form[data-htmxo-address]').forEach(function(form) {
+  var appliedForms = new WeakSet();
+  function addressForms(root) {
+    var found = root && root.matches && root.matches('form[data-htmxo-address]') ? [root] : [];
+    if (root && root.querySelectorAll) found = found.concat(Array.prototype.slice.call(
+      root.querySelectorAll('form[data-htmxo-address]')));
+    return found;
+  }
+  function hiddenInput(form, name) {
+    var found = false, hidden = true;
+    Array.prototype.forEach.call(controlsOf(form), function(c) {
+      if (fieldName(c) !== name || PRESSED.test(c.type) || emptyMarker(c) ||
+          c.classList.contains('htmxo-choice-placeholder')) return;
+      found = true;
+      if (!c.closest('[hidden]')) hidden = false;
+    });
+    return found && hidden;
+  }
+  function showNotice(notice, wanted) {
+    var words = {label: notice.dataset.label, asked: wanted.join(', '), shown: notice.dataset.shown};
+    notice.textContent = notice.dataset.htmxoChoiceMessage.replace(/\{(label|asked|shown)\}/g,
+      function(_, key) { return words[key]; });
+    notice.hidden = false;
+  }
+  function applyAddress(root) {
+    var forms = addressForms(root).filter(function(form) {
+      if (appliedForms.has(form)) return false;
+      appliedForms.add(form);
+      return true;
+    });
+    if (!forms.length) return;
+    var params = addressParams(location.search), changed = [], hiddenNotices = [];
+    forms.forEach(function(form) {
       var defaults = addressOf(form);
       if (!defaults) return;
       Object.keys(defaults).forEach(function(name) {
@@ -44283,44 +44313,67 @@ semantic_follow_script() = h.script(Raw(raw"""
         var notice = choiceNotice(form, name);
         var wanted = params.get(key);
         if (!wanted) return;
-        // The live page already resolved this exact input, including typed
-        // wire spellings such as "03" for the integer option 3.
-        if (notice && wanted.length === 1 && notice.dataset.htmxoRequested === wanted[0]) return;
-        if (notice) notice.hidden = true;
+        var hidden = hiddenInput(form, name);
+        // The live page already resolved this exact visible input, including
+        // typed wire spellings such as "03" for the integer option 3. A
+        // hidden (`@relevant`) control was rendered at its default without
+        // consulting the address, so apply the address value to it here.
+        if (notice && !hidden && wanted.length === 1 && notice.dataset.htmxoRequested === wanted[0]) return;
+        if (notice && !hidden) notice.hidden = true;
         if (notice && !listed(form, name) && wanted.length === 1 && wanted[0] === '') return;
         // Its own name with no value: the app shows its default.
         if (key === own && !listed(form, name) &&
             wanted.every(function(v) { return v === ''; })) return;
-        if (same(valuesOf(form, name) || [], wanted, numeric(form, name))) return;
+        if (same(valuesOf(form, name, hidden) || [], wanted, numeric(form, name))) return;
         var offered = offeredAddressValues(form, name, wanted, notice);
         if (offered === null) {
           if (notice) {
-            var words = {label: notice.dataset.label, asked: wanted.join(', '), shown: notice.dataset.shown};
-            notice.textContent = notice.dataset.htmxoChoiceMessage.replace(/\{(label|asked|shown)\}/g,
-              function(_, key) { return words[key]; });
-            notice.hidden = false;
+            if (hidden) hiddenNotices.push([form, name, notice, wanted]);
+            else showNotice(notice, wanted);
           }
           return;
         }
         setControls(form, name, offered, changed);
       });
     });
-    if (!changed.length) return;
-    // Every result that reads these forms is asked again, also one armed only
-    // after this (its shown key could not match).
-    changed.forEach(function(c) {
-      if (c.form) readers(c.form).forEach(function(r) { r.setAttribute('data-htmxo-shown', '*'); });
+    if (changed.length) {
+      // Announce visible changes first so `show_when_script` can reveal
+      // `@relevant` controls whose values also came from the address; any
+      // control that stays hidden updates local UI and snapshots without
+      // asking the server to redraw dependent controls or refetch results.
+      var pending = changed.slice();
+      applying = true;
+      try {
+        while (pending.length) {
+          var active = [], rest = [];
+          pending.forEach(function(c) { (c.closest('[hidden]') ? rest : active).push(c); });
+          if (!active.length) break;
+          // Every result that reads these forms is asked again, also one armed
+          // only after this (its shown key could not match).
+          active.forEach(function(c) {
+            var owner = c.form || (c.closest && c.closest('form'));
+            if (owner) readers(owner).forEach(function(r) { r.setAttribute('data-htmxo-shown', '*'); });
+          });
+          active.forEach(function(c) { c.dispatchEvent(new Event('change', {bubbles: true})); });
+          pending = rest;
+        }
+        pending.forEach(function(c) {
+          var ev = new Event('change', {bubbles: true});
+          ev.htmxoHiddenAddress = true;
+          c.dispatchEvent(ev);
+        });
+      } finally { applying = false; }
+    }
+    hiddenNotices.forEach(function(item) {
+      if (!hiddenInput(item[0], item[1])) showNotice(item[2], item[3]);
     });
-    applying = true;
-    try {
-      changed.forEach(function(c) { c.dispatchEvent(new Event('change', {bubbles: true})); });
-    } finally { applying = false; }
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applyAddress);
-  else applyAddress();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() { applyAddress(document); });
+  } else applyAddress(document);
   document.addEventListener('change', function(e) {
     var form = e.target && e.target.form;
-    if (!form) return;
+    if (!form || e.htmxoHiddenAddress) return;
     if (!applying) {
       var notice = choiceNotice(form, e.target.name);
       if (notice) notice.hidden = true;
@@ -44338,7 +44391,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (r.hasAttribute('data-htmxo-browser') && visible(r)) soon(r);
     });
   });
-  document.addEventListener('htmx:load', function(e) { arm(e.target); });
+  document.addEventListener('htmx:load', function(e) { applyAddress(e.target); arm(e.target); });
   // A control re-rendered in place (a dependent domain, a `@relevant` input
   // the browser cannot evaluate) can change what the forms send.
   document.addEventListener('htmx:afterSettle', function(e) {
