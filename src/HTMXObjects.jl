@@ -12891,6 +12891,7 @@ end
 # can end it after its grace period (`drain_service!`). Elsewhere these do
 # nothing.
 _stream_owner(req::HTTP.Request) = get(req.context, :htmxo_streams, nothing)
+_stream_owner(::Nothing) = nothing
 
 function _stamp_stream_head!(stream, req::HTTP.Request)
     owner = _stream_owner(req)
@@ -12901,7 +12902,7 @@ function _stamp_stream_head!(stream, req::HTTP.Request)
     nothing
 end
 
-function _with_stream_session(f, req::HTTP.Request, end_early)
+function _with_stream_session(f, req, end_early)
     owner = _stream_owner(req)
     owner === nothing && return f()
     id = _stream_session_open!(owner, end_early)
