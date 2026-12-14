@@ -12,6 +12,7 @@ using TestItemRunner
         @get forecast(; scale::Int=1) = string(scale)
         @get rows(id::Int) = string(id)
         @get unlisted() = "?"
+        @sse ticks() = "done"
     end
     @htmx struct FrontClaimWhole
         @get status() = "ok"
@@ -19,16 +20,19 @@ using TestItemRunner
         @get forecast(; scale::Int=1) = string(scale)
         @get rows(id::Int) = string(id)
         @get unlisted() = "?"
+        @sse ticks() = "done"
     end
     whole = service_plan(FrontClaimWhole, [ServiceSlice(:writer; routes=[:status, :append]),
-        ServiceSlice(:reader; routes=[:forecast, :rows])])
+        ServiceSlice(:reader; routes=[:forecast, :rows, :ticks])])
     composed = service_plan([service_manifest(FrontClaimWriter; name=:writer, routes=[:status, :append]),
-        service_manifest(FrontClaimReader; name=:reader, routes=[:forecast, :rows], internal=[:unlisted])])
+        service_manifest(FrontClaimReader; name=:reader, routes=[:forecast, :rows, :ticks],
+            internal=[:unlisted])])
     @test composed.root === nothing
     for plan in (whole, composed)
         front = ServiceFront(plan; default=:writer, token="token", contract="v1",
             targets=Dict(:writer => "http://127.0.0.1:1", :reader => "http://127.0.0.1:2"))
-        claim(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target)))
+        claimed(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target)))
+        claim(method, target) = claimed(method, target).service
         # A route goes to the service listing it, a wrong method to the
         # path's service (its 405), anything else to the default (its 404).
         @test claim("GET", "/forecast?scale=2") === :reader
@@ -38,6 +42,9 @@ using TestItemRunner
         @test claim("GET", "/append") === :writer
         @test claim("GET", "/unlisted") === :writer
         @test claim("GET", "/no/such/page") === :writer
+        # The front compresses an event stream itself (see `drain_front!`).
+        @test claim("GET", "/ticks") === :reader && claimed("GET", "/ticks").events
+        @test !claimed("GET", "/rows/3").events
         @test occursin("ServiceFront(", sprint(show, front))
     end
     end
@@ -307,12 +314,20 @@ end
             ws.closebody === nothing ? nothing : ws.closebody.code
         end
         @test taken(socket_ready, socket) == "6.0"
-        # A safe read is bounded at 2 s, so it goes last, just before the kill.
+        # A safe read is bounded at 2 s, extended while other requests are
+        # answered: keep the writer answering, so the bound waits for the kill.
+        busy[] = true
+        traffic = @async while busy[]
+            call("GET", "/overlap?x=1")
+            sleep(0.1)
+        end
         safe = @async call("GET", "/held")
         marked(reader, "entered")
         kill(reader.process, Base.SIGKILL)
         @test timedwait(() -> process_exited(reader.process), 30) === :ok
         safe_answer = fetch(safe)
+        busy[] = false
+        wait(traffic)
         @test safe_answer.status == 503
         @test HTTP.header(safe_answer, "X-HTMXO-Front-Status") in ("backend_gone", "backend_unavailable")
         @test HTTP.header(safe_answer, "X-HTMXO-Front-Outcome") == "known-clean"
@@ -334,9 +349,11 @@ end
         open_stream = follow("/progress?steps=3&hold=true")
         taken(open_stream.first, open_stream.task)
         touch(joinpath(front.control, "drain"))
+        # The front ends it with a complete gzip stream, which the client decodes.
         @test timedwait(() -> istaskdone(open_stream.task), 30) === :ok
-        @test open_stream.text[] isa String && occursin("step 1 of 3", open_stream.text[]) &&
-              !occursin("step 3 of 3", open_stream.text[])
+        ended = open_stream.text[]
+        @test ended isa String
+        @test occursin("step 1 of 3", string(ended)) && !occursin("step 3 of 3", string(ended))
         # A new connection is refused; a kept-alive one is told the front restarts.
         late = try
             HTTP.request("GET", front.url * "/status", demo("demo"); retry=false,

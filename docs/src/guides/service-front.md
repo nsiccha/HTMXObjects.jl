@@ -77,7 +77,9 @@ an upstream relay owns those headers and their absence means something.
 Request bodies with a `Content-Length` up to `buffer_body_bytes` (1 MiB) are
 read whole; larger and chunked bodies stream to the service as they arrive.
 Responses stream as the service writes them, so an event stream or a streamed
-answer reaches the client part by part. WebSocket upgrades are relayed message
+answer reaches the client part by part. The front compresses an `@sse` stream
+itself for a client that accepts gzip, so a stream it ends while draining
+still ends as complete gzip. WebSocket upgrades are relayed message
 by message in both directions, close codes included.
 
 The target is chosen per request. After a switch, the next request of a

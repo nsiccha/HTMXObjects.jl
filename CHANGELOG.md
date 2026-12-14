@@ -108,14 +108,15 @@
   address; the front needs the plan, not an application instance, and also
   takes a plan composed from service manifests. A request goes to the service
   whose public routes include its route, matched on the raw path with the
-  application's own templates. A request no route matches
-  goes to `default`, which answers 404; a path requested with another method
-  goes to the service of that path, which answers 405. Request and response
-  bodies, event streams and WebSocket messages stream through; end-to-end
-  headers and trailers pass unchanged. The client address is appended to
-  `X-Forwarded-For`; `X-Forwarded-Proto` and `-Host` are added only when
-  absent (`forwarded_defaults=false` turns that off). A hop header refuses a
-  request that loops back with 508.
+  application's own templates. A request no route matches goes to `default`,
+  which answers 404; a path requested with another method goes to the service
+  of that path, which answers 405. Request and response
+  bodies, event streams and WebSocket messages stream through; the front
+  gzips an `@sse` stream itself, so one it ends while draining stays complete.
+  End-to-end headers and trailers pass unchanged. The client address is
+  appended to `X-Forwarded-For`; `X-Forwarded-Proto` and `-Host` are added
+  only when absent (`forwarded_defaults=false` turns that off). A hop header
+  refuses a request that loops back with 508.
 - The front's own answers are refusals: a `STATUS: <status>` body and the
   headers `X-HTMXO-Front-Status` and `X-HTMXO-Front-Outcome` (`known-clean`
   with 503, `unknown` with 502). A request is retried only when its connection

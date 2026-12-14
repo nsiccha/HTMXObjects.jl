@@ -89,8 +89,10 @@ absent; existing `X-Forwarded-Prefix`, `-Proto` and `-Host` headers are never
 changed. A request body with a `Content-Length` of at most `buffer_body_bytes`
 is read whole and forwarded with its length; a larger or chunked body streams.
 WebSocket upgrades are relayed frame by frame and event streams flow as they
-are written. Each request carries an `X-HTMXO-Front` hop header; a request
-that already passed this front is refused with 508.
+are written; the front gzips an `@sse` stream itself for a client that accepts
+gzip, so one it ends while draining is still complete. Each request carries an
+`X-HTMXO-Front` hop header; a request that already passed this front is refused
+with 508.
 
 The target is chosen per request, so after [`switch_front_target!`](@ref) the
 next request of a kept-alive connection reaches the new target. A request is
@@ -153,12 +155,14 @@ mutable struct ServiceFront
     server::Any
 end
 
-# A claim names the service a matched route belongs to; a local route names
-# the front's own handler.
+# A claim names the service a matched route belongs to, and whether the route
+# is an `@sse` event stream; a local route names the front's own handler.
 struct _FrontClaim
     service::Symbol
+    events::Bool
 end
-(c::_FrontClaim)(_) = c.service
+_FrontClaim(service::Symbol) = _FrontClaim(service, false)
+(c::_FrontClaim)(_) = c
 struct _FrontLocal
     handler::Any
 end
@@ -236,7 +240,7 @@ function ServiceFront(plan::ServicePlan; default, targets, token, contract,
     claimed = Set([default])
     for route in routes
         owner = _front_owner(plan, public, _service_route_key(route), default)
-        _service_register_route!(claims, route, _FrontClaim(owner))
+        _service_register_route!(claims, route, _FrontClaim(owner, route.verb === :SSE))
         _service_register_route!(_FrontAnyMethod(paths), route, _FrontClaim(owner))
         push!(claimed, owner)
     end
@@ -366,16 +370,22 @@ function _front_request_body(front::ServiceFront, stream, req)
     read(stream)
 end
 
-# The response body as the backend writes it, chunk by chunk.
+# The response body as the backend writes it, chunk by chunk; an event stream
+# the front compresses goes through its gzip stream, flushed at every write
+# so each event reaches the client at once.
 struct _FrontSink <: IO
     front::ServiceFront
     stream::Any
+    attempt::Any
 end
 function Base.unsafe_write(sink::_FrontSink, p::Ptr{UInt8}, n::UInt)
     _front_upstream_byte!(sink.front)
-    unsafe_write(sink.stream, p, n)
+    gz = sink.attempt.gzip
+    gz === nothing && return unsafe_write(sink.stream, p, n)
+    _gzip_write(gz, sink.stream, p, n, CodecZlib.Z_SYNC_FLUSH)
+    n
 end
-Base.write(sink::_FrontSink, x::UInt8) = (_front_upstream_byte!(sink.front); write(sink.stream, x))
+Base.write(sink::_FrontSink, x::UInt8) = write(sink, UInt8[x])
 Base.isopen(sink::_FrontSink) = isopen(sink.stream)
 
 _front_upstream_byte!(front::ServiceFront) = lock(() -> (front.last_upstream_byte = time(); nothing), front.lock)
@@ -602,8 +612,26 @@ mutable struct _FrontAttempt
     mismatch::Bool
     ended::Bool
     stream_id::Int
+    compress::Bool
+    gzip::Union{Nothing,_GzipFrames}
 end
-_FrontAttempt(ctx) = _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, 0)
+_FrontAttempt(ctx; compress::Bool=false) =
+    _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, 0, compress, nothing)
+
+# An event stream the front compresses itself ends with the gzip trailer, so a
+# client can tell a finished stream (or one a drain ended) from a cut one,
+# which ends without it. Either way zlib's memory is freed.
+function _front_end_gzip!(attempt::_FrontAttempt, stream; trailer::Bool)
+    gz = attempt.gzip
+    gz === nothing && return nothing
+    attempt.gzip = nothing
+    try
+        trailer && _gzip_write(gz, stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+    finally
+        CodecZlib.deflate_end!(gz.zstream)
+    end
+    nothing
+end
 
 # The response head arrived or the attempt ended: bounds no longer apply.
 # Returns false when a bound already fired.
@@ -696,6 +724,11 @@ function (trace::_FrontTrace)(event)
         lowercase(k) in drop || push!(stream.response.headers, String(k) => String(v))
     end
     if startswith(lowercase(HTTP.header(response, "Content-Type", "")), "text/event-stream")
+        if attempt.compress && isempty(HTTP.header(response, "Content-Encoding", ""))
+            HTTP.setheader(stream, "Content-Encoding" => "gzip")
+            HTTP.setheader(stream, "Vary" => "Accept-Encoding")
+            attempt.gzip = _GzipFrames()
+        end
         attempt.stream_id = _front_stream_open!(front, () -> begin
             attempt.ended = true
             HTTP.cancel!(attempt.ctx; message="front draining")
@@ -718,9 +751,17 @@ end
 
 const _FRONT_ATTEMPTS = 3
 
-function _front_forward(front::ServiceFront, stream, req, service::Symbol, route, started)
+function _front_forward(front::ServiceFront, stream, req, service::Symbol, route, started;
+        events::Bool=false)
     body = _front_request_body(front, stream, req)
     headers = _front_request_headers(front, stream, req)
+    # The front compresses an event stream itself, so that when it ends one
+    # (`drain_front!`) the client still gets a complete gzip stream.
+    compress = events && _accepts_gzip(HTTP.header(req, "Accept-Encoding", ""))
+    if events
+        filter!(h -> lowercase(first(h)) != "accept-encoding", headers)
+        push!(headers, "Accept-Encoding" => "identity")
+    end
     safe = _front_safe(req.method)
     bounds = front.read_bounds === nothing ? ReadBound[] : collect(ReadBound, front.read_bounds(req))
     wait_id = _front_wait_begin!(front, started, req, service, route, !isempty(bounds))
@@ -735,17 +776,18 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 _front_mark_transport!()
                 return _front_refuse!(front, stream, req, service, outcome, :known_clean)
             end
-            attempt = _FrontAttempt(HTTP.RequestContext())
+            attempt = _FrontAttempt(HTTP.RequestContext(); compress)
             client = safe && body === nothing ? front.pooled : front.fresh
             sent = client === front.fresh ? vcat(headers, ["Connection" => "close"]) : headers
             try
                 _front_watch_bounds!(front, attempt, bounds, started)
                 response = HTTP.request(req.method, target.origin * req.target, sent, body;
-                    client, context=attempt.ctx, response_stream=_FrontSink(front, stream),
+                    client, context=attempt.ctx, response_stream=_FrontSink(front, stream, attempt),
                     trace=_FrontTrace(front, stream, service, target, attempt, wait_id),
                     status_exception=false, retry=false, redirect=false, decompress=false,
                     cookies=false, connect_timeout=front.connect_timeout)
                 _front_settle!(attempt)
+                _front_end_gzip!(attempt, stream; trailer=true)
                 if !isempty(response.trailers) && isempty(HTTP.header(stream.response, "Content-Length", ""))
                     HTTP.addtrailer(stream, response.trailers)
                 end
@@ -757,6 +799,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 if attempt.head
                     if attempt.ended
                         # `drain_front!` ended this event stream: finish it cleanly.
+                        _front_end_gzip!(attempt, stream; trailer=true)
                         HTTP.closewrite(stream)
                         outcome = "answered"
                         return (; status=stream.response.status)
@@ -790,6 +833,8 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                         safe ? :known_clean : :unknown)
                 end
             finally
+                # A stream cut by its backend ends without the trailer.
+                _front_end_gzip!(attempt, stream; trailer=false)
                 attempt.stream_id == 0 || _front_stream_close!(front, attempt.stream_id)
                 leased && _service_release_peer!(front, service, target)
             end
@@ -921,10 +966,10 @@ end
 
 # The service a request's route belongs to, and that route's template.
 function _front_claim(front::ServiceFront, req)
-    startswith(req.target, "/") || return front.default, "(unmatched)"
+    startswith(req.target, "/") || return _FrontClaim(front.default), "(unmatched)"
     probe = HTTP.Request(req.method == "HEAD" ? "GET" : req.method, req.target)
-    service = front.claims(probe)
-    service, String(get(probe.context, :route, "(unmatched)"))
+    claim = front.claims(probe)
+    claim, String(get(probe.context, :route, "(unmatched)"))
 end
 
 function (front::ServiceFront)(stream::HTTP.Stream)
@@ -946,7 +991,8 @@ function (front::ServiceFront)(stream::HTTP.Stream)
     admitted || return _front_refuse!(front, stream, req, nothing, "front_restarting",
         :known_clean; close=true)
     try
-        service, route = _front_claim(front, req)
+        claim, route = _front_claim(front, req)
+        service = claim.service
         if front.admit !== nothing
             status = front.admit(req, front_activity(front))
             if status !== nothing
@@ -958,7 +1004,8 @@ function (front::ServiceFront)(stream::HTTP.Stream)
         websocket = HTTP.WebSockets.isupgrade(req)
         _service_measure(front, service, req) do
             websocket ? _front_websocket(front, stream, req, service, route, started) :
-                _front_forward(front, stream, req, service, route, started)
+                _front_forward(front, stream, req, service, route, started;
+                    events=claim.events && req.method == "GET")
         end
         nothing
     finally
