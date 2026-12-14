@@ -332,14 +332,16 @@ end
         # The manifest route answers authenticated peers only.
         @test HTTP.request("GET", origin * "/__htmxobjects/services/manifest";
                            status_exception=false).status == 403
-        read = service_manifest(reader; peer=:writer)
+        # A process's first remote reads compile their path; under host load that
+        # can exceed the 2 s default, as in the other first-observation tests.
+        read = service_manifest(reader; peer=:writer, timeout=30)
         @test read.status === :ok
         @test read.manifest == only(filter(s -> s.name === :writer, plan.slices)).manifest
         @test service_manifest(reader; peer=:writer, origin="http://127.0.0.1:1").status === :unavailable
         wrong = ServiceRuntime(plan, :reader, ManifestReaderPackage.Reader(); token="t", contract="other",
             endpoints=Dict(:writer => origin))
-        @test service_manifest(wrong; peer=:writer).status === :incompatible
-        observed = service_observations(reader; peer=:writer)
+        @test service_manifest(wrong; peer=:writer, timeout=30).status === :incompatible
+        observed = service_observations(reader; peer=:writer, timeout=30)
         @test observed.status === :ok
         @test observed.snapshot["manifest"] == read.manifest.contract
         @test precompile_service(ManifestReaderPackage.Reader, ManifestReaderPackage.manifest()) isa Vector
