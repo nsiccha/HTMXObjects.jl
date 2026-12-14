@@ -67,9 +67,10 @@ const _FRONT_SAMPLE_KEEP = 65536
 
 One public HTTP address in front of a [`ServicePlan`](@ref)'s services, served
 with `serve(front; port)`. It needs the plan, not the application: each request
-is matched against every route template of the plan's root, exactly as the
-application's router would match it, and goes to the service whose public
-routes include that route. A request no route matches, or whose route no
+is matched against every route template of the plan's root (for a plan
+composed from [`ServiceManifest`](@ref)s, every route its services' packages
+define), exactly as the application's router would match it, and goes to the
+service whose public routes include that route. A request no route matches, or whose route no
 service lists as public, goes to `default`, which therefore answers 404; a path
 a route serves, requested with another method, goes to the service of that
 path, which answers 405. `targets` maps `default` and every
@@ -176,7 +177,19 @@ struct _FrontAnyMethod
 end
 HTTP.register!(r::_FrontAnyMethod, _, path, handler) = HTTP.register!(r.router, "*", path, handler)
 
-_front_routes(plan::ServicePlan) = NamedTuple[r for r in reflect(plan.root)]
+# The routes a front claims: the whole application's, or for a plan composed
+# from service manifests, every route some service's package defines.
+function _front_routes(plan::ServicePlan)
+    plan.root === nothing || return NamedTuple[r for r in reflect(plan.root)]
+    seen = Set{Tuple{Symbol,String}}()
+    routes = NamedTuple[]
+    for slice in plan.slices, route in slice.local_routes
+        _service_route_key(route) in seen && continue
+        push!(seen, _service_route_key(route))
+        push!(routes, route)
+    end
+    routes
+end
 
 function _front_plan_service(plan::ServicePlan, name)::Symbol
     text = string(name)
@@ -251,8 +264,8 @@ function ServiceFront(plan::ServicePlan; default, targets, token, contract,
 end
 
 function Base.show(io::IO, front::ServiceFront)
-    print(io, "ServiceFront(", front.plan.root, "; default=", repr(front.default), ", ",
-        length(front.endpoints), " targets)")
+    print(io, "ServiceFront(", something(front.plan.root, "composed plan"), "; default=",
+        repr(front.default), ", ", length(front.endpoints), " targets)")
 end
 
 # The peer-switch code reads a front's targets as a runtime's peers. A front

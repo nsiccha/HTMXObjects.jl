@@ -1,5 +1,48 @@
 using TestItemRunner
 
+@testitem "a service front claims each request for one service, from a whole application's plan or a composed one" setup=[HTMXOTestImports] tags=[:unit] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontClaimWriter
+        @get status() = "ok"
+        @post append(; value::Int) = string(value)
+    end
+    @htmx struct FrontClaimReader
+        @get forecast(; scale::Int=1) = string(scale)
+        @get rows(id::Int) = string(id)
+        @get unlisted() = "?"
+    end
+    @htmx struct FrontClaimWhole
+        @get status() = "ok"
+        @post append(; value::Int) = string(value)
+        @get forecast(; scale::Int=1) = string(scale)
+        @get rows(id::Int) = string(id)
+        @get unlisted() = "?"
+    end
+    whole = service_plan(FrontClaimWhole, [ServiceSlice(:writer; routes=[:status, :append]),
+        ServiceSlice(:reader; routes=[:forecast, :rows])])
+    composed = service_plan([service_manifest(FrontClaimWriter; name=:writer, routes=[:status, :append]),
+        service_manifest(FrontClaimReader; name=:reader, routes=[:forecast, :rows], internal=[:unlisted])])
+    @test composed.root === nothing
+    for plan in (whole, composed)
+        front = ServiceFront(plan; default=:writer, token="token", contract="v1",
+            targets=Dict(:writer => "http://127.0.0.1:1", :reader => "http://127.0.0.1:2"))
+        claim(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target)))
+        # A route goes to the service listing it, a wrong method to the
+        # path's service (its 405), anything else to the default (its 404).
+        @test claim("GET", "/forecast?scale=2") === :reader
+        @test claim("HEAD", "/rows/3") === :reader
+        @test claim("PUT", "/rows/3") === :reader
+        @test claim("POST", "/append") === :writer
+        @test claim("GET", "/append") === :writer
+        @test claim("GET", "/unlisted") === :writer
+        @test claim("GET", "/no/such/page") === :writer
+        @test occursin("ServiceFront(", sprint(show, front))
+    end
+    end
+end
+
 @testitem "a service front gives writer and reader processes one address: routing, streams, read bounds, failures, live switch and drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import JSON
 
