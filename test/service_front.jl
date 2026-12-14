@@ -473,3 +473,201 @@ end
     end
     end
 end
+
+@testitem "a service front routes declared mounts and raw handlers to their claiming slice" setup=[HTMXOTestImports] tags=[:unit] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontMountRead
+        @get p() = "list"
+        @get ping() = "get-ping"
+    end
+    @htmx struct FrontMountControl
+        @post save(; v::String) = v
+    end
+    @htmx struct FrontMountWhole
+        @get p() = "list"
+        @get ping() = "get-ping"
+        @post save(; v::String) = v
+    end
+
+    whole = service_plan(FrontMountWhole, [
+        ServiceSlice(:readfront; routes=[:p, :ping], mounts=["/vendor", "/docs"]),
+        ServiceSlice(:control; routes=[:save], owns=[:proxy],
+            mounts=["/vendor"],
+            handlers=["* /p/{slug}", "* /p/{slug}/**", "HEAD /ping"]),
+    ]; resources=[:proxy => [:save, "* /p/{slug}", "* /p/{slug}/**"]])
+    composed = service_plan([
+        service_manifest(FrontMountRead; name=:readfront, routes=[:p, :ping],
+            mounts=["/vendor", "/docs"]),
+        service_manifest(FrontMountControl; name=:control, routes=[:save], owns=[:proxy],
+            mounts=["/vendor"],
+            handlers=["* /p/{slug}", "* /p/{slug}/**", "HEAD /ping"],
+            resources=[:proxy => [:save, "* /p/{slug}", "* /p/{slug}/**"]]),
+    ])
+
+    for plan in (whole, composed)
+        front = ServiceFront(plan; default=:control, token="tok", contract="v1",
+            targets=Dict(:readfront => "http://127.0.0.1:1", :control => "http://127.0.0.1:2"))
+        claim(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target))).service
+
+        # Non-default (:readfront) wins over default (:control) for /vendor.
+        @test claim("GET", "/vendor/htmx.min.js") === :readfront
+        @test claim("HEAD", "/vendor/htmx.min.js") === :readfront
+        @test claim("POST", "/vendor/htmx.min.js") === :readfront
+        @test claim("GET", "/docs") === :readfront
+        @test claim("GET", "/docs/") === :readfront
+        @test claim("GET", "/docs/hello.txt") === :readfront
+        # @get /p stays on :readfront; raw proxy handlers route to :control.
+        @test claim("GET", "/p") === :readfront
+        @test claim("POST", "/p") === :readfront
+        @test claim("GET", "/p/bruno") === :control
+        @test claim("HEAD", "/p/bruno") === :control
+        @test claim("POST", "/p/bruno/run?__htmxo_poll=tok") === :control
+        @test claim("DELETE", "/p/bruno/item") === :control
+        # Explicit HEAD raw handler on :control does not steal GET /ping from :readfront.
+        @test claim("GET", "/ping") === :readfront
+        @test claim("HEAD", "/ping") === :control
+        # Unmatched paths fall through to default (:control).
+        @test claim("GET", "/unknown") === :control
+
+        # mount_front_route! refuses shadowing declared mounts and raw handlers.
+        @test_throws ArgumentError mount_front_route!(front, "GET", "/vendor/custom", _ -> HTTP.Response(200))
+        @test_throws ArgumentError mount_front_route!(front, "GET", "/p/custom", _ -> HTTP.Response(200))
+        @test_throws ArgumentError mount_front_route!(front, "HEAD", "/ping", _ -> HTTP.Response(200))
+    end
+
+    # Ambiguous non-default mount or raw-handler claimants are refused.
+    ambig_mount = service_plan(FrontMountWhole, [
+        ServiceSlice(:a; routes=[:p], mounts=["/vendor"]),
+        ServiceSlice(:b; routes=[:ping], mounts=["/vendor"]),
+        ServiceSlice(:control; routes=[:save]),
+    ])
+    @test_throws ArgumentError ServiceFront(ambig_mount; default=:control, token="tok", contract="v1",
+        targets=Dict(:a => "http://127.0.0.1:1", :b => "http://127.0.0.1:2", :control => "http://127.0.0.1:3"))
+
+    ambig_raw = service_plan(FrontMountWhole, [
+        ServiceSlice(:a; routes=[:p], handlers=["GET /health"]),
+        ServiceSlice(:b; routes=[:ping], handlers=["GET /health"]),
+        ServiceSlice(:control; routes=[:save]),
+    ])
+    @test_throws ArgumentError ServiceFront(ambig_raw; default=:control, token="tok", contract="v1",
+        targets=Dict(:a => "http://127.0.0.1:1", :b => "http://127.0.0.1:2", :control => "http://127.0.0.1:3"))
+    end
+end
+
+@testitem "a service front serves mounts, raw proxy handlers with poll markers, and raw WebSockets end to end" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontLiveProxyApp
+        @get p() = "proxy-list"
+        @post save(; v::String) = "saved:" * v
+    end
+
+    plan = service_plan(FrontLiveProxyApp, [
+        ServiceSlice(:readfront; routes=[:p], mounts=["/vendor", "/docs"]),
+        ServiceSlice(:control; routes=[:save], owns=[:proxy],
+            handlers=["* /p/{slug}", "* /p/{slug}/**"]),
+    ]; resources=[:proxy => [:save, "* /p/{slug}", "* /p/{slug}/**"]])
+
+    docs_dir = mktempdir()
+    write(joinpath(docs_dir, "hello.txt"), "front-docs-hello")
+    write(joinpath(docs_dir, "index.html"), "<h1>Front Docs</h1>")
+
+    function proxy_handler(req)
+        slug = get(HTTP.getparams(req), "slug", "")
+        if HTTP.WebSockets.isupgrade(req)
+            stream = req.context[:stream]
+            HTTP.WebSockets.upgrade(stream; check_origin=(_, _) -> true) do ws
+                for msg in ws
+                    HTTP.WebSockets.send(ws, slug * ":" * String(msg))
+                end
+            end
+            throw(HTMXObjects._WebSocketClosed())
+        end
+        preload = HTTP.header(req, "HX-Preloaded", "")
+        HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"],
+            "proxy:$slug:$(req.method):$(req.target):$preload:$(String(copy(req.body)))")
+    end
+    handlers = ["* /p/{slug}" => proxy_handler, "* /p/{slug}/**" => proxy_handler]
+
+    rf = ServiceRuntime(plan, :readfront, FrontLiveProxyApp();
+            token="live-tok", contract="live/v1", handlers, warn_unclaimed=false) do r
+        vendorfiles(r)
+        staticfiles(r, docs_dir, "/docs")
+    end
+    ctrl = ServiceRuntime(plan, :control, FrontLiveProxyApp();
+        token="live-tok", contract="live/v1", handlers, warn_unclaimed=false)
+
+    rf_port, ctrl_port, front_port = free_port(), free_port(), free_port()
+    rf_server = serve(rf; port=rf_port, async=true, access_log=nothing, runtime_tracking=false)
+    ctrl_server = serve(ctrl; port=ctrl_port, async=true, access_log=nothing, runtime_tracking=false)
+    front = ServiceFront(plan; default=:control, token="live-tok", contract="live/v1",
+        targets=Dict(:readfront => "http://127.0.0.1:$rf_port",
+                     :control => "http://127.0.0.1:$ctrl_port"))
+    try
+        serve(front; port=front_port, async=true)
+        base = "http://127.0.0.1:$front_port"
+        ask(method, target; headers=Pair{String,String}[], body=UInt8[]) =
+            HTTP.request(method, base * target, headers, body;
+                retry=false, redirect=false, status_exception=false, request_timeout=30)
+
+        # Vendor files served by :readfront with ETag / 304 and linked runtime.
+        vresp = ask("GET", "/vendor/htmx.min.js")
+        @test vresp.status == 200
+        @test HTTP.header(vresp, "X-HTMXO-Service-Generation") == rf.generation
+        @test occursin("htmx", String(vresp.body))
+        etag = HTTP.header(vresp, "ETag")
+        @test ask("GET", "/vendor/htmx.min.js"; headers=["If-None-Match" => etag]).status == 304
+        @test ask("GET", "/vendor/htmxo/table_runtime.js").status == 200
+
+        # Static mount served by :readfront (file, folder redirect, 405 on POST).
+        dresp = ask("GET", "/docs/hello.txt")
+        @test dresp.status == 200 && String(dresp.body) == "front-docs-hello"
+        @test HTTP.header(dresp, "X-HTMXO-Service-Generation") == rf.generation
+        redir = ask("GET", "/docs")
+        @test redir.status == 308 && HTTP.header(redir, "Location") == "docs/"
+        @test ask("POST", "/docs/hello.txt").status == 405
+
+        # @get /p goes to :readfront; raw proxy paths go to :control.
+        presp = ask("GET", "/p")
+        @test presp.status == 200 && String(presp.body) == "proxy-list"
+        @test HTTP.header(presp, "X-HTMXO-Service-Generation") == rf.generation
+
+        prox1 = ask("GET", "/p/bruno")
+        @test prox1.status == 200
+        @test HTTP.header(prox1, "X-HTMXO-Service-Generation") == ctrl.generation
+        @test String(prox1.body) == "proxy:bruno:GET:/p/bruno::"
+
+        # Proxied HTMXObjects poll + preload markers pass through raw handlers,
+        # while @htmx routes still reject them with 400.
+        prox2 = ask("POST", "/p/bruno/run?__htmxo_poll=1";
+            headers=["HX-Preloaded" => "true", "Content-Type" => "text/plain"], body="payload")
+        @test prox2.status == 200
+        @test HTTP.header(prox2, "X-HTMXO-Service-Generation") == ctrl.generation
+        @test String(prox2.body) == "proxy:bruno:POST:/p/bruno/run?__htmxo_poll=1:true:payload"
+        @test ask("GET", "/p?__htmxo_poll=1").status == 400
+        @test ask("GET", "/p"; headers=["HX-Preloaded" => "true"]).status == 400
+
+        # WebSocket upgrade relayed through ServiceFront to :control's raw handler.
+        reply = Ref("")
+        HTTP.WebSockets.open("ws://127.0.0.1:$front_port/p/bruno/ws"; suppress_close_error=true) do ws
+            HTTP.WebSockets.send(ws, "hello-ws")
+            reply[] = String(HTTP.WebSockets.receive(ws))
+            close(ws)
+        end
+        @test reply[] == "bruno:hello-ws"
+
+        # Bounded vendor metrics on :readfront.
+        rf_ops = service_observations(rf).snapshot.operations
+        @test length(filter(op -> startswith(op.path, "/vendor"), rf_ops)) == 1
+    finally
+        close(front)
+        close(rf_server)
+        close(ctrl_server)
+        HTMXObjects._SERVER[] = nothing
+        rm(docs_dir; recursive=true, force=true)
+    end
+    end
+end

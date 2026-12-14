@@ -460,3 +460,117 @@ end
     @test !stale("ReaderService")
     @info "service package build receipts" first_manifest_seconds=timings rebuild_reader_seconds=rebuild
 end
+
+@testitem "service manifests carry mounts and raw handlers through JSON and plan composition" setup=[HTMXOTestImports] tags=[:unit] begin
+    import JSON
+
+    @htmx struct ManifestMountRead
+        @get p() = "proxy-list"
+    end
+    @htmx struct ManifestMountControl
+        @post save(; v::String) = "saved:" * v
+    end
+    @htmx struct ManifestMountWhole
+        @get p() = "proxy-list"
+        @post save(; v::String) = "saved:" * v
+    end
+
+    m_read = service_manifest(ManifestMountRead; name=:readfront, routes=[:p],
+        mounts=["/vendor", "docs/"])
+    m_ctrl = service_manifest(ManifestMountControl; name=:control, routes=[:save],
+        owns=[:proxy], handlers=["* /p/{slug}", "* /p/{slug}/**"],
+        resources=[:proxy => [:save, "* /p/{slug}", "* /p/{slug}/**"]])
+
+    @test m_read.mounts == ["/docs", "/vendor"] || m_read.mounts == ["/vendor", "/docs"]
+    @test Set(m_read.mounts) == Set(["/vendor", "/docs"])
+    @test [(h.verb, h.path, h.resources) for h in m_ctrl.handlers] ==
+        [(:*, "/p/{slug}", [:proxy]), (:*, "/p/{slug}/**", [:proxy])]
+
+    # Contract hash changes when mounts or handlers change.
+    m_read_plain = service_manifest(ManifestMountRead; name=:readfront, routes=[:p])
+    m_ctrl_plain = service_manifest(ManifestMountControl; name=:control, routes=[:save],
+        owns=[:proxy], resources=[:proxy => [:save]])
+    @test m_read.contract != m_read_plain.contract
+    @test m_ctrl.contract != m_ctrl_plain.contract
+
+    # JSON round-trip preserves mounts, handlers, resources and contract hash,
+    # and older JSON manifests omitting "mounts"/"handlers" still validate.
+    dir = mktempdir()
+    try
+        p_read = write_service_manifest(joinpath(dir, "readfront.json"), m_read)
+        p_ctrl = write_service_manifest(joinpath(dir, "control.json"), m_ctrl)
+        @test read_service_manifest(p_read) == m_read
+        @test read_service_manifest(p_ctrl) == m_ctrl
+
+        plain_path = write_service_manifest(joinpath(dir, "plain.json"), m_read_plain)
+        raw_json = JSON.parse(read(plain_path, String))
+        delete!(raw_json, "mounts")
+        delete!(raw_json, "handlers")
+        legacy_path = joinpath(dir, "legacy.json")
+        write(legacy_path, JSON.json(raw_json))
+        @test read_service_manifest(legacy_path) == m_read_plain
+
+        # Composed plan matches single-root plan in topology and runtime execution.
+        composed = service_plan([read_service_manifest(p_read), read_service_manifest(p_ctrl)])
+        whole = service_plan(ManifestMountWhole, [
+            ServiceSlice(:readfront; routes=[:p], mounts=["/vendor", "/docs"]),
+            ServiceSlice(:control; routes=[:save], owns=[:proxy],
+                handlers=["* /p/{slug}", "* /p/{slug}/**"]),
+        ]; resources=[:proxy => [:save, "* /p/{slug}", "* /p/{slug}/**"]])
+
+        @test composed.root === nothing
+        @test service_topology(composed).services ==
+            [(; id=s.id, name=s.name, operations=s.operations, resources=s.resources)
+             for s in service_topology(composed).services]
+        comp_ops(name) = [(op.verb, op.path) for op in only(filter(s -> s.name === name,
+            service_topology(composed).services)).operations]
+        whole_ops(name) = [(op.verb, op.path) for op in only(filter(s -> s.name === name,
+            service_topology(whole).services)).operations]
+        @test comp_ops(:readfront) == whole_ops(:readfront)
+        @test comp_ops(:control) == whole_ops(:control)
+        @test length(only(composed.resources).handlers) == 2
+
+        docs_dir = mktempdir()
+        try
+            write(joinpath(docs_dir, "guide.txt"), "composed-guide")
+            proxy_fn(req) = HTTP.Response(200, "composed:" * req.target)
+            handlers = ["* /p/{slug}" => proxy_fn, "* /p/{slug}/**" => proxy_fn]
+            rf = ServiceRuntime(composed, :readfront, ManifestMountRead();
+                    token="tok", contract="m/v1", handlers, warn_unclaimed=false) do r
+                staticfiles(r, docs_dir, "/docs")
+                vendorfiles(r)
+            end
+            ctrl = ServiceRuntime(composed, :control, ManifestMountControl();
+                token="tok", contract="m/v1", handlers, warn_unclaimed=false)
+            @test String(rf(HTTP.Request("GET", "/docs/guide.txt")).body) == "composed-guide"
+            @test rf(HTTP.Request("GET", "/vendor/htmx.min.js")).status == 200
+            @test String(ctrl(HTTP.Request("POST", "/p/app1/run?__htmxo_poll=x")).body) ==
+                "composed:/p/app1/run?__htmxo_poll=x"
+        finally
+            rm(docs_dir; recursive=true, force=true)
+        end
+
+        # Composition rejects cross-manifest conflicts on raw handlers, mounts and resources.
+        m_dup = service_manifest(ManifestMountRead; name=:other, routes=[:p],
+            handlers=["* /p/{slug}"])
+        @test_throws ArgumentError service_plan([m_ctrl, m_dup])
+
+        m_collide_mount = service_manifest(ManifestMountControl; name=:control, routes=[:save],
+            handlers=["* /vendor/**"])
+        @test_throws ArgumentError service_plan([m_read, m_collide_mount])
+
+        @test_throws ArgumentError service_manifest(ManifestMountRead; name=:readfront, routes=[:p],
+            handlers=["GET /x"], resources=[:ghost => ["GET /x"]])
+
+        # Cross-manifest resource violation: control owns :proxy and marks GET /shared
+        # as touching :proxy, while readfront also declares GET /shared.
+        m_rf_shared = service_manifest(ManifestMountRead; name=:readfront, routes=[:p],
+            handlers=["GET /shared"])
+        m_ctrl_shared = service_manifest(ManifestMountControl; name=:control, routes=[:save],
+            owns=[:proxy], handlers=["GET /shared"],
+            resources=[:proxy => [:save, "GET /shared"]])
+        @test_throws ArgumentError service_plan([m_rf_shared, m_ctrl_shared])
+    finally
+        rm(dir; recursive=true, force=true)
+    end
+end

@@ -65,7 +65,7 @@ export RuntimeRoutes, RuntimeTracker, RuntimeRequest, RuntimeJob, runtime_tracke
     configure_job_queue!, RequestTrace, request_traces, request_trace
 export poll_trigger, process_rss_bytes, system_load_panel,
     collect_and_measure!, last_memory_collection, memory_collect_panel
-export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent
+export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent, route_handler!
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export service_peer, switch_service_peer!, drain_service_peer!
 export ServiceFront, ReadBound, front_target, switch_front_target!, drain_front_target!,
@@ -1102,6 +1102,8 @@ end
 """
     staticfiles(folder, mountdir="static"; headers=[], loadfile=nothing,
                 bundle=false, private=false)
+    staticfiles(runtime::ServiceRuntime, folder, mountdir="static"; headers=[],
+                loadfile=nothing, private=false)
 
 Serve every file under `folder` at `/<mountdir>/<relative path>`. An
 `index.html` also answers at its folder's address with a trailing slash; the
@@ -1121,13 +1123,18 @@ mounted. `headers` are added to every response, and `loadfile(path)` replaces
   page (`X-HTMXO-Private: true`), so a public export writes none of it and
   leaves out every element that links it, as for [`private`](@ref Private) content.
 
+The [`ServiceRuntime`](@ref) form mounts a runtime-private copy for a mount
+prefix that slice declared in [`ServiceSlice`](@ref) or
+[`service_manifest`](@ref), without touching the process router or other
+runtimes.
+
 ```julia
 staticfiles(bundle_dir, "modelldefinition/ansicht"; bundle=true, private=true)
 ```
 """
 staticfiles(folder::AbstractString, mountdir::AbstractString="static";
         headers::Vector=[], loadfile=nothing, bundle::Bool=false, private::Bool=false) =
-    _mount_files(folder, mountdir; bundle, private) do path
+    _mount_files(folder, mountdir; bundle, private, kind=:static) do path
         body = _load_file(path, loadfile)
         _ -> _file_response(path, body, headers)
     end
@@ -1135,13 +1142,16 @@ staticfiles(folder::AbstractString, mountdir::AbstractString="static";
 """
     dynamicfiles(folder, mountdir="static"; headers=[], loadfile=nothing,
                  bundle=false, private=false)
+    dynamicfiles(runtime::ServiceRuntime, folder, mountdir="static"; headers=[],
+                 loadfile=nothing, private=false)
 
 Like [`staticfiles`](@ref), but re-reads each file from disk on every request.
-The folder's file list is read once, when mounted.
+The folder's file list is read once, when mounted. The [`ServiceRuntime`](@ref)
+form mounts a runtime-private copy for a prefix that slice declared.
 """
 dynamicfiles(folder::AbstractString, mountdir::AbstractString="static";
         headers::Vector=[], loadfile=nothing, bundle::Bool=false, private::Bool=false) =
-    _mount_files(folder, mountdir; bundle, private) do path
+    _mount_files(folder, mountdir; bundle, private, kind=:dynamic) do path
         _ -> _file_response(path, _load_file(path, loadfile), headers)
     end
 
@@ -1159,30 +1169,142 @@ end
 const _FILE_MOUNTS = Dict{String,_FileMount}()
 const _FILE_MOUNTS_LOCK = ReentrantLock()
 
+# A process-level file or vendor mount, stored alongside `ROUTER` so a
+# `ServiceRuntime` whose slice declares `mounts=["/vendor", ...]` can attach
+# an isolated copy without scraping the global router.
+struct _MountedRouter
+    prefix::String
+    kind::Symbol
+    router::HTTP.Router
+end
+const _MOUNTED_ROUTERS = Dict{String,_MountedRouter}()
+const _MOUNTED_ROUTERS_LOCK = ReentrantLock()
+
+# Consumer raw HTTP handlers registered on the process router via
+# `route_handler!` or `_register_handler` (outside `@htmx` registration).
+const _RAW_HANDLERS = Dict{Tuple{Symbol,String},Any}()
+const _RAW_HANDLERS_LOCK = ReentrantLock()
+
+function _service_mount_prefix(mount)::String
+    mount isa AbstractString || throw(ArgumentError(
+        "mount prefix must be a string such as \"/vendor\" or \"static\"; got $(repr(mount))"))
+    s = String(mount)
+    occursin(r"[?#{}*\s]", s) && throw(ArgumentError(
+        "mount prefix must be a literal path without query, fragment, wildcards or whitespace; got $(repr(mount))"))
+    stripped = strip(s, '/')
+    isempty(stripped) ? "/" : "/" * stripped
+end
+_service_mount_base(prefix::String) = prefix == "/" ? "" : prefix
+_service_mount_metric_path(prefix::String) = prefix == "/" ? "/**" : prefix * "/**"
+
+function _service_mount_prefixes(mounts)::Vector{String}
+    out = String[_service_mount_prefix(m) for m in mounts]
+    length(unique(out)) == length(out) ||
+        throw(ArgumentError("duplicate mount prefix in $(repr(out))"))
+    out
+end
+
+const _SERVICE_RAW_METHODS = ("*", "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+function _service_raw_method(method)::Symbol
+    s = uppercase(strip(String(method)))
+    s in _SERVICE_RAW_METHODS || throw(ArgumentError(
+        "unsupported raw handler method $(repr(method)); expected one of $(join(_SERVICE_RAW_METHODS, ", "))"))
+    Symbol(s)
+end
+
+function _service_raw_path(path)::String
+    path isa AbstractString || throw(ArgumentError(
+        "raw handler path must be a string starting with '/'; got $(repr(path))"))
+    s = String(path)
+    startswith(s, "/") && !occursin(r"[?#\s]", s) || throw(ArgumentError(
+        "raw handler path must start with '/' and have no query, fragment or whitespace; got $(repr(path))"))
+    segs = split(s, '/'; keepempty=false)
+    for (i, seg) in enumerate(segs)
+        occursin("**", seg) && !(seg == "**" && i == length(segs)) && throw(ArgumentError(
+            "raw handler path $(repr(path)) may use '**' only as its final segment"))
+    end
+    s
+end
+
+function _service_try_raw_spec(x)
+    if x isa AbstractString
+        m = match(r"^(\*|[A-Za-z]+)\s+(/\S*)$", strip(String(x)))
+        m === nothing && return nothing
+        meth = uppercase(String(m[1]))
+        meth in _SERVICE_RAW_METHODS || return nothing
+        return (Symbol(meth), _service_raw_path(m[2]))
+    elseif x isa Pair && (first(x) isa Union{Symbol,AbstractString}) && last(x) isa AbstractString
+        meth = uppercase(strip(String(first(x))))
+        meth in _SERVICE_RAW_METHODS || return nothing
+        startswith(String(last(x)), "/") || return nothing
+        return (Symbol(meth), _service_raw_path(last(x)))
+    elseif x isa Tuple{Union{Symbol,AbstractString},AbstractString}
+        meth = uppercase(strip(String(x[1])))
+        meth in _SERVICE_RAW_METHODS || return nothing
+        startswith(String(x[2]), "/") || return nothing
+        return (Symbol(meth), _service_raw_path(x[2]))
+    end
+    nothing
+end
+
+function _service_raw_spec(x)::Tuple{Symbol,String}
+    if x isa AbstractString
+        m = match(r"^(\*|[A-Za-z]+)\s+(/\S*)$", strip(String(x)))
+        m === nothing && throw(ArgumentError(
+            "raw handler must be \"METHOD /path\", `method => \"/path\"`, or `(method, \"/path\")`; got $(repr(x))"))
+        return (_service_raw_method(m[1]), _service_raw_path(m[2]))
+    elseif x isa Pair
+        return (_service_raw_method(first(x)), _service_raw_path(last(x)))
+    elseif x isa Tuple && length(x) == 2
+        return (_service_raw_method(x[1]), _service_raw_path(x[2]))
+    end
+    throw(ArgumentError(
+        "raw handler must be \"METHOD /path\", `method => \"/path\"`, or `(method, \"/path\")`; got $(repr(x))"))
+end
+
+function _service_raw_specs(handlers)::Vector{Tuple{Symbol,String}}
+    out = Tuple{Symbol,String}[_service_raw_spec(h) for h in handlers]
+    length(unique(out)) == length(out) ||
+        throw(ArgumentError("duplicate raw handler declaration in $(repr(out))"))
+    out
+end
+
+_service_raw_mutating(verb::Symbol) = verb === :* || _verb_mutation(string(verb))
+
 # `path` relative to `base` with `/` between its parts on every platform: the
 # spelling of a URL path and of a file's place in an exported bundle.
 _slash_relpath(path::AbstractString, base::AbstractString) = join(splitpath(relpath(path, base)), "/")
 
-function _mount_files(handler_for, folder, mountdir; bundle::Bool=false, private::Bool=false)
-    prefix = strip(mountdir, '/')
-    base = isempty(prefix) ? "" : "/" * prefix
+function _mount_files(handler_for, folder, mountdir; bundle::Bool=false, private::Bool=false,
+        kind::Symbol=:static, target_router::Union{Nothing,HTTP.Router}=nothing)
+    key = _service_mount_prefix(mountdir)
+    base = _service_mount_base(key)
     guard(handler) = private ? _private_mount_handler(handler) : handler
+    mount_router = target_router === nothing ? HTTP.Router() : target_router
     files = String[]
     for (dir, _, names) in walkdir(folder), file in names
         path = joinpath(dir, file)
         rel = _slash_relpath(path, folder)
         push!(files, rel)
         route = base * "/" * rel
-        handler = handler_for(path)
-        _register_get_route!(route, guard(handler))
+        raw_handler = handler_for(path)
+        handler = guard(raw_handler)
+        HTTP.register!(mount_router, "GET", route, handler)
+        target_router === nothing && _register_get_route!(route, handler)
         if file == "index.html"
             dir_route = String(chopsuffix(route, "/index.html"))
-            _register_get_route!(isempty(dir_route) ? "/" : dir_route,
-                                 guard(isempty(dir_route) ? handler : _folder_handler(handler, dir_route)))
+            dir_path = isempty(dir_route) ? "/" : dir_route
+            dir_handler = isempty(dir_route) ? handler : guard(_folder_handler(raw_handler, dir_route))
+            HTTP.register!(mount_router, "GET", dir_path, dir_handler)
+            target_router === nothing && _register_get_route!(dir_path, dir_handler)
         end
     end
-    sort!(files)
-    lock(() -> _FILE_MOUNTS[base] = _FileMount(base, files, Set(files), bundle), _FILE_MOUNTS_LOCK)
+    if target_router === nothing
+        sort!(files)
+        lock(() -> _FILE_MOUNTS[base] = _FileMount(base, files, Set(files), bundle), _FILE_MOUNTS_LOCK)
+        lock(() -> _MOUNTED_ROUTERS[key] = _MountedRouter(key, kind, mount_router), _MOUNTED_ROUTERS_LOCK)
+    end
     return nothing
 end
 
@@ -3842,16 +3964,32 @@ instead of inlining it. Every response carries an `ETag`; a request whose
 `?v=` names the current version (the URLs a linked shell emits) is cacheable
 for a year as `immutable`, any other revalidates (`no-cache`). A
 `Cache-Control` in `headers` wins over both.
+
+`vendorfiles(runtime::ServiceRuntime, mountdir="vendor"; headers=[])` mounts a
+runtime-private copy for a prefix that slice declared in [`ServiceSlice`](@ref)
+or [`service_manifest`](@ref), without touching the process router or other
+runtimes.
 """
 function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
-    prefix = strip(mountdir, '/')
-    route(file) = isempty(prefix) ? "/$file" : "/$prefix/$file"
+    mount_router = HTTP.Router()
+    key = _mount_vendor_files!(mountdir; headers) do path, handler
+        HTTP.register!(mount_router, "GET", path, handler)
+        _register_get_route!(path, handler)
+    end
+    lock(() -> _MOUNTED_ROUTERS[key] = _MountedRouter(key, :vendor, mount_router), _MOUNTED_ROUTERS_LOCK)
+    return nothing
+end
+
+function _mount_vendor_files!(register!, mountdir::AbstractString; headers::Vector=[])
+    key = _service_mount_prefix(mountdir)
+    base = _service_mount_base(key)
+    route(file) = isempty(base) ? "/$file" : "$base/$file"
     for pkg in keys(_VENDOR_ASSETS)
         version = _VENDOR_ASSETS[pkg].version
         for (file, path) in _vendor_files(pkg)
             body = _AssetEncoding(read(path, String))
             handler = req -> _vendor_file_response(req, path, body, version, headers)
-            _register_get_route!(route(file), handler)
+            register!(route(file), handler)
         end
     end
     # Resolve the catalog per request, so a source edit or a Treebars
@@ -3861,9 +3999,9 @@ function vendorfiles(mountdir::AbstractString="vendor"; headers::Vector=[])
         handler = req -> let asset = _runtime_asset(name)
             _vendor_file_response(req, file, asset.encoding, asset.version, headers)
         end
-        _register_get_route!(route("htmxo/" * file), handler)
+        register!(route("htmxo/" * file), handler)
     end
-    return nothing
+    key
 end
 
 # One vendor-mount file. The version doubles as the ETag; `?v=<version>`
@@ -12754,6 +12892,33 @@ function _register_handler(method, path, handler; resume_only::Bool=false,
     else
         HTTP.register!(routers.all, http_method, path, wrapped)
     end
+    if !resume_only && !operation && _route_registration_pass() === nothing &&
+            routers.all === ROUTER
+        lock(_RAW_HANDLERS_LOCK) do
+            _RAW_HANDLERS[(Symbol(uppercase(string(method))), String(path))] = handler
+        end
+    end
+end
+
+"""
+    route_handler!(method, path, handler)
+
+Register a raw HTTP `handler(req)` on the process router for `method` (such as
+`"GET"`, `"POST"`, or `"*"` for any method) and URL template `path` (including
+path parameters such as `"/p/{slug}"` and catch-all suffixes such as
+`"/p/{slug}/**"`). The handler runs inside HTMXObjects' request pipeline
+(middleware, audience scope, error fallback and Revise checks) without `@htmx`
+parameter extraction or HTML wrapping.
+
+Split services declare raw handlers in [`ServiceSlice`](@ref) or
+[`service_manifest`](@ref) (`handlers=["* /p/{slug}/**"]`) and pass their live
+functions to [`ServiceRuntime`](@ref) (`handlers=["* /p/{slug}/**" => f]`).
+"""
+function route_handler!(method, path, handler)
+    m = _service_raw_method(method)
+    p = _service_raw_path(path)
+    _register_handler(string(m), p, handler)
+    nothing
 end
 
 # The handler of an `@htmx` route, which runs its property through

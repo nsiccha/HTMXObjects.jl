@@ -123,6 +123,38 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.287
+
+- `ServiceSlice`, `service_manifest` and `ServicePlan` now declare file/vendor
+  mounts (`mounts=["/vendor", "/docs"]`) and non-`@htmx` raw HTTP handlers
+  (`handlers=["* /p/{slug}", "* /p/{slug}/**"]`, optionally guarded by
+  `resources`) as pure plan data carried through manifests, JSON round-trips,
+  and `service_topology`.
+- `ServiceRuntime` attaches each slice's declared `mounts` from HTMXObjects'
+  `vendorfiles`/`staticfiles`/`dynamicfiles` mount registry (refusing any
+  declared mount not yet mounted) and binds its declared `handlers` from an
+  explicit `handlers=[spec => f, ...]` table (one app-wide table may be passed
+  in every process, and each runtime mounts only its own slice's declarations).
+  Runtime-local `vendorfiles(runtime, ...)`, `staticfiles(runtime, ...)` and
+  `dynamicfiles(runtime, ...)` overloads, together with the
+  `ServiceRuntime(setup, plan, name, app; ...)` `do`-block constructor, mount
+  runtime-private copies without modifying the process router or other
+  runtimes. Both mounts and raw handlers run under runtime `middleware`,
+  draining, provenance headers and bounded per-mount/per-template metrics,
+  bypassing the `@htmx` blocking-poll guard so proxied HTMXObjects apps'
+  polling and preload markers pass through. Construction warns once when
+  process-global mounts or raw handlers remain unclaimed by any slice
+  (`warn_unclaimed=false` silences it).
+- `ServiceFront` routes declared file/vendor mounts (`<prefix>` and
+  `<prefix>/**`) and declared raw HTTP handlers (`(method, template)`) to their
+  claiming slice (non-`default` wins over `default`; ambiguous non-`default`
+  owners are refused), preserving streaming bodies and WebSocket relay, and
+  `mount_front_route!` / `mount_service_monitor!` refuse paths that shadow
+  them.
+- `route_handler!(method, path, handler)` is exported for registering non-`@htmx`
+  raw HTTP handlers on the unsplit process router while recording them for
+  unclaimed-handler diagnostics during slice migrations.
+
 ## 0.1.286
 
 - `replace_service!(targets, name; launch, warm, ready, …)` replaces the
