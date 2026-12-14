@@ -68,6 +68,9 @@ export poll_trigger, process_rss_bytes, system_load_panel,
 export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export service_peer, switch_service_peer!, drain_service_peer!
+export ServiceFront, ReadBound, front_target, switch_front_target!, drain_front_target!,
+    drain_front!, front_observations, front_activity, mount_front_route!, mount_front_monitor!,
+    mount_front_admin!
 export ServiceManifest, service_manifest, write_service_manifest, read_service_manifest,
     precompile_service, service_warm_routes
 export start_service_tasks!, stop_service_tasks!, service_task_stopping, service_task_sleep,
@@ -12895,6 +12898,7 @@ end
 # can end it after its grace period (`drain_service!`). Elsewhere these do
 # nothing.
 _stream_owner(req::HTTP.Request) = get(req.context, :htmxo_streams, nothing)
+_stream_owner(::Nothing) = nothing
 
 function _stamp_stream_head!(stream, req::HTTP.Request)
     owner = _stream_owner(req)
@@ -12905,7 +12909,7 @@ function _stamp_stream_head!(stream, req::HTTP.Request)
     nothing
 end
 
-function _with_stream_session(f, req::HTTP.Request, end_early)
+function _with_stream_session(f, req, end_early)
     owner = _stream_owner(req)
     owner === nothing && return f()
     id = _stream_session_open!(owner, end_early)
@@ -50657,6 +50661,7 @@ include("services.jl")
 include("service_manifests.jl")
 include("service_tasks.jl")
 include("routes/service_topology_view.jl")
+include("service_front.jl")
 
 function __init__()
     # Per-process error log dir for caught route exceptions.

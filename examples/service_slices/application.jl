@@ -12,6 +12,15 @@ mutable struct OrderedStream
 end
 OrderedStream() = OrderedStream(ReentrantLock(), Float64[])
 
+# A test gate: mark `marker` in `gate_dir`, then wait for its `release` file.
+function hold_gate(gate_dir, marker)
+    isempty(gate_dir) && error("holding needs gate_dir")
+    write(joinpath(gate_dir, marker), string(getpid()))
+    timedwait(() -> isfile(joinpath(gate_dir, "release")), 30; pollint=0.02) === :ok ||
+        error("gate was not released")
+    nothing
+end
+
 @htmx struct Application
     own_stream::Bool
     gate_dir::String
@@ -41,11 +50,25 @@ OrderedStream() = OrderedStream(ReentrantLock(), Float64[])
                         actor=HTTP.header(__req__, "X-Actor", "")))
     end
     @fresh @get held() = begin
-        isempty(gate_dir) && error("held route needs gate_dir")
-        write(joinpath(gate_dir, "entered"), string(getpid()))
-        timedwait(() -> isfile(joinpath(gate_dir, "release")), 30; pollint=0.02) === :ok ||
-            error("gate was not released")
+        hold_gate(gate_dir, "entered")
         JSONResponse((; pid=getpid(), identity))
+    end
+    # Streams the reader serves itself: forecast progress as events, a socket
+    # answering each sent value calibrated, and a note whose body may stream.
+    @sse progress(; steps::Int=3, hold::Bool=false) = begin
+        for step in 1:steps
+            HTTP.WebSockets.send(__sse__, "step $step of $steps")
+            step == 1 && hold && hold_gate(gate_dir, "streaming")
+        end
+        "done"
+    end
+    @ws calibrated() = for message in __ws__
+        HTTP.WebSockets.send(__ws__, string(calibration(parse(Float64, String(message)))))
+    end
+    @post note(; text::String="", hold::Bool=false) = begin
+        hold && hold_gate(gate_dir, "noting")
+        JSONResponse((; bytes=ncodeunits(text), pid=getpid(),
+                        forwarded_for=HTTP.header(__req__, "X-Forwarded-For", "")))
     end
     @post compile_only(; value::Int) = error("compile-only body must never execute")
     @get omitted() = "not extracted"
@@ -53,12 +76,14 @@ end
 
 function plan(; colocated=false)
     slices = if colocated
-        [ServiceSlice(:whole; routes=[:status, :overlap, :append, :forecast, :held],
+        [ServiceSlice(:whole; routes=[:status, :overlap, :append, :forecast, :held, :progress,
+                :calibrated, :note],
             internal=[:assess], compile=[:forecast, :assess, :compile_only], owns=[:stream])]
     else
         [ServiceSlice(:writer; routes=[:status, :overlap, :append], internal=[:assess],
              owns=[:stream]),
-         ServiceSlice(:reader; routes=[:status, :overlap, :forecast, :held],
+         ServiceSlice(:reader; routes=[:status, :overlap, :forecast, :held, :progress,
+                 :calibrated, :note],
              forwards=[:assess => :writer], compile=[:forecast, :assess, :compile_only])]
     end
     service_plan(Application, slices; resources=[:stream => [:append, :assess]])

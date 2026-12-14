@@ -691,8 +691,10 @@ function (h::_ServiceBlockingRouter)(request)
     h.router(request)
 end
 
-struct _ServicePeerCandidate
-    service::ServiceRuntime
+# `service` is the process switching: a `ServiceRuntime` probing a peer
+# service, or a `ServiceFront` probing a target.
+struct _ServicePeerCandidate{O}
+    service::O
     peer::Symbol
     origin::String
     generation::String
@@ -928,7 +930,11 @@ function _service_headers(req)
                        if !(lowercase(k) in hop) && !_service_header(k)]
 end
 
-function _service_acquire_peer(service::ServiceRuntime, peer::Symbol)
+# The peer-target state machine, shared by a `ServiceRuntime`'s peers and a
+# `ServiceFront`'s targets: both keep `lock`, `peers`, `endpoints` and
+# `accepting`. A call leases the current target; a switch replaces it and keeps
+# a superseded target draining while it holds leases.
+function _service_acquire_peer(service, peer::Symbol)
     override = _SERVICE_PEER_OVERRIDE[]
     if override !== nothing && override.service === service && override.peer === peer
         return override.target, false, override.timeout
@@ -942,7 +948,7 @@ function _service_acquire_peer(service::ServiceRuntime, peer::Symbol)
     end
 end
 
-function _service_release_peer!(service::ServiceRuntime, peer::Symbol, target::_ServicePeerTarget)
+function _service_release_peer!(service, peer::Symbol, target::_ServicePeerTarget)
     lock(service.lock) do
         target.active -= 1
         state = get(service.peers, peer, nothing)
@@ -952,14 +958,22 @@ function _service_release_peer!(service::ServiceRuntime, peer::Symbol, target::_
     end
 end
 
+# The deployment credentials an authenticated call to `peer` carries: a
+# runtime calls as itself; a front reads a service's observations as that
+# service, a caller name its plan knows.
+_service_credentials(service::ServiceRuntime, peer) =
+    (service.token, service.contract, string(service.name))
+_service_identity_headers(service::ServiceRuntime) = service.identity_headers
+
 function _service_forward_origin(service, peer, origin, expected_generation, req;
         request_timeout=service.request_timeout, generation_out::Union{Nothing,Base.RefValue{String}}=nothing)
     haskey(req.context, :htmxo_static_export) && throw(ArgumentError(
         "StaticExport dispatch cannot cross a service boundary"))
     headers = _service_headers(req)
-    append!(headers, ["X-HTMXO-Service-Token" => service.token,
-        "X-HTMXO-Service-Contract" => service.contract,
-        "X-HTMXO-Service-Caller" => string(service.name),
+    token, contract, caller = _service_credentials(service, peer)
+    append!(headers, ["X-HTMXO-Service-Token" => token,
+        "X-HTMXO-Service-Contract" => contract,
+        "X-HTMXO-Service-Caller" => caller,
         "X-HTMXO-Service-Audience" => string(export_audience(req))])
     lang = get(req.context, :htmxo_lang, nothing)
     lang === nothing || push!(headers, "X-HTMXO-Service-Lang" => lang)
@@ -1258,7 +1272,7 @@ function _service_valid_snapshot(snapshot)
             (!haskey(f, "draining_generations") || (f["draining_generations"] isa Integer && !(f["draining_generations"] isa Bool) && f["draining_generations"] >= 0)), forwards)
 end
 
-function _service_observe_origin(service::ServiceRuntime, peer::Symbol, origin::AbstractString;
+function _service_observe_origin(service, peer::Symbol, origin::AbstractString;
         headers=[], timeout::Real=2)
     origin = String(origin)
     name = string(peer)
@@ -1268,7 +1282,7 @@ function _service_observe_origin(service::ServiceRuntime, peer::Symbol, origin::
     req = HTTP.Request("GET", _SERVICE_OBSERVATIONS_PATH, [String(k) => String(v) for (k, v) in headers])
     scope = _SERVICE_SCOPE[]
     if scope !== nothing
-        for header in service.identity_headers
+        for header in _service_identity_headers(service)
             isempty(HTTP.header(req, header, "")) || continue
             value = HTTP.header(scope.request, header, "")
             isempty(value) || HTTP.setheader(req, header => value)
@@ -1360,7 +1374,7 @@ function service_observations(service::ServiceRuntime; peer=service.name, header
     _service_observe_origin(service, peer, origin; headers, timeout)
 end
 
-function (candidate::_ServicePeerCandidate)(req::HTTP.Request; timeout::Real=candidate.timeout)
+function (candidate::_ServicePeerCandidate{ServiceRuntime})(req::HTTP.Request; timeout::Real=candidate.timeout)
     isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
     headers = Pair{String,String}[String(k) => String(v) for (k, v) in req.headers]
     req_copy = HTTP.Request(req.method, req.target, headers, req.body)
@@ -1401,6 +1415,134 @@ function (candidate::_ServicePeerCandidate)(method::Union{AbstractString,Symbol}
     candidate(req; timeout)
 end
 
+# A locked, read-only snapshot of `peer`'s current target and its superseded
+# targets that still hold leases; `service_peer` and `front_target` return it.
+function _peer_snapshot(owner, peer::Symbol)
+    lock(owner.lock) do
+        state = get(owner.peers, peer, nothing)
+        state === nothing && return (; peer, configured=false, id=nothing, origin=nothing,
+            generation=nothing, active=0, draining=NamedTuple[])
+        (; peer, configured=true, id=state.current.id, origin=state.current.origin,
+            generation=state.current.generation, active=state.current.active,
+            draining=[_service_target_snapshot(t) for t in state.draining if t.active > 0])
+    end
+end
+
+# The switch `switch_service_peer!` and `switch_front_target!` share: the same
+# candidate checks, refusal set, generation pinning and commit, on the owner's
+# `lock`, `peers`, `endpoints` and `accepting`.
+function _switch_peer!(owner, peer::Symbol, origin; expected_generation=nothing,
+        expected_origin=nothing, candidate_generation=nothing, ready=nothing, headers=[],
+        timeout::Real, drain_timeout::Union{Nothing,Real}=nothing)
+    origin = _service_origin(peer, origin)
+    isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
+    drain_timeout === nothing || (isfinite(drain_timeout) && drain_timeout >= 0) ||
+        throw(ArgumentError("drain_timeout must be finite and nonnegative"))
+    expected_origin === nothing || (expected_origin = _service_origin(peer, expected_origin))
+    expected_generation === nothing || (expected_generation = String(expected_generation))
+    candidate_generation === nothing || (candidate_generation = String(candidate_generation))
+    header_pairs = Pair{String,String}[String(k) => String(v) for (k, v) in headers]
+    any(h -> _service_header(first(h)), header_pairs) &&
+        throw(ArgumentError("headers must not contain reserved service headers"))
+
+    refusal(status, observation=nothing) = lock(owner.lock) do
+        state = get(owner.peers, peer, nothing)
+        snap = state === nothing ? nothing : _service_target_snapshot(state.current)
+        (; switched=false, status, peer, previous=snap, current=snap, observation, drained=nothing)
+    end
+
+    # Fast pre-check before network I/O; re-checked atomically at commit.
+    precheck = lock(owner.lock) do
+        owner.accepting || return :caller_draining
+        state = get(owner.peers, peer, nothing)
+        if expected_generation !== nothing &&
+                (state === nothing || state.current.generation != expected_generation)
+            return :conflict
+        end
+        if expected_origin !== nothing &&
+                (state === nothing || state.current.origin != expected_origin)
+            return :conflict
+        end
+        nothing
+    end
+    precheck === nothing || return refusal(precheck)
+
+    observation = _service_observe_origin(owner, peer, origin; headers=header_pairs, timeout)
+    observation.status === :ok || return refusal(observation.status, observation)
+    snapshot = observation.snapshot
+    snapshot["accepting"] === true || return refusal(:draining, observation)
+    observed_generation = String(snapshot["generation"])
+    if candidate_generation !== nothing && observed_generation != candidate_generation
+        return refusal(:generation_mismatch, observation)
+    end
+
+    if ready !== nothing
+        candidate = _ServicePeerCandidate(owner, peer, origin, observed_generation,
+            observation, header_pairs, Float64(timeout))
+        ok = ready(candidate)
+        ok isa Bool || throw(ArgumentError("ready callback must return a Bool, got $(typeof(ok))"))
+        ok || return refusal(:not_ready, observation)
+    end
+
+    committed = lock(owner.lock) do
+        owner.accepting || return (:caller_draining, nothing, nothing)
+        state = get(owner.peers, peer, nothing)
+        if expected_generation !== nothing &&
+                (state === nothing || state.current.generation != expected_generation)
+            return (:conflict, nothing, nothing)
+        end
+        if expected_origin !== nothing &&
+                (state === nothing || state.current.origin != expected_origin)
+            return (:conflict, nothing, nothing)
+        end
+        if state === nothing
+            new_target = _ServicePeerTarget(1, origin, observed_generation, 0)
+            owner.peers[peer] = _ServicePeerState(new_target, _ServicePeerTarget[], 2)
+            previous = nothing
+        else
+            old = state.current
+            old.active > 0 && push!(state.draining, old)
+            new_target = _ServicePeerTarget(state.next_id, origin, observed_generation, 0)
+            state.next_id += 1
+            state.current = new_target
+            previous = _service_target_snapshot(old)
+        end
+        owner.endpoints[peer] = origin
+        (:ok, previous, _service_target_snapshot(new_target))
+    end
+    status, previous, current = committed
+    status === :ok || return refusal(status, observation)
+    drained = drain_timeout === nothing ? nothing :
+        (previous === nothing ? true : _drain_peer!(owner, peer; generation=previous, timeout=drain_timeout))
+    (; switched=true, status=:ok, peer, previous, current, observation, drained)
+end
+
+# The wait `drain_service_peer!` and `drain_front_target!` share.
+function _drain_peer!(owner, peer::Symbol; generation=nothing, timeout::Real=30)
+    isfinite(timeout) && timeout >= 0 || throw(ArgumentError("timeout must be finite and nonnegative"))
+    mode, match_val = if generation === nothing
+        (:all, nothing)
+    elseif generation isa AbstractString
+        (:generation, String(generation))
+    elseif generation isa NamedTuple && haskey(generation, :id)
+        (:id, Int(generation.id))
+    else
+        throw(ArgumentError("generation must be nothing, a generation string, or a previous peer record with :id"))
+    end
+    drained() = lock(owner.lock) do
+        state = get(owner.peers, peer, nothing)
+        state === nothing && return true
+        if mode === :all
+            all(t -> t.active == 0, state.draining)
+        elseif mode === :generation
+            all(t -> t.generation != match_val || t.active == 0, state.draining)
+        else
+            all(t -> t.id != match_val || t.active == 0, state.draining)
+        end
+    end
+    timedwait(drained, timeout; pollint=0.005) === :ok
+end
+
 """
     service_peer(service::ServiceRuntime, peer)
 
@@ -1413,17 +1555,7 @@ The returned named tuple has `peer`, `configured`, `id`, `origin`, `generation`,
 are removed as soon as their last leased call finishes, so storage stays bounded
 by active in-flight work.
 """
-function service_peer(service::ServiceRuntime, peer)
-    peer = _service_peer_name(service, peer)
-    lock(service.lock) do
-        state = get(service.peers, peer, nothing)
-        state === nothing && return (; peer, configured=false, id=nothing, origin=nothing,
-            generation=nothing, active=0, draining=NamedTuple[])
-        (; peer, configured=true, id=state.current.id, origin=state.current.origin,
-            generation=state.current.generation, active=state.current.active,
-            draining=[_service_target_snapshot(t) for t in state.draining if t.active > 0])
-    end
-end
+service_peer(service::ServiceRuntime, peer) = _peer_snapshot(service, _service_peer_name(service, peer))
 
 """
     switch_service_peer!(service::ServiceRuntime, peer, origin;
@@ -1458,88 +1590,8 @@ function switch_service_peer!(service::ServiceRuntime, peer, origin;
         expected_generation=nothing, expected_origin=nothing, candidate_generation=nothing,
         ready=nothing, headers=[], timeout::Real=service.request_timeout,
         drain_timeout::Union{Nothing,Real}=nothing)
-    peer = _service_peer_name(service, peer)
-    origin = _service_origin(peer, origin)
-    isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
-    drain_timeout === nothing || (isfinite(drain_timeout) && drain_timeout >= 0) ||
-        throw(ArgumentError("drain_timeout must be finite and nonnegative"))
-    expected_origin === nothing || (expected_origin = _service_origin(peer, expected_origin))
-    expected_generation === nothing || (expected_generation = String(expected_generation))
-    candidate_generation === nothing || (candidate_generation = String(candidate_generation))
-    header_pairs = Pair{String,String}[String(k) => String(v) for (k, v) in headers]
-    any(h -> _service_header(first(h)), header_pairs) &&
-        throw(ArgumentError("headers must not contain reserved service headers"))
-
-    refusal(status, observation=nothing) = lock(service.lock) do
-        state = get(service.peers, peer, nothing)
-        snap = state === nothing ? nothing : _service_target_snapshot(state.current)
-        (; switched=false, status, peer, previous=snap, current=snap, observation, drained=nothing)
-    end
-
-    # Fast pre-check before network I/O; re-checked atomically at commit.
-    precheck = lock(service.lock) do
-        service.accepting || return :caller_draining
-        state = get(service.peers, peer, nothing)
-        if expected_generation !== nothing &&
-                (state === nothing || state.current.generation != expected_generation)
-            return :conflict
-        end
-        if expected_origin !== nothing &&
-                (state === nothing || state.current.origin != expected_origin)
-            return :conflict
-        end
-        nothing
-    end
-    precheck === nothing || return refusal(precheck)
-
-    observation = _service_observe_origin(service, peer, origin; headers=header_pairs, timeout)
-    observation.status === :ok || return refusal(observation.status, observation)
-    snapshot = observation.snapshot
-    snapshot["accepting"] === true || return refusal(:draining, observation)
-    observed_generation = String(snapshot["generation"])
-    if candidate_generation !== nothing && observed_generation != candidate_generation
-        return refusal(:generation_mismatch, observation)
-    end
-
-    if ready !== nothing
-        candidate = _ServicePeerCandidate(service, peer, origin, observed_generation,
-            observation, header_pairs, Float64(timeout))
-        ok = ready(candidate)
-        ok isa Bool || throw(ArgumentError("ready callback must return a Bool, got $(typeof(ok))"))
-        ok || return refusal(:not_ready, observation)
-    end
-
-    committed = lock(service.lock) do
-        service.accepting || return (:caller_draining, nothing, nothing)
-        state = get(service.peers, peer, nothing)
-        if expected_generation !== nothing &&
-                (state === nothing || state.current.generation != expected_generation)
-            return (:conflict, nothing, nothing)
-        end
-        if expected_origin !== nothing &&
-                (state === nothing || state.current.origin != expected_origin)
-            return (:conflict, nothing, nothing)
-        end
-        if state === nothing
-            new_target = _ServicePeerTarget(1, origin, observed_generation, 0)
-            service.peers[peer] = _ServicePeerState(new_target, _ServicePeerTarget[], 2)
-            previous = nothing
-        else
-            old = state.current
-            old.active > 0 && push!(state.draining, old)
-            new_target = _ServicePeerTarget(state.next_id, origin, observed_generation, 0)
-            state.next_id += 1
-            state.current = new_target
-            previous = _service_target_snapshot(old)
-        end
-        service.endpoints[peer] = origin
-        (:ok, previous, _service_target_snapshot(new_target))
-    end
-    status, previous, current = committed
-    status === :ok || return refusal(status, observation)
-    drained = drain_timeout === nothing ? nothing :
-        (previous === nothing ? true : drain_service_peer!(service, peer; generation=previous, timeout=drain_timeout))
-    (; switched=true, status=:ok, peer, previous, current, observation, drained)
+    _switch_peer!(service, _service_peer_name(service, peer), origin; expected_generation,
+        expected_origin, candidate_generation, ready, headers, timeout, drain_timeout)
 end
 
 """
@@ -1555,31 +1607,8 @@ the `previous` record returned by [`switch_service_peer!`](@ref) to wait for
 that exact target epoch. Returns `true` only when no matching superseded lease
 remains active; never cancels or retries outstanding calls.
 """
-function drain_service_peer!(service::ServiceRuntime, peer; generation=nothing, timeout::Real=30)
-    peer = _service_peer_name(service, peer)
-    isfinite(timeout) && timeout >= 0 || throw(ArgumentError("timeout must be finite and nonnegative"))
-    mode, match_val = if generation === nothing
-        (:all, nothing)
-    elseif generation isa AbstractString
-        (:generation, String(generation))
-    elseif generation isa NamedTuple && haskey(generation, :id)
-        (:id, Int(generation.id))
-    else
-        throw(ArgumentError("generation must be nothing, a generation string, or a previous peer record with :id"))
-    end
-    drained() = lock(service.lock) do
-        state = get(service.peers, peer, nothing)
-        state === nothing && return true
-        if mode === :all
-            all(t -> t.active == 0, state.draining)
-        elseif mode === :generation
-            all(t -> t.generation != match_val || t.active == 0, state.draining)
-        else
-            all(t -> t.id != match_val || t.active == 0, state.draining)
-        end
-    end
-    timedwait(drained, timeout; pollint=0.005) === :ok
-end
+drain_service_peer!(service::ServiceRuntime, peer; generation=nothing, timeout::Real=30) =
+    _drain_peer!(service, _service_peer_name(service, peer); generation, timeout)
 
 function _service_all_observations(service, timeout)
     records = Vector{Any}(undef, length(service.plan.slices))
