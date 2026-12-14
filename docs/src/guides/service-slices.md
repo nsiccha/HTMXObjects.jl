@@ -212,6 +212,72 @@ seconds. Storage is fixed by selected templates and 60 buckets per route; no raw
 URLs, bodies or identity headers are retained. Observation reads never count
 themselves or evaluate application properties.
 
+## Service packages and manifests
+
+Since HTMXObjects 0.1.282. A plan built from one root type loads the whole application in every process,
+so a change anywhere rebuilds every service. To build and restart one service on
+its own, put it in its own package (plus any shared-core package) and describe
+its interface with a [`ServiceManifest`](@ref). A manifest is plain JSON: each
+executed route's verb, path template, kind (`:http`, `:ws`, `:sse` or
+`:stream`), exposure and the resources it touches; the routes it forwards to
+peers; the resources it owns; its background tasks; and a contract hash that
+changes exactly when that interface does.
+
+```julia
+module ReaderService
+using HTMXObjects, PrecompileTools
+@htmx struct Reader
+    @get forecast() = dispatch(:GET, "/assess")
+end
+manifest() = service_manifest(Reader; name=:reader, forwards=["GET /assess"])
+@compile_workload precompile_service(Reader, manifest())
+end
+```
+
+`service_manifest(Root; name, routes, internal, forwards, owns, resources,
+tasks, streams)` takes the collections `ServiceSlice` takes, over the package's
+own root. A forward names a peer route as `"GET /assess"` or `(:GET, "/assess")`,
+optionally `=> :writer`; without a destination the plan resolves it to the one
+other service that executes that route. Only a resource's owner may execute a
+route that touches it, and a task runs on an owned resource.
+
+A deployment writes each manifest at build time with
+[`write_service_manifest`](@ref). Every process reads them all with
+[`read_service_manifest`](@ref), which refuses a file whose content no longer
+matches its contract hash, and composes them with `service_plan(manifests;
+resources)`. Composition loads no service's code. It refuses two definitions
+of one route, templates the router cannot tell apart (`/x/{a}` and `/x/{b}`), a
+mutation executing in two services, a resource with no owner or two owners, a
+non-owner executing a resource's route, and a forward no service or several
+services execute. Each process then builds `ServiceRuntime(plan, name, app)`
+from an instance of its own root; the runtime checks that the root still has
+the routes its manifest names.
+
+`service_manifest(plan, name)` derives the same manifest from a single-root
+plan. An application can therefore run a slice from its whole package first and
+move that slice into its own package later, keeping the manifest and its
+contract. Composing the manifests of a single-root plan gives a plan with the
+same routes, forwards and owners.
+
+A running service answers authenticated peers at a reserved internal route with
+its manifest; `service_manifest(runtime; peer, origin)` reads it from a peer or a
+candidate process, and the observations snapshot carries its `manifest` contract
+hash. Compare that hash with the plan's before switching callers to a candidate.
+
+The compile plan stays inside the service package. `precompile_service(Root,
+manifest)` compiles every route the service executes, through
+[`precompile_routes!`](@ref), without running a body, so routes that touch
+declared resources are compiled but never executed. Once the service listens,
+`prewarm_routes!(base_url, service_warm_routes(Root, manifest))` requests only
+its public `GET` routes that touch no declared resource; mutations and streams
+are never requested.
+
+`examples/service_packages/` holds a `SharedCore` package and the
+`WriterService` and `ReaderService` packages; `serve.jl` writes a manifest or
+serves one role. Each process loads only its own service package, and editing
+`ReaderService` leaves `SharedCore` and `WriterService` built, which
+`test/service_manifests.jl` checks with Julia's own cache state.
+
 ## Runnable process example
 
 `examples/service_slices/application.jl` defines an ordered stream, assessment,
