@@ -195,6 +195,129 @@ end
     end
 end
 
+# Snag table-fits-its-p-570f5f7f: SQKM's explorer table (five columns, German
+# district names, grouped by Land) in a 498 px pane fitted only because its
+# name column gave up everything: "Hochsauerlandkreis" broke into four lines.
+# Below its preferred width (40% of the room here) a long column now keeps its
+# ordinary words and numbers whole and at least half that width; a table that
+# does not fit so keeps the preferred width and scrolls. A long identifier or
+# path still breaks to make the table fit (0.1.221). The panes are 0.4 px
+# narrower than `clientWidth` says, which broke a number that fills its column
+# ("10.88|4"): the columns were shares of the rounded width.
+@testitem "a long column narrowed to fit keeps ordinary words and numbers whole" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        # Beside the first column, four numbers that fill their columns.
+        plain(id, cells) = h.div(sortable_table(["Name", "N1", "N2", "N3", "N4"],
+            [h.tr(h.td(c), (h.td("1.234,5$j") for j in 1:4)...) for c in cells]; id); id="$id-pane", class="pane")
+        url = "https://example.org/" * "evidence"^4
+        hidden = h.span("Hochsauerlandkreis"; style="position:absolute;width:1px;height:1px;overflow:hidden;white-space:nowrap")
+        districts = [("Nordrhein-Westfalen", "Gelsenkirchen, kreisfreie Stadt", 10749), ("Nordrhein-Westfalen", "Hochsauerlandkreis", 135),
+            ("Mecklenburg-Vorpommern", "Nordwestmecklenburg, Landkreis", 78), ("Mecklenburg-Vorpommern", "Rostock, kreisfreie Stadt", 92)]
+        german(n) = replace(string(n), r"(?<=\d)(?=(\d{3})+$)" => ".")
+        explorer = master_detail_table(Any["Kreis / Stadt", "Integrativ", ColumnSpec("Kitas"; help="Einrichtungen"),
+                "Kinder in Betreuung", "Landesregister"], districts; key=r -> first(split(r[2], r"\W")), id="explorer",
+            master=r -> (h.td(r[2]), h.td("82,9 %"), h.td(german(r[3])), h.td(german(60r[3])), h.td(german(r[3] + 3))),
+            detail=r -> h.p(r[2]), detail_toggle=:label, searchable=true, texts=HTMXObjects.table_texts(:de),
+            groupings=Pair{String,Any}["Land" => first], group_by="Land",
+            group_summary=["Kitas" => HTMXObjects.ColumnSummary(:sum, r -> r[3])])
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async () => {
+          const out = {}, pause = () => new Promise(r => setTimeout(r, 300));
+          try {
+            await pause();
+            const lines = node => { const r = document.createRange(); r.selectNodeContents(node);
+              return new Set(Array.from(r.getClientRects()).filter(b => b.width > 1).map(b => Math.round(b.bottom))).size; };
+            // The lines each word of a cell takes: 2 or more, it is broken.
+            const words = cell => {
+              const found = [], texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT), r = document.createRange();
+              while (texts.nextNode()) for (const m of texts.currentNode.data.matchAll(/[^\s-]+-?/g)) {
+                r.setStart(texts.currentNode, m.index); r.setEnd(texts.currentNode, m.index + m[0].length);
+                found.push([m[0], new Set(Array.from(r.getClientRects()).map(b => Math.round(b.bottom))).size]);
+              }
+              return found;
+            };
+            document.querySelectorAll('#explorer tr[data-htmxo-group] [data-htmxo-tree-label]').forEach(b => b.click());
+            await pause();
+            const table = id => document.querySelector('#' + id + '-pane table');
+            const measure = id => {
+              const t = table(id), room = t.parentElement;
+              const rows = Array.from(t.tBodies[0].rows).filter(r => !r.hidden && !r.id.startsWith('detail-'));
+              return {
+                held: t.dataset.htmxoColumns, rows: rows.length,
+                pane: document.getElementById(id + '-pane').getBoundingClientRect().width, client: room.clientWidth,
+                over: t.getBoundingClientRect().width - room.getBoundingClientRect().width,
+                scrolls: room.dataset.htmxoWidth === 'wide',
+                name: t.tHead.rows[0].cells[0].getBoundingClientRect().width,
+                broken: rows.flatMap(r => words(r.cells[0])).filter(w => w[1] > 1).map(w => w[0]),
+                numbers: rows.flatMap(r => Array.from(r.cells).slice(1)).filter(c => lines(c) > 1).map(c => c.textContent.trim()),
+              };
+            };
+            for (const id of ['explorer', 'fits', 'scrolls', 'paths', 'aside']) out[id] = measure(id);
+            // Positive controls. Shares of the pane rounded up break the numbers.
+            const t = table('fits'), held = window.htmxoColumnsHeld.get(t), cols = t.querySelectorAll(':scope > colgroup > col');
+            held.widths.forEach((w, i) => { cols[i].style.width = 100 * (i ? w : w + 0.5) / held.room + '%'; });
+            out.rounded = measure('fits').numbers;
+            // The width the explorer's name column had breaks its words.
+            const e = table('explorer'), was = window.htmxoColumnsHeld.get(e).widths;
+            const rest = was.slice(1).reduce((a, b) => a + b, 0);
+            e.querySelector(':scope > colgroup > col').style.width = 570 - rest + 'px'; e.style.width = '570px';
+            out.squeezed = measure('explorer').broken;
+          } catch (error) { out.error = String(error) + error.stack; }
+          const pre = document.createElement('pre'); pre.id = 'out';
+          pre.textContent = JSON.stringify(out); document.body.appendChild(pre);
+        }, {once:true});
+        """))
+        content = h.main(h.div(explorer; id="explorer-pane", class="pane"),
+            plain("fits", ["Essen, Stadt", "Steinfurt, Kreis", url]),
+            plain("scrolls", ["Essen, Stadt", "Hochsauerlandkreis", url]),
+            plain("paths", ["src/a.jl", "test/fixtures.jl", "src/" * "table_columns"^2 * ".jl"]),
+            plain("aside", [("Essen, Stadt", hidden), "Steinfurt, Kreis", url]), driver)
+        dom = mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
+            page = htmx(content; assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+                htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)
+            # Monospace keeps the word widths the same on every host.
+            css = "<style>.pane{width:497.6px}#explorer-pane{width:569.6px}.pane table{font:16px monospace}</style>"
+            path = joinpath(dir, "page.html")
+            write(path, replace(repr("text/html", page), "</head>" => css * "</head>"))
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=980,2400 --virtual-time-budget=8000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$path`)
+        end
+        m = match(r"<pre id=\"out\">([^<]*)</pre>", dom)
+        @test !isnothing(m)
+        out = HTMXObjects.JSON.parse(replace(m[1], "&quot;" => "\"", "&amp;" => "&", "&gt;" => ">", "&lt;" => "<"))
+        @info "Ordinary words in a long column narrowed to fit" out
+        @test !haskey(out, "error")
+        for id in ("explorer", "fits", "scrolls", "paths", "aside")
+            @test out[id]["held"] == "held"
+            @test out[id]["client"] > out[id]["pane"]    # rounded up
+            @test isempty(out[id]["numbers"])
+        end
+        # Words that fit the preferred width would break: it is kept and the
+        # table scrolls. Only a word longer than it breaks.
+        @test out["explorer"]["rows"] == 6
+        @test out["explorer"]["scrolls"] && out["explorer"]["name"] > 0.4 * 569
+        @test out["explorer"]["broken"] == ["Nordwestmecklenburg,"]
+        @test out["scrolls"]["scrolls"] && out["scrolls"]["name"] > 0.4 * 497
+        @test out["scrolls"]["broken"] == [url]
+        # The words fit a narrower column: the table fits, the URL breaks.
+        for id in ("fits", "aside")
+            @test !out[id]["scrolls"] && out[id]["over"] <= 0.5
+            @test 0.2 * 497 < out[id]["name"] < 0.4 * 497
+            @test out[id]["broken"] == [url]
+        end
+        # Paths the preferred width would keep whole break, so the table fits.
+        @test !out["paths"]["scrolls"] && out["paths"]["over"] <= 0.5
+        @test "test/fixtures.jl" in out["paths"]["broken"] && !("src/a.jl" in out["paths"]["broken"])
+        @test !isempty(out["rounded"])
+        @test "Hochsauerlandkreis" in out["squeezed"] && "Gelsenkirchen," in out["squeezed"]
+    end
+end
+
 # Snag master-detail-ta-244b9573: a table's columns jumped to new widths when
 # a row's detail opened, a lazy detail loaded, a group or branch expanded,
 # lazy group rows arrived or a search hid rows. Each scenario runs twice: on

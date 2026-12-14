@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- A crowded table no longer breaks ordinary words every few letters to fit its
+  pane. Below its preferred width (16rem, or 40% of the room) a long text
+  column now narrows only while it keeps half of that width and every ordinary
+  word and number that fits it whole. If the table does not fit so, the column
+  stays at its preferred width and the table scrolls in its own box, as before
+  0.1.221. Before, a five-column table of German districts in a 498 px pane
+  cut its names into pieces of three to six letters. Identifiers, paths and
+  URLs still break where that lets the table fit.
+
+- Numbers in a crowded table no longer break over two lines ("10.88|4") in a
+  pane whose width is not a whole number of pixels. The columns were sized for
+  the width rounded up and came out a fraction of a pixel too narrow.
+
 - A route is compiled once for all the query parameters its requests send.
   Before, each new set of parameters a route received (`?q=x`, `?q=x&limit=5`,
   …) compiled the route's dispatch, runtime-job and memo chain again on its

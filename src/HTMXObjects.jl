@@ -27342,12 +27342,14 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // span) must not make the table wider than its room. A table wider than its
 // room has every column at its narrowest, its widest word, as `widths` holds.
 // A column whose widest word is longer than 16rem, or 40% of the room if that
-// is less, narrows until the table fits. Prefer that bound. Below it, down to
-// what its cells need with words broken anywhere (respecting text kept on one
-// line and controls), it goes only when that lets the table fit: a table too
-// wide either way keeps the bound and scrolls, its words whole. Every other
-// column keeps its width, so a table wide for its number of columns still
-// holds pixels and scrolls in its box.
+// is less, narrows until the table fits. Prefer that bound. Below it a column
+// goes only when that lets the table fit, and never below half of it, below
+// the ordinary words and numbers the bound keeps whole (`htmxoColumnsWords`)
+// or below what its cells need with words broken anywhere (text kept on one
+// line, controls). A table that does not fit so keeps the bound and scrolls,
+// instead of breaking its words every few letters. Every other column keeps
+// its width, so a table wide for its number of columns still holds pixels and
+// scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
 function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -27360,10 +27362,19 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     table.style.width = '';
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
-    const target = sum(widths) - excess;
+    // `room` is `clientWidth`, in whole pixels: up to half a pixel more than
+    // the table gets. Columns held as shares of it would all come out a
+    // little narrower than measured, enough to break a number that fills its
+    // column, so the columns fit the least room there can be.
+    const target = sum(widths) - excess - 0.5;
     if (sum(floor) > target) {
-        const loose = widths.map((w, i) => w > bound ? Math.min(w, broken[i]) : floor[i]);
-        if (sum(loose) <= target + 1) loose.forEach((f, i) => { floor[i] = f; });
+        const long = widths.map(w => w > bound);
+        const loose = floor.map((f, i) => long[i] ? Math.min(f, Math.max(broken[i], bound / 2)) : f);
+        // Measure the words only if the table fits without them.
+        if (sum(loose) <= target) {
+            htmxoColumnsWords(table, long, bound, scale).forEach((w, i) => { loose[i] = Math.max(loose[i], w); });
+            if (sum(loose) <= target) loose.forEach((f, i) => { floor[i] = f; });
+        }
     }
     const at = level => widths.map((w, i) => Math.max(floor[i], Math.min(w, level)));
     let lo = 0, hi = Math.max(...widths);
@@ -27372,6 +27383,61 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const next = at(sum(at(lo)) < target ? hi : lo), less = sum(widths) - sum(next);
     next.forEach((w, i) => { widths[i] = w; });
     return less;
+}
+// Whether a run of text without spaces is an ordinary word or a number, not
+// an identifier, a path, a URL or a hash: letters alone, or joined by hyphens
+// or apostrophes, with no capital after a small letter, or no letters at all.
+function htmxoOrdinaryWord(run) {
+    const word = run.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    return !/\p{L}/u.test(word) || (/^[\p{L}\p{M}]+([-\u2010-\u2013'\u2019][\p{L}\p{M}]+)*$/u.test(word) && !/\p{Ll}\p{Lu}/u.test(word));
+}
+// The width each `long` column needs to keep whole every ordinary word and
+// number of its cells that fits `bound` (0: it has none). Laid out with no
+// width to give, a cell breaks wherever its text may break, so each line
+// holds one unbreakable word, with the indent, marker or control stuck to it.
+// The word needs the distance from the cell's left edge to its own right one,
+// plus the cell's padding there.
+function htmxoColumnsWords(table, long, bound, scale) {
+    const need = long.map(() => 0), hidden = htmxoColumnsApplied(table), column = new Map();
+    for (let c = 1; column.size < long.length; c++) if (!hidden.has(c)) column.set(c, column.size);
+    table.dataset.htmxoColumnsWords = '';
+    table.style.width = '0px';
+    const range = document.createRange();
+    // Text out of the flow (a label for screen readers) sizes no column.
+    const aside = (text, cell) => {
+        for (let el = text.parentElement; el !== cell; el = el.parentElement)
+            if (/absolute|fixed/.test(getComputedStyle(el).position)) return true;
+        return false;
+    };
+    for (const row of table.querySelectorAll(':scope > tbody > tr:not([id^="detail-"])')) {
+        let col = 1;
+        for (const cell of row.cells) {
+            const i = column.get(col), span = htmxoSpan(cell);
+            col += span;
+            if (span !== 1 || !long[i]) continue;
+            const left = cell.getBoundingClientRect().left, style = getComputedStyle(cell);
+            const end = parseFloat(style.paddingRight) + parseFloat(style.borderRightWidth);
+            const widest = () => Array.from(range.getClientRects()).reduce((most, box) => {
+                const width = (box.right - left) / scale + end;
+                return box.width && width <= bound ? Math.max(most, width) : most;
+            }, 0);
+            const texts = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+            while (texts.nextNode()) {
+                const text = texts.currentNode;
+                range.selectNodeContents(text);
+                if (widest() <= need[i] || aside(text, cell)) continue;
+                for (const run of text.data.matchAll(/\S+/gu)) {
+                    if (!htmxoOrdinaryWord(run[0])) continue;
+                    range.setStart(text, run.index);
+                    range.setEnd(text, run.index + run[0].length);
+                    need[i] = Math.max(need[i], widest());
+                }
+            }
+        }
+    }
+    delete table.dataset.htmxoColumnsWords;
+    table.style.width = '';
+    return need;
 }
 // The observer's notices are measured in a task of their own: the layout a
 // measurement changes would re-notify inside the callback.
@@ -30223,10 +30289,11 @@ first halves its horizontal cell padding unless it uses compact density
 or inline table width; author-styled padding keeps its precedence. If the
 columns still do not fit, a column whose widest word exceeds 16rem, or 40%
 of the room if that is less, narrows until the table fits. That threshold is
-a preferred width, not a hard minimum: the column narrows further only when
-that lets the table fit, and never below its minimum with words breaking
-anywhere, so controls and text kept on one line remain intact. Other columns
-keep the width their words give them. A table that does not fit either way
+a preferred width, not a hard minimum: the column narrows further when that
+lets the table fit, but keeps at least half of it, the width of each ordinary
+word and number that fits it, and its controls and text kept on one line. So
+an identifier, a path or a URL may break there, a place name does not. Other
+columns keep the width their words give them. A table that does not fit so
 keeps its long columns at that threshold and scrolls in its own box. It sizes
 them again
 when the room the table has changes by more than a scrollbar (the window or a
@@ -46680,12 +46747,14 @@ table[data-htmxo-sticky] > tbody > tr { scroll-margin-top: calc(var(--htmxo-stic
    every row the table holds; detail rows stay out. A table too wide for its
    room only because of an over-long word is measured once more with words
    breaking anywhere (`data-htmxo-columns-break`), to know how narrow those
-   columns can be. Held, the layout is fixed, and a word too long for its
-   column breaks inside its cell instead of running into the next one; in a
-   row's own cells that includes a word in an inline block, such as Pico's
-   `code`. A detail row's content never sizes the columns, held or not: it
-   fills the width they give it (a wide table's: its box's visible width, see
-   above), and its words break only where they must
+   columns can be, and, if that would make it fit, with no width at all, so
+   each word stands on a line of its own (`data-htmxo-columns-words`), to know
+   which of them to keep whole. Held, the layout is fixed, and a word too long
+   for its column breaks inside its cell instead of running into the next one;
+   in a row's own cells that includes a word in an inline block, such as
+   Pico's `code`. A detail row's content never sizes the columns, held or not:
+   it fills the width they give it (a wide table's: its box's visible width,
+   see above), and its words break only where they must
    (`break-word`), so a table inside it keeps the widths its words give it.
    `!important` beats Pico's `[hidden] { display: none !important }`. Stand-in
    rows (`data-htmxo-provisional`) stay out of the sizing of a table that also
@@ -46698,6 +46767,8 @@ table[data-htmxo-columns="sizing"] > tbody > tr > [data-htmxo-interval] .htmxo-i
 table[data-htmxo-columns^="sizing"] > tbody > tr[hidden]:not([id^="detail-"]) { display: table-row !important; visibility: collapse; }
 table[data-htmxo-columns^="sizing"][data-htmxo-columns-stand-ins] > tbody > tr[data-htmxo-provisional]:not([id^="detail-"]) { display: none !important; }
 table[data-htmxo-columns^="sizing"][data-htmxo-columns-break] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
+table[data-htmxo-columns^="sizing"][data-htmxo-columns-words] { table-layout: fixed; }
+table[data-htmxo-columns^="sizing"][data-htmxo-columns-words] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: normal; }
 table[data-htmxo-columns="held"] { table-layout: fixed; }
 table[data-htmxo-columns="held"] > tbody > tr > :is(td, th) { overflow-wrap: break-word; }
 table[data-htmxo-columns="held"] > tbody > tr:not([id^="detail-"]) > :is(td, th) { overflow-wrap: anywhere; }
