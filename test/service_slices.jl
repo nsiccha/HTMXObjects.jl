@@ -98,9 +98,10 @@ end
     @test runtime(HTTP.Request("GET", "/item/a/hidden")).status == 404
     @test runtime(HTTP.Request("POST", "/item/a/write")).status == 404
     # A browser's request to the slice's own route runs under the runtime's
-    # operation policy (`OperationPolicy()`, as for `route!`), markers included;
-    # an internal call stays blocking and refuses them.
-    @test runtime(HTTP.Request("GET", "/item/a/read/4", ["HX-Preloaded" => "true"])).status == 200
+    # operation policy (`OperationPolicy()`, as for `route!`), markers included:
+    # a preload of a route without `@preload` is the one-process empty 204. An
+    # internal call stays blocking and refuses the markers.
+    @test runtime(HTTP.Request("GET", "/item/a/read/4", ["HX-Preloaded" => "true"])).status == 204
     @test runtime(HTTP.Request("GET", "/item/a/read/4?__htmxo_poll=1")).status == 200
     @test HTMXObjects._service_run(runtime, runtime.calls,
         HTTP.Request("GET", "/item/a/hidden?__htmxo_poll=1")).status == 400
@@ -141,8 +142,11 @@ end
     ask(rt, target, headers=hx) = rt(HTTP.Request("GET", target, headers))
     text(response) = String(HTMXObjects._message_body_bytes(response))
     running(body) = contains(body, "hx-trigger=\"every ")
-    poll_url(body) = replace(only(match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body).captures),
-                             "&amp;" => "&")
+    function poll_url(body)
+        m = match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body)
+        m === nothing && error("no poll URL in: " * body)
+        replace(only(m.captures), "&amp;" => "&")
+    end
     function settle(rt, target)
         for _ in 1:400
             body = text(ask(rt, target))
@@ -164,7 +168,7 @@ end
     @test contains(page, "<main>") && contains(page, "data-htmxo-operation-load")
     attach = replace(only(match(r"hx-get=\"([^\"]*__htmxo_operation=[^\"]*)\"", page).captures),
                      "&amp;" => "&")
-    @test contains(attach, "__htmxo_page_load=")
+    @test !contains(attach, "__htmxo_poll=1")
     @test timedwait(() -> runs[:page][] == 1, 5.0; pollint=0.01) === :ok
     attached = ask(runtime, attach)
     @test attached.status == 200
@@ -197,14 +201,19 @@ end
     @test contains(settle(runtime, resume), "order-3")
     @test runs[:order][] == 1
 
-    # `dispatch` inside a route stays blocking: its caller buffers the answer.
-    embedded = @async ask(runtime, "/slice_embed")
+    # `dispatch` inside a route stays blocking: the embedding route (a plain,
+    # memoized read, so it polls too) gets the finished fragment, not a poller.
+    embedding = text(ask(runtime, "/slice_embed"))
+    @test running(embedding)
     @test timedwait(() -> runs[:slow][] == 1, 5.0; pollint=0.01) === :ok
     sleep(0.3)
-    @test !istaskdone(embedded)
+    @test running(text(ask(runtime, poll_url(embedding))))
     notify(gates[:slow])
-    embed_body = text(fetch(embedded))
+    embed_body = settle(runtime, poll_url(embedding))
     @test contains(embed_body, "slow-done") && !running(embed_body)
+    @test runs[:slow][] == 1
+    # A plain GET of the mutation's path is still not a route.
+    @test ask(runtime, "/slice_order").status == 405
     # An internal call refuses the markers a browser's request may carry.
     @test HTMXObjects._service_run(runtime, runtime.calls,
         HTTP.Request("GET", "/slice_report?__htmxo_poll=1", hx)).status == 400
@@ -1524,7 +1533,7 @@ end
         @test r_pre.status == 200 && occursin("preload=true", String(r_pre.body))
         @test rf(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 200
         @test rf(HTTP.Request("GET", "/status?__htmxo_operation=op99")).status == 200
-        @test rf(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 200
+        @test rf(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 204
         rf_blocking = ServiceRuntime(plan, :readfront, RawProxyApp(); token="tok", contract="raw/v1",
             handlers=shared_handlers, middleware=[mw], operation_policy=:blocking)
         @test rf_blocking(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 400

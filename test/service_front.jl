@@ -648,7 +648,7 @@ end
         @test HTTP.header(prox2, "X-HTMXO-Service-Generation") == ctrl.generation
         @test String(prox2.body) == "proxy:bruno:POST:/p/bruno/run?__htmxo_poll=1:true:payload"
         @test ask("GET", "/p?__htmxo_poll=1").status == 200
-        @test ask("GET", "/p"; headers=["HX-Preloaded" => "true"]).status == 200
+        @test ask("GET", "/p"; headers=["HX-Preloaded" => "true"]).status == 204
 
         # WebSocket upgrade relayed through ServiceFront to :control's raw handler.
         reply = Ref("")
@@ -707,8 +707,11 @@ end
             retry=false, redirect=false, status_exception=false, request_timeout=30)
         hx = ["HX-Request" => "true", "Accept" => "text/html"]
         running(body) = contains(body, "hx-trigger=\"every ")
-        poll_url(body) = replace(only(match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body).captures),
-                                 "&amp;" => "&")
+        function poll_url(body)
+            m = match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body)
+            m === nothing && error("no poll URL in: " * body)
+            replace(only(m.captures), "&amp;" => "&")
+        end
         function settle(target)
             for _ in 1:400
                 response = ask(target, hx)

@@ -886,6 +886,9 @@ mutable struct ServiceRuntime
     # The policy a browser's request to one of the slice's own routes runs
     # under (`_service_app_policy`); everything else the runtime runs blocks.
     operation_policy::OperationPolicy
+    # GET resumes (`__htmxo_verb`) of the slice's own public mutations, at
+    # their paths (`_service_public_answer`).
+    resumes::HTTP.Router
 end
 
 struct _ServiceStaticResponse
@@ -1197,7 +1200,7 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
         Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
-        nothing, mount_routers, policy)
+        nothing, mount_routers, policy, HTTP.Router(_no_get_route, _no_get_route))
     setup === nothing || setup(service)
     if !isempty(slice.mounts)
         lock(service.lock) do
@@ -1247,6 +1250,18 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
             _ServiceForwardCall(service, slice.forwards[key], key))
     end
     _service_register!(service.public, slice.public, dispatch_call)
+    # A mutation's poller polls by GETs of its own path that carry
+    # `__htmxo_verb`; the local router resumes them (the registrar's
+    # resume-only GET, or the GET route at that path).
+    local_keys = Set(_service_route_key(r) for r in slice.local_routes)
+    for route in slice.public
+        _service_http_verb(route.verb::Symbol) === :GET && continue
+        key = _service_route_key(route)
+        key in local_keys || continue
+        for path in _service_route_paths(route)
+            HTTP.register!(service.resumes, "GET", path, _ServiceLocalCall(service, key))
+        end
+    end
     for h in slice.handlers
         key = (h.verb, h.path)
         HTTP.register!(service.calls, string(h.verb), h.path, _ServiceRawCall(service, raw_impls[key], key))
@@ -1576,7 +1591,7 @@ function (service::ServiceRuntime)(req::HTTP.Request)
             # A browser's request, not a peer's (`_service_app_policy`).
             req.context[:htmxo_service_public] = service
         end
-        answer = router(req)
+        answer = router === service.public ? _service_public_answer(service, req) : router(req)
         # A route or middleware may keep its response for later requests.
         # Stamp this request's provenance on detached headers, as the trace
         # and compression middleware do, without rewriting that shared answer.
@@ -1593,6 +1608,18 @@ function (service::ServiceRuntime)(req::HTTP.Request)
             service.active -= 1
         end
     end
+end
+
+# A GET that resumes one of the slice's own mutations goes to the local router
+# at that exact path, as the one-process registrar's resume-only GET would;
+# every other request, a plain GET of a mutation path included, is routed as
+# before.
+function _service_public_answer(service::ServiceRuntime, req::HTTP.Request)
+    if req.method == "GET" && haskey(queryparams(req), "__htmxo_verb")
+        answer = service.resumes(req)
+        answer isa _NoGetRoute || return answer
+    end
+    service.public(req)
 end
 
 # The provenance a stream route stamps on the head it writes itself.

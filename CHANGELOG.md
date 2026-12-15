@@ -135,11 +135,16 @@
   placeholder, a slow fragment or mutation answers with a poller, and their
   follow-up requests (`__htmxo_page_load`, `__htmxo_operation`, `__htmxo_poll`,
   `HX-Preloaded`) reach the runtime that started the operation, because they
-  carry the page's own path and `ServiceFront` routes by path. Local and peer
+  carry the page's own path and `ServiceFront` routes by path. A mutation's
+  resume, a GET of its path with `__htmxo_verb`, reaches the slice's local
+  router, as it reaches the resume-only GET in one process. Local and peer
   `dispatch` and requests a runtime forwards to a peer still block and refuse
   the markers: their caller buffers the answer. `operation_policy=:blocking`
-  keeps every request blocking, as before. **Breaking** for a runtime that relied on
-  blocking public routes: pass `operation_policy=:blocking`.
+  keeps every request blocking, as before. **Breaking** for a caller of
+  `runtime(req)` that needs finished answers from the slice's own routes, such
+  as an in-process comparator: a plain `@get` is memoized and may answer in the
+  background too, so a read slower than the `:auto` grace answers a poller.
+  Pass `operation_policy=:blocking` to such a runtime.
 - `drain_service!(runtime)` also waits for the operations a browser's request
   started in the background to finish computing, so a replaced process does not
   stop a polled mutation midway. A poll that reaches the replacement re-runs a
