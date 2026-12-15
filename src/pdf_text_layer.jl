@@ -30,10 +30,16 @@
 #   alone would not do: Poppler and xpdf order a lone mark by where it is drawn,
 #   and in some fonts that is before the letter (`̂R`) or after a gap (`R ̂`).
 #
-# A report without such a cluster is left byte for byte as Typst wrote it. When
-# Typst fixes this upstream, no cluster matches any more and the repair does
-# nothing. Only a base followed by nonspacing marks counts; Typst's other clusters
+# Only a base followed by nonspacing marks counts. Typst's other clusters
 # (a ligature, an Indic vowel drawn before its consonant) stay as they are.
+# A report without a matching cluster stays byte for byte as Typst wrote it.
+#
+# Once Typst keeps the letter and mark in one ActualText span (typst/typst#4225),
+# this repair skips the cluster even if krilla still leaves the mark unmapped
+# in ToUnicode (LaurenzV/krilla#411). Remove this file only when Quarto ships
+# both fixes and the plain Typst sample reads correctly. If the control in
+# test/pdf_report.jl fails, check that xpdf, PDFium and a ToUnicode-only
+# reader (pypdf or pdfminer) each extract `R̂ ≤ 1,011` from plain.pdf.
 
 const _PDF_RTL_BLOCKS = (0x0590:0x08FF, 0xFB1D:0xFDFF, 0xFE70:0xFEFF, 0x10800:0x10FFF, 0x1E800:0x1EFFF)
 
