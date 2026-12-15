@@ -1151,3 +1151,322 @@ end
         ServiceSlice(:control; routes=leaky_owned, owns=[:state]),
     ]; resources=[:state => leaky_owned])
 end
+
+@testitem "service slices serve declared vendorfiles, staticfiles and dynamicfiles mounts" setup=[HTMXOTestImports] tags=[:unit] begin
+    @htmx struct MountSliceApp
+        @get index() = "home"
+        @get docs_page() = String(dispatch(:GET, "/docs/hello.txt").body)
+        @post mutate(; v::String) = "saved:" * v
+    end
+
+    # Snapshot and restore global mount tables so this test leaves no leftovers.
+    saved_mounts = lock(() -> copy(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+    saved_files = lock(() -> copy(HTMXObjects._FILE_MOUNTS), HTMXObjects._FILE_MOUNTS_LOCK)
+    dir = mktempdir()
+    dyn_dir = mktempdir()
+    priv_dir = mktempdir()
+    alt_dir = mktempdir()
+    try
+        lock(() -> empty!(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+        lock(() -> empty!(HTMXObjects._FILE_MOUNTS), HTMXObjects._FILE_MOUNTS_LOCK)
+
+        write(joinpath(dir, "hello.txt"), "static-hello")
+        write(joinpath(dir, "index.html"), "<h1>Docs Index</h1>")
+        write(joinpath(dyn_dir, "live.txt"), "v1")
+        write(joinpath(priv_dir, "secret.txt"), "top-secret")
+        write(joinpath(alt_dir, "hello.txt"), "runtime-private-hello")
+
+        plan = service_plan(MountSliceApp, [
+            ServiceSlice(:readfront; routes=[:index, :docs_page],
+                mounts=["/vendor", "docs/", "/dyn", "/secret"]),
+            ServiceSlice(:control; routes=[:mutate], owns=[:store]),
+        ]; resources=[:store => [:mutate]])
+
+        # Normalization strips trailing slashes and ensures a leading slash.
+        rf_slice = only(filter(s -> s.name === :readfront, plan.slices))
+        @test rf_slice.mounts == ["/vendor", "/docs", "/dyn", "/secret"]
+
+        # Refuses construction when declared mounts were not mounted yet.
+        @test_throws ArgumentError ServiceRuntime(plan, :readfront, MountSliceApp();
+            token="tok", contract="mounts/v1")
+
+        # Mount globally, as existing unsplit apps do.
+        vendorfiles()
+        staticfiles(dir, "/docs")
+        dynamicfiles(dyn_dir, "/dyn")
+        staticfiles(priv_dir, "/secret"; private=true)
+
+        # Middleware runs around mounted files too.
+        seen_mw = String[]
+        mw(next) = req -> begin
+            push!(seen_mw, req.target)
+            resp = next(req)
+            HTTP.setheader(resp, "X-Mount-MW" => "yes")
+            resp
+        end
+
+        rt = ServiceRuntime(plan, :readfront, MountSliceApp();
+            token="tok", contract="mounts/v1", middleware=[mw])
+
+        # Vendor asset: 200, ETag, 304 revalidation, ?v= immutable, gzip hint, linked runtime.
+        vreq = HTTP.Request("GET", "/vendor/htmx.min.js")
+        vresp = rt(vreq)
+        @test vresp.status == 200
+        @test occursin("htmx", String(vresp.body))
+        @test HTTP.header(vresp, "X-Mount-MW") == "yes"
+        @test HTTP.header(vresp, "X-HTMXO-Service-Generation") == rt.generation
+        @test !isempty(HTTP.header(vresp, "X-Request-ID"))
+        @test haskey(vreq.context, :htmxo_asset_encoding)
+        etag = HTTP.header(vresp, "ETag")
+        @test !isempty(etag)
+        @test HTTP.header(vresp, "Cache-Control") == "no-cache"
+        v304 = rt(HTTP.Request("GET", "/vendor/htmx.min.js", ["If-None-Match" => etag]))
+        @test v304.status == 304
+        ver = strip(etag, '"')
+        vimm = rt(HTTP.Request("GET", "/vendor/htmx.min.js?v=" * ver))
+        @test vimm.status == 200
+        @test occursin("immutable", HTTP.header(vimm, "Cache-Control"))
+        linked = rt(HTTP.Request("GET", "/vendor/htmxo/table_runtime.js"))
+        @test linked.status == 200 && !isempty(linked.body)
+
+        # Missing vendor file returns 404; wrong method returns 405; control does not serve /vendor.
+        @test rt(HTTP.Request("GET", "/vendor/no-such-file.js")).status == 404
+        @test rt(HTTP.Request("POST", "/vendor/htmx.min.js")).status == 405
+        ctrl = ServiceRuntime(plan, :control, MountSliceApp(); token="tok", contract="mounts/v1")
+        @test ctrl(HTTP.Request("GET", "/vendor/htmx.min.js")).status == 404
+
+        # Bounded metrics: multiple distinct vendor files aggregate under ONE (:GET, "/vendor/**") bucket.
+        obs = service_observations(rt).snapshot
+        vendor_ops = filter(op -> op.path == "/vendor/**" || startswith(op.path, "/vendor/"), obs.operations)
+        @test length(vendor_ops) == 1
+        @test only(vendor_ops).verb === :GET && only(vendor_ops).path == "/vendor/**"
+        @test only(vendor_ops).lifetime.requests >= 5
+
+        # staticfiles: file bytes, folder 308 redirect, trailing-slash index, in-process dispatch.
+        @test String(rt(HTTP.Request("GET", "/docs/hello.txt")).body) == "static-hello"
+        redir = rt(HTTP.Request("GET", "/docs"))
+        @test redir.status == 308 && HTTP.header(redir, "Location") == "docs/"
+        @test String(rt(HTTP.Request("GET", "/docs/")).body) == "<h1>Docs Index</h1>"
+        @test String(rt(HTTP.Request("GET", "/docs_page")).body) == "static-hello"
+
+        # dynamicfiles picks up disk edits on the next request.
+        @test String(rt(HTTP.Request("GET", "/dyn/live.txt")).body) == "v1"
+        write(joinpath(dyn_dir, "live.txt"), "v2")
+        @test String(rt(HTTP.Request("GET", "/dyn/live.txt")).body) == "v2"
+
+        # private=true respects audience context (404 + X-HTMXO-Private for public readers).
+        pub_req = HTTP.Request("GET", "/secret/secret.txt")
+        pub_req.context[:htmxo_audience] = :public
+        pub_resp = rt(pub_req)
+        @test pub_resp.status == 404 && HTTP.header(pub_resp, "X-HTMXO-Private") == "true"
+        priv_req = HTTP.Request("GET", "/secret/secret.txt")
+        priv_req.context[:htmxo_audience] = :private
+        @test String(rt(priv_req).body) == "top-secret"
+
+        # mount_service_monitor! refuses shadowing a declared mount.
+        @test_throws ArgumentError mount_service_monitor!(rt; path="/vendor/status")
+        @test_throws ArgumentError mount_service_monitor!(rt; path="/docs")
+
+        # Runtime-private overloads isolate one runtime without touching global ROUTER or other runtimes.
+        staticfiles(rt, alt_dir, "/docs")
+        @test String(rt(HTTP.Request("GET", "/docs/hello.txt")).body) == "runtime-private-hello"
+        rt_other = ServiceRuntime(plan, :readfront, MountSliceApp(); token="tok", contract="mounts/v1")
+        @test String(rt_other(HTTP.Request("GET", "/docs/hello.txt")).body) == "static-hello"
+        @test_throws ArgumentError staticfiles(rt, alt_dir, "/undeclared")
+
+        # do-block constructor mounts runtime-private copies with zero global registry state.
+        lock(() -> empty!(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+        private_plan = service_plan(MountSliceApp, [
+            ServiceSlice(:readfront; routes=[:index], mounts=["/docs", "/vendor"]),
+            ServiceSlice(:control; routes=[:mutate], owns=[:store]),
+        ]; resources=[:store => [:mutate]])
+        rt_priv = ServiceRuntime(private_plan, :readfront, MountSliceApp();
+                token="tok", contract="mounts/v1") do r
+            staticfiles(r, alt_dir, "/docs")
+            vendorfiles(r)
+        end
+        @test lock(() -> isempty(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+        @test String(rt_priv(HTTP.Request("GET", "/docs/hello.txt")).body) == "runtime-private-hello"
+        @test rt_priv(HTTP.Request("GET", "/vendor/htmx.min.js")).status == 200
+        # Missing one declared mount inside do-block still throws ArgumentError.
+        @test_throws ArgumentError ServiceRuntime(private_plan, :readfront, MountSliceApp();
+                token="tok", contract="mounts/v1") do r
+            staticfiles(r, alt_dir, "/docs")
+        end
+
+        # Unclaimed process-global mount emits @warn unless warn_unclaimed=false.
+        staticfiles(alt_dir, "/unclaimed-docs")
+        unclaimed_plan = service_plan(MountSliceApp, [
+            ServiceSlice(:readfront; routes=[:index]),
+            ServiceSlice(:control; routes=[:mutate], owns=[:store]),
+        ]; resources=[:store => [:mutate]])
+        @test_logs (:warn, r"unclaimed-docs.*not claimed by any slice") ServiceRuntime(
+            unclaimed_plan, :readfront, MountSliceApp(); token="tok", contract="mounts/v1")
+        @test_logs ServiceRuntime(unclaimed_plan, :readfront, MountSliceApp();
+            token="tok", contract="mounts/v1", warn_unclaimed=false)
+
+        # Draining rejects mount requests with 503.
+        @test drain_service!(rt; timeout=5)
+        @test rt(HTTP.Request("GET", "/docs/hello.txt")).status == 503
+
+        # Validation errors on mount declarations.
+        @test_throws ArgumentError ServiceSlice(:a; mounts=["/docs", "docs/"])
+        @test_throws ArgumentError ServiceSlice(:a; mounts=["/docs/*"])
+        @test_throws ArgumentError service_plan(MountSliceApp, [
+            ServiceSlice(:a; routes=[:index], mounts=["/__htmxobjects/services"])])
+    finally
+        lock(HTMXObjects._MOUNTED_ROUTERS_LOCK) do
+            empty!(HTMXObjects._MOUNTED_ROUTERS)
+            merge!(HTMXObjects._MOUNTED_ROUTERS, saved_mounts)
+        end
+        lock(HTMXObjects._FILE_MOUNTS_LOCK) do
+            empty!(HTMXObjects._FILE_MOUNTS)
+            merge!(HTMXObjects._FILE_MOUNTS, saved_files)
+        end
+        rm(dir; recursive=true, force=true)
+        rm(dyn_dir; recursive=true, force=true)
+        rm(priv_dir; recursive=true, force=true)
+        rm(alt_dir; recursive=true, force=true)
+    end
+end
+
+@testitem "service slices declare and run raw HTTP handlers with resource guards and poll-marker passthrough" setup=[HTMXOTestImports] tags=[:unit] begin
+    @htmx struct RawProxyApp
+        @get p() = "proxy-directory"
+        @get status() = "ok"
+        @post save(; v::String) = "saved:" * v
+    end
+
+    saved_mounts = lock(() -> copy(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+    saved_raw = lock(() -> copy(HTMXObjects._RAW_HANDLERS), HTMXObjects._RAW_HANDLERS_LOCK)
+    try
+        lock(() -> empty!(HTMXObjects._MOUNTED_ROUTERS), HTMXObjects._MOUNTED_ROUTERS_LOCK)
+        lock(() -> empty!(HTMXObjects._RAW_HANDLERS), HTMXObjects._RAW_HANDLERS_LOCK)
+
+        # @get /p coexists cleanly with raw handlers * /p/{slug} and * /p/{slug}/**.
+        plan = service_plan(RawProxyApp, [
+            ServiceSlice(:readfront; routes=[:p, :status]),
+            ServiceSlice(:control; routes=[:save], owns=[:proxy_state],
+                handlers=["* /p/{slug}", "* /p/{slug}/**"]),
+        ]; resources=[:proxy_state => [:save, "* /p/{slug}", "* /p/{slug}/**"]])
+
+        # Topology includes raw handlers and their guarding resources.
+        topo = service_topology(plan)
+        ctrl_topo = only(filter(s -> s.name === :control, topo.services))
+        @test (:*, "/p/{slug}") in [(op.verb, op.path) for op in ctrl_topo.operations]
+        @test (:*, "/p/{slug}/**") in [(op.verb, op.path) for op in ctrl_topo.operations]
+        res_topo = only(filter(r -> r.name === :proxy_state, topo.resources))
+        @test length(res_topo.routes) == 3
+        @test occursin("/p/{slug}/**", sprint(show, MIME"text/html"(), service_topology_view(plan)))
+
+        # One shared app-wide handler table may be passed to every runtime; each
+        # runtime mounts only its own slice's declarations.
+        proxy_fn(req) = begin
+            slug = get(HTTP.getparams(req), "slug", "")
+            preload = HTTP.header(req, "HX-Preloaded", "")
+            HTTP.Response(200, "slug=$slug method=$(req.method) target=$(req.target) preload=$preload")
+        end
+        shared_handlers = [
+            "* /p/{slug}" => proxy_fn,
+            "* /p/{slug}/**" => proxy_fn,
+        ]
+        mw(next) = req -> begin
+            resp = next(req)
+            HTTP.setheader(resp, "X-Raw-MW" => "checked")
+            resp
+        end
+
+        rf = ServiceRuntime(plan, :readfront, RawProxyApp(); token="tok", contract="raw/v1",
+            handlers=shared_handlers, middleware=[mw])
+        ctrl = ServiceRuntime(plan, :control, RawProxyApp(); token="tok", contract="raw/v1",
+            handlers=shared_handlers, middleware=[mw])
+
+        @test String(rf(HTTP.Request("GET", "/p")).body) == "proxy-directory"
+        @test rf(HTTP.Request("GET", "/p/bruno")).status == 404
+        @test ctrl(HTTP.Request("GET", "/p")).status == 404
+
+        r1 = ctrl(HTTP.Request("GET", "/p/bruno"))
+        @test r1.status == 200
+        @test String(r1.body) == "slug=bruno method=GET target=/p/bruno preload="
+        @test HTTP.header(r1, "X-Raw-MW") == "checked"
+        @test HTTP.header(r1, "X-HTMXO-Service-Generation") == ctrl.generation
+
+        # Raw handlers bypass _ServiceBlockingRouter so proxied HTMXObjects apps'
+        # poll/operation/preload markers pass through, while @htmx routes on the
+        # same runtime still reject them with 400.
+        r_poll = ctrl(HTTP.Request("POST", "/p/bruno/run?__htmxo_poll=1"))
+        @test r_poll.status == 200 && occursin("target=/p/bruno/run?__htmxo_poll=1", String(r_poll.body))
+        r_op = ctrl(HTTP.Request("GET", "/p/bruno/run?__htmxo_operation=op99"))
+        @test r_op.status == 200 && occursin("__htmxo_operation=op99", String(r_op.body))
+        r_pre = ctrl(HTTP.Request("GET", "/p/bruno/page", ["HX-Preloaded" => "true"]))
+        @test r_pre.status == 200 && occursin("preload=true", String(r_pre.body))
+        @test rf(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 400
+        @test rf(HTTP.Request("GET", "/status?__htmxo_operation=op99")).status == 400
+        @test rf(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 400
+
+        # Bounded per-template metrics (not keyed by concrete slug/URL).
+        ctrl_obs = service_observations(ctrl).snapshot
+        sub_op = only(filter(op -> op.verb === :* && op.path == "/p/{slug}/**", ctrl_obs.operations))
+        @test sub_op.lifetime.requests == 3
+
+        # Missing declared handler, undeclared handler, duplicate, non-callable are refused.
+        @test_throws ArgumentError ServiceRuntime(plan, :control, RawProxyApp();
+            token="tok", contract="raw/v1", handlers=["* /p/{slug}" => proxy_fn])
+        @test_throws ArgumentError ServiceRuntime(plan, :readfront, RawProxyApp();
+            token="tok", contract="raw/v1", handlers=["GET /not-in-plan" => proxy_fn])
+        @test_throws ArgumentError ServiceRuntime(plan, :control, RawProxyApp();
+            token="tok", contract="raw/v1",
+            handlers=["* /p/{slug}" => proxy_fn, "* /p/{slug}" => proxy_fn, "* /p/{slug}/**" => proxy_fn])
+        @test_throws ArgumentError ServiceRuntime(plan, :control, RawProxyApp();
+            token="tok", contract="raw/v1",
+            handlers=["* /p/{slug}" => "not-callable", "* /p/{slug}/**" => proxy_fn])
+
+        # mount_service_monitor! refuses shadowing a raw handler.
+        @test_throws ArgumentError mount_service_monitor!(ctrl; path="/p/services")
+
+        # Plan validation errors: resource violation, duplicate mutating/* owner,
+        # colliding templates, collision with @htmx route, collision with mount glob,
+        # reserved paths, bad wildcards/verbs.
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:readfront; routes=[:p], handlers=["* /p/{slug}"]),
+            ServiceSlice(:control; routes=[:save], owns=[:proxy_state]),
+        ]; resources=[:proxy_state => [:save, "* /p/{slug}"]])
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:a; routes=[:p], handlers=["* /p/{slug}"]),
+            ServiceSlice(:b; routes=[:status], handlers=["* /p/{slug}"]),
+        ])
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:a; routes=[:p], handlers=["GET /p/{a}/**"]),
+            ServiceSlice(:b; routes=[:status], handlers=["GET /p/{b}/**"]),
+        ])
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:a; routes=[:p], handlers=["GET /p"]),
+        ])
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:a; routes=[:p], mounts=["/vendor"]),
+            ServiceSlice(:b; routes=[:status], handlers=["* /vendor/**"]),
+        ])
+        @test_throws ArgumentError service_plan(RawProxyApp, [
+            ServiceSlice(:a; routes=[:p], handlers=["GET /__htmxobjects/services/observations"]),
+        ])
+        @test_throws ArgumentError ServiceSlice(:a; handlers=["GET /a/**/b"])
+        @test_throws ArgumentError ServiceSlice(:a; handlers=["BREW /tea"])
+
+        # route_handler! registers on unsplit ROUTER and feeds unclaimed-handler warnings.
+        route_handler!("GET", "/unsplit-raw-probe", req -> HTTP.Response(200, "unsplit-ok"))
+        @test String(HTMXObjects.ROUTER(HTTP.Request("GET", "/unsplit-raw-probe")).body) == "unsplit-ok"
+        @test_logs (:warn, r"GET /unsplit-raw-probe.*not claimed by any slice") ServiceRuntime(
+            plan, :readfront, RawProxyApp(); token="tok", contract="raw/v1", handlers=shared_handlers)
+        @test_logs ServiceRuntime(plan, :readfront, RawProxyApp();
+            token="tok", contract="raw/v1", handlers=shared_handlers, warn_unclaimed=false)
+    finally
+        lock(HTMXObjects._MOUNTED_ROUTERS_LOCK) do
+            empty!(HTMXObjects._MOUNTED_ROUTERS)
+            merge!(HTMXObjects._MOUNTED_ROUTERS, saved_mounts)
+        end
+        lock(HTMXObjects._RAW_HANDLERS_LOCK) do
+            empty!(HTMXObjects._RAW_HANDLERS)
+            merge!(HTMXObjects._RAW_HANDLERS, saved_raw)
+        end
+    end
+end

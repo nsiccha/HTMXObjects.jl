@@ -74,6 +74,7 @@ names = [
     "reflect",
     "replace_service!",
     "route!",
+    "route_handler!",
     "run_service",
     "select_routes",
     "semantic_app",

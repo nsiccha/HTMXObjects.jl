@@ -69,11 +69,13 @@ One public HTTP address in front of a [`ServicePlan`](@ref)'s services, served
 with `serve(front; port)`. It needs the plan, not the application: each request
 is matched against every route template of the plan's root (for a plan
 composed from [`ServiceManifest`](@ref)s, every route its services' packages
-define), exactly as the application's router would match it, and goes to the
-service whose public routes include that route. A request no route matches, or whose route no
+define), plus every declared file/vendor mount (`mounts`) and raw HTTP handler
+(`handlers`), exactly as the application's router would match it, and goes to
+the service that claims it (a non-`default` service wins over `default`). A
+request no route, mount or raw handler matches, or whose route no
 service lists as public, goes to `default`, which therefore answers 404; a path
-a route serves, requested with another method, goes to the service of that
-path, which answers 405. `targets` maps `default` and every
+a route, mount or raw handler serves, requested with another method, goes to the
+service of that path, which answers 405. `targets` maps `default` and every
 claiming service to its HTTP origin; `token` and `contract` are the deployment
 credentials its runtimes share, used to read their observations when a target
 is switched or monitored. Such a read runs the services' middleware, so it
@@ -218,6 +220,30 @@ function _front_owner(plan, public, key, default)
         join(candidates, ", "), "; a front needs one service per route")))
 end
 
+function _front_mount_owner(plan::ServicePlan, prefix::String, default::Symbol)
+    candidates = Symbol[s.name for s in plan.slices if prefix in s.mounts]
+    isempty(candidates) && return default
+    length(candidates) > 1 && filter!(!=(default), candidates)
+    length(candidates) == 1 && return only(candidates)
+    throw(ArgumentError(string("mount ", prefix, " is declared by services ",
+        join(candidates, ", "), "; a front needs one service per mount")))
+end
+
+function _front_raw_owner(plan::ServicePlan, key::Tuple{Symbol,String}, default::Symbol)
+    candidates = Symbol[s.name for s in plan.slices if any(h -> (h.verb, h.path) == key, s.handlers)]
+    isempty(candidates) && return default
+    length(candidates) > 1 && filter!(!=(default), candidates)
+    length(candidates) == 1 && return only(candidates)
+    throw(ArgumentError(string(key[1], " ", key[2], " is a raw handler of services ",
+        join(candidates, ", "), "; a front needs one service per raw handler")))
+end
+
+function _front_register_get!(router::HTTP.Router, path::String, claim::_FrontClaim)
+    HTTP.register!(router, "GET", path, claim)
+    HTTP.register!(router, "HEAD", path, claim)
+    nothing
+end
+
 function ServiceFront(plan::ServicePlan; default, targets, token, contract,
         connect_timeout::Real=10, read_bounds=nothing, admit=nothing, refusal=nothing,
         forwarded_defaults::Bool=true, buffer_body_bytes::Integer=1 << 20,
@@ -238,13 +264,58 @@ function ServiceFront(plan::ServicePlan; default, targets, token, contract,
     end
     public = Dict(s.name => _service_keys(s.public) for s in plan.slices)
     routes = _front_routes(plan)
+    all_mounts = sort!(unique!(String[m for s in plan.slices for m in s.mounts]);
+                       by=p -> (length(p), p))
+    all_raw = sort!(unique!(Tuple{Symbol,String}[(h.verb, h.path) for s in plan.slices for h in s.handlers]);
+                    by=k -> (string(k[1]), k[2]))
+    occupied_get = Set{String}()
+    occupied_any = Set{String}()
+    for route in routes
+        rpaths = _service_route_paths(route)
+        union!(occupied_any, rpaths)
+        _service_http_verb(route.verb::Symbol) === :GET && union!(occupied_get, rpaths)
+    end
+    for (verb, path) in all_raw
+        push!(occupied_any, path)
+        _service_verbs_overlap(verb, :GET) && push!(occupied_get, path)
+    end
     paths = HTTP.Router(_FrontClaim(default), _FrontClaim(default))
     claims = HTTP.Router(_FrontClaim(default), _FrontPathClaim(paths))
     claimed = Set([default])
+    for prefix in all_mounts
+        owner = _front_mount_owner(plan, prefix, default)
+        claim = _FrontClaim(owner)
+        glob = _service_mount_metric_path(prefix)
+        _front_register_get!(claims, glob, claim)
+        HTTP.register!(paths, "*", glob, claim)
+        prefix in occupied_get || _front_register_get!(claims, prefix, claim)
+        prefix in occupied_any || HTTP.register!(paths, "*", prefix, claim)
+        push!(claimed, owner)
+    end
+    raw_keys = Set(all_raw)
+    raw_paths = Set(last.(all_raw))
     for route in routes
         owner = _front_owner(plan, public, _service_route_key(route), default)
-        _service_register_route!(claims, route, _FrontClaim(owner, route.verb === :SSE))
-        _service_register_route!(_FrontAnyMethod(paths), route, _FrontClaim(owner))
+        claim = _FrontClaim(owner, route.verb === :SSE)
+        _service_register_route!(claims, route, claim)
+        if _service_http_verb(route.verb::Symbol) === :GET
+            for path in _service_route_paths(route)
+                (:HEAD, path) in raw_keys || HTTP.register!(claims, "HEAD", path, claim)
+            end
+        end
+        for path in _service_route_paths(route)
+            path in raw_paths || HTTP.register!(paths, "*", path, _FrontClaim(owner))
+        end
+        push!(claimed, owner)
+    end
+    for key in all_raw
+        owner = _front_raw_owner(plan, key, default)
+        claim = _FrontClaim(owner)
+        HTTP.register!(claims, string(key[1]), key[2], claim)
+        if key[1] === :GET && !((:HEAD, key[2]) in raw_keys)
+            HTTP.register!(claims, "HEAD", key[2], claim)
+        end
+        HTTP.register!(paths, "*", key[2], claim)
         push!(claimed, owner)
     end
     for name in claimed
@@ -970,7 +1041,7 @@ end
 # The service a request's route belongs to, and that route's template.
 function _front_claim(front::ServiceFront, req)
     startswith(req.target, "/") || return _FrontClaim(front.default), "(unmatched)"
-    probe = HTTP.Request(req.method == "HEAD" ? "GET" : req.method, req.target)
+    probe = HTTP.Request(req.method, req.target)
     claim = front.claims(probe)
     claim, String(get(probe.context, :route, "(unmatched)"))
 end
@@ -1125,7 +1196,13 @@ function mount_front_route!(front::ServiceFront, verb, path, handler)
     path = _front_literal_path(path)
     probe = HTTP.Router(_ -> false, _ -> false)
     _service_register!(probe, front.routes, _ -> true)
-    probe(HTTP.Request(verb == "HEAD" ? "GET" : verb, path)) &&
+    for prefix in unique!(String[m for s in front.plan.slices for m in s.mounts if m != "/"])
+        _service_register_mount!(probe, prefix, _ -> true)
+    end
+    for (hverb, hpath) in unique!(Tuple{Symbol,String}[(h.verb, h.path) for s in front.plan.slices for h in s.handlers])
+        HTTP.register!(probe, string(hverb), hpath, _ -> true)
+    end
+    (probe(HTTP.Request(verb, path)) || (verb == "HEAD" && probe(HTTP.Request("GET", path)))) &&
         throw(ArgumentError("front route $verb $path shadows an application route"))
     front.local_routes(HTTP.Request(verb, path)) isa _FrontLocal &&
         throw(ArgumentError("front route $verb $path is already mounted"))

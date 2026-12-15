@@ -2,26 +2,37 @@
 # has separate public and internal routers; loading a definition never exposes it.
 
 """
-    ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[], tasks=[])
+    ServiceSlice(name; routes=[], internal=[], forwards=[], compile=nothing,
+                 owns=[], tasks=[], mounts=[], handlers=[])
 
-Select a service's public routes and additional internally callable operations.
-Collections use the same descriptors, names, URLs and regexes as
-[`precompile_routes!`](@ref). `forwards` contains `collection => service_name`
-pairs: calls to these routes cross an explicit HTTP boundary instead of running
-locally. `compile` defaults to the local public and internal routes and may
-include other, unexposed operations. `owns` names application resources whose
-initialization and writes belong to this service alone. `@ws` and `@sse`
-routes may be public `routes` (and compiled), never `internal` or forwarded:
-those are buffered calls. `tasks` declares the service's background tasks: a
-`task_name => resource` pair is a task on a resource this slice owns, and its
-name belongs to this service alone. A bare `task_name` (or
-`task_name => nothing`) is a local task, which writes no shared resource, such
-as a per-process health probe or a refresher of in-memory caches. Any service
-may declare a local task, and several services may declare the same one: each
-runs its own copy, under the same name. A name cannot be a local task in one
-service and a resource's task in another. The declaration appears in the
-slice's [`service_manifest`](@ref); [`start_service_tasks!`](@ref) starts the
-tasks.
+Select a service's public routes, file/vendor mounts, raw HTTP handlers and
+additional internally callable operations. Collections use the same
+descriptors, names, URLs and regexes as [`precompile_routes!`](@ref).
+`forwards` contains `collection => service_name` pairs: calls to these routes
+cross an explicit HTTP boundary instead of running locally. `compile` defaults
+to the local public and internal routes and may include other, unexposed
+operations. `owns` names application resources whose initialization and writes
+belong to this service alone. `@ws` and `@sse` routes may be public `routes`
+(and compiled), never `internal` or forwarded: those are buffered calls.
+`tasks` declares the service's background tasks: a `task_name => resource` pair
+is a task on a resource this slice owns, and its name belongs to this service
+alone. A bare `task_name` (or `task_name => nothing`) is a local task, which
+writes no shared resource, such as a per-process health probe or a refresher of
+in-memory caches. Any service may declare a local task, and several services
+may declare the same one: each runs its own copy, under the same name. A name
+cannot be a local task in one service and a resource's task in another.
+
+`mounts` declares file or vendor mount prefixes this slice serves (such as
+`["/vendor", "/docs"]`, normalized from [`vendorfiles`](@ref),
+[`staticfiles`](@ref) or [`dynamicfiles`](@ref)). `handlers` declares
+non-`@htmx` raw HTTP handlers as `"METHOD /path"` strings, `method => "/path"`
+pairs or `(method, "/path")` tuples (such as `"* /p/{slug}"` or
+`"* /p/{slug}/**"`), whose live functions are passed to
+[`ServiceRuntime`](@ref); a mutating or `"*"` raw handler may execute in at
+most one service of a plan, and `resources` may guard raw handlers alongside
+`@htmx` routes. Both declarations appear in the slice's
+[`service_manifest`](@ref), and [`ServiceFront`](@ref) routes matching requests
+to the claiming slice.
 
 Selections may overlap and need not cover the application. Pure Julia property
 calls remain local; this does not rewrite arbitrary calls into RPC. Use
@@ -35,10 +46,14 @@ struct ServiceSlice
     compile::Any
     owns::Vector{Symbol}
     tasks::Vector{Pair{Symbol,Union{Nothing,Symbol}}}
+    mounts::Vector{String}
+    handlers::Vector{Tuple{Symbol,String}}
 end
-ServiceSlice(name; routes, internal=[], forwards=[], compile=nothing, owns=[], tasks=[]) =
+ServiceSlice(name; routes=[], internal=[], forwards=[], compile=nothing, owns=[], tasks=[],
+             mounts=[], handlers=[]) =
     ServiceSlice(Symbol(name), routes, internal, Pair[p for p in forwards],
-                 compile, Symbol[x for x in owns], _service_task_pairs(tasks))
+                 compile, Symbol[x for x in owns], _service_task_pairs(tasks),
+                 _service_mount_prefixes(mounts), _service_raw_specs(handlers))
 
 """
     ServicePlan
@@ -108,6 +123,7 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
     end
     nodes = NamedTuple[]
     service_ids = Dict{Symbol,String}()
+    extra_route_ids = Set{String}()
     for plan in plans
         id = "htmx:service:" * _architecture_component(plan.name)
         service_ids[plan.name] = id
@@ -130,6 +146,27 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
                 end
             end
         end
+        for prefix in plan.mounts
+            mpath = _service_mount_metric_path(prefix)
+            rid = _service_route_node_id((:GET, mpath))
+            if !(rid in extra_route_ids)
+                push!(extra_route_ids, rid)
+                push!(nodes, _architecture_node(rid, :route, "GET " * mpath,
+                    (; verb=:GET, path=mpath, name=Symbol(prefix), kind=:mount, parameters=NamedTuple[])))
+            end
+            push!(edges, _architecture_edge(:depends_on, id, rid;
+                metadata=(; role=:local, exposure=:public)))
+        end
+        for h in plan.handlers
+            rid = _service_route_node_id((h.verb, h.path))
+            if !(rid in extra_route_ids)
+                push!(extra_route_ids, rid)
+                push!(nodes, _architecture_node(rid, :route, string(h.verb, " ", h.path),
+                    (; verb=h.verb, path=h.path, name=Symbol(h.path), kind=:raw, parameters=NamedTuple[])))
+            end
+            push!(edges, _architecture_edge(:depends_on, id, rid;
+                metadata=(; role=:local, exposure=:public)))
+        end
     end
     for resource in resources
         id = "htmx:resource:" * _architecture_component(resource.name)
@@ -138,6 +175,9 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
         push!(edges, _architecture_edge(:owns, service_ids[resource.owner], id))
         for route in resource.routes, target in route_nodes[_service_route_key(route)]
             push!(edges, _architecture_edge(:guards, id, target))
+        end
+        for h in resource.handlers
+            push!(edges, _architecture_edge(:guards, id, _service_route_node_id((h.verb, h.path))))
         end
     end
     services_fragment = (; namespace="htmxobjects.services", nodes, edges)
@@ -170,6 +210,132 @@ function _service_resolve_lazy!(
         inv_ref[] = inv
     end
     _service_routes(inv, selection)
+end
+
+_service_http_verb(verb::Symbol) = verb in (:WEBSOCKET, :SSE) ? :GET : verb
+_service_verbs_overlap(a::Symbol, b::Symbol) = a === b || a === :* || b === :*
+
+function _service_check_reserved_mounts(service::Symbol, mounts)
+    for m in mounts
+        (m in ("/__htmxobjects", "/__htmxobjects/services") ||
+         m in _SERVICE_RESERVED_PATHS ||
+         startswith(m, "/__htmxobjects/services/")) && throw(ArgumentError(
+            "service $service: mount $m overlaps reserved service paths"))
+    end
+    nothing
+end
+
+function _service_check_reserved_raw(service::Symbol, handlers)
+    for h in handlers
+        path = h isa Tuple ? h[2] : h.path
+        (path in _SERVICE_RESERVED_PATHS ||
+         path == "/__htmxobjects/services/**" ||
+         startswith(path, "/__htmxobjects/services/")) && throw(ArgumentError(
+            "service $service: raw handler $path is reserved for authenticated service operations"))
+    end
+    nothing
+end
+
+function _service_route_paths(@nospecialize(route))
+    verb = string(route.verb::Symbol)
+    stream_verb = get(_TRANSPORT_HTTP_METHODS, verb, nothing)
+    paths = String[route.path::String]
+    if stream_verb === nothing
+        path_params = NamedTuple[]
+        for p in route.params
+            p.source === :path && !p.inherited && push!(path_params, p)
+        end
+        for idx in lastindex(path_params):-1:firstindex(path_params)
+            p = path_params[idx]
+            p.required && break
+            endswith(last(paths), "/{" * string(p.name) * "}") || break
+            push!(paths, _service_parent_path(last(paths)))
+        end
+    end
+    String[isempty(p) ? "/" : p for p in paths]
+end
+
+function _service_check_raw_handlers(service_routes, service_handlers)
+    raw_by_shape = Dict{String,Vector{Tuple{Symbol,Symbol,String}}}()
+    raw_mut_owner = Dict{Tuple{Symbol,String},Symbol}()
+    for (svc, h) in service_handlers
+        verb = h isa Tuple ? h[1] : h.verb
+        path = h isa Tuple ? h[2] : h.path
+        key = (verb, path)
+        if _service_raw_mutating(verb)
+            prev = get(raw_mut_owner, key, svc)
+            prev === svc || throw(ArgumentError(
+                "raw handler $verb $path has two local owners: $prev and $svc"))
+            raw_mut_owner[key] = svc
+        end
+        shape = _route_shape(path)
+        existing = get!(Vector{Tuple{Symbol,Symbol,String}}, raw_by_shape, shape)
+        for (other_svc, other_verb, other_path) in existing
+            _service_verbs_overlap(verb, other_verb) || continue
+            if other_path != path || other_verb != verb
+                throw(ArgumentError(
+                    "raw handlers $other_verb $other_path (service $other_svc) and $verb $path (service $svc) collide on the router"))
+            end
+        end
+        push!(existing, (svc, verb, path))
+    end
+    isempty(raw_by_shape) && return nothing
+    for (svc, route) in service_routes
+        rverb = _service_http_verb(route.verb::Symbol)
+        for rpath in _service_route_paths(route)
+            shape = _route_shape(rpath)
+            haskey(raw_by_shape, shape) || continue
+            for (hsvc, hverb, hpath) in raw_by_shape[shape]
+                _service_verbs_overlap(hverb, rverb) && throw(ArgumentError(
+                    "raw handler $hverb $hpath (service $hsvc) collides with route $(route.verb) $(route.path) (service $svc)"))
+            end
+        end
+    end
+    nothing
+end
+
+function _service_check_mount_raw_collisions(service_mounts, service_handlers)
+    (isempty(service_mounts) || isempty(service_handlers)) && return nothing
+    mount_shapes = Dict{String,Vector{Tuple{Symbol,String}}}()
+    for (svc, prefix) in service_mounts
+        shape = _route_shape(_service_mount_metric_path(prefix))
+        push!(get!(Vector{Tuple{Symbol,String}}, mount_shapes, shape), (svc, prefix))
+    end
+    for (hsvc, h) in service_handlers
+        hverb = h isa Tuple ? h[1] : h.verb
+        hpath = h isa Tuple ? h[2] : h.path
+        _service_verbs_overlap(hverb, :GET) || continue
+        shape = _route_shape(hpath)
+        haskey(mount_shapes, shape) || continue
+        msvc, prefix = first(mount_shapes[shape])
+        throw(ArgumentError(
+            "raw handler $hverb $hpath (service $hsvc) collides with mount $prefix (service $msvc)"))
+    end
+    nothing
+end
+
+function _service_resolve_resource_selection(inv_ref, root::Type, selection,
+        declared_raw::Set{Tuple{Symbol,String}})
+    raw_keys = Tuple{Symbol,String}[]
+    seen_raw = Set{Tuple{Symbol,String}}()
+    if selection isa AbstractVector
+        route_items = Any[]
+        for item in selection
+            spec = _service_try_raw_spec(item)
+            if spec !== nothing && spec in declared_raw
+                spec in seen_raw || (push!(seen_raw, spec); push!(raw_keys, spec))
+            else
+                push!(route_items, item)
+            end
+        end
+        routes = _service_resolve_lazy!(inv_ref, root, route_items)
+        return routes, raw_keys
+    end
+    spec = _service_try_raw_spec(selection)
+    if spec !== nothing && spec in declared_raw
+        return NamedTuple[], Tuple{Symbol,String}[spec]
+    end
+    _service_resolve_lazy!(inv_ref, root, selection), raw_keys
 end
 
 """
@@ -247,15 +413,37 @@ function service_plan(root::Type, slices; resources=[])
         end
         length(unique(first.(slice.tasks))) == length(slice.tasks) ||
             throw(ArgumentError("service $(slice.name) declares a task name twice"))
+        _service_check_reserved_mounts(slice.name, slice.mounts)
+        _service_check_reserved_raw(slice.name, slice.handlers)
         push!(plans, (; name=slice.name, root=_service_root_name(root), public, internal,
                        local_routes, forwards, forward_routes, compile, owns=copy(slice.owns),
-                       tasks=[(; name=t, resource=r) for (t, r) in slice.tasks]))
+                       tasks=[(; name=t, resource=r) for (t, r) in slice.tasks],
+                       mounts=copy(slice.mounts),
+                       raw_keys=copy(slice.handlers)))
     end
     _service_check_task_names(plans)
     local_keys = Dict{Symbol,Set{Tuple{Symbol,String}}}()
+    raw_key_sets = Dict{Symbol,Set{Tuple{Symbol,String}}}()
+    all_raw_keys = Set{Tuple{Symbol,String}}()
+    all_service_routes = Tuple{Symbol,NamedTuple}[]
+    all_service_handlers = Tuple{Symbol,Tuple{Symbol,String}}[]
+    all_service_mounts = Tuple{Symbol,String}[]
     for p in plans
         local_keys[p.name] = _service_keys(p.local_routes)
+        raw_key_sets[p.name] = Set(p.raw_keys)
+        union!(all_raw_keys, p.raw_keys)
+        for r in Iterators.flatten((p.local_routes, p.forward_routes))
+            push!(all_service_routes, (p.name, r))
+        end
+        for h in p.raw_keys
+            push!(all_service_handlers, (p.name, h))
+        end
+        for m in p.mounts
+            push!(all_service_mounts, (p.name, m))
+        end
     end
+    _service_check_raw_handlers(all_service_routes, all_service_handlers)
+    _service_check_mount_raw_collisions(all_service_mounts, all_service_handlers)
     mutation_owner = Dict{Tuple{Symbol,String},Symbol}()
     for plan in plans
         for (key, destination) in plan.forwards
@@ -272,6 +460,7 @@ function service_plan(root::Type, slices; resources=[])
     end
     resource_plans = NamedTuple[]
     declared_resources = Set{Symbol}()
+    raw_touched = Dict{Tuple{Symbol,String},Vector{Symbol}}()
     for (name, selection) in resources
         name = Symbol(name)
         name in declared_resources && throw(ArgumentError("duplicate resource $name"))
@@ -280,19 +469,33 @@ function service_plan(root::Type, slices; resources=[])
         length(owners) == 1 || throw(ArgumentError(
             "resource $name needs exactly one owner; found $(repr(owners))"))
         owner = only(owners)
-        routes = _service_resolve_lazy!(inv_ref, root, selection)
+        routes, guarded_raw = _service_resolve_resource_selection(inv_ref, root, selection, all_raw_keys)
         keys = _service_keys(routes)
+        raw_set = Set(guarded_raw)
+        for key in guarded_raw
+            push!(get!(Vector{Symbol}, raw_touched, key), name)
+        end
         for plan in plans
             plan.name == owner && continue
             overlap = intersect(keys, local_keys[plan.name])
             isempty(overlap) || throw(ArgumentError(
                 "service $(plan.name) executes $name operations $(collect(overlap)); owner is $owner, declare a forward"))
+            raw_overlap = intersect(raw_set, raw_key_sets[plan.name])
+            isempty(raw_overlap) || throw(ArgumentError(
+                "service $(plan.name) executes $name raw handlers $(collect(raw_overlap)); owner is $owner"))
         end
-        push!(resource_plans, (; name, owner, routes))
+        push!(resource_plans, (; name, owner, routes,
+            handlers=[(; verb=k[1], path=k[2]) for k in sort!(copy(guarded_raw); by=k -> (string(k[1]), k[2]))]))
     end
     for plan in plans, name in plan.owns
         name in declared_resources || throw(ArgumentError("owned resource $name has no operation declaration"))
     end
+    plans = NamedTuple[(; name=p.name, root=p.root, public=p.public, internal=p.internal,
+            local_routes=p.local_routes, forwards=p.forwards, forward_routes=p.forward_routes,
+            compile=p.compile, owns=p.owns, tasks=p.tasks, mounts=p.mounts,
+            handlers=[(; verb=k[1], path=k[2],
+                resources=sort!(unique!(copy(get(raw_touched, k, Symbol[])))))
+                for k in sort!(copy(p.raw_keys); by=k -> (string(k[1]), k[2]))]) for p in plans]
     (; descriptor, selected, properties) = _service_declarations(root, plans, resource_plans)
     for resource in resource_plans
         resource_properties = Set{String}()
@@ -578,7 +781,9 @@ _ServiceTaskState(name::Symbol, resource::Union{Nothing,Symbol}) =
     ServiceRuntime(plan, service, app; endpoints=Dict(), token,
                    contract, middleware=[], root_provider=nothing,
                    identity_headers=["Authorization", "Cookie", "X-Request-ID"],
-                   request_timeout=60, metrics=true)
+                   request_timeout=60, metrics=true, handlers=[],
+                   warn_unclaimed=true)
+    ServiceRuntime(setup::Function, plan, service, app; kwargs...)
 
 Build isolated public and internal routers using the ordinary route registrar.
 `app` is an instance of the plan's root. For a plan composed from
@@ -587,6 +792,24 @@ manifest names, and its routes must still match that manifest; the other
 services' code is never loaded. Run one instance of each application
 type per process. Both local and forwarded `dispatch` calls pass through the
 provided application `middleware`, as do public requests.
+
+Declared file/vendor `mounts` (`ServiceSlice(...; mounts=["/vendor", ...])`)
+attach from the process's [`vendorfiles`](@ref), [`staticfiles`](@ref) or
+[`dynamicfiles`](@ref) mounts (refusing any declared mount not yet mounted).
+To mount runtime-private copies without touching the process router or other
+runtimes, pass a `do runtime ... end` `setup` callback calling
+`vendorfiles(runtime, ...)`, `staticfiles(runtime, ...)` or
+`dynamicfiles(runtime, ...)` (the same functions also replace a declared mount
+on an existing runtime). Declared raw HTTP `handlers`
+(`ServiceSlice(...; handlers=["* /p/{slug}/**"])`) bind from the `handlers`
+table (`spec => f` pairs, where one shared table may be passed in every process
+and each runtime mounts only its slice's declarations; missing declared
+handlers or undeclared entries are refused). Raw handlers and file mounts run
+under `middleware`, draining, bounded per-mount/per-template metrics and
+provenance headers, without the `@htmx` blocking-poll guard so proxied apps'
+polling and preload markers pass through. With `warn_unclaimed=true` (the
+default), construction warns when process-global file/vendor mounts or raw
+handlers are not claimed by any slice of `plan`.
 
 `endpoints` maps destination service names to trusted HTTP base URLs. Peers must
 share a nonempty deployment `token` and an explicit `contract` version. The
@@ -642,6 +865,8 @@ mutable struct ServiceRuntime
     # What `run_service` lets control requests do: task implementations and
     # the process's exit request; `nothing` refuses control requests.
     control::Any
+    # Declared file/vendor mounts (normalized prefix => isolated HTTP.Router).
+    mounts::Dict{String,HTTP.Router}
 end
 
 struct _ServiceStaticResponse
@@ -683,6 +908,38 @@ struct _ServiceDispatchCall
     service::ServiceRuntime
 end
 (h::_ServiceDispatchCall)(req) = h.service.calls(req)
+
+struct _ServiceMountCall
+    service::ServiceRuntime
+    prefix::String
+    key::Tuple{Symbol,String}
+end
+function (h::_ServiceMountCall)(req)
+    _service_run(h.service, request -> begin
+        mount_router = lock(() -> get(h.service.mounts, h.prefix, nothing), h.service.lock)
+        mount_router === nothing && return HTTP.Response(404)
+        _with_report(_request_report(request)) do
+            ScopedValues.with(() -> mount_router(request), _AUDIENCE => export_audience(request))
+        end
+    end, req; key=h.key, blocking_guard=false)
+end
+
+struct _ServiceRawCall{F}
+    service::ServiceRuntime
+    handler::F
+    key::Tuple{Symbol,String}
+end
+function (h::_ServiceRawCall)(req)
+    _service_run(h.service, request -> begin
+        _runtime_note_route!(request, string(h.key[1]), h.key[2])
+        _with_report(_request_report(request)) do
+            ScopedValues.with(() -> begin
+                result = h.handler(request)
+                result isa HTTP.Response ? result : to_response(result)
+            end, _AUDIENCE => export_audience(request))
+        end
+    end, req; key=h.key, blocking_guard=false)
+end
 
 struct _ServiceBlockingRouter{R}
     router::R
@@ -755,24 +1012,9 @@ function _service_register_route!(router, @nospecialize(route), handler)
     # GET requests at their full path, other routes also at the paths that
     # leave out trailing path parameters with defaults.
     verb = string(route.verb::Symbol)
-    stream_verb = get(_TRANSPORT_HTTP_METHODS, verb, nothing)
-    paths = String[route.path::String]
-    if stream_verb === nothing
-        path_params = NamedTuple[]
-        for p in route.params
-            p.source === :path && !p.inherited && push!(path_params, p)
-        end
-        for idx in lastindex(path_params):-1:firstindex(path_params)
-            p = path_params[idx]
-            p.required && break
-            endswith(last(paths), "/{" * string(p.name) * "}") || break
-            push!(paths, _service_parent_path(last(paths)))
-        end
-    else
-        verb = stream_verb
-    end
-    for path in paths
-        HTTP.register!(router, verb, isempty(path) ? "/" : path, handler)
+    verb = get(_TRANSPORT_HTTP_METHODS, verb, verb)
+    for path in _service_route_paths(route)
+        HTTP.register!(router, verb, path, handler)
     end
 end
 
@@ -780,6 +1022,65 @@ function _service_register!(router, routes, handler)
     for route in routes
         _service_register_route!(router, route, handler)
     end
+end
+
+function _service_register_mount!(router, prefix::String, handler;
+        occupied_get_paths::AbstractSet{String}=Set{String}())
+    HTTP.register!(router, "GET", _service_mount_metric_path(prefix), handler)
+    prefix in occupied_get_paths || HTTP.register!(router, "GET", prefix, handler)
+    nothing
+end
+
+function _service_raw_implementations(plan::ServicePlan, slice::NamedTuple, implementations)
+    plan_raw = Set{Tuple{Symbol,String}}()
+    for s in plan.slices, h in s.handlers
+        push!(plan_raw, (h.verb, h.path))
+    end
+    provided = Dict{Tuple{Symbol,String},Any}()
+    for entry in implementations
+        entry isa Pair || throw(ArgumentError(
+            "pass raw handlers as `\"METHOD /path\" => f` pairs; got $(repr(entry))"))
+        key = _service_raw_spec(first(entry))
+        fn = last(entry)
+        (fn isa Pair || fn isa AbstractString || fn === nothing) && throw(ArgumentError(
+            "raw handler for $(key[1]) $(key[2]) must be callable; got $(repr(fn))"))
+        haskey(provided, key) && throw(ArgumentError(
+            "duplicate raw handler implementation for $(key[1]) $(key[2])"))
+        key in plan_raw || throw(ArgumentError(
+            "raw handler $(key[1]) $(key[2]) is not declared by any service in the plan"))
+        provided[key] = fn
+    end
+    for h in slice.handlers
+        key = (h.verb, h.path)
+        haskey(provided, key) || throw(ArgumentError(
+            "service $(slice.name) declares raw handler $(key[1]) $(key[2]), which is missing from handlers"))
+    end
+    provided
+end
+
+function _service_warn_unclaimed(plan::ServicePlan, slice_name::Symbol)
+    claimed_mounts = Set{String}()
+    claimed_raw = Set{Tuple{Symbol,String}}()
+    for s in plan.slices
+        union!(claimed_mounts, s.mounts)
+        for h in s.handlers
+            push!(claimed_raw, (h.verb, h.path))
+        end
+    end
+    unclaimed_mounts = lock(_MOUNTED_ROUTERS_LOCK) do
+        sort!([p for p in keys(_MOUNTED_ROUTERS) if !(p in claimed_mounts)])
+    end
+    unclaimed_raw = lock(_RAW_HANDLERS_LOCK) do
+        sort!([string(k[1], " ", k[2]) for k in keys(_RAW_HANDLERS) if !(k in claimed_raw)])
+    end
+    isempty(unclaimed_mounts) && isempty(unclaimed_raw) && return nothing
+    parts = String[]
+    isempty(unclaimed_mounts) || push!(parts, "mounts: " * join(unclaimed_mounts, ", "))
+    isempty(unclaimed_raw) || push!(parts, "raw handlers: " * join(unclaimed_raw, ", "))
+    @warn string("ServiceRuntime(:", slice_name, "): process router has ",
+        join(parts, "; "),
+        " not claimed by any slice in the plan; declare mounts=[...] or handlers=[...] on the slice that should serve them (or pass warn_unclaimed=false)")
+    nothing
 end
 
 function _service_local_router(T::Type, routes::Vector{NamedTuple}, provider, policy)
@@ -791,10 +1092,10 @@ function _service_local_router(T::Type, routes::Vector{NamedTuple}, provider, po
     routers.all
 end
 
-function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=Dict(), token,
-        contract, middleware=[], root_provider=nothing,
-        identity_headers=["Authorization", "Cookie", "X-Request-ID"], request_timeout::Real=60,
-        metrics::Bool=true)
+function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
+        @nospecialize(app); endpoints=Dict(), token, contract, middleware=[],
+        root_provider=nothing, identity_headers=["Authorization", "Cookie", "X-Request-ID"],
+        request_timeout::Real=60, metrics::Bool=true, handlers=[], warn_unclaimed::Bool=true)
     slice = _service_slice(plan, name)
     if plan.root === nothing
         # A manifest names its root and routes; the loaded package must match.
@@ -813,6 +1114,16 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
             node.metadata.path in _SERVICE_RESERVED_PATHS &&
             throw(ArgumentError(
                 "$(node.metadata.path) is reserved for authenticated service operations"))
+    end
+    raw_impls = _service_raw_implementations(plan, slice, handlers)
+    mount_routers = Dict{String,HTTP.Router}()
+    if !isempty(slice.mounts)
+        lock(_MOUNTED_ROUTERS_LOCK) do
+            for prefix in slice.mounts
+                entry = get(_MOUNTED_ROUTERS, prefix, nothing)
+                entry === nothing || (mount_routers[prefix] = entry.router)
+            end
+        end
     end
     addresses = Dict{Symbol,String}()
     for (peer, url) in endpoints
@@ -837,6 +1148,14 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         for key in keys(slice.forwards)
             haskey(d, key) || (d[key] = _ServiceMetric())
         end
+        for prefix in slice.mounts
+            mkey = (:GET, _service_mount_metric_path(prefix))
+            haskey(d, mkey) || (d[mkey] = _ServiceMetric())
+        end
+        for h in slice.handlers
+            hkey = (h.verb, h.path)
+            haskey(d, hkey) || (d[hkey] = _ServiceMetric())
+        end
         d
     else
         nothing
@@ -847,11 +1166,46 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
         Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
-        nothing)
+        nothing, mount_routers)
+    setup === nothing || setup(service)
+    if !isempty(slice.mounts)
+        lock(service.lock) do
+            for prefix in slice.mounts
+                haskey(service.mounts, prefix) || throw(ArgumentError(
+                    "service $(slice.name) declares mount $(repr(prefix)), which is not mounted; " *
+                    "call vendorfiles/staticfiles/dynamicfiles before constructing ServiceRuntime, " *
+                    "or mount it in ServiceRuntime(plan, name, app) do rt ... end"))
+            end
+        end
+    end
     # Unknown routes still pass through application policy, but never allocate
     # a metric keyed by an arbitrary caller-controlled URL.
     service.public = _service_empty_router(service)
     service.calls = _service_empty_router(service)
+    occupied_calls_get = Set{String}()
+    for r in Iterators.flatten((slice.local_routes, slice.forward_routes))
+        _service_http_verb(r.verb::Symbol) === :GET || continue
+        union!(occupied_calls_get, _service_route_paths(r))
+    end
+    for h in slice.handlers
+        _service_verbs_overlap(h.verb, :GET) && push!(occupied_calls_get, h.path)
+    end
+    occupied_public_get = Set{String}()
+    for r in slice.public
+        _service_http_verb(r.verb::Symbol) === :GET || continue
+        union!(occupied_public_get, _service_route_paths(r))
+    end
+    for h in slice.handlers
+        _service_verbs_overlap(h.verb, :GET) && push!(occupied_public_get, h.path)
+    end
+    dispatch_call = _ServiceDispatchCall(service)
+    for prefix in slice.mounts
+        mkey = (:GET, _service_mount_metric_path(prefix))
+        _service_register_mount!(service.calls, prefix, _ServiceMountCall(service, prefix, mkey);
+            occupied_get_paths=occupied_calls_get)
+        _service_register_mount!(service.public, prefix, dispatch_call;
+            occupied_get_paths=occupied_public_get)
+    end
     for route in slice.local_routes
         key = _service_route_key(route)
         _service_register_route!(service.calls, route, _ServiceLocalCall(service, key))
@@ -861,8 +1215,12 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         _service_register_route!(service.calls, route,
             _ServiceForwardCall(service, slice.forwards[key], key))
     end
-    dispatch_call = _ServiceDispatchCall(service)
     _service_register!(service.public, slice.public, dispatch_call)
+    for h in slice.handlers
+        key = (h.verb, h.path)
+        HTTP.register!(service.calls, string(h.verb), h.path, _ServiceRawCall(service, raw_impls[key], key))
+        HTTP.register!(service.public, string(h.verb), h.path, dispatch_call)
+    end
     for caller in plan.slices
         allowed = NamedTuple[]
         for r in slice.local_routes
@@ -873,7 +1231,56 @@ function ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); endpoints=D
         _service_register!(router, allowed, dispatch_call)
         service.incoming[caller.name] = router
     end
+    warn_unclaimed && _service_warn_unclaimed(plan, slice.name)
     service
+end
+
+ServiceRuntime(plan::ServicePlan, name, @nospecialize(app); kwargs...) =
+    ServiceRuntime(nothing, plan, name, app; kwargs...)
+
+function _service_set_mount!(service::ServiceRuntime, prefix::String, mount_router::HTTP.Router)
+    slice = _service_slice(service.plan, service.name)
+    prefix in slice.mounts || throw(ArgumentError(
+        "service $(service.name) did not declare mount $(repr(prefix)); add mounts=[$(repr(prefix))] to its ServiceSlice or service_manifest"))
+    lock(service.lock) do
+        service.mounts[prefix] = mount_router
+    end
+    nothing
+end
+
+function staticfiles(service::ServiceRuntime, folder::AbstractString,
+        mountdir::AbstractString="static"; headers::Vector=[], loadfile=nothing,
+        private::Bool=false)
+    prefix = _service_mount_prefix(mountdir)
+    mount_router = HTTP.Router()
+    _mount_files(folder, mountdir; bundle=false, private, kind=:static,
+            target_router=mount_router) do path
+        body = _load_file(path, loadfile)
+        _ -> _file_response(path, body, headers)
+    end
+    _service_set_mount!(service, prefix, mount_router)
+end
+
+function dynamicfiles(service::ServiceRuntime, folder::AbstractString,
+        mountdir::AbstractString="static"; headers::Vector=[], loadfile=nothing,
+        private::Bool=false)
+    prefix = _service_mount_prefix(mountdir)
+    mount_router = HTTP.Router()
+    _mount_files(folder, mountdir; bundle=false, private, kind=:dynamic,
+            target_router=mount_router) do path
+        _ -> _file_response(path, _load_file(path, loadfile), headers)
+    end
+    _service_set_mount!(service, prefix, mount_router)
+end
+
+function vendorfiles(service::ServiceRuntime, mountdir::AbstractString="vendor";
+        headers::Vector=[])
+    prefix = _service_mount_prefix(mountdir)
+    mount_router = HTTP.Router()
+    _mount_vendor_files!(mountdir; headers) do path, handler
+        HTTP.register!(mount_router, "GET", path, handler)
+    end
+    _service_set_mount!(service, prefix, mount_router)
 end
 
 """
@@ -1038,25 +1445,25 @@ function _service_forward(service, peer, req; request_timeout=service.request_ti
     end
 end
 
-function _service_run(service, router, req; key=nothing)
+function _service_run(service, router, req; key=nothing, blocking_guard::Bool=true)
     if key !== nothing && service.metrics !== nothing && !_SERVICE_PROBE[]
         return _service_measure(service, key, req) do
-            _service_apply(service, router, req)
+            _service_apply(service, router, req; blocking_guard)
         end
     end
     ScopedValues.with(_SERVICE_SCOPE => (; service, request=req, transport=Ref(false))) do
-        _service_apply(service, router, req)
+        _service_apply(service, router, req; blocking_guard)
     end
 end
 
-function _service_apply(service, router, req)
+function _service_apply(service, router, req; blocking_guard::Bool=true)
     requested = get(req.context, :htmxo_operation_policy, nothing)
     requested === nothing || _blocking_policy(requested) || throw(ArgumentError(
         "service slices require blocking operations; polling policies cannot cross process generations"))
     req.context[:htmxo_operation_policy] = OperationPolicy(:blocking)
     isempty(HTTP.header(req, "X-Request-ID", "")) &&
         HTTP.setheader(req, "X-Request-ID" => Random.randstring(24))
-    app = _ServiceBlockingRouter(router)
+    app = blocking_guard ? _ServiceBlockingRouter(router) : router
     for middleware in reverse(service.middleware)
         app = middleware(app)
     end
@@ -1671,9 +2078,16 @@ function mount_service_monitor!(service::ServiceRuntime; path="/services", timeo
     paths = [path, path * "/topology", path * "/observations"]
     any(p -> p in _SERVICE_RESERVED_PATHS || haskey(service.monitors, p), paths) &&
         throw(ArgumentError("monitor path is already reserved or mounted"))
-    # Match through the normal registrar, so parameterized routes conflict too.
+    # Match through the normal registrar, so parameterized routes, mounts and
+    # raw handlers conflict too.
     probe = HTTP.Router(_ -> false, _ -> true)
     _service_register!(probe, _service_plan_routes(service.plan), _ -> true)
+    for prefix in unique!(String[m for s in service.plan.slices for m in s.mounts if m != "/"])
+        _service_register_mount!(probe, prefix, _ -> true)
+    end
+    for (hverb, hpath) in unique!(Tuple{Symbol,String}[(h.verb, h.path) for s in service.plan.slices for h in s.handlers])
+        HTTP.register!(probe, string(hverb), hpath, _ -> true)
+    end
     any(p -> probe(HTTP.Request("GET", p)), paths) && throw(ArgumentError("monitor path shadows an application route"))
     topology = service_topology(service.plan)
     service.monitors[path * "/topology"] = _ -> _service_json(topology)
