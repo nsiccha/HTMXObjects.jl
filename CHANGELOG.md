@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A `ServiceLaunch` with `build=true` now builds when its process inherits a
+  `JULIA_LOAD_PATH` without `@stdlib`, as under `Pkg.test`, and the project
+  does not depend on `Pkg`. Before, `replace_service!` rolled back at `build`
+  with "Package Pkg not found in current path". The build appends `@stdlib`
+  after the inherited entries, so the project still resolves as it does when
+  the service runs.
+
 - A `ServiceFront` answers a service connection that resets (RST) as a
   `backend_gone` refusal: 503 `known-clean` for a safe method, 502 `unknown`
   otherwise. Before, the reset escaped as an unhandled 500 without the front's

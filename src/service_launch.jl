@@ -294,9 +294,16 @@ function _service_run_logged(cmd, log, timeout)
     process.exitcode
 end
 
+# The build loads `Pkg` from the standard library even when the inherited
+# `JULIA_LOAD_PATH` has no `@stdlib` entry, as under `Pkg.test`, and the
+# project does not depend on `Pkg`. Appending it keeps the caller's entries
+# first, so the project resolves as it will when the service runs.
+const _SERVICE_BUILD_CODE =
+    "\"@stdlib\" in LOAD_PATH || push!(LOAD_PATH, \"@stdlib\"); import Pkg; Pkg.precompile()"
+
 function _service_build(launch::ServiceLaunch, dir, timeout)
     log = joinpath(dir, string(launch.role, "-build-", Random.randstring(8), ".log"))
-    code = _service_run_logged(_service_launch_cmd(launch, `-e "import Pkg; Pkg.precompile()"`),
+    code = _service_run_logged(_service_launch_cmd(launch, `-e $_SERVICE_BUILD_CODE`),
         log, timeout)
     code == 0 || throw(ServiceLaunchError(:build, code === nothing ?
         "precompiling $(launch.project) took longer than $(timeout) s" :

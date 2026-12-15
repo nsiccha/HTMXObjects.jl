@@ -131,12 +131,14 @@ end
             @test !process_exited(old.process)
         end
         targets = [front, pages]
-        receipt = replace_service!(targets, :counter; launch=launch_in(broken, entry; build=true,
-                env=["HTMXO_SERVICE_TOKEN" => token,
-                     "JULIA_LOAD_PATH" => HTMXObjects._test_load_path(Sys.iswindows())]),
+        # The build inherits this process's load path, which under `Pkg.test`
+        # has no `@stdlib`, so it fails on the package's own code, not on `Pkg`.
+        receipt = replace_service!(targets, :counter; launch=launch_in(broken, entry; build=true),
             headers=actor, timeout=60)
         rolled_back(receipt, :build)
         @test receipt.new === nothing && receipt.phases.build > 0
+        build_output = last(split(receipt.error, "Last lines of"))
+        @test occursin("BrokenCounter", build_output) && !occursin("Package Pkg not found", build_output)
         receipt = replace_service!(targets, :counter;
             launch=counter(julia=`$(joinpath(root, "no-such-julia"))`), headers=actor, timeout=60)
         rolled_back(receipt, :start)
@@ -214,10 +216,23 @@ end
         running = Ref(true)
         added = Dict{Int,Int}()
         failed = Any[]
+        # Each loop waits between requests: unpaced, three loops ran a
+        # Windows runner out of client ports within a minute. A request that
+        # fails in transport is recorded with the refused ones.
+        function load_call(url, method="GET")
+            sleep(0.05)
+            try
+                call(url, method)
+            catch err
+                push!(failed, (:transport, sprint(showerror, err)))
+                nothing
+            end
+        end
         function write_loop()
             while running[]
-                response = call(url * "/add?value=1", "POST")
-                if response.status == 200
+                response = load_call(url * "/add?value=1", "POST")
+                if response === nothing
+                elseif response.status == 200
                     pid = body(response)["pid"]
                     added[pid] = get(added, pid, 0) + 1
                 else
@@ -228,7 +243,8 @@ end
         reads = Ref(0)
         function read_loop()
             while running[]
-                response = call(url * "/report")
+                response = load_call(url * "/report")
+                response === nothing && continue
                 response.status == 200 ? (reads[] += 1) : push!(failed, (response.status, String(response.body)))
             end
         end
