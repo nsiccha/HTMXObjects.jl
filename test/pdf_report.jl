@@ -1844,7 +1844,11 @@ end
         extract(path, mode...) = read(`pdftotext -enc UTF-8 $mode $path -`, String)
         mktempdir() do dir
             # Typst alone repeats the letter (typst/typst#8767). If this control
-            # fails, Typst has fixed that and `src/pdf_text_layer.jl` can go.
+            # fails, check that xpdf, PDFium and a ToUnicode-only reader (pypdf
+            # or pdfminer) each extract `R̂ ≤ 1,011` from plain.pdf. Remove
+            # `src/pdf_text_layer.jl` only after that check passes and Quarto
+            # ships both the ActualText fix (typst/typst#4225) and the ToUnicode
+            # fix (LaurenzV/krilla#411).
             typ = joinpath(dir, "plain.typ")
             write(typ, "#set document(title: [T])\n$rhat ≤ 1,011\n")
             run(`$(Sys.which("quarto")) typst compile --pdf-standard ua-1 $typ`)
