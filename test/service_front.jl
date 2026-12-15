@@ -716,7 +716,7 @@ end
             for _ in 1:400
                 response = ask(target, hx)
                 body = String(response.body)
-                running(body) || return response
+                running(body) || return response, body
                 sleep(0.025)
             end
             error("operation never settled: $target")
@@ -732,19 +732,22 @@ end
         attached = ask(attach, hx)
         @test attached.status == 200
         @test HTTP.header(attached, "X-HTMXO-Service-Generation") == rf.generation
-        @test running(String(attached.body))
+        # `String(::Vector{UInt8})` takes the vector's memory: read a body once.
+        attached_body = String(attached.body)
+        @test running(attached_body)
         notify(page_gate)
-        done = settle(poll_url(String(attached.body)))
+        done, done_body = settle(poll_url(attached_body))
         @test HTTP.header(done, "X-HTMXO-Service-Generation") == rf.generation
-        @test contains(String(done.body), "page-done")
+        @test contains(done_body, "page-done")
         @test page_runs[] == 1
 
         part = ask("/slow_part", hx)
-        @test running(String(part.body))
+        part_body = String(part.body)
+        @test running(part_body)
         notify(part_gate)
-        finished = settle(poll_url(String(part.body)))
+        finished, finished_body = settle(poll_url(part_body))
         @test HTTP.header(finished, "X-HTMXO-Service-Generation") == rf.generation
-        @test contains(String(finished.body), "part-done")
+        @test contains(finished_body, "part-done")
     finally
         close(front)
         close(rf_server)
