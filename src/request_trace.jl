@@ -231,15 +231,41 @@ _full_page_response(req::HTTP.Request, response::HTTP.Response) =
 # listener does not need htmx loaded yet).
 const _TRACE_PAGE_SCRIPT = """<script data-htmxo-trace>document.addEventListener("htmx:configRequest",function(e){try{if(new URL(e.detail.path,location.href).origin===location.origin){e.detail.headers["$(_TRACE_HEADER)"]="1"}}catch(_){}});</script>"""
 
+const _PAGE_TAG = _html_tag_or_comment(raw"([a-z][^\s/>]*+)")
+const _PAGE_TEXT_END = Dict(name => Regex("</" * name * raw"(?=[\s/>])[^>]*>", "i")
+                            for name in ("script", "style", "title", "textarea", "noscript"))
+
+# Find the end of the opening body tag without rewriting any page bytes.
+# Consume whole tags (including quoted attributes) and skip text up to its
+# closing tag with a separate search, even for megabytes of inline JavaScript.
+function _body_tag_end(text::String)
+    at = 1
+    while true
+        tag = match(_PAGE_TAG, text, at)
+        tag === nothing && return nothing
+        at = tag.offset + ncodeunits(tag.match)
+        if tag[1] === nothing
+            close = findnext("-->", text, at)
+        else
+            name = lowercase(tag[1])
+            name == "body" && return at - 1
+            pattern = get(_PAGE_TEXT_END, name, nothing)
+            pattern === nothing && continue
+            close = findnext(pattern, text, at)
+        end
+        close === nothing && return nothing
+        at = last(close) + 1
+    end
+end
+
 # `body` with `snippet` after its `<body …>` tag, or `nothing` when the body
 # is not held in memory (a stream) or has no `<body>` tag.
 function _inject_after_body(body, snippet::AbstractString)
     bytes = _buffered_bytes(body)
     bytes === nothing && return nothing
     text = String(copy(bytes))
-    m = match(r"<body(?:\s[^>]*)?>"i, text)
-    m === nothing && return nothing
-    stop = m.offset + ncodeunits(m.match) - 1
+    stop = _body_tag_end(text)
+    stop === nothing && return nothing
     string(SubString(text, 1, stop), snippet,
            SubString(text, nextind(text, stop)))
 end

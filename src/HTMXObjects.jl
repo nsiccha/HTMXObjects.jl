@@ -10211,10 +10211,11 @@ _body_contains(body::AbstractVector{UInt8}, s::AbstractString) = !isnothing(find
 # the written HTML.
 const _SITE_ATTRIBUTE = Regex("\\b(?:" * join(string.(first.(_STATIC_ADDRESS_ATTRS)), '|') * ")=\"([^\"]*)\"")
 const _SITE_SCRIPT_URL = r"\"url\":\"([^\"]*)\""
-# The start of an HTML comment, or a `<script>`/`<style>` start tag: its name
-# and attributes (possessive, so a long tag is read in one pass). The closing
-# tag of each kind (comment, script, style) is searched for apart.
-const _SITE_RAW_OPEN = r"<(?:!--|(script|style)\b((?:[^>\"']++|\"[^\"]*+\"|'[^']*+')*+)>)"i
+# Match a comment opener or a start tag, capturing its name and attributes.
+# Quoted values can contain '>'. Possessive repeats read long tags in one pass.
+_html_tag_or_comment(name) =
+    Regex(raw"<(?:!--|" * name * raw"""((?:[^>"']++|"[^"]*+"|'[^']*+')*+)>)""", "i")
+const _SITE_RAW_OPEN = _html_tag_or_comment(raw"(script|style)\b")
 const _SITE_RAW_CLOSE = ("-->", r"</script\b[^>]*>"i, r"</style\b[^>]*>"i)
 
 # Calls `f(markup, raw)` for each HTML comment and `<script>`/`<style>` element
