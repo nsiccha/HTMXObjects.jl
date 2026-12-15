@@ -1,6 +1,6 @@
 # Markdown pipe tables as `sortable_table`s.
 #
-# A CommonMark pipe table is drawn by `sortable_table` itself, so a Markdown
+# Both Markdown dialects use `sortable_table` itself, so a Markdown
 # table sorts, searches and shows its columns as every other table
 # of the stack does: each header over one column is a sort button, a table of
 # `_MD_TABLE_SEARCH_MIN_ROWS` rows or more has the search field, and a column
@@ -10,8 +10,7 @@
 # the plain table it always was; the controls are HTML-only.
 
 # A table with this many body rows (detail rows aside) has the search field:
-# a shorter one is read at a glance. The KB has drawn its tables so since
-# decision `1cwlyr6`.
+# a shorter one is read at a glance.
 const _MD_TABLE_SEARCH_MIN_ROWS = 6
 
 # A Markdown header cell that a sort button can hold. `label` is its text,
@@ -20,6 +19,7 @@ const _MD_TABLE_SEARCH_MIN_ROWS = 6
 # dialect's renderer wrote on its `<th>` (its alignment), which the sortable
 # `<th>` keeps.
 struct _MarkdownColumn
+    column::Int  # Logical position, counting the widths of earlier headers.
     label::String
     content::Vector{Any}
     attrs::AbstractDict{Symbol,Any}
@@ -29,8 +29,12 @@ _header_content(c::_MarkdownColumn) = Tuple(c.content)
 _header_help_attrs(::_MarkdownColumn) = (;)
 _column_help(::_MarkdownColumn) = ()
 _plain_th_content(c::_MarkdownColumn) = Tuple(c.content)
+# Markdown also renders in fragments without the table runtime. Keep the
+# original guarded header action there and use the same guard for the button.
+_md_sort_onclick(col, target="this") = "if(window.sortTable)sortTable($col,$target)"
+_sort_onclick(::_MarkdownColumn, col, target) = _md_sort_onclick(col, target)
 _table_th(c::_MarkdownColumn, i, ds, sortable, texts) =
-    _md_th_with(sortable ? _sortable_th(c, i, ds, texts) : h.th(c.content...), c.attrs)
+    _md_th_with(sortable ? _sortable_th(c, c.column, ds, texts) : h.th(c.content...), c.attrs)
 
 # `th` with the renderer's attributes `attrs` under its own: an attribute both
 # set is `th`'s, except `class`, whose words join.
@@ -64,19 +68,26 @@ function _md_column_header(th, col::Int)
         attrs[:class] = join(classes, " ")
         return Node(:th, attrs, content)
     end
-    _MarkdownColumn(label, content, attrs)
+    _MarkdownColumn(col, label, content, attrs)
 end
 _md_holds_link(x::Node) = HTMX.tag(x) === :a || any(_md_holds_link, HTMX.children(x))
 _md_holds_link(_) = false
 
-# The `sortable_table` a Markdown table is: `headers` from
-# `_md_column_header`, `rows` the dialect's `<tr>` nodes, fresh ones this
-# table owns. The search field comes at `_MD_TABLE_SEARCH_MIN_ROWS` rows; there
-# is no CSV button, as on the KB's tables.
-function _md_sortable_table(headers, rows)
-    rows = _md_sort_keyed_rows(rows, length(headers))
+# A grouped heading has no single sort key. Its width still counts for
+# later sort buttons, value inference and the Columns menu.
+function _md_sortable_table(cells, rows)
+    headers = Any[]
+    ncols = 0
+    for cell in cells
+        span = _is_cell(cell) ? _cell_span(cell) : 1
+        push!(headers, span == 1 ? _md_column_header(cell, ncols + 1) : cell)
+        ncols += span
+    end
+    rows = _md_sort_keyed_rows(rows, ncols)
     sortable_table(headers, rows;
-        searchable=count(_is_master_row, rows) >= _MD_TABLE_SEARCH_MIN_ROWS, download=false)
+        searchable=count(_is_master_row, rows) >= _MD_TABLE_SEARCH_MIN_ROWS,
+        column_menu=_column_menu_on(nothing, ncols, ()), download=false,
+        _keep_detail_rows=true)
 end
 
 # --- Sort keys by value ---
@@ -91,7 +102,6 @@ end
 # Other cells keep the sorter's text order. A cell that already says how it
 # sorts (`data-sort-value`, `data-htmxo-number`, `data-htmxo-missing`, as a
 # renderer override may write) is left as it is and counts in no column.
-# The rules are the ones the KB wrote for its tables (decision `1cwlyr6`).
 
 const _MD_SORT_MARKS = ("data-sort-value", "data-htmxo-number", "data-htmxo-missing")
 
@@ -123,6 +133,7 @@ function _md_sort_keyed_rows(rows::AbstractVector, ncols::Int)
     end
     isempty(marks) && return rows
     map(enumerate(rows)) do (i, row)
+        row isa Node || return row
         any(k -> haskey(marks, (i, k)), eachindex(HTMX.children(row))) || return row
         kids = Any[haskey(marks, (i, k)) ? _md_with_attr(cell, marks[(i, k)]) : cell
                    for (k, cell) in enumerate(HTMX.children(row))]
@@ -204,7 +215,7 @@ function _md_sort_date(s::AbstractString)
     num(x) = x === nothing ? 0 : parse(Int, x)
     month(w) = get(_MD_MONTHS, first(lowercase(w), 3), 0)
     m = match(_MD_ISO_DATE_RX, s)
-    m !== nothing && return _md_datetime(num(m[1]), num(m[2]), max(num(m[3]), 1),
+    m !== nothing && return _md_datetime(num(m[1]), num(m[2]), isnothing(m[3]) ? 1 : num(m[3]),
                                          num(m[4]), num(m[5]), num(m[6]))
     m = match(_MD_DMY_DATE_RX, s)
     m !== nothing && return _md_datetime(num(m[3]), num(m[2]), num(m[1]))

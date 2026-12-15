@@ -1,14 +1,15 @@
 """
     render_markdown(ast::Markdown.MD) -> Node
 
-Render Julia's Markdown dialect through `HTMX.md_to_node`, with sortable table
-headers and master/detail row pairing supplied by HTMXObjects. To retain this
+Render Julia's Markdown dialect through `HTMX.md_to_node`. Tables use the same
+[`sortable_table`](@ref) controls, numeric and date ordering, and missing values
+last as CommonMark. Search appears at six primary rows. To retain this
 dialect for a string, pass `Markdown.parse(text)`; the string and CommonMark AST
 overloads keep their own parsing and rendering options.
 
 HTMX supplies cell spans. Only single-column headers sort, using their logical
 source column. A nonempty full-width row immediately after a primary follows
-it through sorting. Blank rows break adjacency and further full-width rows
+it through sorting and filtering. Blank rows break adjacency and further full-width rows
 remain independent. Pair IDs are local to each rendered table. Markdown and
 HXML keep all rows.
 
@@ -24,34 +25,30 @@ _julia_markdown_tables!(x) = x
 function _julia_markdown_tables!(node::Node)
     # These nodes belong exclusively to this conversion; the input AST has
     # never escaped into them. Non-table nodes and inline children stay intact.
-    HTMX.tag(node) === :table && _julia_markdown_table!(node)
-    for child in HTMX.children(node)
-        _julia_markdown_tables!(child)
-    end
+    HTMX.tag(node) === :table && return _julia_markdown_table!(node)
+    children = HTMX.children(node)
+    map!(_julia_markdown_tables!, children, children)
     node
 end
 
 function _julia_markdown_table!(table::Node, key=nothing)
-    classes = split(get(HTMX.attrs(table), :class, ""))
-    _MD_SORTABLE_TABLE in classes || push!(classes, _MD_SORTABLE_TABLE)
-    HTMX.attrs(table)[:class] = join(classes, " ")
     thead, tbody = HTMX.children(table)
     headers = HTMX.children(only(HTMX.children(thead)))
-    column = 1
+    rows = HTMX.children(tbody)
+    # Older converters already attached a mouse-only handler and class.
+    # Keep the converter's alignment and spans, and build controls once.
     for header in headers
-        span = _cell_span(header)
-        if span == 1
-            HTMX.attrs(header)[:onclick] = _md_sort_onclick(column - 1)
-            classes = split(get(HTMX.attrs(header), :class, ""))
-            "u-pointer" in classes || push!(classes, "u-pointer")
-            HTMX.attrs(header)[:class] = join(classes, " ")
-        end
-        column += span
+        delete!(HTMX.attrs(header), :onclick)
+        delete!(HTMX.attrs(header), :class)
     end
-    ncols = column - 1
-    ncols > 1 || return table
+    ncols = sum(_cell_span, headers; init=0)
+    ncols > 1 && _julia_markdown_pairs!(rows, ncols, key)
+    _md_sortable_table(headers, rows)
+end
+
+function _julia_markdown_pairs!(rows, ncols, key)
     primary = nothing
-    for (i, row) in enumerate(HTMX.children(tbody))
+    for (i, row) in enumerate(rows)
         # HTMX through 1.4.7 assigns content-based IDs even to some blank
         # rows. Only the converter's own fresh rows reach this pass.
         delete!(HTMX.attrs(row), :id)
@@ -71,5 +68,5 @@ function _julia_markdown_table!(table::Node, key=nothing)
             primary = row
         end
     end
-    table
+    rows
 end

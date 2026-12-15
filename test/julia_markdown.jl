@@ -2,6 +2,7 @@ using TestItemRunner
 
 @testmodule JuliaMarkdownFixtures begin
     import HTMX
+    import HTMXObjects
     using Test
 
     const gap = """
@@ -14,9 +15,23 @@ using TestItemRunner
     | Beta detail |||
     """
 
+    const paired = """
+    | Name | Group | | Deadline |
+    |---|:---:|---|---:|
+    | Beta | x | y | 30.11.2026 |
+    | beta detail ||||
+    | Alpha | x | y | 2026-01-15 |
+    | alpha detail ||||
+    | Gamma | x | y | rolling |
+    | Delta | x | y | 2026-05 |
+    | Epsilon | x | y | 2026-09 |
+    | Zeta | x | y | 2026-12 |
+    """
+
     function nodes(node, tag)
         out = HTMX.Node[]
         function visit(x)
+            x isa HTMXObjects._LabelledControl && return visit(x.control)
             x isa HTMX.Node || return
             HTMX.tag(x) === tag && push!(out, x)
             foreach(visit, HTMX.children(x))
@@ -90,37 +105,33 @@ end
         rendered = render_markdown(ast)
         @test repr("text/markdown", rendered) == repr("text/markdown", original)
         JuliaMarkdownFixtures.check_pairs!(rendered, positions)
-        tables = JuliaMarkdownFixtures.nodes(original, :table)
-        if all(t -> "htmxo-sortable-table" in split(get(HTMX.attrs(t), :class, "")), tables)
-            JuliaMarkdownFixtures.check_pairs!(original, positions)
-            @test repr("text/html", rendered) == repr("text/html", original)
-            @test repr("application/vnd.hyperview+xml", rendered) == repr("application/vnd.hyperview+xml", original)
-        end
+        @test HTMXObjects.to_markdown_string(rendered; report=true) ==
+              HTMXObjects.to_markdown_string(original; report=true)
         @test repr(ast) == before
         @test render_markdown(ast) !== rendered
 
         structural = JuliaMarkdownFixtures.structural!(HTMX.md_to_node(ast))
-        rendered_structure = JuliaMarkdownFixtures.structural!(render_markdown(ast))
-        for mime in ("text/html", "text/markdown", "application/vnd.hyperview+xml")
-            @test repr(mime, rendered_structure) == repr(mime, structural)
+        # Also exercise a converter which supplies the old click decoration.
+        decorated = HTMX.md_to_node(ast)
+        for th in JuliaMarkdownFixtures.nodes(decorated, :th)
+            HTMX.attrs(th)[:onclick] = "legacy()"
+            HTMX.attrs(th)[:class] = "u-pointer"
         end
-        plain_md = repr("text/markdown", structural)
-        for (t, table) in enumerate(JuliaMarkdownFixtures.nodes(structural, :table))
-            HTMXObjects._julia_markdown_table!(table, "fixture-$t")
-            first_html = repr("text/html", table)
-            @test HTMXObjects._julia_markdown_table!(table, "fixture-$t") === table
-            @test repr("text/html", table) == first_html
-            @test count(==("htmxo-sortable-table"), split(HTMX.attrs(table)[:class])) == 1
+        for converted in (structural, decorated)
+            result = HTMXObjects._julia_markdown_tables!(converted)
+            JuliaMarkdownFixtures.check_pairs!(result, positions)
+            for mime in ("text/html", "text/markdown", "application/vnd.hyperview+xml")
+                @test repr(mime, result) == repr(mime, rendered)
+            end
         end
-        @test repr("text/markdown", structural) == plain_md
-        for mime in ("text/html", "text/markdown", "application/vnd.hyperview+xml")
-            @test repr(mime, structural) == repr(mime, rendered)
-        end
-        for header in JuliaMarkdownFixtures.nodes(structural, :th)
+        @test count("htmxo-sortable-table", repr("text/html", rendered)) == length(positions)
+        for header in JuliaMarkdownFixtures.nodes(rendered, :th)
             if HTMXObjects._cell_span(header) == 1
                 @test count(==("u-pointer"), split(HTMX.attrs(header)[:class])) == 1
+                @test length(JuliaMarkdownFixtures.nodes(header, :button)) == Int(!isempty(HTMX.children(header)))
             else
                 @test !haskey(HTMX.attrs(header), :onclick)
+                @test isempty(JuliaMarkdownFixtures.nodes(header, :button))
             end
         end
     end
@@ -140,7 +151,8 @@ end
     @test length(headers) == 3
     @test HTMX.attrs(headers[2])[:colspan] == "2"
     @test !haskey(HTMX.attrs(headers[2]), :onclick)
-    @test occursin("sortTable(3,this)", HTMX.attrs(headers[3])[:onclick])
+    @test HTMX.attrs(headers[3])[:onclick] == "if(window.sortTable)sortTable(3,this)"
+    @test contains(repr("text/html", grouped), "htmxo-column-menu-toggle")
     @test HTMX.attrs(headers[2])[:align] == "center"
 
     body = only(JuliaMarkdownFixtures.nodes(render_markdown(Markdown.parse(sources[5])), :tbody))
@@ -157,6 +169,31 @@ end
     description = HTMXObjects._test_description((description=sources[3],))
     @test length(JuliaMarkdownFixtures.nodes(description, :table)) == 1
     @test occursin("sortTable(3,this)", repr("text/html", description))
+end
+
+@testitem "Julia Markdown counts primary rows and keys logical columns after spans" setup=[JuliaMarkdownFixtures] tags=[:unit, :markdown] begin
+    using HTMXObjects, Markdown
+    import HTMX
+    F = JuliaMarkdownFixtures
+    ast = Markdown.parse(F.paired)
+    rendered = render_markdown(ast)
+    html = repr("text/html", rendered)
+    @test contains(html, "6 of 6 rows match")
+    @test count("htmxo-sort-control", html) == 2
+    five = render_markdown(Markdown.parse(join(split(F.paired, '\n')[1:end-2], "\n")))
+    @test !contains(repr("text/html", five), "type=\"search\"")
+    rows = HTMX.children(only(F.nodes(rendered, :tbody)))
+    @test length(rows) == 8
+    @test HTMX.attrs(last(HTMX.children(rows[1])))[Symbol("data-sort-value")] == "20261130000000"
+    @test haskey(HTMX.attrs(last(HTMX.children(rows[5]))), Symbol("data-htmxo-missing"))
+    @test !haskey(HTMX.attrs(only(HTMX.children(rows[2]))), Symbol("data-sort-value"))
+    original = HTMX.md_to_node(ast)
+    @test repr("text/markdown", rendered) == repr("text/markdown", original)
+    @test HTMXObjects.to_markdown_string(rendered; report=true) ==
+          HTMXObjects.to_markdown_string(original; report=true)
+    hxml = repr("application/vnd.hyperview+xml", rendered)
+    @test contains(hxml, "beta detail") && contains(hxml, "alpha detail")
+    @test contains(hxml, "button htmxo-sort-control") && !contains(hxml, "HtmlOnly(")
 end
 
 @testitem "Julia Markdown pairing does not pad columns to their widest cell" tags=[:unit, :markdown] begin
@@ -189,12 +226,12 @@ end
         gap = render_markdown(Markdown.parse(JuliaMarkdownFixtures.gap))
         structural = HTMXObjects._julia_markdown_tables!(
             JuliaMarkdownFixtures.structural!(HTMX.md_to_node(ast)))
-        spans = render_markdown(Markdown.parse("| Name | Group | | Last |\n|---|---|---|---:|\n| Beta | x | y | 2 |\n| Alpha | x | y | 1 |"))
+        spans = render_markdown(Markdown.parse(JuliaMarkdownFixtures.paired))
         driver = h.script(Raw(raw"""
         window.addEventListener('load', () => {
           const out = {};
           const ids = Array.from(document.querySelectorAll('tbody tr[id]'), r => r.id);
-          out.unique = ids.length === 14 && new Set(ids).size === ids.length;
+          out.unique = ids.length === 18 && new Set(ids).size === ids.length;
           for (const id of ['decorated', 'repeat', 'structural', 'spans', 'gap']) {
             const table = document.querySelector('#' + id + ' table');
             const headers = table.tHead.rows[0].cells;
@@ -206,11 +243,20 @@ end
               out.gapIds = !alpha.id && !blank.id && !orphan.id && beta.id.startsWith('row-') &&
                 detail.id === 'detail-' + beta.id.slice(4);
             }
-            header.click(); out[id + 'Asc'] = order();
+            const button = header.querySelector('button.htmxo-sort-control');
+            button.click(); out[id + 'Asc'] = order();
             if (id === 'decorated') out.independent =
               document.querySelector('#repeat tbody tr').cells[0].textContent === 'Beta';
-            header.click(); out[id + 'Desc'] = order();
+            button.click(); out[id + 'Desc'] = order();
             out[id + 'Aria'] = header.getAttribute('aria-sort');
+            if (id === 'spans') {
+              const visible = () => Array.from(table.tBodies[0].rows).filter(r => !r.hidden)
+                .map(r => r.cells[0].textContent).join('|');
+              htmxoTableSearch(table, 'alpha');
+              out.filtered = visible();
+              htmxoTableSearch(table, '');
+              out.restored = visible();
+            }
           }
           const result = document.createElement('pre');
           result.id = 'result'; result.textContent = JSON.stringify(out);
@@ -239,13 +285,15 @@ end
                 @test data[id * "Desc"] == "Beta|beta detail|Alpha|alpha detail"
                 @test data[id * "Aria"] == "descending"
             end
-            @test endswith(data["gapAsc"], "Beta|Beta detail|Alpha")
+            @test occursin("Beta|Beta detail|Alpha", data["gapAsc"])
             @test occursin("Alpha|Beta|Beta detail", data["gapDesc"])
             for order in ("gapAsc", "gapDesc")
                 @test sort(split(data[order], '|')) == ["", "Alpha", "Alpha detail", "Beta", "Beta detail"]
             end
-            @test data["spansAsc"] == "Alpha|Beta"
-            @test data["spansDesc"] == "Beta|Alpha"
+            @test data["spansAsc"] == "Alpha|alpha detail|Delta|Epsilon|Beta|beta detail|Zeta|Gamma"
+            @test data["spansDesc"] == "Zeta|Beta|beta detail|Epsilon|Delta|Alpha|alpha detail|Gamma"
+            @test data["filtered"] == "Alpha|alpha detail"
+            @test data["restored"] == data["spansDesc"]
         end
     end
 end

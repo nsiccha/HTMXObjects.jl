@@ -61,12 +61,12 @@ end
     @test !contains(html, "htmxo-table-toolbar") && !contains(html, "type=\"search\"")
     headers = F.nodes(rendered, :th)
     for (i, th) in enumerate(headers)
-        @test F.attr(th, :onclick) == "sortTable($(i - 1), this)"
+        @test F.attr(th, :onclick) == "if(window.sortTable)sortTable($(i - 1),this)"
         @test "u-pointer" in F.classes(th)
         button = only(F.nodes(th, :button))
         @test "htmxo-sort-control" in F.classes(button)
         @test F.attr(button, :type) == "button"
-        @test F.attr(button, :onclick) == "event.stopPropagation(); sortTable($(i - 1), this.closest('th'))"
+        @test F.attr(button, :onclick) == "event.stopPropagation(); if(window.sortTable)sortTable($(i - 1),this.closest('th'))"
         @test only(HTMX.children(button)) == ("Name", "Value", "Notes")[i]
     end
     # CommonMark.jl reads a plain `---` as left-aligned; header and cells keep
@@ -134,7 +134,7 @@ end
     @test D("30.11.2026") == D("2026-11-30") == D("30 Nov 2026") == D("Nov 30, 2026") == D("30. November 2026")
     @test D("2026-11") == D("2026-11-01") && D("2026-11-30T12:30") > D("2026-11-30")
     @test D("1. Mär 2026") == D("2026-03-01") && D("Dez 5, 2026") == D("2026-12-05")
-    @test all(isnothing, D.(["rolling", "", "2026-13-01", "31.02.2026", "Monday"]))
+    @test all(isnothing, D.(["rolling", "", "2026-13-01", "2026-01-00", "31.02.2026", "Monday"]))
 
     t = render_markdown(F.TENDERS)
     rows = F.nodes(only(F.nodes(t, :tbody)), :tr)

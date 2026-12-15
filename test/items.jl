@@ -9410,7 +9410,7 @@ end
     @test contains(table, "<thead>")
     # The header is its column's sort button and keeps its alignment
     # (test/markdown_tables.jl).
-    @test contains(table, "<th style=\"text-align: left\" onclick=\"sortTable(0, this)\" class=\"u-pointer\"><button type=\"button\" class=\"htmxo-sort-control\"")
+    @test contains(table, "<th style=\"text-align: left\" onclick=\"if(window.sortTable)sortTable(0,this)\" class=\"u-pointer\"><button type=\"button\" class=\"htmxo-sort-control\"")
     @test contains(table, ">a</button></th>")
     @test contains(table, "<td style=\"text-align: right\">2</td>")
 
