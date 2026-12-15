@@ -14497,8 +14497,21 @@ url_params_script() = h.script(Raw(raw"""
         c.value = v;
         if (c.value !== v) { c.value = old; cannot(c, p, v); }
       });
+      var lists = new Set();
+      radios.forEach(function (c) {
+        var list = c.closest('[data-htmxo-choice-loads]');
+        if (list && list.__htmxoChoices) lists.add(list);
+      });
+      lists.forEach(function (list) {
+        list.__htmxoChoices.offer([v]).forEach(function (c) {
+          if (!radios.includes(c)) radios.push(c);
+        });
+      });
       var hits = radios.filter(function (c) { return c.value === v; });
-      if (hits.length) hits.forEach(function (c) { c.checked = true; });
+      if (hits.length) {
+        hits.forEach(function (c) { c.checked = true; });
+        lists.forEach(function (list) { list.__htmxoChoices.sync(); });
+      }
       else if (radios.length) cannot(radios[0], p, v);
     });
   }
@@ -37140,10 +37153,12 @@ only when the reader reaches for one of them.
 the options arrive. A plain `value` is its own label; `nothing` or `""` chooses
 nothing. The chosen option is drawn as a row of the list, so the field submits,
 validates, drives `show_when` and reads in `?plain` without any request, as an
-inline list does. Once the options arrive, the list is the inline list:
-the same rows, search, keyboard and filled chosen row. A chosen value that the
-answer no longer lists stays chosen, listed first. Only listed values can be
-chosen.
+inline list does. Readers can type while the answer loads. Search covers all
+labels and help text, ignoring case and accents. Long answers share a search
+index and each list draws nearby matches as the reader scrolls or uses the
+arrow keys. The form keeps its selected values even outside that window.
+Read the form for its values and the answer for the full set of options.
+A chosen value missing from the answer stays chosen, listed first.
 
 `required=true` refuses an empty submit before the options arrive too, and
 opens the list. If the options cannot load, the list says so where they would
@@ -41749,10 +41764,11 @@ input and at-least-one validity of checkbox groups in sync.
 A list whose options load from an address
 ([`choice_list(nv, url)`](@ref choice_list)) asks it, with htmx, the first
 time the reader points at or focuses the list, or at the latest opens it. The script
-asks each address once per page and parses its answer once; each list naming
-it copies the rows in when it first opens, giving them its name, its kind
-(radio or checkbox) and its chosen state. A list open while they load shows
-them when they arrive. If they cannot load, every list naming the address
+asks each address once per page and parses its answer once. Each list gives
+its rows its own name, kind (radio or checkbox) and chosen state. For long
+answers only nearby matches and controls needed for form state stay on the
+page. A list open while they load applies the current search when they
+arrive. If they cannot load, every list naming the address
 says so in place of the rows, and the next one to open asks again.
 """
 choice_list_script() = _dom_membership_script(raw"""
@@ -41787,9 +41803,213 @@ choice_list_script() = _dom_membership_script(raw"""
   function activeOption(p) {
     return p.panel.querySelector('.htmxo-choice-option.htmxo-choice-active');
   }
-  function highlight(p, option) {
-    optionsOf(p).forEach(function(o) { o.classList.toggle('htmxo-choice-active', o === option); });
-    if (option && p.panel.matches(':popover-open')) option.scrollIntoView({block: 'nearest'});
+  function highlight(p, option, reveal) {
+    var old = activeOption(p);
+    if (old && old !== option) old.classList.remove('htmxo-choice-active');
+    if (option) option.classList.add('htmxo-choice-active');
+    if (option && reveal !== false && p.panel.matches(':popover-open')) option.scrollIntoView({block: 'nearest'});
+  }
+  // Only a long answer needs a window. Keep the template and folded text
+  // shared, but never share inputs, the query or the keyboard position.
+  var batch = 24;
+  function indexRow(row) {
+    var c = row.firstElementChild, group = row.parentElement;
+    return {row: row, text: fold(row.textContent), value: c.value, disabled: c.disabled,
+            heading: group.classList.contains('htmxo-choice-group') ? group.firstElementChild : null};
+  }
+  function windowChoices(p, records, drawn, makeRow) {
+    var box = p.panel.querySelector('.htmxo-choice-options'), live = new Map();
+    var matches, blocks, active, observer, positions = new Int32Array(records.length);
+    var first = records.findIndex(function(r) { return !r.disabled; });
+    box.id = p.panel.id + '-options';
+    box.setAttribute('role', 'listbox');
+    box.setAttribute('aria-label', p.panel.getAttribute('aria-label'));
+    if (p.list.hasAttribute('data-htmxo-multiple')) box.setAttribute('aria-multiselectable', 'true');
+    p.search.setAttribute('role', 'combobox');
+    p.search.setAttribute('aria-controls', box.id);
+    p.search.setAttribute('aria-expanded', 'true');
+
+    // Keep real controls in answer order, including filtered selections,
+    // reset defaults and the first enabled control for native validation.
+    function rowAt(i) {
+      if (!live.has(i)) {
+        var record = records[i], row = makeRow(record.row.cloneNode(true), drawn.get(record.value));
+        row.id = box.id + '-' + i;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-disabled', record.disabled);
+        row.setAttribute('aria-selected', radioOf(row).checked);
+        row.__choiceIndex = i;
+        live.set(i, row);
+      }
+      return live.get(i);
+    }
+    function retain(i, row) {
+      var c = radioOf(row);
+      return i === first || c.checked || c.defaultChecked;
+    }
+    if (first >= 0) rowAt(first);
+    if (drawn.size) records.forEach(function(r, i) {
+      if (drawn.has(r.value)) rowAt(i);
+    });
+    drawn.clear();
+    // A block's children are always in source order. The browser does the
+    // scrolling, wrapping and anchoring. Only unseen blocks use an estimate.
+    function paint(block, show) {
+      var indices = Array.from(block.querySelectorAll('.htmxo-choice-option'), function(row) {
+        return row.__choiceIndex;
+      });
+      var start = block.start, end = Math.min(start + batch, matches.length);
+      if (show) {
+        var slice = matches.slice(start, end);
+        indices = indices.length ? Array.from(new Set(indices.concat(slice))).sort(function(a, b) { return a - b; }) : slice;
+      }
+      var content = document.createDocumentFragment();
+      indices.forEach(function(i) {
+        var row = rowAt(i), pos = positions[i], visible = show && matches[pos] === i;
+        if (!visible && !retain(i, row)) { live.delete(i); return; }
+        row.classList.toggle('htmxo-choice-out', !visible);
+        if (visible) {
+          row.setAttribute('aria-posinset', pos + 1);
+          row.setAttribute('aria-setsize', matches.length);
+          var heading = records[i].heading;
+          if (heading && (!pos || records[matches[pos-1]].heading !== heading))
+            content.appendChild(heading.cloneNode(true));
+        }
+        content.appendChild(row);
+      });
+      block.replaceChildren(content);
+      block.mounted = show;
+      if (show) block.style.height = '';
+    }
+    function blockAt(pos) { return blocks[Math.min(blocks.length - 1, Math.floor(pos / batch))]; }
+    function mount(pos) {
+      var block = blockAt(pos);
+      if (!block.mounted) paint(block, true);
+    }
+    function observe(entries) {
+      if (!p.panel.matches(':popover-open')) return;
+      var bottom = box.scrollTop > 0 && box.scrollTop + box.clientHeight >= box.scrollHeight - 1;
+      entries.forEach(function(entry) {
+        var block = entry.target;
+        if (block.parentNode !== box || entry.isIntersecting === block.mounted) return;
+        if (!entry.isIntersecting) {
+          if (block.contains(document.activeElement) || block === blockAt(active)) return;
+          block.style.height = entry.boundingClientRect.height + 'px';
+        }
+        paint(block, entry.isIntersecting);
+      });
+      if (bottom) box.scrollTop = box.scrollHeight;
+    }
+    observer = new IntersectionObserver(observe, {root: box, rootMargin: '240px 0px'});
+    function select(pos, reveal) {
+      // Recheck the previously active block when focus moves on. It
+      // might have left the viewport while the reader was scrolling.
+      if (active >= 0 && blockAt(active) !== blockAt(pos)) {
+        observer.unobserve(blockAt(active));
+        observer.observe(blockAt(active));
+      }
+      active = pos;
+      if (pos < 0) { p.search.removeAttribute('aria-activedescendant'); return; }
+      mount(pos);
+      var row = rowAt(matches[pos]);
+      p.search.setAttribute('aria-activedescendant', row.id);
+      highlight(p, row, reveal);
+      return row;
+    }
+    function next(pos, step) {
+      for (; pos >= 0 && pos < matches.length; pos += step)
+        if (!records[matches[pos]].disabled) return pos;
+      return -1;
+    }
+    function filter(q) {
+      observer.disconnect();
+      active = -1;
+      matches = [];
+      for (var i = 0; i < records.length; i++) {
+        positions[i] = matches.length;
+        if (!q || records[i].text.includes(q)) matches.push(i);
+      }
+      var fragment = document.createDocumentFragment(), chosen = -1;
+      blocks = [];
+      for (var start = 0; start < Math.max(1, matches.length); start += batch) {
+        var block = document.createElement('div');
+        block.start = start;
+        block.mounted = false;
+        block.style.height = Math.min(batch, matches.length - start) * 3 + 'em';
+        blocks.push(block);
+        fragment.appendChild(block);
+        observer.observe(block);
+      }
+      var keep = [];
+      live.forEach(function(row, i) {
+        if (retain(i, row)) keep.push(i);
+        else live.delete(i);
+      });
+      keep.sort(function(a, b) { return a - b; }).forEach(function(i) {
+        var row = rowAt(i);
+        if (!q && chosen < 0 && radioOf(row).checked && !records[i].disabled) chosen = positions[i];
+        row.classList.remove('htmxo-choice-active');
+        row.classList.add('htmxo-choice-out');
+        blockAt(positions[i]).appendChild(row);
+      });
+      box.scrollTop = 0;
+      var pos = chosen >= 0 ? chosen : next(0, 1);
+      if (matches.length) mount(Math.max(0, pos));
+      box.replaceChildren(fragment);
+      select(pos, pos > 0);
+      p.panel.querySelector('.htmxo-choice-empty').hidden = matches.length > 0;
+    }
+    function key(e) {
+      var field = e.target === p.search, row = e.target.closest('.htmxo-choice-option');
+      var pos = field ? active : row && positions[row.__choiceIndex];
+      if (pos == null) return;
+      var tab = !field && e.key === 'Tab' && e.target.type === 'checkbox';
+      if (tab || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        var step = (tab ? e.shiftKey : e.key === 'ArrowUp') ? -1 : 1;
+        var to = next(pos + step, step);
+        if (tab && to < 0) return;
+        e.preventDefault();
+        if (to < 0) return;
+        var target = select(to);
+        if (!field) {
+          radioOf(target).focus();
+          if (e.target.type === 'radio') radioOf(target).click();
+        }
+      } else if (field && e.key === 'Enter') {
+        e.preventDefault();
+        if (active >= 0) choose(p, rowAt(matches[active]));
+      } else if (field && e.key === 'Escape') {
+        e.preventDefault();
+        close(p, true);
+      }
+    }
+    // A programmatic selection can target a row the reader never scrolled
+    // to. Supply those controls before the normal form routines read them.
+    function offer(values) {
+      var wanted = new Set(values), controls = [], block, before;
+      records.forEach(function(r, i) {
+        if (!wanted.has(r.value) || r.disabled) return;
+        var row = rowAt(i);
+        controls.push(radioOf(row));
+        if (row.parentNode) return;
+        var target = blockAt(positions[i]);
+        if (target !== block) { block = target; before = block.firstElementChild; }
+        while (before && !(before.__choiceIndex > i)) before = before.nextElementSibling;
+        row.classList.add('htmxo-choice-out');
+        block.insertBefore(row, before);
+      });
+      return controls;
+    }
+    function refresh() {
+      live.forEach(function(row, i) {
+        if (row.classList.contains('htmxo-choice-out') && !retain(i, row)) {
+          row.remove();
+          live.delete(i);
+        } else row.setAttribute('aria-selected', radioOf(row).checked);
+      });
+    }
+    p.list.__htmxoChoices = {filter: filter, key: key, offer: offer, refresh: refresh,
+                             sync: function() { sync(p.list); }};
   }
   // The search narrows the list. A filtered-out option is hidden by a class,
   // not the `hidden` attribute: the page runtimes skip controls inside
@@ -41797,7 +42017,9 @@ choice_list_script() = _dom_membership_script(raw"""
   window.htmxoChoiceFilter = function(search) {
     var list = listOf(search);
     if (!list) return;
-    var p = partsOf(list), q = fold(search.value.trim()), shown = 0;
+    var p = partsOf(list), q = fold(search.value.trim());
+    if (list.__htmxoChoices) return list.__htmxoChoices.filter(q);
+    var shown = 0;
     optionsOf(p).forEach(function(o) {
       var out = q !== '' && fold(o.textContent).indexOf(q) < 0;
       o.classList.toggle('htmxo-choice-out', out);
@@ -41830,8 +42052,8 @@ choice_list_script() = _dom_membership_script(raw"""
   // holds only its chosen rows until the reader first points at or focuses
   // it, at the latest until it opens; then its loader, an htmx GET, asks the
   // address. Each address is asked once per page and its answer parsed once;
-  // every list naming it takes a copy of the rows when it opens.
-  var loads = {};
+  // lists take their own copies of the rows they need.
+  var loads = Object.create(null);
   function loaderOf(list) {
     return list.querySelector('.htmxo-choice-panel > .htmxo-choice-loading');
   }
@@ -41850,7 +42072,7 @@ choice_list_script() = _dom_membership_script(raw"""
     }
     var load = loads[url];
     if (load && load.rows) {
-      if (opening) fill(partsOf(list), load.rows);
+      if (opening) { fill(partsOf(list), load); return true; }
       return;
     }
     // A failed address is asked again when a list sharing it opens.
@@ -41902,6 +42124,12 @@ choice_list_script() = _dom_membership_script(raw"""
     if (!xhr || !xhr.status) return {state: 'pending'};
     return {state: xhr.status >= 200 && xhr.status < 300 ? 'success' : 'failure'};
   }
+  // hx-swap="none" still lets htmx parse a fragment for out-of-band
+  // swaps. Only the loader consumes this answer, in afterRequest below.
+  document.addEventListener('htmx:beforeSwap', function(e) {
+    var d = e.detail || {}, source = d.requestConfig && d.requestConfig.elt;
+    if (source && source.classList && source.classList.contains('htmxo-choice-loading')) d.shouldSwap = false;
+  }, true);
   function answered(e) {
     var d = e.detail || {}, loader = d.elt;
     if (!loader || !loader.classList || !loader.classList.contains('htmxo-choice-loading')) return;
@@ -41922,61 +42150,76 @@ choice_list_script() = _dom_membership_script(raw"""
       if (failed(url, outcome.text, answer)) d.htmxoFailureShown = true;
       return;
     }
-    loads[url] = {rows: rows};
+    var options = rows.querySelectorAll('.htmxo-choice-option');
+    loads[url] = {rows: rows, records: options.length > 4 * batch ? Array.from(options, indexRow) : null};
     eachLoader(url, function(l) {
       var panel = l.parentNode;
       if (!panel.matches(':popover-open')) return;
       var p = partsOf(listOf(panel));
-      fill(p, rows);
-      window.htmxoChoiceFilter(p.search);
-      place(p);
+      fill(p, loads[url]);
     });
   }
   ['htmx:afterRequest', 'htmx:sendError', 'htmx:timeout'].forEach(function(name) {
     document.addEventListener(name, answered);
   });
-  // A list takes its own copy of the rows: each input gets the list's name
-  // and kind, a row the page drew for a chosen option gives way to its copy,
-  // which keeps its state, and a chosen option the answer no longer lists
-  // stays, first.
-  function fill(p, rows) {
+  // The response supplies the label and disabled state, the page supplies
+  // the current and reset values. Stale choices stay at the front.
+  function fill(p, load) {
     var list = p.list, multiple = list.hasAttribute('data-htmxo-multiple');
     var name = list.getAttribute('data-htmxo-choice-name');
     var required = !multiple && list.getAttribute('data-htmxo-required') === 'true';
-    var box = p.panel.querySelector('.htmxo-choice-options'), drawn = {};
-    optionsOf(p).forEach(function(o) { drawn[radioOf(o).value] = o; });
-    var copy = rows.cloneNode(true);
-    copy.querySelectorAll('.htmxo-choice-option > input').forEach(function(c) {
+    var box = p.panel.querySelector('.htmxo-choice-options'), drawn = new Map();
+    optionsOf(p).forEach(function(o) { drawn.set(radioOf(o).value, o); });
+    function makeRow(row, own) {
+      var c = radioOf(row);
       c.type = multiple ? 'checkbox' : 'radio';
       c.name = name;
       c.required = required;
-      var own = drawn[c.value];
-      if (!own) return;
-      var was = radioOf(own);
-      c.defaultChecked = was.defaultChecked;
-      c.checked = was.checked && !c.disabled;
-      own.remove();
-    });
-    box.querySelectorAll('.htmxo-choice-placeholder').forEach(function(c) { c.remove(); });
-    box.querySelectorAll('.htmxo-choice-group').forEach(function(g) {
-      if (!g.querySelector('.htmxo-choice-option')) g.remove();
-    });
-    while (copy.firstChild) box.appendChild(copy.firstChild);
+      if (own) {
+        var was = radioOf(own);
+        c.defaultChecked = was.defaultChecked && !c.disabled;
+        c.checked = was.checked && !c.disabled;
+      }
+      return row;
+    }
+    if (load.records) {
+      var stale = new Map(drawn);
+      if (stale.size) load.records.forEach(function(r) { stale.delete(r.value); });
+      var records = stale.size ? Array.from(stale.values(), indexRow).concat(load.records) : load.records;
+      windowChoices(p, records, drawn, makeRow);
+    } else {
+      var copy = load.rows.cloneNode(true);
+      copy.querySelectorAll('.htmxo-choice-option').forEach(function(row) {
+        var own = drawn.get(radioOf(row).value);
+        makeRow(row, own);
+        if (own) own.remove();
+      });
+      box.querySelectorAll('.htmxo-choice-placeholder').forEach(function(c) { c.remove(); });
+      box.querySelectorAll('.htmxo-choice-group').forEach(function(g) {
+        if (!g.querySelector('.htmxo-choice-option')) g.remove();
+      });
+      while (copy.firstChild) box.appendChild(copy.firstChild);
+    }
     list.__htmxoChoiceFilled = true;
     loaderOf(list).hidden = true;
+    window.htmxoChoiceFilter(p.search);
     if (multiple) syncMultiple(list);
     sync(list);
+    list.dispatchEvent(new Event('htmxo:choices-ready', {bubbles: true}));
   }
   var shown = null;
-  function follow() { if (shown) place(shown); }
+  // Loading, filtering or wrapping can resize a panel above its field.
+  var resize = new ResizeObserver(function() { if (shown) place(shown); });
+  function follow(e) {
+    if (shown && (e.target === window || !shown.panel.contains(e.target))) place(shown);
+  }
   document.addEventListener('beforetoggle', function(e) {
     var panel = e.target;
     if (!panel.classList || !panel.classList.contains('htmxo-choice-panel')) return;
     if (e.newState !== 'open') return;
     var p = partsOf(listOf(panel));
-    need(p.list, true);
     p.search.value = '';
-    window.htmxoChoiceFilter(p.search);
+    if (!need(p.list, true)) window.htmxoChoiceFilter(p.search);
     // Where it opens, before it is first drawn; `toggle` corrects the side.
     place(p);
   }, true);
@@ -41988,10 +42231,12 @@ choice_list_script() = _dom_membership_script(raw"""
     window.removeEventListener('scroll', follow, true);
     window.removeEventListener('resize', follow);
     if (!open) {
+      resize.unobserve(panel);
       if (shown && shown.panel === panel) shown = null;
       return;
     }
     shown = p;
+    resize.observe(panel);
     place(p);
     window.addEventListener('scroll', follow, true);
     window.addEventListener('resize', follow);
@@ -42029,6 +42274,7 @@ choice_list_script() = _dom_membership_script(raw"""
   // A multiple choice shows its count and every selected label, wrapped.
   function sync(list) {
     var p = partsOf(list), option = checkedOption(p);
+    if (list.__htmxoChoices) list.__htmxoChoices.refresh();
     var label = option ? option.querySelector('.htmxo-choice-label').textContent : '';
     if (list.hasAttribute('data-htmxo-multiple')) {
       var labels = optionsOf(p).filter(function(o) {
@@ -42062,7 +42308,9 @@ choice_list_script() = _dom_membership_script(raw"""
     var t = e.target, list = t && t.classList ? listOf(t) : null;
     if (!list) return;
     var p = partsOf(list);
+    if (list.__htmxoChoices && t !== p.field) return list.__htmxoChoices.key(e);
     if (t === p.search) {
+      if (!['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(e.key)) return;
       var options = reachable(p), at = options.indexOf(activeOption(p));
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -42095,7 +42343,14 @@ choice_list_script() = _dom_membership_script(raw"""
   // a radio it can focus, so the list opens.
   document.addEventListener('invalid', function(e) {
     var list = listOf(e.target);
-    if (list) open(partsOf(list));
+    if (list) {
+      var p = partsOf(list);
+      open(p);
+      if (list.__htmxoChoices && p.search.value) {
+        p.search.value = '';
+        window.htmxoChoiceFilter(p.search);
+      }
+    }
   }, true);
   // A page restored from the back/forward cache keeps its checked radios.
   var multipleChoices = window.__htmxoDomMembers('[data-htmxo-multiple]', ['data-htmxo-multiple']);
@@ -45390,7 +45645,14 @@ semantic_follow_script() = h.script(Raw(raw"""
   // it loads. Where the server did, the controls already show them and this
   // changes nothing.
   var applying = false;
+  function offerChoices(owner, name, wanted) {
+    owner.querySelectorAll('[data-htmxo-choice-loads]').forEach(function(list) {
+      if (list.__htmxoChoices && list.getAttribute('data-htmxo-choice-name') === name)
+        list.__htmxoChoices.offer(wanted);
+    });
+  }
   function setControls(owner, name, wanted, changed) {
+    offerChoices(owner, name, wanted);
     Array.prototype.forEach.call(controlsOf(owner), function(c) {
       if (fieldName(c) !== name || PRESSED.test(c.type)) return;
       if (emptyMarker(c)) {
@@ -45426,6 +45688,7 @@ semantic_follow_script() = h.script(Raw(raw"""
   // Clearing that control would leave it empty while results use its default.
   function offeredAddressValues(form, name, wanted, notice) {
     if (notice && notice.hasAttribute('data-htmxo-empty-domain')) return null;
+    offerChoices(form, name, wanted);
     var choice = false, offered = false, equivalent = null;
     var kind = notice && notice.dataset.htmxoChoiceNumber;
     var number = wanted.length === 1 ? choiceNumber(wanted[0], kind) : null;
@@ -46086,10 +46349,11 @@ semantic_follow_script() = h.script(Raw(raw"""
     var sets = page.querySelectorAll(selector);
     return sets.length === 1 ? sets[0] : null;
   }
-  function pageControls(name, tabset) {
+  function pageControls(name, tabset, wanted) {
     var found = [];
     Array.prototype.forEach.call(document.forms, function(form) {
       if (!form.matches('.htmxo-semantic-context, .htmxo-semantic-inputs, [data-htmxo-address]')) return;
+      if (wanted) offerChoices(form, name, wanted);
       Array.prototype.forEach.call(form.elements, function(c) {
         if (fieldName(c) === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
       });
@@ -46097,7 +46361,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     return found;
   }
   function setInput(name, values, tabset) {
-    var controls = pageControls(name, tabset), first = controls[0], value = values[0];
+    var controls = pageControls(name, tabset, values), first = controls[0], value = values[0];
     if (!first) return false;
     // A setting is the reader's choice, even of the value a field already
     // shows as its computed default.
@@ -46202,7 +46466,10 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (found.length) settleWanted();
   }
   document.addEventListener('htmx:load', function(e) { collectWanted(e.target); });
-  document.addEventListener('htmx:afterSettle', function() { if (wanted.size) settleWanted(); });
+  // The choice loader consumes its own answer without an htmx swap.
+  ['htmx:afterSettle', 'htmxo:choices-ready'].forEach(function(name) {
+    document.addEventListener(name, function() { if (wanted.size) settleWanted(); });
+  });
   // A page's Reset (`semantic_app(…; reset)`): every input of the forms the
   // button names (`data-htmxo-reset`) takes what the page shows when its
   // address names nothing (`data-htmxo-address`, or `data-htmxo-defaults` on

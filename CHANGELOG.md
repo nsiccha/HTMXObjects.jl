@@ -132,6 +132,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.293
+
+- Long `choice_list(nv, url)` fields share a search index for each
+  `choice_options` answer. Readers can type while the list loads and browse
+  every match by scrolling or using the keyboard. The panel now contains
+  nearby matches and controls needed for form state. Read the answer to
+  enumerate all options. Single and multiple selections still submit in
+  list order, including choices outside the visible results.
+
 ## 0.1.292
 
 - Searchable tables (`sortable_table`, `master_detail_table`, and `render_table`)

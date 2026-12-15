@@ -251,6 +251,10 @@ end
         options = [(value="a", label="Äpfel"), (value="b", label="Birnen"), (value="c", label="Kirschen", group="Steinobst"),
                    (value="d", label="Datteln", help="getrocknet"), (value="e", label="Eicheln", disabled=true),
                    (value="f", label="Feigen")]
+        long = [(value="v$i", label=i == 1001 ? "Öl" : "Item $i", disabled=i == 25,
+                 help=i == 1001 ? "Küche" : repeat("More information ", i % 4 + 1),
+                 group=i < 500 ? "First" : "Second") for i in 1:1001]
+        long_answer = repr("text/html", choice_options(long))
         receipt = Channel{String}(1)
         asked = String[]
         driver = h.script(Raw(raw"""
@@ -348,6 +352,52 @@ end
             const all = await requests();
             if (all.filter(x => x === '/broken').length !== 2 || all.filter(x => x === '/opts').length !== 1)
               fail('asked: ' + JSON.stringify(all));
+            parts(d).panel.hidePopover();
+
+            const large = list('large'), other = list('other'), p = parts(large);
+            const box = large.querySelector('.htmxo-choice-options');
+            const active = () => document.getElementById(p.search.getAttribute('aria-activedescendant'));
+            const value = () => new FormData(form).get('single');
+            const events = [];
+            for (const name of ['input', 'change']) large.addEventListener(name, e => events.push(e.type));
+            // The input can run before the answer. Only the last row's help matches.
+            large.style.cssText = 'position:fixed;bottom:8px;left:8px;width:300px';
+            p.field.click();
+            type(large, 'KUCHE');
+            await until(() => p.loader.hidden && active(), 'search during load');
+            const aligned = () => Math.abs(p.panel.getBoundingClientRect().bottom + 2 -
+                                           p.field.getBoundingClientRect().top) < 2;
+            await until(aligned, 'position above the field after loading');
+            if (shown(large) !== 'v1001' || active().ariaSetSize !== '1' ||
+                box.querySelector('.htmxo-choice-heading').textContent !== 'Second' || value() !== 'v1')
+              fail('filtered group or offscreen selection');
+            key(p.search, 'Enter');
+            if (value() !== 'v1001' || p.field.title !== 'Öl' || events.join() !== 'input,change')
+              fail('choosing the last match');
+            p.field.click();
+            await until(() => box.scrollTop > 0, 'reopen on the selection');
+            if (active().ariaPosInSet !== '1001' || active().ariaSetSize !== '1001' || inputs(large).length > 100)
+              fail('position in the full list');
+            type(large, 'Item');
+            for (let i = 0; i < 24; i++) key(p.search, 'ArrowDown');
+            if (active().querySelector('input').value !== 'v26') fail('arrow past disabled row');
+            key(p.search, 'ArrowUp');
+            if (active().querySelector('input').value !== 'v24') fail('arrow back across boundary');
+            type(large, 'absent');
+            if (active() || p.empty.hidden || !form.checkValidity() || value() !== 'v1001') fail('zero matches');
+            await until(aligned, 'position above the field after filtering');
+            type(large, 'Item');
+            box.scrollTop = box.scrollHeight;
+            await until(() => shown(large).split(',').includes('v1000'), 'scroll to the end');
+            if (inputs(large).length > 100 || value() !== 'v1001') fail('scroll discarded a choice');
+            box.querySelector('input[value="v1000"]').closest('label').click();
+            await until(() => !open(large), 'close after click');
+            if (value() !== 'v1000') fail('click after scrolling');
+            parts(other).field.click();
+            if (!shown(other).startsWith('missing,') || new FormData(form).get('stale') !== 'missing' ||
+                (await requests()).filter(x => x === '/long').length !== 1) fail('shared answer and stale value');
+            form.reset();
+            await until(() => value() === 'v1' && p.field.title === 'Item 1', 'reset outside the window');
             await fetch('/complete?status=passed');
           } catch (error) {
             await fetch('/complete?status=' + encodeURIComponent(String(error)));
@@ -361,6 +411,8 @@ end
                     h.div(; id="a")(choice_list((; agent="b"), "/opts"; label="A")),
                     h.div(; id="b")(choice_list("other", "/opts"; label="B", required=true)),
                     h.div(; id="c")(choice_list((; many=["a"]), "/opts"; label="C", multiple=true)),
+                    h.div(; id="large")(choice_list((; single="v1"), "/long"; label="Single", required=true)),
+                    h.div(; id="other")(choice_list((; stale=["missing"]), "/long"; label="Other", multiple=true)),
                     h.div(; id="d")(choice_list((; broken="x"), "/broken"; label="D"))),
                 h.button("Send"; type="submit")),
             driver)
@@ -382,6 +434,7 @@ end
                 return HTTP.Response(204)
             end
             push!(asked, String(req.target))
+            path == "/long" && return HTTP.Response(200, ["Content-Type" => "text/html"], long_answer)
             if path == "/opts"
                 sleep(0.3)  # long enough for the open list to show that it loads
                 return HTTP.Response(200, ["Content-Type" => "text/html"], repr("text/html", choice_options(options)))

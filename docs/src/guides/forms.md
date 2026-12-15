@@ -307,17 +307,17 @@ checks = (
 foreach(println, pairs(checks))
 ```
 
-The page carries only the chosen option, drawn as a row of the list, so the
-field shows its label, submits, validates and reads in Markdown before any
-request. Pass `value=agent => label` (or a record) when the label is not the
-value itself. The list asks the address the first time the reader points at or
-focuses it, at the latest when it opens. Every list on the page naming the same
-address shares one request and one parsed answer, and each copies the rows in
-when it first opens. From then on it is the inline list: the same search,
-keyboard and filled chosen row, single or `multiple=true`. A `required` list
-with nothing chosen still refuses an empty submit and opens. If the address
-fails, the list says so where its options would be and asks again the next
-time it opens.
+The page carries only the chosen rows. The field displays, submits, validates
+and reads in Markdown before any request. Pass `value=agent => label` or a
+record to show a separate label. A `required` list opens on an empty submit.
+
+The first hover, focus or opening starts one request shared by every list
+using that address. Readers can type while it loads. Search covers every
+label and help text, ignoring case and accents. For long answers the lists
+share a search index. Each draws nearby matches as you scroll or use the
+arrow keys. Selections stay in the form even when out of view, including
+with `multiple=true`. Read the answer for the full list of options. A failed
+request shows an error in the list and retries on the next opening.
 
 The request is an ordinary htmx GET that inherits no values, so a static export
 maps the address as it maps any fragment, and `export_site` writes its answer.
