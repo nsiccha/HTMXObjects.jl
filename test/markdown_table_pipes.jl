@@ -11,14 +11,14 @@
     cell(src) = "| a |\n|---|\n| $src |\n"
 
     # The spec's example and the reported formula, in header and body cells.
-    # (A header cell's other attributes are the sort handler's business.)
+    # (A header cell's label sits in its sort button.)
     spec = "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |\n"
-    @test contains(html(spec), ">f|oo</th>")
+    @test contains(html(spec), ">f|oo</button></th>")
     @test contains(html(spec), "<td style=\"text-align: left\">b <code>|</code> az</td>")
     @test contains(html(spec), "<td style=\"text-align: left\">b <strong>|</strong> im</td>")
     @test contains(html(cell("`(1 + age \\|p\\| subjID)`"); math=false),
         "<code>(1 + age |p| subjID)</code>")
-    @test contains(html("| `h\\|d` |\n|---|\n| x |\n"), "><code>h|d</code></th>")
+    @test contains(html("| `h\\|d` |\n|---|\n| x |\n"), "><code>h|d</code></button></th>")
     @test contains(html(cell("**`p\\|q`**")), "<strong><code>p|q</code></strong>")
     # The parser's tree carries GFM's literal, so any renderer sees it.
     @test contains(CommonMark.html(markdown_parser()(cell("`a\\|b`"))), "<code>a|b</code>")

@@ -123,6 +123,31 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.288
+
+- A GFM pipe table from `render_markdown(text)`, `render_markdown(::CommonMark.Node)`
+  and so `SemanticProse` is a `sortable_table`, as the KB's own tables are.
+  Each header over one column holds a `<button class="htmxo-sort-control">`
+  with the header's markup, so Tab reaches it and Enter or Space sorts. A
+  table of 6 or more body rows has the search field with its live count. A
+  column of dates or numbers sorts by value, through a `data-sort-value` on
+  its cells (`30.11.2026`, `Nov 30, 2026`, `€1.2M`, `450k`, `2,5 Mio`), and a
+  cell without a value (blank, or `TBD` in such a column) is marked
+  `data-htmxo-missing` and sorts after the values in both directions. A
+  table of 4 or more columns has the *Columns* menu, rows are striped, and
+  the header stays in view, as on every `sortable_table`; there is no CSV
+  button. A header holding a link, or no text, keeps its click-to-sort
+  handler. Alignment stays an inline style on header and cells.
+  **Changed markup:** the HTML and HXML of every such table (a sort button
+  in each header, the toolbar, `class="striped htmxo-sortable-table"`). The
+  Markdown (`?plain`, `pdf_report`) is unchanged. A renderer that overrides
+  `markdown_node` for `CommonMark.Table` still gets plain tables; the
+  `TableCell` method no longer puts the sort handler on a header cell, the
+  `Table` method does.
+- HXML shows the content of `html_only` and nothing of `markdown_only`, as
+  HTML does. It printed either wrapper's Julia value as text before, so the
+  HXML of a searchable `sortable_table` read `HtmlOnly(Node(:div, …))`.
+
 ## 0.1.287
 
 - `ServiceSlice`, `service_manifest` and `ServicePlan` now declare file/vendor
@@ -154,6 +179,7 @@
 - `route_handler!(method, path, handler)` is exported for registering non-`@htmx`
   raw HTTP handlers on the unsplit process router while recording them for
   unclaimed-handler diagnostics during slice migrations.
+
 
 ## 0.1.286
 

@@ -6031,35 +6031,37 @@ _md_plain_text(n::CommonMark.Node) =
 # GFM pipe tables — node types come from the `TableRule` extension the parser
 # enables. `TableCell.header` distinguishes `<th>` from `<td>`; a set column
 # alignment renders as an inline `text-align`, so it holds with no app CSS.
-# In the scroll container every other table has: a table wider than its column
-# scrolls there instead of running over what holds it.
 #
-# It sorts as the stack's other tables do: the table is marked
-# `htmxo-sortable-table`, and each header cell over one column carries its
-# column's guarded `sortTable` handler, as a Julia-dialect table's does
-# (`_julia_markdown_table!`). It sorts where the page loads the table runtime
-# (the `htmx` shell does), and the click does nothing elsewhere. A blank GFM
-# cell stays a cell of its own, so every value keeps its column. A renderer
-# that wants plain tables overrides the `Table` and `TableCell` methods.
-markdown_node(r::MarkdownRenderer, ::CommonMark.Table, n, rules, context) =
-    h.div(; class="table-wrap")(h.table(markdown_children(r, n, rules, context)...;
-        class=_MD_SORTABLE_TABLE))
+# A table is a `sortable_table` (`_md_sortable_table`, `markdown_tables.jl`),
+# as a Julia-dialect table is: each header over one column is a sort button
+# holding the header's markup, a table of `_MD_TABLE_SEARCH_MIN_ROWS` rows or
+# more has the search field, and number and date columns sort by value. Its
+# header and body cells are what the `TableCell` and `TableRow` methods render,
+# so an override of those still decides the cells. A blank GFM cell stays a
+# cell of its own, so every value keeps its column. A renderer that wants plain
+# tables overrides the `Table` method (and `TableCell`, for its cells).
+function markdown_node(r::MarkdownRenderer, ::CommonMark.Table, n, rules, context)
+    head, body = CommonMark.Node[], CommonMark.Node[]
+    for part in _md_children(n), row in _md_children(part)
+        row.t isa CommonMark.TableRow || continue
+        push!(part.t isa CommonMark.TableHeader ? head : body, row)
+    end
+    header_cells = isempty(head) ? Any[] :
+        Any[markdown_node(r, c, rules, context) for c in _md_children(first(head))]
+    headers = Any[_md_column_header(th, col) for (col, th) in enumerate(header_cells)]
+    _md_sortable_table(headers, Any[markdown_node(r, row, rules, context) for row in body])
+end
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableHeader, n, rules, context) =
     h.thead(markdown_children(r, n, rules, context)...)
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableBody, n, rules, context) =
     h.tbody(markdown_children(r, n, rules, context)...)
 markdown_node(r::MarkdownRenderer, ::CommonMark.TableRow, n, rules, context) =
     h.tr(markdown_children(r, n, rules, context)...)
-function markdown_node(r::MarkdownRenderer, t::CommonMark.TableCell, n, rules, context)
-    children = markdown_children(r, n, rules, context)
-    align = _md_cell_align_attrs(t.align)
-    t.header || return h.td(children...; align...)
-    # `column` is CommonMark's 1-based logical column; a GFM cell spans one.
-    t.colspan == 1 || return h.th(children...; align...)
-    h.th(children...; align..., onclick=_md_sort_onclick(t.column - 1), class="u-pointer")
-end
-# What both Markdown dialects put on a sortable table and on the header cell
-# over 0-based column `col`.
+markdown_node(r::MarkdownRenderer, t::CommonMark.TableCell, n, rules, context) =
+    (t.header ? h.th : h.td)(markdown_children(r, n, rules, context)...; _md_cell_align_attrs(t.align)...)
+# What both Markdown dialects put on a sortable table and on a header cell
+# over 0-based column `col` that sorts on a click (a Julia-dialect header; a
+# header holding a link, `_md_column_header`).
 const _MD_SORTABLE_TABLE = "htmxo-sortable-table"
 _md_sort_onclick(col::Integer) = "if(window.sortTable)sortTable($col,this)"
 _md_cell_align_attrs(align::Symbol) =
@@ -6304,14 +6306,26 @@ until then, or without KaTeX, the reader sees the source. The Markdown
 projection writes it back as `\$…\$` / `\$\$…\$\$`. `math=false` parses no
 math, so every `\$` and `\\(` is text as before.
 
-A pipe table sorts by its header cells, as the stack's other tables do and a
-Julia-dialect table does (`render_markdown(::Markdown.MD)`): the
-table is marked `htmxo-sortable-table`, and each header cell sorts its column
-on a page that loads the table runtime, as the usual [`htmx`](@ref) shell does
-(or [`sortable_table_js`](@ref)). A blank cell stays a cell of its own, so the
-values after it keep their columns. The Markdown projection is unchanged. For
-plain tables, pass a `renderer` that overrides [`markdown_node`](@ref) for
-`CommonMark.Table` and `CommonMark.TableCell`.
+A pipe table is a [`sortable_table`](@ref), as the stack's other tables are.
+Each header over one column is a sort button that holds the header's markup:
+Tab reaches it, and Enter, Space or a click sorts. A table of 6 or more body
+rows has the search field. A column of numbers or dates sorts by value: it is
+a date column when at least two of its cells, and at least half of its
+non-blank ones, start with a date (`2026-11-30`, `2026-11`, `30.11.2026`,
+`30 Nov 2026`, `Nov 30, 2026`; English and German month names), else a number
+column under the same rule (`€1.2M`, `450k`, `2,5 Mio`, `1.234,5`, `12 %`).
+A cell without a value (a blank cell, or text such as `TBD` in a number or
+date column) sorts after the values in both directions. A header holding a link, or no text,
+cannot be a button and sorts on a click. All of it works on a page that loads
+the table runtime, as the usual [`htmx`](@ref) shell does (or
+[`sortable_table_js`](@ref) with [`sortable_table_styles`](@ref)). A blank cell
+stays a cell of its own, so the values after it keep their columns, and the
+alignment of the delimiter row holds on header and cells. The Markdown
+projection (`?plain`, [`pdf_report`](@ref)) is the plain table; the controls
+are HTML-only. A cell that a `TableCell` override gives its own
+`data-sort-value` keeps it. For plain tables, pass a `renderer` that
+overrides [`markdown_node`](@ref) for `CommonMark.Table` (and
+`CommonMark.TableCell`, for its cells).
 
 `rules` is the inline text-rule registry: a [`MarkdownRule`](@ref), or a
 vector of them, matched against each joined text run outside links, code
@@ -6357,6 +6371,7 @@ function render_markdown(ast::CommonMark.Node; rules=nothing, context=nothing,
     markdown_node(renderer, ast, active, context)
 end
 
+include("markdown_tables.jl")
 include("julia_markdown.jl")
 
 """
@@ -7317,6 +7332,12 @@ auto(val::NamedTuple; wrap) = auto(collect(values(val)); wrap)
 # method for a `String`).
 Base.show(io::IO, m::MIME"text/html", val::HtmlOnly) = _unnumbered(() -> _show_html_content(io, m, val.content))
 Base.show(io::IO, ::MIME"text/html", ::MarkdownOnly) = nothing
+# HXML, the native-view peer of HTML, shows what HTML shows (as for a
+# `report_view`). Without these, HTMX's HXML writer printed either wrapper's
+# Julia value as text: a searchable table's toolbar read `HtmlOnly(Node(…))`.
+Base.show(io::IO, m::MIME"application/vnd.hyperview+xml", val::HtmlOnly) =
+    _unnumbered(() -> _show_html_content(io, m, val.content))
+Base.show(io::IO, ::MIME"application/vnd.hyperview+xml", ::MarkdownOnly) = nothing
 
 # Markdown rendering via show dispatch — HtmlOnly skipped, MarkdownOnly prints text
 Base.show(io::IO, ::MIME"text/markdown", ::HtmlOnly) = nothing
