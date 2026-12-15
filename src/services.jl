@@ -835,7 +835,10 @@ mutation `OperationResultUnavailable`, as after a restart of an unsplit app;
 stops. Everything else a runtime runs blocks and refuses those markers with 400:
 local and peer `dispatch`, whose caller buffers the answer, and a public request
 the runtime forwards to a peer. With `operation_policy=:blocking`, every request
-blocks and refuses the markers.
+blocks and refuses the markers. A plain `@get` is memoized, which also lets it
+answer in the background once it outlasts the `:auto` grace, so a caller of
+`runtime(req)` that needs finished answers, such as an in-process comparator,
+passes `operation_policy=:blocking`.
 `request_timeout` bounds each peer call (overall deadline on HTTP 2; read timeout
 rounded up to whole seconds on HTTP 1). Arbitrary application context and
 `StaticExport` do not cross peers.
