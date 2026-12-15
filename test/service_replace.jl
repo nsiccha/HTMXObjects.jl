@@ -131,9 +131,10 @@ end
             @test !process_exited(old.process)
         end
         targets = [front, pages]
-        # The build inherits this process's load path, which under `Pkg.test`
-        # has no `@stdlib`, so it fails on the package's own code, not on `Pkg`.
-        receipt = replace_service!(targets, :counter; launch=launch_in(broken, entry; build=true),
+        # A compile error must stop replacement at build, even on Julia 1.13.
+        # Exclude @stdlib as Pkg.test does, including when run directly.
+        receipt = replace_service!(targets, :counter;
+            launch=launch_in(broken, entry; build=true, env=["JULIA_LOAD_PATH" => "@"]),
             headers=actor, timeout=60)
         rolled_back(receipt, :build)
         @test receipt.new === nothing && receipt.phases.build > 0

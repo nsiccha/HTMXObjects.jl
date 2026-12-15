@@ -7,7 +7,9 @@
   does not depend on `Pkg`. Before, `replace_service!` rolled back at `build`
   with "Package Pkg not found in current path". The build appends `@stdlib`
   after the inherited entries, so the project still resolves as it does when
-  the service runs.
+  the service runs. It also uses strict precompilation so a compile error in
+  the project or a dependency stops the build. On Julia 1.13 a broken package
+  could print an error and still let the launcher start the candidate.
 
 - A `ServiceFront` answers a service connection that resets (RST) as a
   `backend_gone` refusal: 503 `known-clean` for a safe method, 502 `unknown`
