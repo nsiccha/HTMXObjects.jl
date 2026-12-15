@@ -44,6 +44,40 @@ using TestItemRunner
     @test body(get(plain, "/devs_fragment?__htmxo_dev=0")) == "<p>fragment</p>"
 end
 
+@testitem "reload and trace scripts go after the document body tag, outside inline code" tags=[:unit] begin
+    using HTMXObjects, HTTP, Test
+
+    dev = HTMXObjects._DevMode()
+    reload = HTMXObjects._dev_page_script(dev.boot, 0)
+    trace = HTMXObjects._TRACE_PAGE_SCRIPT
+    function render(html; headers=Pair{String,String}[])
+        router = _ -> HTTP.Response(200, ["Content-Type" => "text/html"], html)
+        app = HTMXObjects._request_pipeline([], nothing, nothing, RuntimeTracker();
+                                            router, dev, compute_trace=:requested)
+        response = app(HTTP.Request("GET", "/page?__trace", headers, UInt8[]))
+        String(copy(HTMXObjects._message_body_bytes(response)))
+    end
+
+    # Vega-Embed builds a popup document inside a JavaScript template string.
+    popup = "<script>window.s = `<body>`;</script>"
+    head = "<!doctype html><html><head>" * popup * "</head><body>"
+    tail = "<main>Ok</main></body></html>"
+    @test render(head * tail) == head * reload * trace * tail
+
+    header = """<html><head><!-- <body> --><style>p::after { content: '<body>' }</style>
+        <meta content="a > <body>"><title>β <body></title>
+        <SCRIPT data-x='>'>window.s = "<body>";</SCRIPT></head><BoDy title="a > b">"""
+    @test render(header * tail) == header * reload * trace * tail
+
+    # On a bare navigation only development mode appends its script.
+    # A fragment swap must keep the original bytes in either case.
+    fragment = popup * "<p>fragment</p>"
+    @test render(fragment) == fragment * reload
+    for html in (fragment, head * tail)
+        @test render(html; headers=["HX-Request" => "true"]) == html
+    end
+end
+
 @testitem "development mode's keywords are checked and it needs Revise" tags=[:unit] begin
     using HTMXObjects, Test
     @test HTMXObjects._dev_mode(false, nothing, nothing) === nothing
