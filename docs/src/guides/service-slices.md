@@ -111,19 +111,25 @@ and X-Request-ID). Audience, language and request ID propagate; deployment
 credentials are removed before application middleware runs. Application-specific
 objects in request context are not serialized across processes.
 
-Operations are blocking. A slice's own public `@ws` and `@sse` routes and
-streamed Markdown answers stream to their client (see [Service streams](service-streams.md)
-below); calls between services stay buffered. Speculative preload, polling
-policies and cross-process `StaticExport` requests are unsupported. Automatic
-page prestart, the process-global operation stream and Revise are disabled. Progress tokens
-and cancellation handles do not migrate to a new process. A peer request has a
+A browser's request to one of the slice's own routes runs under the runtime's
+`operation_policy` (default `OperationPolicy()`, as for [`route!`](@ref)): a slow
+page answers with its shell and a load placeholder, a slow fragment with a poller.
+Their follow-ups carry the page's path, which a [`ServiceFront`](@ref) routes
+back to the same slice. Local and peer `dispatch` block: the caller buffers the
+answer. `operation_policy=:blocking` makes every request block. A slice's own
+public `@ws` and `@sse` routes and streamed Markdown answers stream to their
+client (see [Service streams](service-streams.md) below). Cross-process
+`StaticExport` requests are unsupported. Automatic page prestart, the
+process-global operation stream and Revise are disabled. Progress tokens and
+cancellation handles do not migrate: a poll that reaches a replacement re-runs a
+read and answers a mutation `OperationResultUnavailable`, as after a restart. A peer request has a
 configurable `request_timeout` (60 seconds by default; overall deadline on HTTP
 2; read timeout rounded up to whole seconds on HTTP 1). A transport failure returns 502; mutations are never
 retried automatically because a lost response may follow a committed write.
 
 Before stopping a process, call `drain_service!(runtime; timeout=30)`. It refuses
 new requests with 503 (carrying `X-HTMXO-Service-Generation`) and waits for
-admitted work to finish. `false` means work is still owned by that process; wait
+admitted work, and for operations they started in the background, to finish. `false` means work is still owned by that process; wait
 again or handle the uncertain outcome before terminating it. The runtime never
 cancels or transfers outstanding operations. Open streams are the exception:
 after `stream_grace` seconds they are ended, as [Service streams](service-streams.md) describes. For same-origin replacement, close

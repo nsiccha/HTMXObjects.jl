@@ -97,8 +97,14 @@ end
     @test runtime(HTTP.Request("GET", "/omitted")).status == 404
     @test runtime(HTTP.Request("GET", "/item/a/hidden")).status == 404
     @test runtime(HTTP.Request("POST", "/item/a/write")).status == 404
-    @test runtime(HTTP.Request("GET", "/item/a/read/4", ["HX-Preloaded" => "true"])).status == 400
-    @test runtime(HTTP.Request("GET", "/item/a/read/4?__htmxo_poll=1")).status == 400
+    # A browser's request to the slice's own route runs under the runtime's
+    # operation policy (`OperationPolicy()`, as for `route!`), markers included:
+    # a preload of a route without `@preload` is the one-process empty 204. An
+    # internal call stays blocking and refuses the markers.
+    @test runtime(HTTP.Request("GET", "/item/a/read/4", ["HX-Preloaded" => "true"])).status == 204
+    @test runtime(HTTP.Request("GET", "/item/a/read/4?__htmxo_poll=1")).status == 200
+    @test HTMXObjects._service_run(runtime, runtime.calls,
+        HTTP.Request("GET", "/item/a/hidden?__htmxo_poll=1")).status == 400
     @test String(HTMXObjects._service_run(runtime, runtime.calls,
         HTTP.Request("GET", "/item/a/hidden")).body) == "a"
     @test HTMXObjects.ROUTER(HTTP.Request("GET", "/item/a/read/4")).status == 404
@@ -107,6 +113,130 @@ end
     @test writes[] == 0
     @test drain_service!(runtime; timeout=1)
     @test runtime(HTTP.Request("GET", "/item/a/read/4")).status == 503
+end
+
+@testitem "a slice's own public routes keep the runtime's operation policy; dispatch stays blocking" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    using Treebars
+    import HTMXObjects: h
+    const gates = Dict(k => Base.Event() for k in (:page, :report, :order, :slow, :long))
+    const runs = Dict(k => Threads.Atomic{Int}(0) for k in keys(gates))
+    gated(key, label) = (Threads.atomic_add!(runs[key], 1); wait(gates[key]); h.p(label))
+    @htmx struct SlicePolicyApp
+        __page__(body) = htmx(h.main(body); pico_version=nothing)
+        "Render the slice page"
+        @fresh @get slice_page() = gated(:page, "page-done")
+        "Render the slice report"
+        @fresh @get slice_report() = gated(:report, "report-done")
+        "Submit the slice order"
+        @post slice_order(; n::Int=1) = gated(:order, "order-$n")
+        "Render the slow part"
+        @fresh @get slice_slow() = gated(:slow, "slow-done")
+        "Render the long part"
+        @fresh @get slice_long() = gated(:long, "long-done")
+        @get slice_embed() = String(HTMXObjects._message_body_bytes(
+            dispatch(:GET, "/slice_slow"; headers=["HX-Request" => "true", "Accept" => "text/html"])))
+    end
+    plan = service_plan(SlicePolicyApp, [ServiceSlice(:pages; routes=[
+        :slice_page, :slice_report, :slice_order, :slice_slow, :slice_long, :slice_embed])])
+    hx = ["HX-Request" => "true", "Accept" => "text/html"]
+    ask(rt, target, headers=hx) = rt(HTTP.Request("GET", target, headers))
+    text(response) = String(HTMXObjects._message_body_bytes(response))
+    running(body) = contains(body, "hx-trigger=\"every ")
+    function poll_url(body)
+        m = match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body)
+        m === nothing && error("no poll URL in: " * body)
+        replace(only(m.captures), "&amp;" => "&")
+    end
+    function settle(rt, target)
+        for _ in 1:400
+            body = text(ask(rt, target))
+            running(body) || return body
+            sleep(0.025)
+        end
+        error("operation never settled: $target")
+    end
+
+    runtime = ServiceRuntime(plan, :pages, SlicePolicyApp(); token="t", contract="policy/v1")
+    @test runtime.operation_policy == OperationPolicy()
+
+    # A slow page answers with its shell and a load placeholder at once; the
+    # load-triggered request joins the operation the page started.
+    shell = ask(runtime, "/slice_page", ["Accept" => "text/html"])
+    @test shell.status == 200
+    @test HTTP.header(shell, "X-HTMXO-Service-Generation") == runtime.generation
+    page = text(shell)
+    @test contains(page, "<main>") && contains(page, "data-htmxo-operation-load")
+    attach = replace(only(match(r"hx-get=\"([^\"]*__htmxo_operation=[^\"]*)\"", page).captures),
+                     "&amp;" => "&")
+    @test !contains(attach, "__htmxo_poll=1")
+    @test timedwait(() -> runs[:page][] == 1, 5.0; pollint=0.01) === :ok
+    attached = ask(runtime, attach)
+    @test attached.status == 200
+    @test running(text(attached))
+    @test runs[:page][] == 1
+    # The running operation outlives its request; draining waits for it.
+    @test HTMXObjects._service_background_operations(runtime) == 1
+    notify(gates[:page])
+    @test contains(settle(runtime, poll_url(text(attached))), "page-done")
+    @test runs[:page][] == 1
+    @test timedwait(() -> HTMXObjects._service_background_operations(runtime) == 0, 5.0;
+                    pollint=0.01) === :ok
+
+    # A slow fragment answers with a poller; its polls come back here.
+    started = text(ask(runtime, "/slice_report"))
+    @test running(started)
+    @test running(text(ask(runtime, poll_url(started))))
+    notify(gates[:report])
+    @test contains(settle(runtime, poll_url(started)), "report-done")
+    @test runs[:report][] == 1
+
+    # A slow mutation polls by token and never runs twice.
+    submitted = text(runtime(HTTP.Request("POST", "/slice_order",
+        [hx; "HTMXO-Swap" => "innerHTML"; "Content-Type" => "application/x-www-form-urlencoded"],
+        "n=3")))
+    @test running(submitted)
+    resume = poll_url(submitted)
+    @test contains(resume, "__htmxo_verb=POST")
+    notify(gates[:order])
+    @test contains(settle(runtime, resume), "order-3")
+    @test runs[:order][] == 1
+
+    # `dispatch` inside a route stays blocking: the embedding route (a plain,
+    # memoized read, so it polls too) gets the finished fragment, not a poller.
+    embedding = text(ask(runtime, "/slice_embed"))
+    @test running(embedding)
+    @test timedwait(() -> runs[:slow][] == 1, 5.0; pollint=0.01) === :ok
+    sleep(0.3)
+    @test running(text(ask(runtime, poll_url(embedding))))
+    notify(gates[:slow])
+    embed_body = settle(runtime, poll_url(embedding))
+    @test contains(embed_body, "slow-done") && !running(embed_body)
+    @test runs[:slow][] == 1
+    # A plain GET of the mutation's path is still not a route.
+    @test ask(runtime, "/slice_order").status == 405
+    # An internal call refuses the markers a browser's request may carry.
+    @test HTMXObjects._service_run(runtime, runtime.calls,
+        HTTP.Request("GET", "/slice_report?__htmxo_poll=1", hx)).status == 400
+
+    # `drain_service!` waits for an operation a browser's request started.
+    long = text(ask(runtime, "/slice_long"))
+    @test running(long)
+    @test HTMXObjects._service_background_operations(runtime) == 1
+    @test !drain_service!(runtime; timeout=0.3, stream_grace=0.1)
+    @test ask(runtime, poll_url(long)).status == 503
+    notify(gates[:long])
+    @test drain_service!(runtime; timeout=5)
+
+    # `operation_policy=:blocking` keeps the earlier contract.
+    blocking = ServiceRuntime(plan, :pages, SlicePolicyApp(); token="t", contract="policy/v1",
+                              operation_policy=:blocking)
+    @test blocking.operation_policy.mode === :blocking
+    plain_page = text(ask(blocking, "/slice_page", ["Accept" => "text/html"]))
+    @test contains(plain_page, "page-done") && !contains(plain_page, "data-htmxo-operation-load")
+    @test ask(blocking, "/slice_report?__htmxo_poll=1").status == 400
+    @test ask(blocking, "/slice_report", [hx; "HX-Preloaded" => "true"]).status == 400
+    @test_throws ArgumentError ServiceRuntime(plan, :pages, SlicePolicyApp(); token="t",
+        contract="policy/v1", operation_policy=:sometimes)
 end
 
 @testitem "service plans reject unresolved boundaries and duplicate mutable owners" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
@@ -1392,17 +1522,23 @@ end
         @test HTTP.header(r1, "X-HTMXO-Service-Generation") == ctrl.generation
 
         # Raw handlers bypass _ServiceBlockingRouter so proxied HTMXObjects apps'
-        # poll/operation/preload markers pass through, while @htmx routes on the
-        # same runtime still reject them with 400.
+        # poll/operation/preload markers pass through. The @htmx routes on the
+        # same runtime run them under its operation policy, and refuse them with
+        # 400 under `operation_policy=:blocking`.
         r_poll = ctrl(HTTP.Request("POST", "/p/bruno/run?__htmxo_poll=1"))
         @test r_poll.status == 200 && occursin("target=/p/bruno/run?__htmxo_poll=1", String(r_poll.body))
         r_op = ctrl(HTTP.Request("GET", "/p/bruno/run?__htmxo_operation=op99"))
         @test r_op.status == 200 && occursin("__htmxo_operation=op99", String(r_op.body))
         r_pre = ctrl(HTTP.Request("GET", "/p/bruno/page", ["HX-Preloaded" => "true"]))
         @test r_pre.status == 200 && occursin("preload=true", String(r_pre.body))
-        @test rf(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 400
-        @test rf(HTTP.Request("GET", "/status?__htmxo_operation=op99")).status == 400
-        @test rf(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 400
+        @test rf(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 200
+        @test rf(HTTP.Request("GET", "/status?__htmxo_operation=op99")).status == 200
+        @test rf(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 204
+        rf_blocking = ServiceRuntime(plan, :readfront, RawProxyApp(); token="tok", contract="raw/v1",
+            handlers=shared_handlers, middleware=[mw], operation_policy=:blocking)
+        @test rf_blocking(HTTP.Request("GET", "/status?__htmxo_poll=1")).status == 400
+        @test rf_blocking(HTTP.Request("GET", "/status?__htmxo_operation=op99")).status == 400
+        @test rf_blocking(HTTP.Request("GET", "/status", ["HX-Preloaded" => "true"])).status == 400
 
         # Bounded per-template metrics (not keyed by concrete slug/URL).
         ctrl_obs = service_observations(ctrl).snapshot

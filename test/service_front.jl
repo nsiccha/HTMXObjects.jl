@@ -640,15 +640,15 @@ end
         @test HTTP.header(prox1, "X-HTMXO-Service-Generation") == ctrl.generation
         @test String(prox1.body) == "proxy:bruno:GET:/p/bruno::"
 
-        # Proxied HTMXObjects poll + preload markers pass through raw handlers,
-        # while @htmx routes still reject them with 400.
+        # Proxied HTMXObjects poll + preload markers pass through raw handlers;
+        # @htmx routes run them under their runtime's operation policy.
         prox2 = ask("POST", "/p/bruno/run?__htmxo_poll=1";
             headers=["HX-Preloaded" => "true", "Content-Type" => "text/plain"], body="payload")
         @test prox2.status == 200
         @test HTTP.header(prox2, "X-HTMXO-Service-Generation") == ctrl.generation
         @test String(prox2.body) == "proxy:bruno:POST:/p/bruno/run?__htmxo_poll=1:true:payload"
-        @test ask("GET", "/p?__htmxo_poll=1").status == 400
-        @test ask("GET", "/p"; headers=["HX-Preloaded" => "true"]).status == 400
+        @test ask("GET", "/p?__htmxo_poll=1").status == 200
+        @test ask("GET", "/p"; headers=["HX-Preloaded" => "true"]).status == 204
 
         # WebSocket upgrade relayed through ServiceFront to :control's raw handler.
         reply = Ref("")
@@ -668,6 +668,91 @@ end
         close(ctrl_server)
         HTMXObjects._SERVER[] = nothing
         rm(docs_dir; recursive=true, force=true)
+    end
+    end
+end
+
+@testitem "a slow page behind a service front answers its shell, and its load and polls reach the same slice" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    using Treebars
+    import HTMXObjects: h
+    const page_gate, part_gate = Base.Event(), Base.Event()
+    const page_runs = Threads.Atomic{Int}(0)
+    @htmx struct FrontSlowPages
+        __page__(body) = htmx(h.main(body); pico_version=nothing)
+        "Render the slow page"
+        @fresh @get slow_page() = (Threads.atomic_add!(page_runs, 1); wait(page_gate); h.p("page-done"))
+        "Render the slow part"
+        @fresh @get slow_part() = (wait(part_gate); h.p("part-done"))
+        @post save(; v::String) = "saved:" * v
+    end
+    plan = service_plan(FrontSlowPages, [
+        ServiceSlice(:readfront; routes=[:slow_page, :slow_part]),
+        ServiceSlice(:control; routes=[:save]),
+    ])
+    rf = ServiceRuntime(plan, :readfront, FrontSlowPages(); token="slow-tok", contract="slow/v1")
+    ctrl = ServiceRuntime(plan, :control, FrontSlowPages(); token="slow-tok", contract="slow/v1")
+    rf_port, ctrl_port, front_port = free_port(), free_port(), free_port()
+    rf_server = serve(rf; port=rf_port, async=true, access_log=nothing, runtime_tracking=false)
+    ctrl_server = serve(ctrl; port=ctrl_port, async=true, access_log=nothing, runtime_tracking=false)
+    front = ServiceFront(plan; default=:control, token="slow-tok", contract="slow/v1",
+        targets=Dict(:readfront => "http://127.0.0.1:$rf_port",
+                     :control => "http://127.0.0.1:$ctrl_port"))
+    try
+        serve(front; port=front_port, async=true)
+        base = "http://127.0.0.1:$front_port"
+        ask(target, headers) = HTTP.request("GET", base * target, headers;
+            retry=false, redirect=false, status_exception=false, request_timeout=30)
+        hx = ["HX-Request" => "true", "Accept" => "text/html"]
+        running(body) = contains(body, "hx-trigger=\"every ")
+        function poll_url(body)
+            m = match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body)
+            m === nothing && error("no poll URL in: " * body)
+            replace(only(m.captures), "&amp;" => "&")
+        end
+        function settle(target)
+            for _ in 1:400
+                response = ask(target, hx)
+                body = String(response.body)
+                running(body) || return response, body
+                sleep(0.025)
+            end
+            error("operation never settled: $target")
+        end
+
+        shell = ask("/slow_page", ["Accept" => "text/html"])
+        @test shell.status == 200
+        @test HTTP.header(shell, "X-HTMXO-Service-Generation") == rf.generation
+        page = String(shell.body)
+        @test contains(page, "data-htmxo-operation-load")
+        attach = replace(only(match(r"hx-get=\"([^\"]*__htmxo_operation=[^\"]*)\"", page).captures),
+                         "&amp;" => "&")
+        attached = ask(attach, hx)
+        @test attached.status == 200
+        @test HTTP.header(attached, "X-HTMXO-Service-Generation") == rf.generation
+        # `String(::Vector{UInt8})` takes the vector's memory: read a body once.
+        attached_body = String(attached.body)
+        @test running(attached_body)
+        notify(page_gate)
+        done, done_body = settle(poll_url(attached_body))
+        @test HTTP.header(done, "X-HTMXO-Service-Generation") == rf.generation
+        @test contains(done_body, "page-done")
+        @test page_runs[] == 1
+
+        part = ask("/slow_part", hx)
+        part_body = String(part.body)
+        @test running(part_body)
+        notify(part_gate)
+        finished, finished_body = settle(poll_url(part_body))
+        @test HTTP.header(finished, "X-HTMXO-Service-Generation") == rf.generation
+        @test contains(finished_body, "part-done")
+    finally
+        close(front)
+        close(rf_server)
+        close(ctrl_server)
+        HTMXObjects._SERVER[] = nothing
     end
     end
 end

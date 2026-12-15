@@ -132,6 +132,35 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.289
+
+- `ServiceRuntime(plan, name, app; operation_policy=OperationPolicy())` runs a
+  browser's request to one of the slice's own routes under `operation_policy`,
+  the same keyword and default as `route!`. Before, every request on a runtime
+  blocked and the runtime refused the poll, page-load and preload markers with
+  400, so a slow page left the tab blank until it was fully rendered, where the
+  same app in one process answered with its shell and a load placeholder. Now a
+  slow page answers with its shell and a `data-htmxo-operation-load`
+  placeholder, a slow fragment or mutation answers with a poller, and their
+  follow-up requests (`__htmxo_page_load`, `__htmxo_operation`, `__htmxo_poll`,
+  `HX-Preloaded`) reach the runtime that started the operation, because they
+  carry the page's own path and `ServiceFront` routes by path. A mutation's
+  resume, a GET of its path with `__htmxo_verb`, reaches the slice's local
+  router, as it reaches the resume-only GET in one process. Local and peer
+  `dispatch` and requests a runtime forwards to a peer still block and refuse
+  the markers: their caller buffers the answer. `operation_policy=:blocking`
+  keeps every request blocking, as before. **Breaking** for a caller of
+  `runtime(req)` that needs finished answers from the slice's own routes, such
+  as an in-process comparator: a plain `@get` is memoized and may answer in the
+  background too, so a read slower than the `:auto` grace answers a poller.
+  Pass `operation_policy=:blocking` to such a runtime.
+- `drain_service!(runtime)` also waits for the operations a browser's request
+  started in the background to finish computing, so a replaced process does not
+  stop a polled mutation midway. A poll that reaches the replacement re-runs a
+  read and answers a mutation `OperationResultUnavailable`, as after a restart
+  of an unsplit app.
+- `serve(runtime)` still refuses `prestart=true` and `operation_stream=true`.
+
 ## 0.1.288
 
 - `render_markdown` uses `sortable_table` for pipe tables in CommonMark

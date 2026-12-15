@@ -782,7 +782,7 @@ _ServiceTaskState(name::Symbol, resource::Union{Nothing,Symbol}) =
                    contract, middleware=[], root_provider=nothing,
                    identity_headers=["Authorization", "Cookie", "X-Request-ID"],
                    request_timeout=60, metrics=true, handlers=[],
-                   warn_unclaimed=true)
+                   warn_unclaimed=true, operation_policy=OperationPolicy())
     ServiceRuntime(setup::Function, plan, service, app; kwargs...)
 
 Build isolated public and internal routers using the ordinary route registrar.
@@ -815,11 +815,30 @@ handlers are not claimed by any slice of `plan`.
 share a nonempty deployment `token` and an explicit `contract` version. The
 reserved service headers are accepted only with that token; a peer may call
 only the boundaries its slice declares. Identity headers propagate through
-nested dispatch, along with audience, language and request ID. Operations are
-blocking: no poll token can outlive its process. A slice's public `@ws` and
-`@sse` routes and streamed Markdown answers stream on the public connection;
-calls between services, local or forwarded `dispatch`, stay buffered. HTTP
-failures surface as 502 and mutations are never retried automatically.
+nested dispatch, along with audience, language and request ID. A slice's public
+`@ws` and `@sse` routes and streamed Markdown answers stream on the public
+connection; calls between services, local or forwarded `dispatch`, stay
+buffered. HTTP failures surface as 502 and mutations are never retried
+automatically.
+
+A browser's request to one of the slice's own routes runs under
+`operation_policy` (an [`OperationPolicy`](@ref) or a mode Symbol), as the same
+route does under [`route!`](@ref) with the same keyword and default: under
+`:auto` a slow page answers with its shell and a load placeholder, a slow
+fragment or mutation with a poller, and a `@preload` route preloads. Their
+follow-up requests (`__htmxo_page_load`, `__htmxo_operation`, `__htmxo_poll`,
+`HX-Preloaded`) carry the page's own path, which a [`ServiceFront`](@ref)
+routes to this slice, so the runtime that started an operation answers its
+polls. A poll that reaches a replacement process re-runs a read and answers a
+mutation `OperationResultUnavailable`, as after a restart of an unsplit app;
+[`drain_service!`](@ref) waits for running operations before the old process
+stops. Everything else a runtime runs blocks and refuses those markers with 400:
+local and peer `dispatch`, whose caller buffers the answer, and a public request
+the runtime forwards to a peer. With `operation_policy=:blocking`, every request
+blocks and refuses the markers. A plain `@get` is memoized, which also lets it
+answer in the background once it outlasts the `:auto` grace, so a caller of
+`runtime(req)` that needs finished answers, such as an in-process comparator,
+passes `operation_policy=:blocking`.
 `request_timeout` bounds each peer call (overall deadline on HTTP 2; read timeout
 rounded up to whole seconds on HTTP 1). Arbitrary application context and
 `StaticExport` do not cross peers.
@@ -867,6 +886,12 @@ mutable struct ServiceRuntime
     control::Any
     # Declared file/vendor mounts (normalized prefix => isolated HTTP.Router).
     mounts::Dict{String,HTTP.Router}
+    # The policy a browser's request to one of the slice's own routes runs
+    # under (`_service_app_policy`); everything else the runtime runs blocks.
+    operation_policy::OperationPolicy
+    # GET resumes (`__htmxo_verb`) of the slice's own public mutations, at
+    # their paths (`_service_public_answer`).
+    resumes::HTTP.Router
 end
 
 struct _ServiceStaticResponse
@@ -888,7 +913,19 @@ struct _ServiceLocalCall
     service::ServiceRuntime
     key::Tuple{Symbol,String}
 end
-(h::_ServiceLocalCall)(req) = _service_run(h.service, h.service.local_router, req; key=h.key)
+(h::_ServiceLocalCall)(req) = _service_run(h.service, h.service.local_router, req;
+    key=h.key, app_policy=_service_app_policy(h.service, req))
+
+# A browser's request to one of the slice's own routes runs under the runtime's
+# `operation_policy`, as the same route does in one process: a slow page
+# answers with its shell and a load placeholder, a slow fragment with a poller,
+# and their follow-ups (`__htmxo_page_load`, `__htmxo_operation`,
+# `__htmxo_poll`, `HX-Preloaded`) come back to the same path, which a
+# `ServiceFront` routes to this slice. In-process and peer `dispatch` and
+# forwarded calls stay blocking: their caller buffers the answer.
+_service_app_policy(service, req) =
+    get(req.context, :htmxo_service_public, nothing) === service &&
+        !_blocking_policy(service.operation_policy)
 
 struct _ServiceForwarder
     service::ServiceRuntime
@@ -1095,7 +1132,8 @@ end
 function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
         @nospecialize(app); endpoints=Dict(), token, contract, middleware=[],
         root_provider=nothing, identity_headers=["Authorization", "Cookie", "X-Request-ID"],
-        request_timeout::Real=60, metrics::Bool=true, handlers=[], warn_unclaimed::Bool=true)
+        request_timeout::Real=60, metrics::Bool=true, handlers=[], warn_unclaimed::Bool=true,
+        operation_policy=OperationPolicy())
     slice = _service_slice(plan, name)
     if plan.root === nothing
         # A manifest names its root and routes; the loaded package must match.
@@ -1137,8 +1175,7 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
     for (peer, origin) in addresses
         peers[peer] = _ServicePeerState(_ServicePeerTarget(1, origin, nothing, 0), _ServicePeerTarget[], 2)
     end
-    (; provider, policy) = _configure_route_root!(app; root_provider,
-                                                 operation_policy=OperationPolicy(:blocking))
+    (; provider, policy) = _configure_route_root!(app; root_provider, operation_policy)
     local_router = _service_local_router(typeof(app), slice.local_routes, provider, policy)
     metrics_map = if metrics
         d = Dict{Tuple{Symbol,String},_ServiceMetric}()
@@ -1166,7 +1203,7 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
         Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
-        nothing, mount_routers)
+        nothing, mount_routers, policy, HTTP.Router(_no_get_route, _no_get_route))
     setup === nothing || setup(service)
     if !isempty(slice.mounts)
         lock(service.lock) do
@@ -1216,6 +1253,18 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
             _ServiceForwardCall(service, slice.forwards[key], key))
     end
     _service_register!(service.public, slice.public, dispatch_call)
+    # A mutation's poller polls by GETs of its own path that carry
+    # `__htmxo_verb`; the local router resumes them (the registrar's
+    # resume-only GET, or the GET route at that path).
+    local_keys = Set(_service_route_key(r) for r in slice.local_routes)
+    for route in slice.public
+        _service_http_verb(route.verb::Symbol) === :GET && continue
+        key = _service_route_key(route)
+        key in local_keys || continue
+        for path in _service_route_paths(route)
+            HTTP.register!(service.resumes, "GET", path, _ServiceLocalCall(service, key))
+        end
+    end
     for h in slice.handlers
         key = (h.verb, h.path)
         HTTP.register!(service.calls, string(h.verb), h.path, _ServiceRawCall(service, raw_impls[key], key))
@@ -1445,25 +1494,31 @@ function _service_forward(service, peer, req; request_timeout=service.request_ti
     end
 end
 
-function _service_run(service, router, req; key=nothing, blocking_guard::Bool=true)
+function _service_run(service, router, req; key=nothing, blocking_guard::Bool=true,
+        app_policy::Bool=false)
     if key !== nothing && service.metrics !== nothing && !_SERVICE_PROBE[]
         return _service_measure(service, key, req) do
-            _service_apply(service, router, req; blocking_guard)
+            _service_apply(service, router, req; blocking_guard, app_policy)
         end
     end
     ScopedValues.with(_SERVICE_SCOPE => (; service, request=req, transport=Ref(false))) do
-        _service_apply(service, router, req; blocking_guard)
+        _service_apply(service, router, req; blocking_guard, app_policy)
     end
 end
 
-function _service_apply(service, router, req; blocking_guard::Bool=true)
-    requested = get(req.context, :htmxo_operation_policy, nothing)
-    requested === nothing || _blocking_policy(requested) || throw(ArgumentError(
-        "service slices require blocking operations; polling policies cannot cross process generations"))
-    req.context[:htmxo_operation_policy] = OperationPolicy(:blocking)
+# `app_policy`: the request runs under the root's registered policy, the
+# runtime's `operation_policy` (`_service_app_policy`). Otherwise it blocks.
+function _service_apply(service, router, req; blocking_guard::Bool=true,
+        app_policy::Bool=false)
+    if !app_policy
+        requested = get(req.context, :htmxo_operation_policy, nothing)
+        requested === nothing || _blocking_policy(requested) || throw(ArgumentError(
+            "dispatch within service slices is blocking; its caller buffers the answer, so a polling policy cannot be requested"))
+        req.context[:htmxo_operation_policy] = OperationPolicy(:blocking)
+    end
     isempty(HTTP.header(req, "X-Request-ID", "")) &&
         HTTP.setheader(req, "X-Request-ID" => Random.randstring(24))
-    app = blocking_guard ? _ServiceBlockingRouter(router) : router
+    app = blocking_guard && !app_policy ? _ServiceBlockingRouter(router) : router
     for middleware in reverse(service.middleware)
         app = middleware(app)
     end
@@ -1535,8 +1590,11 @@ function (service::ServiceRuntime)(req::HTTP.Request)
             caller = _service_authenticate!(service, req)
             caller isa HTTP.Response && return caller
             router = service.incoming[caller]
+        else
+            # A browser's request, not a peer's (`_service_app_policy`).
+            req.context[:htmxo_service_public] = service
         end
-        answer = router(req)
+        answer = router === service.public ? _service_public_answer(service, req) : router(req)
         # A route or middleware may keep its response for later requests.
         # Stamp this request's provenance on detached headers, as the trace
         # and compression middleware do, without rewriting that shared answer.
@@ -1553,6 +1611,18 @@ function (service::ServiceRuntime)(req::HTTP.Request)
             service.active -= 1
         end
     end
+end
+
+# A GET that resumes one of the slice's own mutations goes to the local router
+# at that exact path, as the one-process registrar's resume-only GET would;
+# every other request, a plain GET of a mutation path included, is routed as
+# before.
+function _service_public_answer(service::ServiceRuntime, req::HTTP.Request)
+    if req.method == "GET" && haskey(queryparams(req), "__htmxo_verb")
+        answer = service.resumes(req)
+        answer isa _NoGetRoute || return answer
+    end
+    service.public(req)
 end
 
 # The provenance a stream route stamps on the head it writes itself.
@@ -2103,14 +2173,32 @@ function mount_service_monitor!(service::ServiceRuntime; path="/services", timeo
     service
 end
 
+# The operations a browser's request to `service` started in the background
+# (`_service_app_policy`) that are still computing: retained polled operations
+# whose finish watcher has not stamped them yet (`_watch_operation_finish!`).
+function _service_background_operations(service::ServiceRuntime)
+    lock(_operation_poll_lock) do
+        count(values(_operation_polls)) do entry
+            get(entry.request.context, :htmxo_service_public, nothing) === service &&
+                isnan(entry.finished_at[])
+        end
+    end
+end
+
 """
     drain_service!(service; timeout=30, stream_grace=min(5, timeout)) -> Bool
 
 Refuse new requests, including new `@ws` and `@sse` connections, then wait at
-most `timeout` seconds for active requests to finish. Return `true` only when
-no work remains. A `false` result leaves the service draining; outstanding
-requests retain ownership until they finish or their process exits. Calling
-this again continues waiting.
+most `timeout` seconds for active requests to finish, and for the operations a
+browser's request started in the background (a slow page's deferred load, a
+polled fragment or mutation; see `operation_policy` on [`ServiceRuntime`](@ref))
+to finish computing. Return `true` only when no work remains. A `false` result
+leaves the service draining; outstanding requests and operations retain
+ownership until they finish or their process exits. Calling this again
+continues waiting. A finished operation whose answer no poll has fetched yet
+does not hold the drain: its next poll reaches the replacement, which re-runs
+a read and answers a mutation `OperationResultUnavailable`, as after a restart
+of an unsplit app.
 
 Open `@ws` sessions and `@sse` streams get `stream_grace` seconds to end on
 their own. Then each one still open is ended: a WebSocket gets close code 1001
@@ -2129,7 +2217,8 @@ function drain_service!(service::ServiceRuntime; timeout::Real=30,
     lock(service.lock) do
         service.accepting = false
     end
-    idle() = lock(() -> service.active == 0, service.lock)
+    idle() = lock(() -> service.active == 0, service.lock) &&
+        _service_background_operations(service) == 0
     timedwait(idle, stream_grace; pollint=0.01) === :ok && return true
     ending = lock(service.lock) do
         service.ending_streams = true
@@ -2143,8 +2232,9 @@ end
     serve(service::ServiceRuntime; kwargs...)
 
 Listen with this service's isolated router and the normal HTMXObjects HTTP
-pipeline. Service operations are blocking; automatic page prestart and the
-process-global operation stream are disabled. The slice's public `@ws` and
+pipeline. A browser's request to one of the slice's own routes runs under the
+runtime's `operation_policy` (see [`ServiceRuntime`](@ref)), so its pollers poll;
+automatic page prestart and the process-global operation stream are disabled. The slice's public `@ws` and
 `@sse` routes and streamed Markdown answers stream to their client, with the
 runtime's middleware, metrics and draining; `check_origin` applies to its
 WebSocket handshakes as for [`serve`](@ref). Request bodies, also chunked ones,
