@@ -7,13 +7,13 @@ using TestItemRunner
     end
     @htmx struct CompileRoot
         @param customer::String = ""
-        @get page(; limit::Int=20) = (calls[] += 1; string(limit))
+        @get summary(; limit::Int=20) = (calls[] += 1; string(limit))
         @fresh @get status() = (calls[] += 1; JSONResponse((; sample=true)))
-        @post page(; title::String, score::Int=0) = (calls[] += 1; title * string(score))
+        @post summary(; title::String, score::Int=0) = (calls[] += 1; title * string(score))
         @include detail = CompileLeaf()
         @include docs = SwaggerRoutes()
     end
-    own = Set([(:GET, "/page"), (:POST, "/page"), (:GET, "/status"), (:GET, "/detail/{id}")])
+    own = Set([(:GET, "/summary"), (:POST, "/summary"), (:GET, "/status"), (:GET, "/detail/{id}")])
     all_routes = union(own, [(:GET, "/docs")])
     selected(rows) = Set((r.verb, r.path) for r in rows)
     manifest = service_manifest(CompileRoot; name=:site)
@@ -27,17 +27,17 @@ using TestItemRunner
     @test selected(precompile_routes!(plan, :site)) == own
     pinned = service_plan(CompileRoot, [ServiceSlice(:site; routes=[r"^/"], compile=["/docs"])])
     @test only(precompile_routes!(pinned, :site)).path == "/docs"
-    page = only(select_routes(CompileRoot; verb=:POST, names=:page))
-    @test HTMXObjects._route_keyword_type(CompileRoot, page) === typeof((; title="", score=0))
+    summary_post = only(select_routes(CompileRoot; verb=:POST, names=:summary))
+    @test HTMXObjects._route_keyword_type(CompileRoot, summary_post) === typeof((; title="", score=0))
     @test calls[] == 0
 
     runtime = ServiceRuntime(plan, :site, CompileRoot(); token="test", contract="compile/1",
                              operation_policy=:blocking)
     @test occursin("API docs", String(runtime(HTTP.Request("GET", "/docs")).body))
     @test String(runtime(HTTP.Request("GET", "/detail/a")).body) == "atable"
-    @test String(runtime(HTTP.Request("GET", "/page")).body) == "20"
+    @test String(runtime(HTTP.Request("GET", "/summary")).body) == "20"
     @test occursin("sample", String(runtime(HTTP.Request("GET", "/status")).body))
-    @test String(runtime(HTTP.Request("POST", "/page", ["Content-Type" =>
+    @test String(runtime(HTTP.Request("POST", "/summary", ["Content-Type" =>
         "application/x-www-form-urlencoded"], "title=example")).body) == "example0"
     @test calls[] == 4
     @test drain_service!(runtime; timeout=1)

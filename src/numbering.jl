@@ -494,9 +494,9 @@ end
 # the document asked. Caption markers hold while the answer renders, outside
 # the document (`_CAPTION_MARKS`); the Markdown's continued numbers come from
 # `_numbered_from` where the answer is written as Markdown.
-function _with_result_numbers(f, req::HTTP.Request)
+function _with_result_numbers(@nospecialize(f), req::HTTP.Request)
     get(req.context, :htmxo_result_numbers, nothing) === :marks || return f()
-    ScopedValues.with(f, _CAPTION_MARKS => true, _NUMBERING => nothing, _NUMBERING_PAUSED => false)
+    ScopedValues.@with _CAPTION_MARKS => true _NUMBERING => nothing _NUMBERING_PAUSED => false f()
 end
 
 # The answer `val` of a request asked to continue a document's numbers, as a

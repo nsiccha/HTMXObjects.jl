@@ -75,7 +75,7 @@ end
     prepare(; kwargs...) = ServiceStandby(spec(entry); preload=[:StandbyCore], kwargs...)
     original = joinpath(example, "service.jl")
     old = launch_service(spec(original))
-    current = old
+    current = Ref(old)
     try
         pages = ReplaceExample.runtime(:pages; data_dir, token, endpoints=Dict(:counter => old.origin))
         replace_counter(launch) = replace_service!(pages, :counter; launch, headers, timeout=60)
@@ -109,20 +109,20 @@ end
                 """)
             receipt = replace_counter(standby)
             @test receipt.outcome === :replaced
-            current = something(receipt.new, old)
+            current[] = something(receipt.new, old)
             @test receipt.standby.prepare > 0
             @test receipt.standby.activate == receipt.phases.start > 0
             @test receipt.phases.bind >= 0
-            @test current.pid == parse(Int, read(marker, String))
-            @test current.process === standby.spawned.process
+            @test current[].pid == parse(Int, read(marker, String))
+            @test current[].process === standby.spawned.process
             @test process_exited(old.process)
             again = replace_counter(standby)
             @test (again.outcome, again.failed_phase) == (:rolled_back, :start)
-            @test service_peer(pages, :counter).origin == current.origin
+            @test service_peer(pages, :counter).origin == current[].origin
         finally
             close(standby)
         end
-        response = HTTP.get(current.origin * "/status", headers)
+        response = HTTP.get(current[].origin * "/status", headers)
         @test JSON.parse(String(response.body))["release"] == "edited"
         unused = prepare()
         close(unused)
@@ -133,12 +133,12 @@ end
         try
             @test timedwait(() -> process_exited(expired.spawned.process), 30) === :ok
             @test replace_counter(expired).failed_phase === :start
-            @test service_peer(pages, :counter).origin == current.origin
+            @test service_peer(pages, :counter).origin == current[].origin
         finally
             close(expired)
         end
     finally
-        stop_service!(current; token, contract, headers)
+        stop_service!(current[]; token, contract, headers)
         process_exited(old.process) || stop_service!(old; token, contract, headers)
     end
 end

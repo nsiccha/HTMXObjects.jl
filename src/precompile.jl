@@ -217,6 +217,8 @@ function _precompile_service_paths(served=nothing)
             token="precompile-token", contract="precompile/1", middleware=[_workload_connection])
         writer_runtime = ServiceRuntime(split, :writer, app;
             token="precompile-token", contract="precompile/1", middleware=[_workload_connection])
+        r_post = writer_runtime(HTTP.Request("POST", "/group/child/update"))
+        r_post.status == 200 || error("service workload POST answered $(r_post.status)")
         served === nothing || served(fwd_runtime, writer_runtime)
         drain_service!(fwd_runtime; timeout=1) || error("forwarded service workload did not drain")
         drain_service!(writer_runtime; timeout=1) || error("writer service workload did not drain")

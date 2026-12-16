@@ -4689,7 +4689,7 @@ const _NO_PAGE_META = (; lang=nothing, title=nothing, progress_pause=nothing, gl
 const _PAGE_META = ScopedValues.ScopedValue{NamedTuple}(_NO_PAGE_META)
 
 _page_meta() = _PAGE_META[]
-_with_page_meta(f, meta) = ScopedValues.with(f, _PAGE_META => meta)
+_with_page_meta(@nospecialize(f), meta) = ScopedValues.@with _PAGE_META => meta f()
 
 """
     HTMXObjects.page_lang() -> Union{String,Nothing}
@@ -17066,7 +17066,7 @@ end
 include("execution.jl")
 include("semantic_metadata.jl")
 
-function _operation_input_values(descriptor, idx_vals, kw_pairs)
+function _operation_input_values(@nospecialize(descriptor), idx_vals, kw_pairs)
     values = Dict{Symbol,Any}(kw_pairs)
     descriptor === nothing && return values
     positional = [input for input in get(descriptor, :inputs, NamedTuple[])
@@ -17142,7 +17142,7 @@ function _remake_operation_source(source, overrides, parent, target)
         __route__=route, __prefix__=prefix, __parent__=parent)
 end
 
-function _bind_operation_context(target, descriptor, req::HTTP.Request)
+function _bind_operation_context(@nospecialize(target), @nospecialize(descriptor), req::HTTP.Request)
     inputs = _operation_context_inputs(descriptor)
     isempty(inputs) && return (target, Dict{Symbol,Any}())
     objects = Any[get(target, :objects, target.root === target.leaf ?
@@ -17284,7 +17284,7 @@ function _interval_input_domain(declared, domain)
        allow_custom=false, number)
 end
 
-function _resolved_input_domain(obj, T, input, values)
+function _resolved_input_domain(@nospecialize(obj), @nospecialize(T), @nospecialize(input), values)
     domain = get(input, :domain, nothing)
     domain === nothing && return domain
     get(domain, :kind, :unrestricted) === :declared || return domain
@@ -17294,7 +17294,7 @@ end
 _submitted_domain_values(value, multiple::Bool) =
     multiple && value isa AbstractVector ? value : (value,)
 
-function _validate_input_domain!(obj, T, input, value, values)
+function _validate_input_domain!(@nospecialize(obj), @nospecialize(T), @nospecialize(input), value, values)
     domain = _resolved_input_domain(obj, T, input, values)
     domain === nothing && return
     get(domain, :kind, :unrestricted) === :unrestricted && return
@@ -17316,7 +17316,7 @@ function _validate_input_domain!(obj, T, input, value, values)
     end
 end
 
-function _validate_operation_domains!(obj, T, name::Symbol, verb::Symbol,
+function _validate_operation_domains!(@nospecialize(obj), @nospecialize(T), name::Symbol, verb::Symbol,
         idx_vals, kw_pairs, context_values=Dict{Symbol,Any}())
     descriptor = _property_descriptor(T, name, verb)
     descriptor === nothing && return
@@ -17406,8 +17406,8 @@ _blocking_policy(policy::OperationPolicy) = policy.mode === :blocking
 _operation_awaits_result(req::HTTP.Request) =
     _operation_inline_representation(req) || _operation_blocking_override(req)
 
-function _operation_execution_mode(policy::OperationPolicy, descriptor,
-        req::HTTP.Request, verb_inst::Verb; page_shell::Bool=false,
+function _operation_execution_mode(policy::OperationPolicy, @nospecialize(descriptor),
+        req::HTTP.Request, @nospecialize(verb_inst::Verb); page_shell::Bool=false,
         direct::Bool=false)
     transport = _operation_verb_transport(verb_inst)
     transport === :direct && return :blocking
@@ -17733,7 +17733,7 @@ function _stamp_poll_end(req::HTTP.Request, resp::HTTP.Response, running::Bool)
     HTTP.Response(286, resp.headers; body=resp.body)
 end
 
-function _operation_has_page_shell(target)
+function _operation_has_page_shell(@nospecialize(target))
     objects = get(target, :objects, nothing)
     if isnothing(objects)
         leaf = get(target, :leaf, nothing)
@@ -19152,22 +19152,28 @@ _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 # `_execute_operation`. A computation started in the background gets the list
 # its body sends parts ahead to (`send_ahead`, `_with_sent_ahead`); one run
 # here, on the request's task, has no poller to show them.
-function _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
-        fetch=Base.fetch, kwargs...)
+function _execute_materialization(@nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs; fetch=Base.fetch, kwargs...)
     # The live stream of this request's Markdown read, if it has one: the
     # route's computation claims it (`_keeping_parts`); a route that
     # computation computes in turn keeps its parts in its own value.
     kept = _kept_stream_of(target)
-    materialize() = ScopedValues.with(_KEPT_STREAM => kept) do
-        _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
-                           fetch, kwargs...)
+    if fetch === Base.fetch
+        return ScopedValues.@with _PREVIEW_READER => nothing _KEPT_STREAM => kept begin
+            _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
+                               fetch, kwargs...)
+        end
     end
-    fetch === Base.fetch && return ScopedValues.with(materialize, _PREVIEW_READER => nothing)
-    _with_sent_ahead(materialize)
+    _with_sent_ahead() do
+        ScopedValues.@with _KEPT_STREAM => kept begin
+            _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
+                               fetch, kwargs...)
+        end
+    end
 end
 
-function _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
-        fetch=Base.fetch, start::_OperationStart=_OperationStart(),
+function _materialize_route(@nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs; fetch=Base.fetch, start::_OperationStart=_OperationStart(),
         parent_progress=nothing, declared_fresh::Bool=false)
     # A `@queued` route's computation is enqueued from here: mark it as the
     # route's, so the ledger records it as this operation's job (and the reaper
@@ -19568,10 +19574,10 @@ function _execute_operation_heal(policy::OperationPolicy, descriptor, target,
         started, prop, keys, call_kwargs, transport))
 end
 
-function _execute_operation(policy::OperationPolicy, descriptor, target, name,
-        verb_inst, idx_vals, kw_pairs, req; page_shell::Bool=false,
-        parent_progress=nothing, preload::Bool=false, direct::Bool=false,
-        queued::Bool=false)
+function _execute_operation(policy::OperationPolicy, @nospecialize(descriptor),
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req;
+        page_shell::Bool=false, parent_progress=nothing, preload::Bool=false,
+        direct::Bool=false, queued::Bool=false)
     if preload && _preload_request(req)
         _runtime_note_mode!(req, :preload)
         return _execute_preload(descriptor, target, name, verb_inst, idx_vals,
@@ -19656,10 +19662,12 @@ function _execute_operation(policy::OperationPolicy, descriptor, target, name,
     end
 end
 
-function _execute_operation_fresh(policy::OperationPolicy, descriptor, target,
-        name, verb_inst, idx_vals, kw_pairs, req, mode::Symbol, prefix, prop,
-        keys, call_kwargs, job; parent_progress=nothing, preloaded=nothing,
+function _execute_operation_fresh(policy::OperationPolicy, @nospecialize(descriptor),
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req,
+        mode::Symbol, prefix, @nospecialize(prop), @nospecialize(keys),
+        @nospecialize(call_kwargs), job; parent_progress=nothing, preloaded=nothing,
         error_obj=target.leaf, queued::Bool=false)
+    @nospecialize parent_progress preloaded error_obj
     start = _operation_start(req, queued)
     if mode === :page_load
         # A direct rich-page visit spends the same grace budget an HTMX request
@@ -19980,7 +19988,7 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # (`_with_result_numbers`).
             page_chain = is_included ?
                 _collect_page_chain(root, chain, req, root_segs) : nothing
-            answer(value) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
+            answer(@nospecialize(value)) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
                     _with_result_numbers(req) do
                         is_included ?
                             _resolve_response_nested(page_chain, req, value;
@@ -21530,6 +21538,62 @@ function _route_status_type(root, owner, fresh)
     isconcretetype(status) ? status : Nothing
 end
 
+# Infer the concrete runtime type of a DynamicObjects property keyword on
+# `owner` without constructing an instance, so `Base.bodyfunction(m)` compiles
+# with the exact `IndexableProperty` and sibling property types runtime passes.
+function _route_property_type(owner::Type, k::Symbol)
+    meta = Base.invokelatest(DynamicObjects.metafirst, owner, k)
+    if meta !== nothing && get(meta, :indexed, false) === true
+        return DynamicObjects.IndexableProperty{k,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
+    end
+    T = Base.promote_op(DynamicObjects.compute_property, owner, Val{k})
+    isconcretetype(T) ? T : Any
+end
+
+# `Core.kwcall` on a route's `compute_property` fills sibling property defaults
+# via `getproperty(owner, sym)` (inferred as `Any`), leaving the actual keyword
+# body (`Base.bodyfunction`) uncompiled for the concrete `IndexableProperty`
+# and property types passed at runtime. Request that specialization directly.
+function _precompile_route_body(owner::Type, nm::Symbol, V::Type, path::Vector{Type},
+        keywords::Type, status::Type)
+    m = try
+        which(DynamicObjects.compute_property, Tuple{owner, Val{nm}, V, path...})
+    catch
+        return false
+    end
+    bf = Base.bodyfunction(m)
+    bf === nothing && return false
+    kwmap = Dict{Symbol,Type}(zip(fieldnames(keywords), fieldtypes(keywords)))
+    kwmap[:__status__] = status
+    kwtypes = Type[]
+    for k in Base.kwarg_decl(m)
+        endswith(String(k), "...") && return false
+        T = get(kwmap, k, nothing)
+        T === nothing && (T = _route_property_type(owner, k))
+        push!(kwtypes, T)
+    end
+    Base.precompile(Tuple{typeof(bf), kwtypes..., typeof(DynamicObjects.compute_property),
+                          owner, Val{nm}, V, path...})
+end
+
+# Every HTTP-verb route body returns `Union{T, _KeptAnswer}` via `_keeping_parts`.
+# Unwrap `_KeptAnswer` so concrete return types still precompile their renderers.
+function _precompile_route_render_types(result, declared)
+    result === Any && return Type[]
+    types = Type[]
+    for T in Base.uniontypes(result)
+        T === _KeptAnswer && continue
+        if declared isa Type && declared <: JSONResponse
+            T = Base.promote_op(_as_declared, Type{declared}, T)
+        end
+        for M in Base.uniontypes(T)
+            M === _KeptAnswer && continue
+            isconcretetype(M) && !(M in types) && push!(types, M)
+        end
+    end
+    length(types) <= 4 ? types : Type[]
+end
+
 # These are the two branches of answer(value) in _register_route_handler.
 # The common case is a live request with recording disabled.
 function _precompile_route_render(root, owner, request, result)
@@ -21553,29 +21617,68 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     descriptor = _property_descriptor(owner, nm, route.verb)
     fresh = _operation_declared_fresh(descriptor)
     property = DynamicObjects.IndexableProperty{nm,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
+    status = _route_status_type(root, owner, fresh)
+    memo_key = nothing
     if fresh
         args = (typeof(DynamicObjects.fresh), property, V, path...)
         ok = fieldcount(keywords) == 0 ? Base.precompile(Tuple{args...}) :
             Base.precompile(Tuple{typeof(Core.kwcall), keywords, args...})
+        if isdefined(DynamicObjects, :_computeproperty)
+            fkw = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{Nothing, fieldtypes(keywords)...}}
+            ok |= Base.precompile(Tuple{typeof(Core.kwcall), fkw,
+                typeof(DynamicObjects._computeproperty), owner, Symbol, V, path...})
+        end
     else
         call = NamedTuple{(:fetch, fieldnames(keywords)...),Tuple{typeof(Base.fetch), fieldtypes(keywords)...}}
         ok = Base.precompile(Tuple{typeof(Core.kwcall), call, property, V, path...})
+        ok |= Base.precompile(Tuple{typeof(Core.kwcall), call, typeof(DynamicObjects.memoize!), property, V, path...})
+        if isdefined(DynamicObjects, :_memoize_linked!)
+            lcall = NamedTuple{(:fetch, :retry_failed, fieldnames(keywords)...),
+                Tuple{typeof(Base.fetch), Bool, fieldtypes(keywords)...}}
+            ok |= Base.precompile(Tuple{typeof(Core.kwcall), lcall,
+                typeof(DynamicObjects._memoize_linked!), Nothing, property, V, path...})
+        end
+        owner_status = _route_status_type(root, owner, true)
+        skw = NamedTuple{(:__status__, :__pending__, fieldnames(keywords)...),
+            Tuple{owner_status, Bool, fieldtypes(keywords)...}}
+        ok |= Base.precompile(Tuple{typeof(Core.kwcall), skw,
+            typeof(DynamicObjects.compute_property), owner, Val{:__substatus__}, Symbol, V, path...})
+        if isdefined(DynamicObjects, :_default_substatus)
+            ok |= Base.precompile(Tuple{typeof(Core.kwcall), skw,
+                typeof(DynamicObjects._default_substatus), owner_status, owner, Symbol, V, path...})
+        end
+        if isdefined(DynamicObjects, :_computeproperty_body)
+            bkw = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{status, fieldtypes(keywords)...}}
+            ok |= Base.precompile(Tuple{typeof(Core.kwcall), bkw,
+                typeof(DynamicObjects._computeproperty_body), owner, Symbol, V, path...})
+        end
+        if isdefined(DynamicObjects, :_MemoKey)
+            memo_key = DynamicObjects._MemoKey{Tuple{V, path...}, keywords}
+            isdefined(DynamicObjects, :_memo_key) &&
+                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._memo_key), Tuple{V, path...}, keywords}))
+            isdefined(DynamicObjects, :_peek_hit) &&
+                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._peek_hit),
+                    DynamicObjects.ThreadsafeDict{Any,Any}, memo_key}))
+            isdefined(DynamicObjects, :_get_or_start!) &&
+                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._get_or_start!),
+                    Function, DynamicObjects.ThreadsafeDict{Any,Any}, memo_key,
+                    typeof(Base.fetch), Function, Bool, UInt64, Nothing}))
+        end
     end
+    ok |= Base.precompile(Tuple{typeof(_route_keyword_fills), Type{owner}, Val{nm}, V})
     ok |= Base.precompile(Tuple{typeof(_route_keywords), Type{owner}, Val{nm}, V})
     # The cache policy is dispatched on the same verb and property name,
     # before the generated body receives its extra progress keyword.
     cache = (typeof(DynamicObjects.iscached), owner, Val{nm}, V, path...)
     ok |= fieldcount(keywords) == 0 ? Base.precompile(Tuple{cache...}) :
         Base.precompile(Tuple{typeof(Core.kwcall), keywords, cache...})
-    status = _route_status_type(root, owner, fresh)
     body = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{status, fieldtypes(keywords)...}}
     args = (body, typeof(DynamicObjects.compute_property), owner, Val{nm}, V, path...)
     ok |= Base.precompile(Tuple{typeof(Core.kwcall), args...})
+    ok |= _precompile_route_body(owner, nm, V, path, keywords, status)
     result = Base.promote_op(Core.kwcall, args...)
     declared = _declared_output_type(descriptor)
-    if declared isa Type && declared <: JSONResponse
-        result = Base.promote_op(_as_declared, Type{declared}, result)
-    end
+    render_types = _precompile_route_render_types(result, declared)
     requests = @static if isdefined(HTTP, :EmptyBody)
         empty = HTTP.Request{HTTP.EmptyBody}
         route.verb in (:POST, :PUT, :PATCH) ?
@@ -21583,14 +21686,56 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     else
         (HTTP.Request,)
     end
+    declared_arg = declared isa Type ? Type{declared} : Nothing
+    for R in render_types
+        ok |= Base.precompile(Tuple{typeof(_resolve_operation_value), R})
+        ok |= Base.precompile(Tuple{typeof(_as_declared), declared_arg, R})
+        if !fresh && memo_key !== nothing
+            isdefined(DynamicObjects, :_adopt_source_child) &&
+                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._adopt_source_child),
+                    DynamicObjects.PropertyCache{DynamicObjects.ThreadsafeDict{Symbol,Any}},
+                    owner, Symbol, memo_key, R}))
+            isdefined(DynamicObjects, :_publication_native_bytes) &&
+                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._publication_native_bytes),
+                    DynamicObjects.ThreadsafeDict{Any,Any}, memo_key, Function, R}))
+        end
+    end
     for request in requests
         ok |= Base.precompile(Tuple{typeof(_extract_args), Type{owner}, Val{nm}, V, request, Int, Int})
-        ok |= _precompile_route_render(root, owner, request, result)
+        for R in render_types
+            ok |= _precompile_route_render(root, owner, request, R)
+        end
     end
     ok
 end
 
+function _precompile_route_owners(root::Type, entries)
+    isempty(entries) && return
+    Base.precompile(Tuple{typeof(DynamicObjects.compute_property), root, Val{:__status__}})
+    Base.precompile(Tuple{typeof(DynamicObjects.sync!), root})
+    request = @static isdefined(HTTP, :EmptyBody) ? HTTP.Request{HTTP.EmptyBody} : HTTP.Request
+    rkw = @NamedTuple{__req__::request, __param_request__::_ParamRequest, __route__::String}
+    Base.precompile(Tuple{typeof(Core.kwcall), rkw, Type{root}})
+    Base.precompile(Tuple{typeof(_root_from), root, Type, OperationContext{request,Nothing}})
+    Base.precompile(Tuple{typeof(_check_root_request), root, Type, OperationContext{request,Nothing}})
+    Base.precompile(Tuple{typeof(_bind_param_request), root, request})
+    has_nested = false
+    seen = Set{Type}()
+    for (owner, _) in entries
+        owner in seen && continue
+        push!(seen, owner)
+        Base.precompile(Tuple{typeof(_page_declaration), owner, Symbol})
+        Base.precompile(Tuple{typeof(Base.getproperty), owner, Symbol})
+        owner === root || (has_nested = true)
+    end
+    if has_nested
+        Base.precompile(Tuple{typeof(_walk_chain), root, Vector{Any}, request, Int})
+        Base.precompile(Tuple{typeof(_collect_page_chain), root, Vector{Any}, request, Int})
+    end
+end
+
 function _precompile_routes(root, entries)
+    _precompile_route_owners(root, entries)
     [(; verb=route.verb, path=route.path, name=route.name,
        precompiled=_precompile_route(root, owner, route)) for (owner, route) in entries]
 end
