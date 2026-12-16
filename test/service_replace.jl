@@ -20,6 +20,10 @@ using TestItemRunner
     @test_throws ArgumentError ServiceLaunch(project, entry, "counter";
         env=["HTMXO_SERVICE_ANNOUNCE" => "x"])
     @test_throws ArgumentError ServiceLaunch(project, joinpath(example, "missing.jl"), "counter")
+    @test_throws ArgumentError ServiceStandby(launch; timeout=0)
+    @test_throws ArgumentError ServiceStandby(launch; idle_timeout=Inf)
+    @test_throws ArgumentError ServiceStandby(launch; preload="SingleName")
+    @test_throws ArgumentError ServiceStandby(launch; preload=["not a package"])
     # Control requests need `run_service`: a runtime served otherwise refuses them.
     request = HTTP.Request("POST", "/__htmxobjects/services/control",
         ["X-HTMXO-Service-Token" => "t", "X-HTMXO-Service-Contract" => ReplaceExample.CONTRACT,
@@ -38,8 +42,105 @@ using TestItemRunner
     @test receipt.failed_phase === :targets
     @test occursin("different processes", receipt.error)
     @test receipt.new === nothing
+    @test receipt.standby === nothing
     @test receipt.phases.start === nothing && receipt.phases.total >= 0
     @test front_target(front, :counter).origin == "http://127.0.0.1:2"
+end
+
+@testitem "ServiceStandby loads shared packages before an edit and activates only once" setup=[HTMXOTestImports] tags=[:integration, :server] begin
+    import JSON, Random
+    example = joinpath(@__DIR__, "..", "examples", "service_replace")
+    include(joinpath(example, "application.jl"))
+    project = dirname(Base.active_project())
+    token = Random.randstring(32)
+    contract = ReplaceExample.CONTRACT
+    headers = ["X-Actor" => "test"]
+    dir = mktempdir()
+    data_dir = mkpath(joinpath(dir, "data"))
+    # A private package directory lets the test edit shared code without
+    # changing any of the test project's own inputs.
+    packages = mkpath(joinpath(dir, "packages"))
+    shared = joinpath(mkpath(joinpath(packages, "StandbyCore", "src")), "StandbyCore.jl")
+    marker = joinpath(dir, "loaded")
+    write(shared, """
+        module StandbyCore
+        __init__() = write(ENV["CORE_MARKER"], string(getpid()))
+        end
+        """)
+    entry = joinpath(dir, "counter.jl")
+    write(entry, "error(\"entry ran before activation\")\n")
+    spec(path) = ServiceLaunch(project, path, :counter; args=[data_dir], dir, build=false,
+        env=["HTMXO_SERVICE_TOKEN" => token, "CORE_MARKER" => marker,
+             "JULIA_LOAD_PATH" => join(["@", packages, "@stdlib"], Sys.iswindows() ? ";" : ":")])
+    prepare(; kwargs...) = ServiceStandby(spec(entry); preload=[:StandbyCore], kwargs...)
+    original = joinpath(example, "service.jl")
+    old = launch_service(spec(original))
+    current = old
+    try
+        pages = ReplaceExample.runtime(:pages; data_dir, token, endpoints=Dict(:counter => old.origin))
+        replace_counter(launch) = replace_service!(pages, :counter; launch, headers, timeout=60)
+        standby = prepare()
+        try
+            @test !occursin(token, repr(standby))
+            @test !isfile(standby.spawned.announce)
+            @test parse(Int, read(marker, String)) == getpid(standby.spawned.process)
+            open(shared, "a") do io
+                println(io, "# shared package edited")
+            end
+            stale = replace_counter(standby)
+            @test (stale.outcome, stale.failed_phase) == (:rolled_back, :bind)
+            @test occursin("shared packages changed", stale.error)
+            @test stale.rollback.candidate_stopped && process_exited(standby.spawned.process)
+            @test stale.new === nothing && stale.standby.activate === nothing
+            @test service_peer(pages, :counter).origin == old.origin
+            @test !process_exited(old.process)
+        finally
+            close(standby)
+        end
+        standby = prepare()
+        try
+            # Only the service changed. Its entry sees the original command
+            # line, in the same process that loaded StandbyCore.
+            write(entry, """
+                @assert abspath(PROGRAM_FILE) == @__FILE__
+                @assert ARGS == ["counter", $(repr(data_dir))]
+                ENV["REPLACE_EXAMPLE_RELEASE"] = "edited"
+                include($(repr(original)))
+                """)
+            receipt = replace_counter(standby)
+            @test receipt.outcome === :replaced
+            current = something(receipt.new, old)
+            @test receipt.standby.prepare > 0
+            @test receipt.standby.activate == receipt.phases.start > 0
+            @test receipt.phases.bind >= 0
+            @test current.pid == parse(Int, read(marker, String))
+            @test current.process === standby.spawned.process
+            @test process_exited(old.process)
+            again = replace_counter(standby)
+            @test (again.outcome, again.failed_phase) == (:rolled_back, :start)
+            @test service_peer(pages, :counter).origin == current.origin
+        finally
+            close(standby)
+        end
+        response = HTTP.get(current.origin * "/status", headers)
+        @test JSON.parse(String(response.body))["release"] == "edited"
+        unused = prepare()
+        close(unused)
+        close(unused)
+        @test process_exited(unused.spawned.process)
+        @test !isfile(unused.spawned.announce)
+        expired = prepare(idle_timeout=2)
+        try
+            @test timedwait(() -> process_exited(expired.spawned.process), 30) === :ok
+            @test replace_counter(expired).failed_phase === :start
+            @test service_peer(pages, :counter).origin == current.origin
+        finally
+            close(expired)
+        end
+    finally
+        stop_service!(current; token, contract, headers)
+        process_exited(old.process) || stop_service!(old; token, contract, headers)
+    end
 end
 
 @testitem "replace_service! replaces a service process under load and rolls back every failed phase" setup=[HTMXOTestImports] tags=[:integration, :server] begin
