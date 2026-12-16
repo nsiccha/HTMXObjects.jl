@@ -113,6 +113,8 @@ end
     calls = [NamedTuple(_route_call_pairs(app, KeywordFillApp, :search, Verb{:GET}(), s))
              for s in sent]
     @test allequal(typeof.(calls))
+    search = only(select_routes(KeywordFillApp; names=:search))
+    @test HTMXObjects._route_keyword_type(KeywordFillApp, search) === typeof(first(calls))
     @test calls[1] == (q="", limit=50, kind=:all, exact=false)
     @test calls[3] == (q="", limit=5, kind=:all, exact=true)
 end
@@ -127,6 +129,8 @@ end
     @test fills[:tags] === nothing && fills[:second] === nothing
     @test fills[:first] == _KwLiteral("a")
     app = KeywordFillApp()
+    kept = only(select_routes(KeywordFillApp; names=:kept))
+    @test HTMXObjects._route_keyword_type(KeywordFillApp, kept) === typeof((; first="a"))
     @test _route_call_pairs(app, KeywordFillApp, :kept, Verb{:GET}(), Pair{Symbol,Any}[]) ==
           Pair{Symbol,Any}[:first => "a"]
     route!(app)

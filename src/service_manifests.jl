@@ -409,10 +409,11 @@ _service_template_shape(path::String) = replace(path, r"\{[^}]*\}" => "{}")
 
 _service_param_signature(route) = [(p.name, p.required, p.inherited) for p in route.params]
 
-function _service_check_manifest_root(manifest::ServiceManifest, T::Type)
+function _service_check_manifest_root(manifest::ServiceManifest, T::Type, routes=nothing)
     _service_root_name(T) == manifest.root || throw(ArgumentError(
         "service $(manifest.service) runs root $(manifest.root), not $(_service_root_name(T))"))
-    inventory = Dict(_service_route_key(r) => r for r in reflect(T))
+    routes === nothing && (routes = reflect(T))
+    inventory = Dict(_service_route_key(r) => r for r in routes)
     for record in manifest.routes
         key = _service_route_key(record)
         route = get(inventory, key, nothing)
@@ -678,8 +679,9 @@ _service_plan_routes(plan::ServicePlan) = plan.root === nothing ?
 
 The compile half of a service package's own PrecompileTools workload. It checks
 that `manifest` still describes `Root` (same root name, every route present with
-the same path parameters) and compiles the handler shapes of every route the
-service executes, plus the extra `compile` collection, through
+the same path parameters) and compiles the routes the service executes that
+are declared in its own package. Add mounted routes from another package or
+other operations with `compile`. The selection uses
 [`precompile_routes!`](@ref). No route body runs and no root is constructed, so
 routes that touch declared resources are compiled but never executed.
 
@@ -696,12 +698,15 @@ After the service listens, warm it over HTTP with
 `prewarm_routes!(base_url, service_warm_routes(Root, manifest))`.
 """
 function precompile_service(root::Type, manifest::ServiceManifest; compile=[])
-    _service_check_manifest_root(manifest, root)
+    inventory = _route_inventory(root)
+    _service_check_manifest_root(manifest, root, (r for (_, r) in inventory))
     keys = _service_keys(manifest.routes)
-    selected = NamedTuple[r for r in reflect(root) if _service_route_key(r) in keys]
-    extra = compile isa AbstractVector && isempty(compile) ? NamedTuple[] :
-            NamedTuple[r for (_, r) in _resolve_collection(root, compile)]
-    precompile_routes!(root, vcat(selected, extra))
+    selected = filter(inventory) do (owner, route)
+        _service_route_key(route) in keys && _route_package(owner) === _route_package(root)
+    end
+    append!(selected, _resolve_collection_from_inventory(inventory, compile))
+    unique!(e -> _service_route_key(last(e)), selected)
+    _precompile_routes(root, selected)
 end
 
 """

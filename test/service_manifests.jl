@@ -1,5 +1,48 @@
 using TestItemRunner
 
+@testitem "service precompilation selects package routes without running their bodies" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    const calls = Ref(0)
+    @htmx struct CompileLeaf
+        @get index(id::String; view::String="table") = (calls[] += 1; id * view)
+    end
+    @htmx struct CompileRoot
+        @param customer::String = ""
+        @get page(; limit::Int=20) = (calls[] += 1; string(limit))
+        @fresh @get status() = (calls[] += 1; JSONResponse((; sample=true)))
+        @post page(; title::String, score::Int=0) = (calls[] += 1; title * string(score))
+        @include detail = CompileLeaf()
+        @include docs = SwaggerRoutes()
+    end
+    own = Set([(:GET, "/page"), (:POST, "/page"), (:GET, "/status"), (:GET, "/detail/{id}")])
+    all_routes = union(own, [(:GET, "/docs")])
+    selected(rows) = Set((r.verb, r.path) for r in rows)
+    manifest = service_manifest(CompileRoot; name=:site)
+    @test selected(manifest.routes) == all_routes
+    @test selected(precompile_routes!(CompileRoot)) == own
+    @test selected(precompile_service(CompileRoot, manifest)) == own
+    @test only(precompile_routes!(CompileRoot, "/docs")).path == "/docs"
+    extra = precompile_service(CompileRoot, manifest; compile=["/docs", :status])
+    @test selected(extra) == all_routes && length(extra) == length(all_routes)
+    plan = service_plan(CompileRoot, [ServiceSlice(:site; routes=[r"^/"])])
+    @test selected(precompile_routes!(plan, :site)) == own
+    pinned = service_plan(CompileRoot, [ServiceSlice(:site; routes=[r"^/"], compile=["/docs"])])
+    @test only(precompile_routes!(pinned, :site)).path == "/docs"
+    page = only(select_routes(CompileRoot; verb=:POST, names=:page))
+    @test HTMXObjects._route_keyword_type(CompileRoot, page) === typeof((; title="", score=0))
+    @test calls[] == 0
+
+    runtime = ServiceRuntime(plan, :site, CompileRoot(); token="test", contract="compile/1",
+                             operation_policy=:blocking)
+    @test occursin("API docs", String(runtime(HTTP.Request("GET", "/docs")).body))
+    @test String(runtime(HTTP.Request("GET", "/detail/a")).body) == "atable"
+    @test String(runtime(HTTP.Request("GET", "/page")).body) == "20"
+    @test occursin("sample", String(runtime(HTTP.Request("GET", "/status")).body))
+    @test String(runtime(HTTP.Request("POST", "/page", ["Content-Type" =>
+        "application/x-www-form-urlencoded"], "title=example")).body) == "example0"
+    @test calls[] == 4
+    @test drain_service!(runtime; timeout=1)
+end
+
 @testitem "a service manifest describes a slice without constructing or running it" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     import JSON
     runs = Ref(0)

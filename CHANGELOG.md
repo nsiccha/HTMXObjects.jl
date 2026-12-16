@@ -139,6 +139,11 @@
   to activate the child after the build. The receipt separates preparation
   from activation. A changed project or shared source aborts activation.
   Close an unused standby with `close`. It also expires after an idle timeout.
+- `precompile_routes!` and `precompile_service` now target the filled keywords,
+  fresh or memoized call, and inferred response renderer of an ordinary
+  request. Default selections in both functions and in `ServiceSlice` leave
+  mounted routes from another package to that package's own workload.
+  Explicit selections still compile them. No route body runs.
 - The package workload exercises live service observations, manifest reads
   and replacement control requests on private loopback listeners when
   available.

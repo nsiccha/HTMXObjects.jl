@@ -3681,6 +3681,9 @@ _route_keyword_fill(@nospecialize(_leaf), ::Nothing) = _NO_DEFAULT
 _route_keyword_fill(@nospecialize(_leaf), fill::_KwLiteral) = fill.value
 function _route_keyword_fill(@nospecialize(leaf), fill::_KwGlobal)
     hasproperty(leaf, fill.name) && return _NO_DEFAULT
+    _route_global_default(fill)
+end
+function _route_global_default(fill::_KwGlobal)
     isdefined(fill.mod, fill.name) && isconst(fill.mod, fill.name) || return _NO_DEFAULT
     getfield(fill.mod, fill.name)
 end
@@ -21486,47 +21489,127 @@ _resolve_entries(_inv, other) = throw(ArgumentError(
     "unresolvable route entry $(repr(other)): pass a reflect() descriptor, " *
     "a \"/url\" string, a :route_name symbol, or a regex"))
 
-# Precompile one route's handler shapes without executing anything: the
-# verb-keyed `compute_property` body plus the generated `_extract_args`
-# parser. Path-param types come from the descriptor (`nothing` — an
-# unresolvable annotation — degrades to `Any`); kwargs are intentionally left
-# to their defaults, so a first call with unusual kwargs may still infer.
-function _precompile_route(owner::Type, route::NamedTuple)
+# Match _route_call_pairs for the smallest valid request. A property shadows
+# a global constant even without a leaf instance. Only the generated list
+# names call keywords: reflect also includes @param bindings after them.
+function _route_keyword_type(owner, route)
+    names = Symbol[]
+    types = Type[]
+    fills = Base.invokelatest(_route_keyword_fills, owner, Val(route.name), Verb{route.verb}())
+    for (name, fill) in fills
+        if fill === nothing
+            i = findfirst(p -> p.source !== :path && p.name === name, route.params)
+            i === nothing && continue
+            param = route.params[i]
+            param.required || continue
+            T = param.type isa Type ? param.type : String
+        elseif fill isa _KwGlobal
+            Base.invokelatest(DynamicObjects.metafirst, owner, fill.name) === nothing || continue
+            value = _route_global_default(fill)
+            value === _NO_DEFAULT && continue
+            T = typeof(value)
+        else
+            T = typeof(fill.value)
+        end
+        push!(names, name)
+        push!(types, T)
+    end
+    NamedTuple{Tuple(names),Tuple{types...}}
+end
+
+_route_package(T) = Base.moduleroot(parentmodule(T))
+
+# DynamicObjects supplies a progress keyword to generated bodies. A fresh
+# call inherits its owner's status. A memoized call gets a child node, as
+# does an included object. Infer the types without constructing either.
+function _route_status_type(root, owner, fresh)
+    status = Base.promote_op(DynamicObjects.compute_property, root, Val{:__status__})
+    if status <: DynamicObjects.Treebars.ProgressNode && (!fresh || owner !== root)
+        status = Base.promote_op(DynamicObjects.Treebars.initialize_progress!, status)
+    end
+    isconcretetype(status) ? status : Nothing
+end
+
+# These are the two branches of answer(value) in _register_route_handler.
+# The common case is a live request with recording disabled.
+function _precompile_route_render(root, owner, request, result)
+    isconcretetype(result) || return false
+    if owner === root
+        K = @NamedTuple{record_dir::Nothing, save_path::Nothing, record_base::String}
+        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), owner, request, result})
+    else
+        K = @NamedTuple{root::root, record_dir::Nothing, save_path::Nothing, record_base::String}
+        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response_nested), Vector{Any}, request, result})
+    end
+end
+
+# Compile both sides of the dynamic dispatch in _materialize_route. The
+# property call does not statically resolve the name inside compute_property.
+function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     nm = route.name::Symbol
     V = Verb{route.verb::Symbol}
-    path_types = Any[p.type isa Type ? p.type : Any
-                     for p in route.params if p.source === :path]
-    ok_body = try
-        Base.precompile(Tuple{typeof(DynamicObjects.compute_property),
-                              owner, Val{nm}, V, path_types...})
-    catch
-        false
+    path = Type[p.type isa Type ? p.type : String for p in route.params if p.source === :path]
+    keywords = _route_keyword_type(owner, route)
+    descriptor = _property_descriptor(owner, nm, route.verb)
+    fresh = _operation_declared_fresh(descriptor)
+    property = DynamicObjects.IndexableProperty{nm,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
+    if fresh
+        args = (typeof(DynamicObjects.fresh), property, V, path...)
+        ok = fieldcount(keywords) == 0 ? Base.precompile(Tuple{args...}) :
+            Base.precompile(Tuple{typeof(Core.kwcall), keywords, args...})
+    else
+        call = NamedTuple{(:fetch, fieldnames(keywords)...),Tuple{typeof(Base.fetch), fieldtypes(keywords)...}}
+        ok = Base.precompile(Tuple{typeof(Core.kwcall), call, property, V, path...})
     end
-    ok_args = try
-        Base.precompile(Tuple{typeof(_extract_args),
-                              Type{owner}, Val{nm}, V, HTTP.Request, Int, Int})
-    catch
-        false
+    ok |= Base.precompile(Tuple{typeof(_route_keywords), Type{owner}, Val{nm}, V})
+    # The cache policy is dispatched on the same verb and property name,
+    # before the generated body receives its extra progress keyword.
+    cache = (typeof(DynamicObjects.iscached), owner, Val{nm}, V, path...)
+    ok |= fieldcount(keywords) == 0 ? Base.precompile(Tuple{cache...}) :
+        Base.precompile(Tuple{typeof(Core.kwcall), keywords, cache...})
+    status = _route_status_type(root, owner, fresh)
+    body = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{status, fieldtypes(keywords)...}}
+    args = (body, typeof(DynamicObjects.compute_property), owner, Val{nm}, V, path...)
+    ok |= Base.precompile(Tuple{typeof(Core.kwcall), args...})
+    result = Base.promote_op(Core.kwcall, args...)
+    declared = _declared_output_type(descriptor)
+    if declared isa Type && declared <: JSONResponse
+        result = Base.promote_op(_as_declared, Type{declared}, result)
     end
-    ok_body || ok_args
+    requests = @static if isdefined(HTTP, :EmptyBody)
+        empty = HTTP.Request{HTTP.EmptyBody}
+        route.verb in (:POST, :PUT, :PATCH) ?
+            (empty, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}) : (empty,)
+    else
+        (HTTP.Request,)
+    end
+    for request in requests
+        ok |= Base.precompile(Tuple{typeof(_extract_args), Type{owner}, Val{nm}, V, request, Int, Int})
+        ok |= _precompile_route_render(root, owner, request, result)
+    end
+    ok
+end
+
+function _precompile_routes(root, entries)
+    [(; verb=route.verb, path=route.path, name=route.name,
+       precompiled=_precompile_route(root, owner, route)) for (owner, route) in entries]
 end
 
 """
     precompile_routes!(::Type{T}, coll=nothing) -> Vector{NamedTuple}
     precompile_routes!(root, coll=nothing) -> Vector{NamedTuple}
 
-Compile selected route handlers without executing them — the safe pre-listen
-half of warming an app before it serves live traffic. For every resolved
-route, issues `Base.precompile` for the verb-keyed handler body and the
-generated argument parser, then reports one row per route
-`(verb, path, name, precompiled)`. `precompiled=true` means at least one of
-the two shapes compiled now; `false` means both were already compiled (or a
-shape has no compilable method — e.g. WebSocket transport). Bodies never run:
-no root is constructed, no request is issued.
+Compile selected route handlers without constructing a root or running a
+body. This covers the parser, the fresh or memoized call with required and
+automatically filled keywords, the handler body and, when its result type
+can be inferred, the response renderer. Other keyword sets and runtime types
+may still compile on demand. Each row `(verb, path, name, precompiled)`
+reports whether at least one `Base.precompile` request succeeded.
 
-`coll` is one ergonomic route collection (default: every route):
+`coll` selects the routes to compile. Explicit selections can include
+routes mounted from another package.
 
-- `nothing` — the whole inventory;
+- `nothing` — routes declared in the root's package, including its submodules;
 - a `reflect` descriptor (or a `Vector` of them, e.g. `select_routes` output);
 - a concrete `\"/url\"` string — resolved against the inventory with exact
   segments beating `{param}` placeholders, across all verbs at that path;
@@ -21537,9 +21620,9 @@ Zero-match entries throw an `ArgumentError` naming the entry, so a stale warm
 list fails loudly instead of warming nothing.
 """
 function precompile_routes!(::Type{T}, coll=nothing) where {T}
-    [(; verb=route.verb, path=route.path, name=route.name,
-       precompiled=_precompile_route(owner, route))
-     for (owner, route) in _resolve_collection(T, coll)]
+    entries = _resolve_collection(T, coll)
+    coll === nothing && filter!(e -> _route_package(first(e)) === _route_package(T), entries)
+    _precompile_routes(T, entries)
 end
 precompile_routes!(root, coll=nothing) = precompile_routes!(typeof(root), coll)
 
