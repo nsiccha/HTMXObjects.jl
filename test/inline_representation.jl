@@ -70,7 +70,7 @@ using TestItemRunner
     request_task(method, target, headers; body="") =
         Threads.@spawn dispatch(method, target; headers, body)
 
-    # Well past the 0.1 s grace budget: a request that would answer with a
+    # Well past the 0.25 s grace budget: a request that would answer with a
     # poller has answered by now.
     function still_waiting(task)
         sleep(0.5)

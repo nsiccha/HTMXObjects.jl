@@ -132,6 +132,24 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.290
+
+- `OperationPolicy` accepts `grace_period` (non-negative finite seconds,
+  default `0.25`, raised from the hard-coded `0.1` s): an `:auto` request
+  waits up to `grace_period` seconds before deferring to a Treebars progress
+  poller or direct-page load placeholder, and `_operation_grace_fetch` polls
+  at 2 ms during the first second so operations finishing within grace answer
+  promptly without waiting on a scaled poll interval. Existing 3-, 4- and
+  6-argument positional `OperationPolicy` constructors keep working with the
+  new default; prewarm requests and follow-up polls still use `0.0` s.
+- `operation_stream_script()` now opens the page's first `EventSource`
+  operation stream immediately in a microtask instead of waiting a fixed
+  50 ms, eliminating the 50 ms idle delay before an operation that finished
+  shortly after grace can deliver its result (and before early `send_ahead`
+  parts arrive). The 50 ms gather timer stays only when adding newly arriving
+  pollers to a stream that is already open, and when a stream closes without
+  ending a still-present token.
+
 ## 0.1.289
 
 - `ServiceRuntime(plan, name, app; operation_policy=OperationPolicy())` runs a

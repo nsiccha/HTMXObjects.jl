@@ -10,8 +10,9 @@ using TestItemRunner
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h
 
-    export StreamApp, StreamBrowserApp, StreamOvertakenApp, reset_stream!, release!,
-        runs, poll_url, stream_token, open_stream, events_until, BEACONS, frames
+    export StreamApp, StreamBrowserApp, StreamOvertakenApp, StreamImmediateApp,
+        reset_stream!, release!, runs, poll_url, stream_token, open_stream,
+        events_until, BEACONS, frames
 
     const stream_lock = ReentrantLock()
     const gates = Dict{String,Base.Event}()
@@ -156,6 +157,92 @@ using TestItemRunner
         @get stream_overtaken_part(; key::String) = work(key)
         "Where the driver reports"
         @get stream_overtaken_beacon(; text::String="") =
+            (lock(() -> push!(BEACONS, (time(), text)), stream_lock); h.p("ok"))
+    end
+
+    const IMMEDIATE_DRIVER = h.script(HTMXObjects.Raw(raw"""
+    (function () {
+    const opens = [];
+    const pollerLoad = {};
+    const OrigES = window.EventSource;
+    window.EventSource = function (url, init) {
+      const m = /[?&]__htmxo_operations=([^&#]+)/.exec(String(url));
+      if (m) opens.push({ t: performance.now(), tokens: m[1].split(',') });
+      return new OrigES(url, init);
+    };
+    window.EventSource.CONNECTING = OrigES.CONNECTING;
+    window.EventSource.OPEN = OrigES.OPEN;
+    window.EventSource.CLOSED = OrigES.CLOSED;
+    window.EventSource.prototype = OrigES.prototype;
+
+    document.addEventListener('htmx:load', function (e) {
+      const root = e.detail && e.detail.elt;
+      if (!root || !root.querySelectorAll) return;
+      const list = root.matches && root.matches('.treebar-poller-inner[data-htmxo-operation-stream]') ?
+        [root] : Array.from(root.querySelectorAll('.treebar-poller-inner[data-htmxo-operation-stream]'));
+      list.forEach(function (el) {
+        const m = /[?&]__htmxo_operation=([^&#]+)/.exec(el.getAttribute('hx-get') || '');
+        if (m && !(m[1] in pollerLoad)) pollerLoad[m[1]] = performance.now();
+      });
+    }, true);
+
+    const beacon = text => fetch('/stream_immediate_beacon?text=' + encodeURIComponent(text));
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    async function until(pred, label) {
+      for (let i = 0; i < 800; i++) {
+        if (pred()) return;
+        await sleep(10);
+      }
+      throw new Error('timed out: ' + label);
+    }
+    async function run() {
+      try {
+        await htmx.ajax('get', '/stream_immediate_part?key=first', { target: '#slot-1', swap: 'innerHTML' });
+        await until(() => opens.length >= 1, 'first stream open');
+        const t0 = opens[0].tokens[0];
+        const firstDelay = opens[0].t - pollerLoad[t0];
+
+        // While the first stream is open, add two pollers together: they must
+        // coalesce through the 50 ms gather window into one reopen of 3 tokens.
+        await Promise.all([
+          htmx.ajax('get', '/stream_immediate_part?key=second', { target: '#slot-2', swap: 'innerHTML' }),
+          htmx.ajax('get', '/stream_immediate_part?key=third', { target: '#slot-3', swap: 'innerHTML' })
+        ]);
+        await until(() => opens.length >= 2 && opens[opens.length - 1].tokens.length === 3,
+                    'coalesced reopen');
+        const extraTimes = opens[opens.length - 1].tokens
+          .filter(t => t !== t0)
+          .map(t => pollerLoad[t]);
+        const gatherDelay = opens[opens.length - 1].t - Math.min.apply(null, extraTimes);
+        await beacon('ready-to-release');
+        await until(() => document.querySelector('#done-first') &&
+                          document.querySelector('#done-second') &&
+                          document.querySelector('#done-third'), 'all fragments');
+        await beacon('report:' + JSON.stringify({
+          firstDelay: Math.round(firstDelay * 10) / 10,
+          gatherDelay: Math.round(gatherDelay * 10) / 10,
+          openCounts: opens.map(o => o.tokens.length)
+        }));
+      } catch (err) {
+        await beacon('error:' + String(err));
+      }
+    }
+    if (document.readyState === 'complete') run();
+    else window.addEventListener('load', run, { once: true });
+    })();
+    """))
+
+    @htmx struct StreamImmediateApp
+        __page__(body) = htmx(h.main(body); assets=:vendor, pico_version=nothing,
+            hyperscript_version=nothing, feedback=false, compose=false, overlay=false)
+        "The page"
+        @direct @get stream_immediate() = h.section(
+            h.div(; id="slot-1"), h.div(; id="slot-2"), h.div(; id="slot-3"),
+            IMMEDIATE_DRIVER)
+        "Its fragments"
+        @get stream_immediate_part(; key::String) = work(key)
+        "Where the driver reports"
+        @direct @get stream_immediate_beacon(; text::String="") =
             (lock(() -> push!(BEACONS, (time(), text)), stream_lock); h.p("ok"))
     end
 
@@ -730,6 +817,81 @@ end
         finally
             notify(held)
             release!("browser")
+            terminate()
+            HTMXObjects.OPERATION_LOG[] = operation_log
+        end
+    end
+end
+
+@testitem "operation_stream_script opens the first stream in a microtask and gathers only on an open stream" tags=[:unit] begin
+    using HTMXObjects, Test
+    js = repr("text/html", HTMXObjects.operation_stream_script())
+    @test contains(js, "var GATHER_MS = 50;")
+    @test contains(js, "Promise.resolve().then(function() { if (state.micro) sync(); });")
+    @test contains(js, "function schedule() { queue(!!state.source); }")
+    @test contains(js, "queue(wanted().some(function(t) { return prev[t]; }));")
+end
+
+@testitem "the first operation stream opens at once and an open stream gathers later pollers" setup=[OperationStreamFixtures, HTMXOTestPorts] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP, JSON, Test
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        reset_stream!()
+        # `grace_period=0.0` defers immediately so the two follow-up fragments
+        # answer within milliseconds of each other inside the 50 ms gather window.
+        route!(StreamImmediateApp(); operation_policy=OperationPolicy(:auto; grace_period=0.0))
+        vendorfiles()
+        beacon(text) = findfirst(b -> startswith(b[2], text), BEACONS)
+        port = free_port()
+        operation_log = HTMXObjects.OPERATION_LOG[]
+        serve(; port, async=true, access_log=nothing, operation_log=nothing)
+        url = "http://127.0.0.1:$port/stream_immediate"
+        try
+            # Warm route compilation before Chrome times the first open.
+            HTTP.get(url; retry=false)
+            release!("warm")
+            HTTP.get("http://127.0.0.1:$port/stream_immediate_part?key=warm",
+                     ["HX-Request" => "true"]; retry=false)
+            HTMXObjects._clear_operation_polls!()
+            mktempdir() do profile
+                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=$profile $url`
+                proc = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
+                try
+                    @test timedwait(() -> beacon("ready-to-release") !== nothing ||
+                                          beacon("error:") !== nothing,
+                                    60.0; pollint=0.02) === :ok
+                    for k in ("first", "second", "third")
+                        release!(k)
+                    end
+                    @test timedwait(() -> beacon("report:") !== nothing ||
+                                          beacon("error:") !== nothing,
+                                    60.0; pollint=0.02) === :ok
+                finally
+                    process_exited(proc) || kill(proc)
+                    wait(proc)
+                end
+            end
+            @test beacon("error:") === nothing
+            idx = beacon("report:")
+            @test idx !== nothing
+            if idx !== nothing
+                report = JSON.parse(BEACONS[idx][2][8:end])
+                # No 50 ms gather delay when opening the first stream.
+                @test report["firstDelay"] < 35
+                # Adding two pollers to the open stream coalesced into one reopen
+                # after the 50 ms gather window: [1, 3], never [1, 2, 3].
+                @test report["openCounts"] == [1, 3]
+                @test report["gatherDelay"] >= 40
+            end
+            for k in ("first", "second", "third")
+                @test runs(k) == 1
+            end
+        finally
+            for k in ("warm", "first", "second", "third")
+                release!(k)
+            end
             terminate()
             HTMXObjects.OPERATION_LOG[] = operation_log
         end

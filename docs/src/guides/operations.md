@@ -20,9 +20,12 @@ foreach(println, pairs(result))
 
 `:blocking` answers in the current request and is appropriate for this small,
 deterministic example. The default [`OperationPolicy`](@ref) is `:auto`, which
-selects execution according to the request. `:polling` explicitly chooses the
-polling transport. Read the policy's conditions before relying on a response
-being the final result of expensive work.
+waits up to `grace_period` seconds (default `0.25`; pass any non-negative
+finite number of seconds, with `0` deferring immediately) before switching a
+pending-capable HTMX request or direct page visit to a progress poller.
+`:polling` explicitly chooses the polling transport. Read the policy's
+conditions before relying on a response being the final result of expensive
+work.
 
 Keep an expensive calculation on its owning data object. A request can then
 refer to that calculation without creating a separate data cache in the web

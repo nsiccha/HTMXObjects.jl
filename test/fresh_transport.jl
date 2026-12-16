@@ -141,12 +141,12 @@ using TestItemRunner
     end
 
     @htmx struct DirectIndexChild
-        @fresh @direct @get index() = (sleep(0.3); h.p("direct-index"))
+        @fresh @direct @get index() = (sleep(0.4); h.p("direct-index"))
     end
 
     @htmx struct FreshDirectApp
-        @fresh @direct @get direct_report() = (sleep(0.3); h.p("direct-report"))
-        @direct @post direct_order() = (sleep(0.3); h.p("direct-order"))
+        @fresh @direct @get direct_report() = (sleep(0.4); h.p("direct-report"))
+        @direct @post direct_order() = (sleep(0.4); h.p("direct-order"))
         @include direct_child = DirectIndexChild()
     end
 
@@ -576,7 +576,7 @@ end
     for key in (:swapless_memo, :swapless_fresh)
         task = Threads.@spawn hx_get("/$(key)"; headers=["HTMXO-Swap" => "none"])
         @test timedwait(() -> fresh_runs(key) == 1, 10.0; pollint=0.01) === :ok
-        sleep(0.3)  # past the grace budget, where a polled read answers its poller
+        sleep(0.45)  # past the grace budget, where a polled read answers its poller
         @test !istaskdone(task)
         release_fresh!(key)
         inline = body_text(fetch(task))
@@ -584,7 +584,7 @@ end
     end
     task = Threads.@spawn hx_get("/swapless_options"; headers=["HTMXO-Swap" => "none"])
     @test timedwait(() -> fresh_runs(:swapless_options) == 1, 10.0; pollint=0.01) === :ok
-    sleep(0.3)
+    sleep(0.45)
     @test !istaskdone(task)
     release_fresh!(:swapless_options)
     options = body_text(fetch(task))
@@ -707,7 +707,7 @@ end
         reset_fresh!()
         task = Threads.@spawn hx_post("/fresh_order", "n=9"; swap)
         @test timedwait(() -> fresh_runs(:order) == 1, 10.0; pollint=0.01) === :ok
-        sleep(0.3)
+        sleep(0.45)
         @test !istaskdone(task)
         release_fresh!(:order)
         inline = body_text(fetch(task))
@@ -719,7 +719,7 @@ end
     reset_fresh!()
     task = Threads.@spawn plain(:POST, "/fresh_order", "n=6")
     @test timedwait(() -> fresh_runs(:order) == 1, 10.0; pollint=0.01) === :ok
-    sleep(0.3)
+    sleep(0.45)
     @test !istaskdone(task)
     release_fresh!(:order)
     direct = fetch(task)
@@ -1248,7 +1248,7 @@ end
           try {
             list.querySelector('.htmxo-choice-field').click();
             await until(async () => (await (await fetch('/asked')).text()) === '1', 'the options request');
-            await sleep(400);  // well past the grace budget
+            await sleep(500);  // well past the grace budget
             if (loader.classList.contains('htmxo-choice-failed'))
               throw new Error('failed while the route ran: ' + loader.textContent);
             if (rows() !== 0) throw new Error('rows before the answer: ' + rows());

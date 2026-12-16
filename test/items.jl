@@ -3412,10 +3412,23 @@ end
     # vs `marked` cases below pin — nothing that was direct becomes a poller
     # by default, and no marker is required to poll.
     @test OperationPolicy().mode === :auto
+    @test OperationPolicy().grace_period == 0.25
     @test OperationPolicy(:blocking).mode === :blocking
     @test OperationPolicy(:polling; poll_interval="350ms", keep_progress=false) ==
           OperationPolicy(:polling, "350ms", false)
+    @test OperationPolicy(:auto; poll_interval="350ms", keep_progress=false,
+                          keep_terminal_tree=true) ==
+          OperationPolicy(:auto, "350ms", false, true)
+    @test OperationPolicy(:auto; poll_interval="350ms", keep_progress=false,
+                          keep_terminal_tree=true, stall_after=30.0,
+                          queued_stall_after=120.0) ==
+          OperationPolicy(:auto, "350ms", false, true, 30.0, 120.0)
+    @test OperationPolicy(:auto; grace_period=0.05).grace_period == 0.05
+    @test OperationPolicy(:auto; grace_period=0).grace_period === 0.0
     @test_throws ArgumentError OperationPolicy(:background)
+    @test_throws ArgumentError OperationPolicy(:auto; grace_period=-0.1)
+    @test_throws ArgumentError OperationPolicy(:auto; grace_period=NaN)
+    @test_throws ArgumentError OperationPolicy(:auto; grace_period=Inf)
 
     html_descriptor = _property_descriptor(PolicyApp, :html)
     raw_descriptor = _property_descriptor(PolicyApp, :raw)
@@ -3646,7 +3659,14 @@ end
         @test startswith(poll_url,
             "/instant?count=2&__htmxo_poll=1&__htmxo_operation=")
         @test polls[2].transport.label == Long(:instant)
-        @test polls[2].transport.grace_period == 0.1
+        @test polls[2].transport.grace_period == 0.25
+
+        custom_grace = _run_operation(marked_target,
+                                      SlowInstrumentedPolicyApp, :instant,
+                                      Verb{:GET}(), marked_hx, 0, 0;
+                                      operation_policy=OperationPolicy(:auto; grace_period=0.05))
+        @test repr("text/html", custom_grace.value) == "<aside>polling</aside>"
+        @test last(polls).transport.grace_period == 0.05
 
         poll_request = HTTP.Request(
             "GET", poll_url, ["HX-Request" => "true"])
@@ -3655,7 +3675,7 @@ end
                                 Verb{:GET}(), poll_request, 0, 0;
                                 operation_policy=OperationPolicy(:auto))
         @test repr("text/html", polled.value) == "<aside>polling</aside>"
-        @test length(polls) == 3
+        @test length(polls) == 4
         @test last(polls).call_kwargs == (count=2,)
         @test last(polls).transport.poll_url == poll_url
         @test last(polls).transport.label == Long(:instant)
@@ -3736,7 +3756,7 @@ end
                             HTTP.Request("GET", "/stream?count=5"), 0, 0;
                             operation_policy=OperationPolicy(:polling))
         @test ws.value(nothing) == "ws:5"
-        @test length(polls) == 8
+        @test length(polls) == 9
 
         route!(app; operation_policy=:polling)
         raw_req = HTTP.Request("GET", "/raw?count=6", ["HX-Request" => "true"])
@@ -3755,7 +3775,7 @@ end
         @test final_response.status == 202
         @test HTTP.header(final_response, "Content-Type") == "application/json"
         @test String(final_response.body) == "{\"count\":7}"
-        @test length(polls) == 8
+        @test length(polls) == 9
     finally
         _operation_polling_impl[] = old_polling
         _operation_ready_terminal_impl[] = old_terminal
@@ -4340,7 +4360,7 @@ end
 
     direct_headers = ["Accept" => "text/html,application/xhtml+xml"]
     # Compile the route's compute first: a first call's compile time alone can
-    # outlast the 0.1 s grace budget, and how much of it earlier items already
+    # outlast the grace budget, and how much of it earlier items already
     # paid depends on suite order. The contract under test is the warm one.
     @test drive("/fast", ["HX-Request" => "true"]).status == 200
     direct = drive("/fast", direct_headers)
@@ -11999,18 +12019,67 @@ end
     end
 end
 
+@testitem "OperationPolicy grace_period controls inline vs polling cutoff" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    using Treebars
+    import HTMXObjects: _clear_operation_polls!
+
+    gate = Ref(Base.Event())
+    @htmx struct GracePolicyApp
+        @fresh @get timed(; delay::Float64=0.0) = (delay > 0 && sleep(delay); h.p("timed:$delay"))
+        @fresh @get gated() = (wait(gate[]); h.p("gated-done"))
+    end
+
+    _clear_operation_polls!()
+    hx = ["HX-Request" => "true"]
+    # Warm first-call compilation so timing reflects runtime execution only.
+    route!(GracePolicyApp(); operation_policy=:blocking)
+    @test String(dispatch(:GET, "/timed?delay=0.0"; headers=hx).body) == "<p>timed:0.0</p>"
+
+    # A 0.12 s operation crosses a 0.03 s grace (answers poller), but answers
+    # inline under the default 0.25 s grace — and wakes promptly instead of
+    # waiting out a coarse poll interval.
+    route!(GracePolicyApp(); operation_policy=OperationPolicy(:auto; grace_period=0.03))
+    polled = String(dispatch(:GET, "/timed?delay=0.12"; headers=hx).body)
+    @test contains(polled, "__htmxo_poll=1")
+
+    route!(GracePolicyApp(); operation_policy=OperationPolicy(:auto))
+    inline = String(dispatch(:GET, "/timed?delay=0.12"; headers=hx).body)
+    @test inline == "<p>timed:0.12</p>"
+
+    # A large grace_period still answers promptly when the operation finishes early.
+    route!(GracePolicyApp(); operation_policy=OperationPolicy(:auto; grace_period=2.0))
+    elapsed = @elapsed fast = String(dispatch(:GET, "/timed?delay=0.02"; headers=hx).body)
+    @test fast == "<p>timed:0.02</p>"
+    @test elapsed < 0.5
+
+    # grace_period=0 defers immediately without waiting.
+    gate[] = Base.Event()
+    route!(GracePolicyApp(); operation_policy=OperationPolicy(:auto; grace_period=0.0))
+    try
+        zero_elapsed = @elapsed zero_resp = String(dispatch(:GET, "/gated"; headers=hx).body)
+        @test contains(zero_resp, "__htmxo_poll=1")
+        @test zero_elapsed < 0.5
+    finally
+        notify(gate[])
+        _clear_operation_polls!()
+    end
+end
+
 @testitem "warmup - prewarm token removes the grace period" setup=[HTMXOTestImports] tags=[:unit] begin
     import HTMXObjects: _operation_grace_period, _operation_prewarm_token
     request(headers...) = HTTP.Request("GET", "/", collect(Pair{String,String}, headers))
     policy = OperationPolicy()
-    @test _operation_grace_period(policy, request()) == 0.1
+    @test _operation_grace_period(policy, request()) == 0.25
     token = _operation_prewarm_token()
     @test occursin(r"^[0-9a-f]{32}$", token)
     @test _operation_prewarm_token() == token
     # Only this process's token defers: any other value is an ordinary request.
     @test _operation_grace_period(policy, request("HTMXO-Prewarm" => token)) == 0.0
-    @test _operation_grace_period(policy, request("HTMXO-Prewarm" => "0"^32)) == 0.1
-    @test _operation_grace_period(policy, request("HTMXO-Prewarm" => "")) == 0.1
+    @test _operation_grace_period(policy, request("HTMXO-Prewarm" => "0"^32)) == 0.25
+    @test _operation_grace_period(policy, request("HTMXO-Prewarm" => "")) == 0.25
+    custom = OperationPolicy(:auto; grace_period=0.5)
+    @test _operation_grace_period(custom, request()) == 0.5
+    @test _operation_grace_period(custom, request("HTMXO-Prewarm" => token)) == 0.0
 end
 
 @testitem "warmup - prewarm drives deferred operation transports" setup=[HTMXOTestFixtures, HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
