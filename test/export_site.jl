@@ -911,3 +911,44 @@ end
     @test _parallel_pays(2, nothing) == (Sys.CPU_THREADS >= 2)
     @test !_parallel_pays(Sys.CPU_THREADS + 1, nothing)
 end
+
+@testitem "export_site strips search_text_url and its status node while keeping static search" tags=[:unit] begin
+    using HTMXObjects
+    import HTMXObjects: h
+
+    rows = [
+        h.tr(h.td("Alpha"); id="row-a", data_htmxo_search_key="a"),
+        h.tr(h.td("Beta"); id="row-b", data_htmxo_search_key="b"),
+    ]
+    tbl = sortable_table(["Name"], rows; id="t", searchable=true, search_text_url="/api/texts")
+    live_html = repr("text/html", tbl)
+    @test contains(live_html, "data-htmxo-search-text-url=\"/api/texts\"")
+    @test contains(live_html, "data-htmxo-search-status")
+
+    for controls in (:disable, :remove)
+        out = repr("text/html", static_transform(tbl, StaticExport(; controls)))
+        @test !contains(out, "data-htmxo-search-text-url")
+        @test !contains(out, "data-htmxo-search-status")
+        @test !contains(out, "data-static-disabled")
+        @test contains(out, "class=\"htmxo-searchable-table\"")
+        @test contains(out, "type=\"search\"")
+        @test contains(out, "Alpha") && contains(out, "Beta")
+    end
+
+    @htmx struct StaticSearchTableApp
+        __page__(content) = htmx(h.main(content); assets=:vendor, runtime=:linked,
+            pico_version=HTMXObjects._PICO_VERSION)
+        @get index() = sortable_table(["Name"], rows; id="t", searchable=true,
+            search_text_url=string(__self__/"row_texts"))
+        @direct @post row_texts(; keys::Vector{String}=String[])::JSONResponse{Dict{String,String}} =
+            Dict(k => "extra $k" for k in keys)
+    end
+    route!(StaticSearchTableApp())
+    dir = mktempdir()
+    export_site(dir; pages=["/"])
+    exported_html = read(joinpath(dir, "index.html"), String)
+    @test !contains(exported_html, "data-htmxo-search-text-url")
+    @test !contains(exported_html, "data-htmxo-search-status")
+    @test contains(exported_html, "class=\"htmxo-searchable-table\"")
+    @test contains(exported_html, "type=\"search\"")
+end

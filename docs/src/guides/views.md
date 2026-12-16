@@ -128,6 +128,32 @@ labels and formatting, and `IntervalEstimate` when a cell represents an interval
 rather than a preformatted string. The [table reference](../reference/tables.md)
 defines sorting keys and the distinction between display and numeric values.
 
+For searchable tables with large row bodies, pass `search_text_url` so extra
+row text loads in one `POST` JSON batch on the first non-empty search query:
+
+```@example views
+const SAMPLE_BODIES = Dict(
+    "S-A" => "Frozen plasma aliquot collected at baseline.",
+    "S-B" => "Serum sample reserved for repeat assay.",
+);
+@htmx struct SearchTableRoutes
+    @get index() = render_table(rows; id="samples", download=false,
+        searchable=true, search_key=:sample,
+        search_text_url=string(__self__/"search_texts"))
+    @direct @post search_texts(; keys::Vector{String}=String[])::JSONResponse{Dict{String,String}} =
+        Dict(k => get(SAMPLE_BODIES, k, "") for k in keys)
+end
+route!(SearchTableRoutes(); prefix="/search-table", operation_policy=:blocking);
+tbl_html = String(dispatch(:GET, "/search-table/").body);
+batch = String(dispatch(:POST, "/search-table/search_texts";
+    headers=["Content-Type" => "application/json", "Accept" => "application/json"],
+    body="{\"keys\":[\"S-A\",\"S-B\"]}").body);
+@assert occursin("data-htmxo-search-text-url=\"/search-table/search_texts\"", tbl_html) # hide
+@assert occursin("data-htmxo-search-key=\"S-A\"", tbl_html) # hide
+@assert occursin("repeat assay", batch) # hide
+println(batch)
+```
+
 ## Representations
 
 ```@example views

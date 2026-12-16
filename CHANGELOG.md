@@ -132,6 +132,27 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.292
+
+- Searchable tables (`sortable_table`, `master_detail_table`, and `render_table`)
+  accept `search_text_url` (with `searchable=true`) to load extra per-row
+  search text on demand on the first non-empty search query instead of embedding
+  every row's full text in the initial HTML. Rows opt in with
+  `data-htmxo-search-key` (and optionally `data-htmxo-search-rev` for in-place
+  morph invalidation); `master_detail_table` stamps it via optional `search_key`
+  (default `key`, skipping `nothing` and generated group rows, threaded through
+  groupings, `group_rows_url`, and `update_rows`/`update_groups`) and
+  `render_table` takes `search_key` (column `Symbol` or `row -> key`, required
+  with `search_text_url`). The runtime sends one coalesced `POST` JSON request
+  (`{"keys": [...]}`), caches `{key: text}` per table `id` and page path,
+  augments visible cell text / `data-htmxo-search`, fetches minimal deltas for
+  spliced, updated, lazy-loaded, or rev-changed rows, shows localized toolbar
+  status and Retry controls (`TableTexts` `search_loading`, `search_failed`,
+  `search_partial`, `search_retry` in `:en` and `:de`) without per-keystroke
+  retry loops, warns on root-absolute URLs via `_MOUNT_URL_ATTRS`, and strips
+  the URL and status element in static exports (`export_site`). Tables without
+  `search_text_url` are unchanged.
+
 ## 0.1.291
 
 - `ServiceStandby(launch; preload=[:SharedCore])` starts Julia and loads

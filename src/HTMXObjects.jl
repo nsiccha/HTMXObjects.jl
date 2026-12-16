@@ -2031,6 +2031,7 @@ const _MOUNT_URL_ATTRS = Symbol.((
     "hx-get", "hx-post", "hx-put", "hx-patch", "hx-delete",
     "hx-push-url", "hx-replace-url",
     "ws-connect", "sse-connect",
+    "data-htmxo-search-text-url",
 ))
 # The same attributes as an `@htmx` body writes them: HTMX's node builder turns
 # a keyword's underscores into hyphens (`hx_get=` renders `hx-get`).
@@ -8778,7 +8779,12 @@ function _static_walk(node::Node, rules::_StaticRules)
     isnothing(runtime) || spec.runtime === :linked || return _static_inline_runtime(node, Symbol(runtime))
     attrs = HTMX.attrs(node)
     _static_links_private(spec, attrs) && return _STATIC_REMOVED
+    # On-demand row search text requires a live POST endpoint; omit its toolbar
+    # status element and attribute in static exports so static search keeps
+    # working over visible cells without a broken error state.
+    haskey(attrs, Symbol("data-htmxo-search-status")) && return _STATIC_REMOVED
     new_attrs = copy(attrs)
+    delete!(new_attrs, Symbol("data-htmxo-search-text-url"))
     sent = _static_sent(rules.sent, attrs)
     # Set when the element carries a request a static server cannot answer.
     unservable = false
@@ -15037,6 +15043,7 @@ instance_scope_script() = h.script(Raw(raw"""
   var KEYS = {'data-key': 1, 'data-htmxo-instance': 1, 'data-htmxo-group-scope': 1,
     'data-htmxo-leaf': 1, 'data-htmxo-leaf-keys': 1, 'data-htmxo-leaf-values': 1,
     'data-htmxo-select-key': 1, 'data-htmxo-select-value': 1, 'data-htmxo-search': 1,
+    'data-htmxo-search-key': 1, 'data-htmxo-search-rev': 1, 'data-htmxo-search-text-url': 1,
     'data-htmxo-sort-keys': 1, 'data-htmxo-number': 1, 'data-htmxo-texts': 1,
     'data-htmxo-group-by': 1, 'data-htmxo-grouped': 1, 'data-htmxo-regroup': 1,
     'data-htmxo-url-params': 1, 'data-htmxo-address': 1, 'data-htmxo-url-scope': 1};
@@ -26012,7 +26019,10 @@ function htmxoSearchRoot(target) {
 window.htmxoSearchState = window.htmxoSearchState || new Map();
 function htmxoSearchOf(root) {
     const id = root.querySelector('table').tBodies[0].id;
-    const fresh = () => ({input: '', filters: new Map(), open: new Map()});
+    const fresh = () => ({input: '', filters: new Map(), open: new Map(),
+        searchTexts: new Map(), seenRows: new WeakSet(), inFlight: new Set(),
+        failedKeys: new Set(), failedRevs: new Map(), lastTbody: null,
+        fetchQueued: false, fetchRoot: null, fetchActive: 0});
     if (!id) return root.htmxoSearch || (root.htmxoSearch = fresh());
     const scope = id + '|' + location.pathname;
     if (!window.htmxoSearchState.has(scope)) window.htmxoSearchState.set(scope, fresh());
@@ -26088,11 +26098,216 @@ function htmxoLazyLeaves(row) {
     return row.htmxoLazyLeavesParsed;
 }
 
+// On-demand row search text (`search_text_url`): O(n) scan of master rows to
+// find missing, replaced, or rev-changed row keys while skipping already-loaded
+// rows, keys currently in flight, and keys that failed at the same rev.
+function htmxoSearchScan(rows, state, invalidate) {
+    const seenLiveKeys = state.searchTexts.size ? new Set() : null;
+    if (seenLiveKeys) {
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            if (!state.seenRows.has(row)) continue;
+            const k = row.dataset.htmxoSearchKey;
+            if (!k) continue;
+            const entry = state.searchTexts.get(k);
+            if (entry && entry.rev === (row.dataset.htmxoSearchRev ?? null)) seenLiveKeys.add(k);
+        }
+    }
+    const keys = [], reqRows = new Map(), reqRevs = new Map();
+    let nLoaded = 0, nFailed = 0;
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const k = row.dataset.htmxoSearchKey;
+        if (!k) continue;
+        const rev = row.dataset.htmxoSearchRev ?? null;
+        const entry = state.searchTexts.get(k);
+        const revMatches = Boolean(entry) && entry.rev === rev;
+        if (state.seenRows.has(row)) {
+            if (revMatches) { nLoaded++; continue; }
+            if (invalidate) state.seenRows.delete(row);
+        } else if (revMatches && seenLiveKeys && seenLiveKeys.has(k)) {
+            state.seenRows.add(row);
+            nLoaded++;
+            continue;
+        }
+        if (state.inFlight.has(k)) continue;
+        if (state.failedKeys.has(k) && state.failedRevs.get(k) === rev) {
+            nFailed++;
+            continue;
+        }
+        if (invalidate) {
+            if (entry) state.searchTexts.delete(k);
+            if (state.failedKeys.has(k)) { state.failedKeys.delete(k); state.failedRevs.delete(k); }
+        }
+        if (!reqRows.has(k)) {
+            keys.push(k);
+            reqRows.set(k, []);
+            reqRevs.set(k, rev);
+        }
+        reqRows.get(k).push(row);
+    }
+    return {keys, reqRows, reqRevs, nLoaded, nFailed};
+}
+
+// Render the toolbar status for `search_text_url`: loading, error/partial with
+// Retry button, or hidden when idle/complete.
+function htmxoSearchStatus(root, state, query, nLoaded, nFailed) {
+    const status = root.querySelector(':scope > .htmxo-table-toolbar > [data-htmxo-search-status]');
+    if (!status) return;
+    if (query.length > 0 && (state.fetchActive > 0 || state.fetchQueued)) {
+        status.hidden = false;
+        status.dataset.status = 'muted';
+        if (status.dataset.htmxoSearchState !== 'loading') {
+            status.dataset.htmxoSearchState = 'loading';
+            status.textContent = htmxoText(root, 'search_loading');
+        }
+        return;
+    }
+    if (query.length > 0 && nFailed > 0) {
+        const kind = nLoaded > 0 ? 'partial' : 'failed';
+        status.hidden = false;
+        status.dataset.status = 'error';
+        if (status.dataset.htmxoSearchState !== kind) {
+            status.dataset.htmxoSearchState = kind;
+            const msg = document.createElement('span');
+            msg.textContent = htmxoText(root, kind === 'partial' ? 'search_partial' : 'search_failed');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'secondary outline';
+            btn.setAttribute('data-htmxo-search-retry', '');
+            btn.textContent = htmxoText(root, 'search_retry');
+            status.replaceChildren(msg, btn);
+        }
+        return;
+    }
+    status.hidden = true;
+    delete status.dataset.status;
+    delete status.dataset.htmxoSearchState;
+    status.replaceChildren();
+}
+
+// Reconcile cached search texts across re-renders and schedule one coalesced
+// microtask fetch for any missing/replaced/stale row keys on a non-empty query.
+function htmxoSearchSync(root, tbody, rows, state, query) {
+    const url = root.dataset.htmxoSearchTextUrl || '';
+    if (!url) return;
+    state.fetchRoot = root;
+    if (state.lastTbody !== null && state.lastTbody !== tbody && state.searchTexts.size) {
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const k = row.dataset.htmxoSearchKey;
+            if (!k) continue;
+            const entry = state.searchTexts.get(k);
+            if (entry && entry.rev === (row.dataset.htmxoSearchRev ?? null)) state.seenRows.add(row);
+        }
+    }
+    state.lastTbody = tbody;
+    if (query.length === 0) {
+        htmxoSearchStatus(root, state, query, 0, 0);
+        return;
+    }
+    const scan = htmxoSearchScan(rows, state, true);
+    if (scan.keys.length && !state.fetchQueued) {
+        state.fetchQueued = true;
+        queueMicrotask(() => htmxoSearchFlush(state));
+    }
+    htmxoSearchStatus(root, state, query, scan.nLoaded, scan.nFailed);
+}
+
+// Execute one batched POST JSON fetch for the table's currently needed keys.
+function htmxoSearchFlush(state) {
+    state.fetchQueued = false;
+    const root = state.fetchRoot;
+    if (!root || !root.isConnected) return;
+    const url = root.dataset.htmxoSearchTextUrl || '';
+    const query = (state.input || '').toLocaleLowerCase().trim().replace(/\s+/g, ' ');
+    if (!url || query.length === 0) {
+        htmxoSearchStatus(root, state, query, 0, 0);
+        return;
+    }
+    const table = root.querySelector('table');
+    const reqTbody = table && table.tBodies[0];
+    if (!reqTbody) return;
+    const rows = Array.from(reqTbody.rows).filter(r => !r.id.startsWith('detail-') && !htmxoAside(r));
+    const scan = htmxoSearchScan(rows, state, false);
+    const keys = scan.keys;
+    if (!keys.length) {
+        htmxoSearchStatus(root, state, query, scan.nLoaded, scan.nFailed);
+        return;
+    }
+    keys.forEach(k => state.inFlight.add(k));
+    state.fetchActive++;
+    htmxoSearchStatus(root, state, query, scan.nLoaded, scan.nFailed);
+    fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: JSON.stringify({keys}),
+    })
+        .then(r => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        })
+        .then(data => {
+            if (!data || typeof data !== 'object' || Array.isArray(data))
+                throw new Error('expected JSON object mapping keys to strings');
+            const missing = [];
+            const activeRoot = state.fetchRoot && state.fetchRoot.isConnected ? state.fetchRoot : (root.isConnected ? root : null);
+            const activeTbody = activeRoot ? activeRoot.querySelector('table').tBodies[0] : null;
+            const sameTbody = activeTbody === reqTbody;
+            const liveByKey = sameTbody ? null : new Map();
+            if (!sameTbody && activeTbody) {
+                Array.from(activeTbody.rows).forEach(r => {
+                    if (r.id.startsWith('detail-') || htmxoAside(r)) return;
+                    const k = r.dataset.htmxoSearchKey;
+                    if (!k) return;
+                    if (!liveByKey.has(k)) liveByKey.set(k, []);
+                    liveByKey.get(k).push(r);
+                });
+            }
+            keys.forEach(k => {
+                const reqRev = scan.reqRevs.get(k);
+                const hasOwn = Object.prototype.hasOwnProperty.call(data, k);
+                const val = hasOwn ? data[k] : undefined;
+                if (typeof val === 'string') {
+                    state.searchTexts.set(k, {text: val, rev: reqRev});
+                    state.failedKeys.delete(k);
+                    state.failedRevs.delete(k);
+                    const targets = sameTbody ? (scan.reqRows.get(k) || []) : (liveByKey && liveByKey.get(k) || []);
+                    targets.forEach(r => {
+                        if ((r.dataset.htmxoSearchRev ?? null) === reqRev) state.seenRows.add(r);
+                    });
+                } else {
+                    state.failedKeys.add(k);
+                    state.failedRevs.set(k, reqRev);
+                    missing.push(k);
+                }
+            });
+            if (missing.length) console.error('htmxoSearchText incomplete response from ' + url + ':', missing);
+        })
+        .catch(err => {
+            keys.forEach(k => {
+                state.failedKeys.add(k);
+                state.failedRevs.set(k, scan.reqRevs.get(k));
+            });
+            console.error('htmxoSearchText request to ' + url + ' failed:', err);
+        })
+        .finally(() => {
+            keys.forEach(k => state.inFlight.delete(k));
+            state.fetchActive = Math.max(0, state.fetchActive - 1);
+            const activeRoot = state.fetchRoot && state.fetchRoot.isConnected ? state.fetchRoot : (root.isConnected ? root : null);
+            if (!activeRoot) return;
+            const activeQuery = (state.input || '').toLocaleLowerCase().trim().replace(/\s+/g, ' ');
+            if (activeQuery.length > 0 || state.filters.size > 0) htmxoFilterTable(activeRoot);
+            else htmxoSearchStatus(activeRoot, state, activeQuery, 0, 0);
+        });
+}
+
 function htmxoFilterTable(target) {
     const root = htmxoSearchRoot(target);
     const input = root.querySelector(':scope > .htmxo-table-toolbar > label > input[type="search"]');
     const table = root.querySelector('table');
-    const all = Array.from(table.tBodies[0].rows);
+    const tbody = table.tBodies[0];
+    const all = Array.from(tbody.rows);
     const rows = all.filter(r => !r.id.startsWith('detail-') && !htmxoAside(r));
     const byId = new Map(rows.filter(r => r.id).map(r => [r.id, r]));
     const companions = htmxoTableCompanions(all), asides = htmxoAsides(all);
@@ -26107,6 +26322,7 @@ function htmxoFilterTable(target) {
     const raw = input ? input.value : '';
     state.input = raw;
     const query = raw.toLocaleLowerCase().trim().replace(/\s+/g, ' ');
+    htmxoSearchSync(root, tbody, rows, state, query);
     const registered = state.filters;
     // The search compares folded text, so a name is found however its accents
     // and joins are typed: no case, no accents (`é` is `e`, as the card deck
@@ -26149,8 +26365,16 @@ function htmxoFilterTable(target) {
         if (path.length && visiting.has(path[path.length - 1].parent)) path[path.length - 1].parent = null;
         while (path.length) { const n = path.pop(); ordered.add(n); order.push(n); }
     });
-    const ownText = node => node.own ??= (node.row.dataset.htmxoSearch ??
-        Array.from(node.row.cells).map(c => htmxoShownText(c.querySelector(':scope > [data-htmxo-row-label]') || c)).join(' ')).toLocaleLowerCase();
+    const searchUrl = root.dataset.htmxoSearchTextUrl || '';
+    const ownText = node => node.own ??= (() => {
+        const base = node.row.dataset.htmxoSearch ??
+            Array.from(node.row.cells).map(c => htmxoShownText(c.querySelector(':scope > [data-htmxo-row-label]') || c)).join(' ');
+        if (!searchUrl) return base.toLocaleLowerCase();
+        const key = node.row.dataset.htmxoSearchKey;
+        const entry = key ? state.searchTexts.get(key) : null;
+        const extra = entry && entry.text;
+        return (extra ? base + ' ' + extra : base).toLocaleLowerCase();
+    })();
     const text = node => node.text ??= ownText(node) + htmxoLazyLeaves(node.row).map(([, t]) => ' ' + t.toLocaleLowerCase()).join('');
     const fullText = node => {
         const path = [];
@@ -26941,6 +27165,17 @@ function htmxoSearchToAddress(root, raw) {
 if (!window.htmxoSearchBound) {
     window.htmxoSearchBound = true;
     document.addEventListener('htmx:load', e => htmxoSearchRestore(e.target));
+    document.addEventListener('DOMContentLoaded', () => htmxoSearchRestore(document.body));
+    document.addEventListener('click', e => {
+        const btn = e.target && e.target.closest && e.target.closest('[data-htmxo-search-retry]');
+        if (!btn) return;
+        const root = btn.closest('.htmxo-searchable-table');
+        if (!root || !root.dataset.htmxoSearchTextUrl) return;
+        const state = htmxoSearchOf(root);
+        state.failedKeys.clear();
+        state.failedRevs.clear();
+        htmxoFilterTable(root);
+    });
     // Only the reader's typing writes the address, not `htmxoTableSearch`:
     // once the typing pauses, at once when the field commits its value
     // (`change`: Enter, leaving the field), and before any swap, so a table
@@ -28641,7 +28876,7 @@ function htmxoRekeyLeaf(row, detail, safe) {
 // another grouping) with the place's id, parent and level. Its other rows in
 // the tree take its elements that have an id, as an htmx out-of-band swap
 // updates every element of that id while the tree shows.
-function htmxoTreeBack(body, stash, store) {
+function htmxoTreeBack(body, stash, store, searchState) {
     const live = Array.from(body.rows).concat(store ? Array.from(store.content.children) : []);
     const companions = htmxoTableCompanions(live), leaves = new Map();
     live.forEach(r => {
@@ -28668,13 +28903,17 @@ function htmxoTreeBack(body, stash, store) {
     others.forEach((copies, key) => {
         const m = leaves.get(key), byId = new Map();
         if (!m || !copies.length) return;
+        const seen = Boolean(searchState && searchState.seenRows.has(m.row));
         [m.row, m.detail].forEach(x => { if (x) x.querySelectorAll('[id]').forEach(e => byId.set(e.id, e)); });
-        copies.forEach(c => [c, details.get(c.id)].forEach(x => {
-            if (x) x.querySelectorAll('[id]').forEach(e => {
-                const now = byId.get(e.id);
-                if (now && x.contains(e)) e.replaceWith(now.cloneNode(true));
+        copies.forEach(c => {
+            if (seen) searchState.seenRows.add(c);
+            [c, details.get(c.id)].forEach(x => {
+                if (x) x.querySelectorAll('[id]').forEach(e => {
+                    const now = byId.get(e.id);
+                    if (now && x.contains(e)) e.replaceWith(now.cloneNode(true));
+                });
             });
-        }));
+        });
     });
 }
 // Regroup a table by `levels` (grouping names, outermost first; none for the
@@ -28694,6 +28933,8 @@ function htmxoRegroup(wrapper, levels) {
     const cfg = htmxoRegroupConfig(wrapper);
     const table = wrapper.querySelector('table'), body = table.tBodies[0];
     const store = wrapper.querySelector('template[data-htmxo-unplaced]');
+    const searchRoot = wrapper.querySelector('.htmxo-searchable-table');
+    const searchState = searchRoot ? htmxoSearchOf(searchRoot) : null;
     // A tree grouping (`name => :children`) shows the app's tree, which waits
     // in `template[data-htmxo-tree]` while another grouping shows and comes
     // back as the reader left it (`htmxoTreeBack`). The other groupings show
@@ -28703,7 +28944,7 @@ function htmxoRegroup(wrapper, levels) {
     // keeps its place in the tree.
     const stash = cfg.tree != null ? wrapper.querySelector('template[data-htmxo-tree]') : null;
     if (stash && levels.includes(cfg.tree)) {
-        htmxoTreeBack(body, stash, store);
+        htmxoTreeBack(body, stash, store, searchState);
         if (window.htmx) Array.from(body.rows).forEach(r => htmx.process(r));
         htmxoRegrouped(wrapper, table, levels, cfg);
         return;
@@ -28770,10 +29011,12 @@ function htmxoRegroup(wrapper, levels) {
     const leaf = (m, gid, parent, level) => {
         let row = m.row, detail = m.detail;
         if (m.placed) {
+            const orig = row;
             row = row.cloneNode(true);
             detail = detail && detail.cloneNode(true);
             fresh.add(row);
             if (detail) { fresh.add(detail); htmxoMdShow(row, detail, false); }
+            if (searchState && searchState.seenRows.has(orig)) searchState.seenRows.add(row);
         }
         m.placed = true;
         const key = htmxoSafeKey(m.key);
@@ -29497,7 +29740,8 @@ end
 
 The words a table's built-in controls show: the search field, its count (and
 its note on how many of the counted rows sit in collapsed groups,
-`count_collapsed`) and empty state, the selection bar, *Expand all* /
+`count_collapsed`), empty state and on-demand search text status
+(`search_loading`, `search_failed`, `search_partial`, `search_retry`), the selection bar, *Expand all* /
 *Collapse all*, the accessible name of a branch's ▸/▾ control
 (`toggle_children_of`, which names the row it opens: "Toggle child rows of
 Ituri"; `toggle_children` for a row without label text), the *Group by*
@@ -29559,6 +29803,10 @@ struct TableTexts
     count::String               # the search field's live count
     count_collapsed::String     # note: counted rows in collapsed groups
     empty::String               # shown when the search matches no row
+    search_loading::String      # toolbar status while on-demand row search text loads
+    search_failed::String       # toolbar status when on-demand row search text fails to load
+    search_partial::String      # toolbar status when some on-demand row search texts are unavailable
+    search_retry::String        # retry button beside a failed or partial search text status
     selected::String            # the selection count
     selected_filtered::String   # note: selected rows the search hides
     selected_collapsed::String  # note: selected rows in collapsed groups
@@ -29662,6 +29910,10 @@ const _TABLE_TEXT_LOCALES = (
         count = "{shown} of {total} rows match",
         count_collapsed = "{count} in collapsed groups",
         empty = "No matching rows",
+        search_loading = "Loading search details…",
+        search_failed = "Details unavailable — visible cells only",
+        search_partial = "Some details unavailable — visible cells only",
+        search_retry = "Retry",
         selected = "{count} selected",
         selected_filtered = "{count} hidden by the filter",
         selected_collapsed = "{count} in collapsed groups",
@@ -29728,6 +29980,10 @@ const _TABLE_TEXT_LOCALES = (
         count = "{shown} von {total} Zeilen gefunden",
         count_collapsed = "{count} in eingeklappten Gruppen",
         empty = "Keine passenden Zeilen",
+        search_loading = "Suchdetails werden geladen…",
+        search_failed = "Details nicht verfügbar — nur sichtbare Zellen",
+        search_partial = "Einige Details nicht verfügbar — nur sichtbare Zellen",
+        search_retry = "Erneut versuchen",
         selected = "{count} ausgewählt",
         selected_filtered = "{count} durch den Filter ausgeblendet",
         selected_collapsed = "{count} in eingeklappten Gruppen",
@@ -29896,7 +30152,7 @@ _table_count_text(texts::TableTexts, shown, total, collapsed=0) = string(_table_
     collapsed > 0 ? " · " * _table_text(texts, :count_collapsed; count=collapsed) : "")
 
 """
-    render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, row_header=:auto, kwargs...)
+    render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, columns=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, search_text_url=nothing, search_key=nothing, link=nothing, link_key=nothing, row_header=:auto, kwargs...)
 
 Render any Tables.jl-compatible table (DataFrame, NamedTuple of vectors, etc.)
 as an `h.table` HTML node inside a `<div class="table-wrap">` scroll container,
@@ -29952,6 +30208,12 @@ so a wide table scrolls inside its own wrapper instead of widening the page.
   [`sortable_table`](@ref)
 - `search_text(row)`: optional replacement for a row's searchable text, called
   with each Tables.jl row
+- `search_text_url`, `search_key`: load extra row search text on demand from a
+  `POST` JSON endpoint on the first non-empty query; requires `searchable=true`.
+  `search_key` names a column (`search_key = :id`) or a `row -> key` function
+  (returning `nothing` skips a row); both `search_text_url` and `search_key`
+  must be given together. See *On-demand row search text* in
+  [`sortable_table`](@ref).
 - `link`, `link_key(row)`: hover-link the rows with the other tables and plots
   of the link group `link`, each row keyed by `link_key` of its Tables.jl row
   (e.g. `link="probes", link_key=r -> r.kenn`); see *Hover linking* in
@@ -30008,9 +30270,12 @@ cap = CaptionSpec(; title="Scores", short="Ranked test scores.", long="Data coll
 page = htmx(h.main(render_table(df; download=true, caption=cap)); pico_version="2")
 ```
 """
-function render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, link=nothing, link_key=nothing, columns=nothing, row_header=:auto, kwargs...)
+function render_table(table; id=nothing, sortable=true, download=true, download_filename=nothing, caption=nothing, cell=nothing, class="striped", density=:normal, header_align=nothing, search_text=nothing, search_text_url=nothing, search_key=nothing, link=nothing, link_key=nothing, columns=nothing, row_header=:auto, kwargs...)
     isnothing(link) == isnothing(link_key) || throw(ArgumentError(
         "render_table: `link` names the group and `link_key(row)` keys each row; give both or neither"))
+    _check_search_text_url("render_table", search_text_url, get(kwargs, :searchable, false))
+    isnothing(search_text_url) == isnothing(search_key) || throw(ArgumentError(
+        "render_table: `search_text_url` loads extra row search text and `search_key` keys each row; give both or neither"))
     tcols = Tables.columns(table)
     cols = Tables.columnnames(tcols)
     texts = get(kwargs, :texts, _EN_TABLE_TEXTS)
@@ -30020,11 +30285,12 @@ function render_table(table; id=nothing, sortable=true, download=true, download_
     empty_aligns = Any[isnothing(cell) ? _render_empty_align(Tables.getcolumn(tcols, c), headers[j], formats[j]) : nothing
                        for (j, c) in enumerate(cols)]
     row_key = _render_link_key(link_key, cols)
+    row_search_key = _render_search_key(search_key, cols)
     # The first column names the rows when it holds text (`row_header=:auto`).
     row_header === :auto && (row_header = _render_row_header(tcols, cols, formats))
     # A table of browser outputs (`bound(x; columns)`): the page writes its
     # rows again after each computation, from this description of them.
-    bound = _bound_table_attrs(table, cols, headers, formats, empty_aligns; cell, search_text, link_key,
+    bound = _bound_table_attrs(table, cols, headers, formats, empty_aligns; cell, search_text, search_text_url, link_key,
         kwargs=(; kwargs..., row_header))
     # The columns a reader may show relative to one of them: each row's
     # cells in them get its pairing keys (`RelativeTo(...; comparable)`),
@@ -30036,15 +30302,19 @@ function render_table(table; id=nothing, sortable=true, download=true, download_
         "in the browser module, giving a cell that has none no number")))
 
     body_rows = [
-        h.tr(_relative_compare_cells!(Any[_render_sort_values(headers[j], _render_cell(cell, _render_value(table, Tables.getcolumn(row, c)), c, ri, texts, empty_aligns[j], formats[j]), row)
-              for (j, c) in enumerate(cols)], relative, row)...;
-             (isnothing(search_text) ? (;) : (; data_htmxo_search=string(search_text(row))))...,
-             (isnothing(row_key) ? (;) : (; data_htmxo_link_key=string(row_key(row))))...)
+        let sk = isnothing(row_search_key) ? nothing : row_search_key(row),
+            skey = isnothing(sk) ? "" : string(sk)
+            h.tr(_relative_compare_cells!(Any[_render_sort_values(headers[j], _render_cell(cell, _render_value(table, Tables.getcolumn(row, c)), c, ri, texts, empty_aligns[j], formats[j]), row)
+                  for (j, c) in enumerate(cols)], relative, row)...;
+                 (isnothing(search_text) ? (;) : (; data_htmxo_search=string(search_text(row))))...,
+                 (isempty(skey) ? (;) : (; data_htmxo_search_key=skey))...,
+                 (isnothing(row_key) ? (;) : (; data_htmxo_link_key=string(row_key(row))))...)
+        end
         for (ri, row) in enumerate(Tables.rows(table))
     ]
 
     sortable_table(map(_cells_written, headers), body_rows;
-        id, sortable, download, download_filename, caption, class, density, header_align, link, row_header, bound..., kwargs...)
+        id, sortable, download, download_filename, caption, class, density, header_align, search_text_url, link, row_header, bound..., kwargs...)
 end
 
 # `render_table`'s `row_header=:auto`: the first column is the rows' header
@@ -30076,6 +30346,18 @@ function _render_link_key(name::Symbol, cols)
     row -> _link_key_text(Tables.getcolumn(row, name))
 end
 _render_link_key(f, cols) = f
+# What keys a row for on-demand search text (`search_text_url`): a function of
+# the row or a column Symbol. `nothing`/`missing` skips the row.
+_render_search_key(::Nothing, cols) = nothing
+function _render_search_key(name::Symbol, cols)
+    name in cols || throw(ArgumentError(string("render_table: `search_key = ", repr(name),
+        "` names no column of the table; its columns are ", join(repr.(cols), ", "))))
+    row -> let v = Tables.getcolumn(row, name)
+        (v === nothing || v === missing) ? nothing : string(v)
+    end
+end
+_render_search_key(f, cols) = f isa Base.Callable ? f : throw(ArgumentError(string(
+    "render_table: `search_key` must be a column Symbol or a `row -> key` function; got ", repr(f))))
 # A value as a hover-link key: as the browser's `String(x)` writes it, which
 # is how AlgebraOfVega keys the marks of a plot by the same column
 # (`_linkKeyText`): `20` for 20.0, `1e-7`, `Infinity`.
@@ -30550,6 +30832,11 @@ that fits its column drops that scroll box so its header can stay in view
   link, reload or Back shows the same rows (default `:auto`: `q.<id>`, or `q`
   for a table without an `id`); `nothing` keeps it out of the address. See
   *The search in the page address* below.
+- `search_text_url`: optional URL of a `POST` JSON endpoint that supplies extra
+  searchable text per row on the first non-empty search query (requires
+  `searchable=true`). Hand-built rows opt in with `data_htmxo_search_key="..."`
+  (and optionally `data_htmxo_search_rev="..."` for in-place DOM morph
+  invalidation). See *On-demand row search text* below.
 - `selectable`: opt in to multi-row selection, naming the hidden inputs the
   selection submits (e.g. `selectable="rows"`). See *Row selection* below.
 - `select_form`: the `id` of the form those inputs submit with; they carry
@@ -30607,6 +30894,39 @@ field, count and empty state are client-side affordances and are left out of
 `?plain`/Markdown. Search needs [`sortable_table_js`](@ref) on the page, which
 the [`htmx`](@ref) shell carries.
 [`master_detail_table`](@ref)`(...; searchable=true)` shares this search.
+
+# On-demand row search text
+When rows carry large bodies (reports, elaborations, logs), embedding every
+row's full text in `data-htmxo-search` bloats the initial page even when nobody
+searches. Pass `search_text_url` (with `searchable=true`) to fetch extra search
+text lazily on the first non-empty query:
+
+- Rows opt in by carrying a non-empty `data-htmxo-search-key` attribute
+  (`master_detail_table` stamps it automatically using `search_key`, default
+  `key`; `render_table` takes `search_key` as a column `Symbol` or `row -> key`).
+  Rows without one still match their visible cells or `data-htmxo-search` and
+  are never requested.
+- An empty query (including `htmxoTableFilter` predicates while the field is
+  empty) sends zero requests. On the first non-empty query, the table filters
+  immediately on visible cells / `data-htmxo-search` and sends one coalesced
+  `POST` JSON request (`Content-Type: application/json`,
+  `{"keys": ["k1", "k2", ...]}`) to `search_text_url`.
+- The endpoint answers HTTP 2xx with a JSON object `{"k1": "extra text", ...}`
+  mapping each requested key to a `String` (`""` is valid and marks the key
+  loaded with no extra text). Received text augments (never replaces) each
+  row's visible text / `data-htmxo-search`, so both built-in search and
+  `htmxoTableFilter` predicates see both.
+- Results are cached per table `id` and page path. Later queries, edits, sorts
+  and browser regroups filter locally with zero network requests. Rows added or
+  replaced later (spliced with `replaceWith`, `update_rows`, `group_rows_url`,
+  or morphed in place with a changed `data-htmxo-search-rev`) fetch only their
+  missing or stale keys in one batch.
+- Failures (HTTP non-2xx, network error, invalid JSON, or missing/non-string
+  keys) apply any valid partial entries, log to `console.error`, show the
+  localized toolbar status (`TableTexts.search_failed` / `search_partial`) with
+  a Retry button (`TableTexts.search_retry`), and do not retry per keystroke.
+- Static exports (`export_site`) strip `data-htmxo-search-text-url` and the
+  toolbar status element so static search keeps working over visible cells.
 
 # The search in the page address
 A reader's query is kept in the page address, as a [`tabset`](@ref) keeps its
@@ -30960,6 +31280,7 @@ function sortable_table(headers, rows;
                         caption=nothing, default_sort=nothing, role=:auto,
                         header_groups=nothing,
                         searchable::Bool=false, search_query::AbstractString="", search_param=:auto,
+                        search_text_url=nothing,
                         selectable=nothing, select_form=nothing, link=nothing,
                         sticky::Bool=true, column_menu=nothing, hidden_columns=(),
                         relative_to=nothing, row_header=nothing,
@@ -30977,6 +31298,7 @@ function sortable_table(headers, rows;
     isnothing(select_form) || !isnothing(selectable) || throw(ArgumentError(
         "sortable_table: select_form requires selectable=<input name>"))
     _check_search_param("sortable_table", search_param, searchable)
+    _check_search_text_url("sortable_table", search_text_url, searchable)
     if !isnothing(selectable)
         rows = Any[_selectable_row(row) for row in rows]
         kwargs = (; aria_multiselectable="true", kwargs...)
@@ -31126,7 +31448,7 @@ function sortable_table(headers, rows;
     bar = isnothing(selectable) || !searchable ? nothing : _selection_bar(rows; texts)
     menu = _columns_placed ? nothing : _table_end_controls(relative, menu_on, texts)
     searched = searchable ? _searchable_table(framed, rows; query=search_query, texts, sticky, selection=bar,
-        columns=menu, search_param) : framed
+        columns=menu, search_param, search_text_url) : framed
     selected = !isnothing(selectable) ?
         _selectable_table(searched, rows, selectable; form=select_form, texts, sticky, toolbar=!searchable,
             columns=searchable ? nothing : menu) :
@@ -31748,6 +32070,18 @@ function _check_search_param(fname, search_param, searchable)
     nothing
 end
 
+_search_text_url_attrs(::Nothing) = (;)
+_search_text_url_attrs(url::AbstractString) = (; data_htmxo_search_text_url=String(url))
+
+function _check_search_text_url(fname, search_text_url, searchable)
+    isnothing(search_text_url) && return nothing
+    search_text_url isa AbstractString && !isempty(strip(search_text_url)) || throw(ArgumentError(
+        "$fname: search_text_url must be a non-empty URL string or `nothing`; got $(repr(search_text_url))"))
+    searchable || throw(ArgumentError(
+        "$fname: search_text_url loads extra row search text on demand; give `searchable=true` too"))
+    nothing
+end
+
 # The client-side search shared by `sortable_table` and `master_detail_table`:
 # a toolbar holding a labelled field with its live shown-count, the hierarchy
 # and grouping `controls` and the `selection` bar, then the table and an empty
@@ -31757,7 +32091,8 @@ end
 # `aria-label` keeps the count out of its name.
 function _searchable_table(table, rows; field::Bool=true, controls=nothing, query::AbstractString="",
                            texts::TableTexts=_EN_TABLE_TEXTS, pending=String[],
-                           sticky::Bool=true, selection=nothing, columns=nothing, search_param=:auto)
+                           sticky::Bool=true, selection=nothing, columns=nothing, search_param=:auto,
+                           search_text_url=nothing)
     count_text = _table_count_text(texts, _table_item_counts(rows, pending)...)
     # A prefilled query (e.g. carried across a regroup) is applied by the
     # runtime when the table loads; the server's count is the unfiltered one.
@@ -31766,8 +32101,10 @@ function _searchable_table(table, rows; field::Bool=true, controls=nothing, quer
         h.input(; type="search", aria_label=texts.search, oninput="htmxoFilterTable(this)", value_attrs...),
         h.small(count_text; data_htmxo_table_count="", role="status", aria_live="polite");
         hidden=!field)
-    extras = filter(!isnothing, Any[controls, selection, columns])
-    h.div(; class="htmxo-searchable-table", _search_param_attrs(search_param)...)(
+    search_status = isnothing(search_text_url) ? nothing :
+        h.span(; class="htmxo-search-status", data_htmxo_search_status="", role="status", aria_live="polite", hidden=true)
+    extras = filter(!isnothing, Any[search_status, controls, selection, columns])
+    h.div(; class="htmxo-searchable-table", _search_param_attrs(search_param)..., _search_text_url_attrs(search_text_url)...)(
         html_only(_table_toolbar((search, extras...); sticky, shown=field || !isempty(extras))),
         table,
         html_only(h.p(texts.empty; hidden=true, data_htmxo_table_empty="")),
@@ -32759,7 +33096,7 @@ _md_attr_name(key) = Symbol(replace(string(key), '_' => '-'))
 # expansion state and place in a hierarchy.
 const _MD_ROW_ATTRS = Symbol.(("id", "onclick", "aria-expanded", "aria-level", "hidden",
     "data-htmxo-parent", "data-htmxo-level", "data-htmxo-tree-open", "data-htmxo-detail-open",
-    "data-htmxo-search", "data-htmxo-tree-row-toggle", "data-htmxo-link-key"))
+    "data-htmxo-search", "data-htmxo-search-key", "data-htmxo-tree-row-toggle", "data-htmxo-link-key"))
 
 # A row's own attributes join `attrs`, the row attributes `master_attrs` gave.
 # Neither may set what the other sets, nor what the helper writes itself:
@@ -33130,6 +33467,15 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   [`sortable_table`](@ref)`(...; searchable=true)`; see its *Client-side search*.
 - `search_text(item)`: optional replacement for a row's searchable text; useful
   for metadata absent from its visible cells. It does not affect sorting.
+- `search_text_url`: optional URL of a `POST` JSON endpoint that loads extra
+  search text per row on the first non-empty search query (requires
+  `searchable=true`). Non-group item rows carry `data-htmxo-search-key` from
+  `search_key` (default: `key`; return `nothing` to opt a row out). Generated
+  group rows carry none. See *On-demand row search text* in
+  [`sortable_table`](@ref).
+- `search_key(item)`: with `search_text_url`, the key sent in the JSON request
+  for each item (default: its `key`; returning `nothing` skips the row). Refused
+  without `search_text_url`.
 - `link`: a link group name, e.g. `link="probes"`: hovering an item's row
   highlights the same item in every other table or plot of that group, and
   hovering it there highlights its rows here (every copy of a leaf listed
@@ -33419,6 +33765,8 @@ function master_detail_table(headers, items;
                              detail_toggle::Symbol=:button,
                              searchable::Bool=false,
                              search_text=nothing,
+                             search_text_url=nothing,
+                             search_key=nothing,
                              selectable=nothing,
                              select_form=nothing,
                              select_value=nothing,
@@ -33457,6 +33805,7 @@ function master_detail_table(headers, items;
         master_class, detail_class, initially_open=_md_function(initially_open),
         initially_open_detail=_md_function(initially_open_detail), children=_md_callback(children), branches_collapsible,
         detail_toggle, searchable, search_text=_md_callback(search_text),
+        search_text_url, search_key=_md_callback(search_key),
         selectable, select_form, select_value=_md_callback(select_value),
         select_submit=_md_function(select_submit), expand_controls, search_query, search_param,
         groupings, group_by, group_master=_md_function(group_master),
@@ -35040,7 +35389,7 @@ end
 function _grouped_master_detail_table(headers, items; key, master, detail, detail_url,
         master_attrs, initially_open, initially_open_detail, outline, groupings, group_by, group_master,
         group_by_url, group_rows_url, group_rows, group_summary, group_order, group_masters, update_rows, update_groups, selectable,
-        select_form, select_value, select_submit, search_text, link, link_key, texts, kwargs...)
+        select_form, select_value, select_submit, search_text, search_text_url, search_key, link, link_key, texts, kwargs...)
     # A tree grouping regroups in the browser alone, and its rows come from
     # the app's tree; what would ask the server for a group's rows, or update
     # rows in place, is not built for it yet.
@@ -35370,7 +35719,10 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
     end
     outline_rows(rows_only) = master_detail_table(headers, outline.roots;
         key = outline.key, master, children = outline.children, detail, detail_url,
-        master_attrs = outline_attrs, initially_open, initially_open_detail, search_text, selectable, select_form,
+        master_attrs = outline_attrs, initially_open, initially_open_detail, search_text, search_text_url,
+        search_key = isnothing(search_text_url) ? nothing :
+            something(search_key, x -> something(outline.leaf(x), outline.key(x))),
+        selectable, select_form,
         select_submit = isnothing(select_submit) ? nothing :
             (x -> let k = outline.leaf(x); select_submit(isnothing(k) ? x : outline.first[k]) end),
         link, link_key = isnothing(link) ? nothing :
@@ -35394,6 +35746,9 @@ function _grouped_master_detail_table(headers, items; key, master, detail, detai
             (x -> !(x isa _MDGroup) && _open_detail(x.item)),
         search_text = isnothing(search_text) ? nothing :
             (x -> x isa _MDGroup ? last(x.path) : search_text(x.item)),
+        search_text_url,
+        search_key = isnothing(search_text_url) ? nothing :
+            (x -> x isa _MDGroup ? nothing : something(search_key, key)(x.item)),
         selectable, select_form, select_submit = isnothing(select_submit) ? nothing :
             (x -> x isa _MDGroup ? true : select_submit(x.item)),
         _level_marks = nlevels > 1, _max_level = deepest,
@@ -47639,11 +47994,13 @@ table[data-htmxo-columns] > :is(thead, tbody) > tr > [data-htmxo-column-hidden] 
    already was. UNLAYERED: Pico styles `label`, `input`, `small` and `table`
    unlayered. */
 .htmxo-table-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; margin: 0 0 calc(var(--pico-spacing, 1rem) / 2); }
-.htmxo-table-toolbar[hidden], .htmxo-table-toolbar > label[hidden] { display: none; }
+.htmxo-table-toolbar[hidden], .htmxo-table-toolbar > label[hidden], .htmxo-table-toolbar > [data-htmxo-search-status][hidden] { display: none; }
 .htmxo-table-toolbar > * { margin: 0; }
 .htmxo-table-toolbar > label { display: flex; flex: 1 1 22rem; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; font-size: .875em; }
 .htmxo-table-toolbar > label > input[type="search"] { flex: 1 1 8rem; width: auto; min-width: min(8rem, 100%); height: auto; margin: 0; padding-block: .3em; font-size: inherit; }
 .htmxo-table-toolbar > label > small { display: inline; width: auto; margin: 0; font-size: inherit; }
+.htmxo-table-toolbar > [data-htmxo-search-status] { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; font-size: .875em; }
+.htmxo-table-toolbar > [data-htmxo-search-status] > button { width: auto; margin: 0; padding: .15em .7em; font-size: inherit; }
 .htmxo-table-toolbar > .htmxo-tree-controls, .htmxo-table-toolbar > .htmxo-selection-bar { margin: 0; }
 .htmxo-table-toolbar[data-htmxo-sticky] { position: sticky; top: var(--htmxo-sticky-top, 0px); z-index: 3; padding-block: .35rem; background: var(--htmxo-sticky-bg, var(--pico-background-color, Canvas)); }
 table[data-htmxo-sticky] { border-collapse: separate; border-spacing: 0; }
