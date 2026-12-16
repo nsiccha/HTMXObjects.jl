@@ -11450,10 +11450,13 @@ end
 
 """
     OperationPolicy(mode=:auto; poll_interval="200ms", keep_progress=true,
-        keep_terminal_tree=false, stall_after=600, queued_stall_after=nothing)
+        keep_terminal_tree=false, stall_after=600, queued_stall_after=nothing,
+        grace_period=0.25)
 
 Select route execution transport. `:auto` — **the default, applied to every app
-whether or not it declares a policy** — polls pending-capable HTMX requests.
+whether or not it declares a policy** — polls pending-capable HTMX requests
+that outlive `grace_period` seconds (default `0.25`; pass a non-negative finite
+number of seconds, with `0` deferring immediately).
 A direct rich-page visit spends the same grace budget an HTMX request would:
 an operation that finishes within it renders inline in its composed `__page__`
 shell — one response, no placeholder, no refetch. Only a slower operation
@@ -11506,9 +11509,10 @@ queued. Work a route body spawns itself (`Threads.@threads`) runs where it spawn
 it.
 
 You never have to write `OperationPolicy` to get non-blocking long routes —
-`route!(app)` alone already does. Reach for it to tune (`poll_interval`),
-to keep finished progress trees (`keep_terminal_tree=true`), to change the
-stall bound (`stall_after`, `queued_stall_after`), or to opt out (`:blocking`).
+`route!(app)` alone already does. Reach for it to tune (`grace_period`,
+`poll_interval`), to keep finished progress trees (`keep_terminal_tree=true`),
+to change the stall bound (`stall_after`, `queued_stall_after`), or to opt out
+(`:blocking`).
 One in-process request takes a policy of its own through [`dispatch`](@ref)
 (`dispatch(...; operation_policy=:blocking)`) without re-registering anything.
 
@@ -11585,14 +11589,24 @@ struct OperationPolicy
     # `queued_stall_after`.
     stall_after::Union{Nothing,Float64}
     queued_stall_after::Union{Nothing,Float64}
+    # Seconds an `:auto` request waits for a background operation before
+    # answering with a progress poller (or a direct-page load placeholder).
+    grace_period::Float64
 end
 
 const _DEFAULT_STALL_AFTER = 600.0
+const _DEFAULT_GRACE_PERIOD = 0.25
 
 _stall_bound(::Nothing, _name) = nothing
 function _stall_bound(seconds::Real, name)
     isfinite(seconds) && seconds > 0 || throw(ArgumentError(
         "operation-policy $(name) must be a positive number of seconds or nothing (got $(repr(seconds)))"))
+    Float64(seconds)
+end
+
+function _grace_period(seconds::Real)
+    isfinite(seconds) && seconds >= 0 || throw(ArgumentError(
+        "operation-policy grace_period must be a non-negative finite number of seconds (got $(repr(seconds)))"))
     Float64(seconds)
 end
 
@@ -11603,21 +11617,28 @@ end
 function OperationPolicy(mode::Symbol=:auto; poll_interval="200ms",
         keep_progress::Bool=true, keep_terminal_tree::Bool=false,
         stall_after::Union{Nothing,Real}=_DEFAULT_STALL_AFTER,
-        queued_stall_after::Union{Nothing,Real}=nothing)
+        queued_stall_after::Union{Nothing,Real}=nothing,
+        grace_period::Real=_DEFAULT_GRACE_PERIOD)
     mode in (:blocking, :polling, :auto) || throw(ArgumentError(
         "operation-policy mode must be :blocking, :polling, or :auto (got $(repr(mode)))"))
     OperationPolicy(mode, string(poll_interval), keep_progress,
         keep_terminal_tree, _stall_bound(stall_after, :stall_after),
-        _stall_bound(queued_stall_after, :queued_stall_after))
+        _stall_bound(queued_stall_after, :queued_stall_after),
+        _grace_period(grace_period))
 end
 
-# Back-compat: the pre-`keep_terminal_tree` and pre-stall-bound positional
-# shapes keep working, with today's default bounds.
+# Back-compat: the pre-`keep_terminal_tree`, pre-stall-bound and
+# pre-`grace_period` positional shapes keep working, with today's defaults.
 OperationPolicy(mode::Symbol, poll_interval, keep_progress::Bool) =
     OperationPolicy(mode; poll_interval, keep_progress)
 OperationPolicy(mode::Symbol, poll_interval, keep_progress::Bool,
         keep_terminal_tree::Bool) =
     OperationPolicy(mode; poll_interval, keep_progress, keep_terminal_tree)
+OperationPolicy(mode::Symbol, poll_interval, keep_progress::Bool,
+        keep_terminal_tree::Bool, stall_after::Union{Nothing,Real},
+        queued_stall_after::Union{Nothing,Real}) =
+    OperationPolicy(mode; poll_interval, keep_progress, keep_terminal_tree,
+        stall_after, queued_stall_after)
 
 # What an `operation_policy=` keyword accepts — `route!`'s and `dispatch`'s
 # alike: a policy, or a mode Symbol standing for `OperationPolicy(mode)`.
@@ -17741,10 +17762,9 @@ _operation_rich_page_request(req::HTTP.Request) =
     contains(lowercase(HTTP.header(req, "Accept", "")), "text/html") ||
     _hx_history_restore(req)
 
-# `:auto` spends a small part of the existing request task waiting on the
-# DO Pending handle. The extension returns a fast value directly; only a
-# timeout becomes a Treebars poller. Keep this outside OperationPolicy's struct
-# shape so the public type remains Revise-safe on Julia 1.10.
+# `:auto` spends up to `policy.grace_period` seconds of the existing request
+# task waiting on the DO Pending handle. The extension returns a fast value
+# directly; only a timeout becomes a Treebars poller.
 #
 # A `prewarm_routes!(...; operations=true)` request gets no grace at all, so an
 # eligible operation is deferred at once (poller, page-load placeholder,
@@ -17753,7 +17773,7 @@ _operation_rich_page_request(req::HTTP.Request) =
 # would never run there.
 function _operation_grace_period(policy::OperationPolicy, req::HTTP.Request)
     _operation_prewarm_request(req) && return 0.0
-    policy.mode === :auto && !_operation_poll_request(req) ? 0.1 : 0.0
+    policy.mode === :auto && !_operation_poll_request(req) ? policy.grace_period : 0.0
 end
 
 # The process-local secret a `prewarm_routes!(...; operations=true)` request
@@ -18355,8 +18375,9 @@ end
 # `started` is ready at once. Returns `(ready, value)`; only `ready` values
 # have passed through `render_result`. The same wait serves the long budget of
 # an inline read of a retained operation (`_operation_await_resume`, up to
-# `Inf`): the poll interval scales with the budget, within `timedwait`'s 1 ms
-# floor — 5 ms for the 0.1 s grace, 50 ms for a wait of a second or more.
+# `Inf`): short waits (and the first second of a long wait) poll at 2 ms so a
+# finished operation answers promptly even with a raised `grace_period`, then
+# long waits drop to 50 ms.
 function _operation_grace_fetch(render_result, started, grace_period::Real)
     rv = started
     grace_started = time_ns()
@@ -18364,8 +18385,20 @@ function _operation_grace_fetch(render_result, started, grace_period::Real)
         elapsed = (time_ns() - grace_started) / 1.0e9
         remaining = grace_period - elapsed
         remaining > 0 || return (ready=false, value=nothing)
-        outcome = timedwait(() -> isready(rv), remaining;
-                            pollint=clamp(remaining / 20, 1.0e-3, 0.05))
+        if grace_period <= 1.0
+            outcome = timedwait(() -> isready(rv), remaining; pollint=2.0e-3)
+        else
+            fast_remaining = min(remaining, 1.0 - elapsed)
+            outcome = fast_remaining > 0 ?
+                timedwait(() -> isready(rv), fast_remaining; pollint=2.0e-3) :
+                :timed_out
+            if outcome !== :ok
+                elapsed = (time_ns() - grace_started) / 1.0e9
+                remaining = grace_period - elapsed
+                remaining > 0 || return (ready=false, value=nothing)
+                outcome = timedwait(() -> isready(rv), remaining; pollint=0.05)
+            end
+        end
         outcome === :ok || return (ready=false, value=nothing)
         rv = fetch(rv)
     end
@@ -43156,11 +43189,15 @@ poll's is. While a stream that pushes nothing covers a poller, that poller's
 timer polls go out at most once a second, for its progress tree; an
 operation the stream reports `gone` polls as before. Parts an operation sends ahead ([`send_ahead`](@ref)) arrive as
 `ahead` events, which [`sent_ahead_script`](@ref) lands in the poller's
-region. A poller that appears later reopens the stream with the
-new set. A dropped stream leaves the pollers polling at their own pace while the
-browser reconnects; a refused one is reported to `htmxoStreamProbe` and
-reopened with the backoff of [`live_region`](@ref)'s discover streams. The
-stream closes itself once every operation it covers has ended.
+region. A poller that appears when no stream is open opens the stream immediately (in a
+microtask, coalescing synchronous arrivals in the same turn). A poller that
+appears while a stream is already open is gathered briefly (50 ms) before
+reopening with the combined set, so a burst of fragments does not thrash or cut
+off an active stream. A dropped stream leaves the pollers polling at their own
+pace while the browser reconnects; a refused one is reported to
+`htmxoStreamProbe` and reopened with the backoff of [`live_region`](@ref)'s
+discover streams. The stream closes itself once every operation it covers has
+ended.
 
 Automatic — no consumer wiring. The `htmx()` shell installs it alongside the
 Treebars assets; include it once per page when building a `<head>` by hand.
@@ -43178,7 +43215,11 @@ operation_stream_script() = _dom_membership_script(raw"""
   var FIRST_PUSH_MS = 3000;
   // Operations one stream covers (64-character tokens: about 2 KB of address).
   var LIMIT = 32;
-  var state = { source: null, tokens: {}, push: false, retries: 0, retry: null, queued: false };
+  // Brief gather window when adding newly arriving pollers to an already-open
+  // stream; the first stream opens immediately in a microtask.
+  var GATHER_MS = 50;
+  var state = { source: null, tokens: {}, push: false, retries: 0, retry: null,
+                micro: false, timer: null };
   var streamed = {};   // token -> the open stream covers it
   var pushed = {};     // token -> its poller shows pushed answers
   var awaited = {};    // token -> since when a pushing stream owes it a first answer
@@ -43236,8 +43277,12 @@ operation_stream_script() = _dom_membership_script(raw"""
     lose();
     if (source) source.close();
   }
+  function clearQueued() {
+    state.micro = false;
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  }
   function sync() {
-    state.queued = false;
+    clearQueued();
     var tokens = wanted();
     if (!tokens.length) { shut(); return; }
     if (state.retry) return;
@@ -43245,12 +43290,22 @@ operation_stream_script() = _dom_membership_script(raw"""
     shut();
     open(tokens);
   }
-  // Pollers arrive in bursts (a page's fragments answer together): gather them.
-  function schedule() {
-    if (state.queued) return;
-    state.queued = true;
-    setTimeout(sync, 50);
+  // Open the first stream at once (coalescing synchronous arrivals in one
+  // microtask); when a stream is already open, gather arriving pollers briefly
+  // before reopening it so bursts of fragments coalesce without cutting off an
+  // active stream.
+  function queue(gather) {
+    if (state.micro) return;
+    if (gather) {
+      if (state.timer) return;
+      state.timer = setTimeout(sync, GATHER_MS);
+      return;
+    }
+    clearQueued();
+    state.micro = true;
+    Promise.resolve().then(function() { if (state.micro) sync(); });
   }
+  function schedule() { queue(!!state.source); }
   // `<token>\n<answer>`
   function split(data) {
     var cut = data.indexOf('\n');
@@ -43340,8 +43395,11 @@ operation_stream_script() = _dom_membership_script(raw"""
     });
     source.addEventListener('close', function() {
       if (state.source !== source) return;
+      var prev = state.tokens;
       shut();
-      schedule();
+      // If the stream closed without ending a token still on the page, gather
+      // on a timer so an unexpected early close cannot spin.
+      queue(wanted().some(function(t) { return prev[t]; }));
     });
     source.addEventListener('error', function() {
       if (state.source !== source) return;
