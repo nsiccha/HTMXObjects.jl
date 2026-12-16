@@ -89,12 +89,15 @@ const _KEPT_FINALIZED =
     "`JSONResponse`)."
 
 # The body of every HTTP-verb route method (`_wrap_route_answers!`).
-function _keeping_parts(body)
+# Specialize on the route closure and bind scoped values inline so
+# `Base.precompile` on `compute_property` reaches the route body instead
+# of stopping at `ScopedValues.with`'s `@nospecialize` barrier.
+@inline function _keeping_parts(body::F) where {F}
     outer = _KEPT_STREAM[]
     stream = outer isa _KeptStream ? _claim_kept_stream!(outer) : outer
     sink = _KeptParts(ReentrantLock(), Any[], stream, false)
     value = try
-        ScopedValues.with(body, _KEPT_PARTS => sink, _KEPT_STREAM => nothing)
+        ScopedValues.@with _KEPT_PARTS => sink _KEPT_STREAM => nothing body()
     finally
         # A part kept from now on has no answer to go to.
         @lock sink.lock sink.done = true
@@ -243,7 +246,7 @@ function _open_kept_stream!(req::HTTP.Request, record_dir)
     req.context[:htmxo_kept_stream] = _KeptStream(req)
 end
 
-function _kept_stream_of(target)
+function _kept_stream_of(@nospecialize(target))
     req = get(target, :request, nothing)
     req isa HTTP.Request || return nothing
     get(req.context, :htmxo_kept_stream, nothing)

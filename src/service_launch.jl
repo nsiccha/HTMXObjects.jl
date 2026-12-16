@@ -313,11 +313,19 @@ function _service_build(launch::ServiceLaunch, dir, timeout)
     log
 end
 
-function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false)
+function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false, standby=nothing)
     stamp = Random.randstring(8)
     announce = joinpath(dir, string(launch.role, "-", stamp, ".json"))
     log = joinpath(dir, string(launch.role, "-", stamp, ".log"))
-    cmd = addenv(_service_launch_cmd(launch, `$(launch.entry) $(launch.role) $(launch.args)`),
+    before = ``
+    if standby !== nothing
+        open(announce * ".preload", "w") do io
+            println(io, standby.idle_timeout)
+            foreach(name -> println(io, name), standby.packages)
+        end
+        before = `-L $(joinpath(@__DIR__, "service_standby.jl"))`
+    end
+    cmd = addenv(_service_launch_cmd(launch, `$before $(launch.entry) $(launch.role) $(launch.args)`),
         _SERVICE_ANNOUNCE_ENV => announce, _SERVICE_TASKS_ENV => candidate ? "wait" : "start")
     process = try
         open(io -> run(pipeline(cmd; stdout=io, stderr=io); wait=false), log, "w")
@@ -326,6 +334,84 @@ function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false)
         throw(ServiceLaunchError(:start, sprint(showerror, err), log))
     end
     (; process, announce, log, spawned_at=time())
+end
+
+"""
+    ServiceStandby(launch::ServiceLaunch; preload=[], timeout=600, idle_timeout=600)
+
+Start Julia and load HTMXObjects and the shared packages named in `preload`
+before editing a service. Leave the service package out of `preload` and its
+dependencies so the entry script can load the edited version. Preparation
+waits up to `timeout` seconds. The child then waits up to `idle_timeout`
+seconds for activation without binding a port or starting service tasks.
+
+Pass the handle once as `launch` to [`replace_service!`](@ref). At `start`,
+after any build, the child checks the project and shared sources for changes
+and runs the original entry script. Prepare a new standby if those inputs
+change. Call `close(standby)` in a `finally` block to stop an unused process,
+including after an early failure. Closing an activated handle does nothing.
+"""
+mutable struct ServiceStandby
+    launch::ServiceLaunch
+    spawned::NamedTuple
+    prepare::Float64
+    lock::ReentrantLock
+    used::Bool
+end
+
+Base.show(io::IO, standby::ServiceStandby) = print(io, "ServiceStandby(", standby.launch, ")")
+
+function ServiceStandby(launch::ServiceLaunch; preload=[], timeout::Real=600, idle_timeout::Real=600)
+    for (name, value) in (("timeout", timeout), ("idle_timeout", idle_timeout))
+        isfinite(Float64(value)) && Float64(value) > 0 ||
+            throw(ArgumentError("$name must be finite and positive"))
+    end
+    preload isa Union{Symbol,AbstractString} && throw(ArgumentError("preload must list package names"))
+    packages = String[string(p) for p in preload]
+    all(Base.isidentifier, packages) || throw(ArgumentError("preload must list package names"))
+    # Keep the build command paired with the arguments and environment
+    # passed to this child, even if the original launch is edited later.
+    spec = deepcopy(launch)
+    started = time()
+    spawned = _service_spawn(spec, _service_launch_dir(spec); candidate=true,
+        standby=(; packages, idle_timeout=Float64(idle_timeout)))
+    try
+        ready = spawned.announce * ".ready"
+        timedwait(() -> isfile(ready) || process_exited(spawned.process), timeout; pollint=0.02)
+        process_exited(spawned.process) && throw(ServiceLaunchError(:start,
+            "the standby exited before preparation finished", spawned.log))
+        isfile(ready) || throw(ServiceLaunchError(:start,
+            "preparing the standby took longer than $timeout s", spawned.log))
+        ServiceStandby(spec, spawned, time() - started, ReentrantLock(), false)
+    catch
+        process_exited(spawned.process) || kill(spawned.process)
+        wait(spawned.process)
+        rethrow()
+    end
+end
+
+function Base.close(standby::ServiceStandby)
+    lock(standby.lock) do
+        standby.used && return
+        process = standby.spawned.process
+        process_exited(process) || kill(process)
+        wait(process)
+        standby.used = true
+    end
+    nothing
+end
+
+function _service_activate(standby::ServiceStandby)
+    lock(standby.lock) do
+        spawned = standby.spawned
+        standby.used && throw(ServiceLaunchError(:start, "the standby was already used or closed", nothing))
+        process_exited(spawned.process) && throw(ServiceLaunchError(:start,
+            "the standby expired or exited before activation", spawned.log))
+        touch(spawned.announce * ".activate")
+        standby.used = true
+        # Split the child's start/bind clock at activation, excluding idle time.
+        (; spawned..., spawned_at=time())
+    end
 end
 
 const _SERVICE_ANNOUNCEMENT_KEYS = ("schema", "service", "origin", "generation", "contract",
@@ -664,7 +750,7 @@ const _REPLACE_PHASES = (:targets, :build, :start, :bind, :warm, :check, :switch
     :drain, :stop)
 
 """
-    replace_service!(targets, name; launch::ServiceLaunch, token=nothing, contract=nothing,
+    replace_service!(targets, name; launch, token=nothing, contract=nothing,
                      headers=[], warm=[], ready=nothing, timeout=10, launch_timeout=600,
                      task_timeout=30, drain_timeout=30, stream_grace=min(5, drain_timeout),
                      stop_timeout=30) -> NamedTuple
@@ -673,11 +759,17 @@ Replace the process that serves service `name` with a new one, and return a
 receipt. `targets` are the callers to switch, one or a collection: a
 [`ServiceFront`](@ref) or [`ServiceRuntime`](@ref) in this process, or a
 [`RemoteFront`](@ref) or [`RemoteRuntime`](@ref) in another. All of them must
-send `name` to the same process now; that is the one replaced. The phases run
-in this order.
+send `name` to the same process now. That process is replaced.
+
+Pass a [`ServiceLaunch`](@ref) to start a fresh process, or a prepared
+[`ServiceStandby`](@ref) to activate its process at `start`. The latter
+adds no preparation or idle time to `phases.total`. The receipt's `standby`
+is `nothing` for a fresh launch, otherwise `prepare` seconds before the call
+and `activate` seconds from activation to `run_service` (the `start` phase,
+or `nothing` if the child never announced itself).
 
 1. `targets`: read where each target sends `name`.
-2. `build`: precompile `launch.project` (when `launch.build`).
+2. `build`: precompile the project when the launch specifies `build=true`.
 3. `start` and `bind`: start the candidate (see [`launch_service`](@ref)) and
    wait for its announcement.
 4. `warm`: send the `warm` requests to the candidate (a path, `verb => path`
@@ -714,7 +806,7 @@ rollback it has been stopped),
 `started`), `drained`, `stopped`, and `rollback` (what was restored).
 Arguments are checked before anything starts; an invalid one throws.
 """
-function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, contract=nothing,
+function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby}, token=nothing, contract=nothing,
         headers=[], warm=[], ready=nothing, timeout::Real=10, launch_timeout::Real=600,
         task_timeout::Real=30, drain_timeout::Real=30, stream_grace::Real=min(5, drain_timeout),
         stop_timeout::Real=30)
@@ -747,6 +839,8 @@ function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, c
         _service_slice(t.plan, ctx.name)
     end
 
+    standby = launch isa ServiceStandby ? launch : nothing
+    spec = standby === nothing ? launch : standby.launch
     started = time()
     phases = Dict{Symbol,Float64}()
     current = Ref(:targets)
@@ -780,12 +874,12 @@ function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, c
             only(origins)
         end
         old = (; old..., origin=old_origin)
-        dir = _service_launch_dir(launch)
+        dir = standby === nothing ? _service_launch_dir(spec) : dirname(standby.spawned.log)
         deadline = time() + launch_timeout
-        if launch.build
+        if spec.build
             phase(:build) do
                 try
-                    _service_build(launch, dir, launch_timeout)
+                    _service_build(spec, dir, launch_timeout)
                 catch err
                     err isa ServiceLaunchError || rethrow()
                     fail(sprint(showerror, err))
@@ -794,7 +888,7 @@ function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, c
         end
         spawned = phase(:start) do
             try
-                _service_spawn(launch, dir; candidate=true)
+                standby === nothing ? _service_spawn(spec, dir; candidate=true) : _service_activate(standby)
             catch err
                 err isa ServiceLaunchError || rethrow()
                 fail(sprint(showerror, err))
@@ -919,6 +1013,8 @@ function replace_service!(targets, name; launch::ServiceLaunch, token=nothing, c
     end
     (; service=ctx.name, outcome=rollback === nothing ? :replaced : :rolled_back,
         failed_phase, error=message, old, new=candidate,
+        standby=standby === nothing ? nothing :
+            (; prepare=standby.prepare, activate=candidate === nothing ? nothing : phases[:start]),
         phases=NamedTuple{(_REPLACE_PHASES..., :total)}((
             (get(phases, key, nothing) for key in _REPLACE_PHASES)..., time() - started)),
         targets=[(; target=_replace_label(t), switched=any(s -> first(s) === t, switched),

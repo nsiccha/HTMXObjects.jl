@@ -1,4 +1,4 @@
-# julia --project=. -t2,1 examples/service_replace/replace.jl
+# julia --project=. -t2,1 examples/service_replace/replace.jl [--standby]
 # Starts a counter process and a pages process behind one front in this
 # process, then replaces the counter with release 2 while requests keep
 # arriving, and prints the receipt. HTMXO_SERVICE_TOKEN is generated if unset.
@@ -26,6 +26,11 @@ server = serve(front; port=0, async=true)
 url = "http://127.0.0.1:$(HTTP.port(server))"
 println("Front on ", url, "; counter ", counter, "; pages ", pages)
 
+# Optionally pay for Julia and HTMXObjects before the replacement.
+spec = ServiceLaunch(project, entry, "counter"; args=[data_dir],
+    env=Dict("REPLACE_EXAMPLE_RELEASE" => "2"), build=false)
+standby = "--standby" in ARGS ? ServiceStandby(spec) : nothing
+
 # Requests through the front while the counter is replaced.
 answers = Dict{Int,Int}()
 running = Ref(true)
@@ -37,16 +42,20 @@ end
 # The front and the pages process both send requests to the counter: both
 # switch to the new process. The candidate is warmed and must answer its
 # status before any caller moves.
-receipt = replace_service!([front, RemoteRuntime(pages.origin)], :counter;
-    launch=ServiceLaunch(project, entry, "counter"; args=[data_dir],
-        env=Dict("REPLACE_EXAMPLE_RELEASE" => "2"), build=false),
-    headers=actor, warm=["/status", "/total"], timeout=60,
-    ready=candidate -> candidate("GET", "/status").status == 200)
-running[] = false
-wait(load)
+receipt = try
+    replace_service!([front, RemoteRuntime(pages.origin)], :counter;
+        launch=something(standby, spec), headers=actor, warm=["/status", "/total"], timeout=60,
+        ready=candidate -> candidate("GET", "/status").status == 200)
+finally
+    running[] = false
+    standby === nothing || close(standby)
+    wait(load)
+end
 
 println("Outcome: ", receipt.outcome, receipt.failed_phase === nothing ? "" :
     " (failed at $(receipt.failed_phase): $(receipt.error))")
+receipt.standby === nothing || println("  prepare   ", round(receipt.standby.prepare; digits=3),
+    " s (before replacement)")
 for (phase, seconds) in pairs(receipt.phases)
     println("  ", rpad(phase, 9), seconds === nothing ? "-" : string(round(seconds; digits=3), " s"))
 end

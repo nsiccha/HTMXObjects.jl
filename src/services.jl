@@ -10,8 +10,9 @@ additional internally callable operations. Collections use the same
 descriptors, names, URLs and regexes as [`precompile_routes!`](@ref).
 `forwards` contains `collection => service_name` pairs: calls to these routes
 cross an explicit HTTP boundary instead of running locally. `compile` defaults
-to the local public and internal routes and may include other, unexposed
-operations. `owns` names application resources whose initialization and writes
+to the local public and internal routes declared in the root's package.
+An explicit list can include mounted routes from other packages and
+unexposed operations. `owns` names application resources whose initialization and writes
 belong to this service alone. `@ws` and `@sse` routes may be public `routes`
 (and compiled), never `internal` or forwarded: those are buffered calls.
 `tasks` declares the service's background tasks: a `task_name => resource` pair
@@ -372,6 +373,7 @@ function service_plan(root::Type, slices; resources=[])
     end
     isempty(names) && throw(ArgumentError("a service plan needs at least one slice"))
     inv_ref = Ref{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}}(nothing)
+    package_keys = nothing
     plans = NamedTuple[]
     for slice in slices
         public = _service_resolve_lazy!(inv_ref, root, slice.routes)
@@ -399,8 +401,19 @@ function service_plan(root::Type, slices; resources=[])
             push!(seen_local, key)
             push!(local_routes, r)
         end
-        compile = slice.compile === nothing ? copy(local_routes) :
-                  _service_resolve_lazy!(inv_ref, root, slice.compile)
+        compile = if slice.compile !== nothing
+            _service_resolve_lazy!(inv_ref, root, slice.compile)
+        elseif isempty(local_routes)
+            NamedTuple[]
+        else
+            # Keep all mounts in the runtime and manifest. Each package can
+            # precompile its own handlers once, even when many slices mount it.
+            if package_keys === nothing
+                package_keys = _service_keys(r for (owner, r) in inv_ref[]
+                    if _route_package(owner) === _route_package(root))
+            end
+            filter(r -> _service_route_key(r) in package_keys, local_routes)
+        end
         # A stream answers its own public connection; `dispatch`, local or
         # from a peer, is a buffered call and cannot consume one.
         for route in internal

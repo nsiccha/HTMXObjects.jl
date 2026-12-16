@@ -31,6 +31,8 @@ the forecast peer. The forecast process exposes `/forecast`. Neither exposes
 `/omitted`. `compile=[:forecast, :assess]` makes both handler shapes compilation
 targets in the forecast process; it does not expose or execute `/assess` there.
 `precompile_routes!(plan, :forecast)` compiles without running operation bodies.
+From 0.1.291, `compile` defaults to local routes in the root's package.
+Select shared mounts explicitly to compile them here. Routing is unchanged.
 
 Collections accept route descriptors, names, concrete URLs and regular
 expressions, as in [`precompile_routes!`](@ref). Use route descriptors or URLs

@@ -14,6 +14,7 @@ names = [
     "SchemaRoutes",
     "ServiceLaunch",
     "ServiceLaunchError",
+    "ServiceStandby",
     "ServiceSlice",
     "ServiceManifest",
     "ServicePlan",

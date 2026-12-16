@@ -81,9 +81,14 @@ hash. Compare that hash with the plan's before switching callers to a candidate.
 ## Compiling and warming a service package
 
 The compile plan stays inside the service package. `precompile_service(Root,
-manifest)` compiles every route the service executes, through
-[`precompile_routes!`](@ref), without running a body, so routes that touch
-declared resources are compiled but never executed. A service package's module
+manifest)` uses [`precompile_routes!`](@ref) without running a body, so
+routes that touch declared resources are compiled but never executed.
+From 0.1.291 it selects the routes the service executes from its own
+package. A mounted shared package can compile its routes once in its own
+workload. To add one here use `precompile_service(Root, manifest;
+compile=["/shared/status"])`. The compiler targets the required keywords
+and defaults a request fills automatically, the fresh or memoized call
+and, for an inferred result type, its renderer. A service package's module
 defines its manifest and ends with
 `@compile_workload precompile_service(Reader, manifest())` (PrecompileTools).
 Once the service listens, `prewarm_routes!(base_url, service_warm_routes(Root,

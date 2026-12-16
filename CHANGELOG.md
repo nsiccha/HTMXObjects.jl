@@ -132,6 +132,22 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.291
+
+- `ServiceStandby(launch; preload=[:SharedCore])` starts Julia and loads
+  shared packages before an edit. Pass it as `launch` to `replace_service!`
+  to activate the child after the build. The receipt separates preparation
+  from activation. A changed project or shared source aborts activation.
+  Close an unused standby with `close`. It also expires after an idle timeout.
+- `precompile_routes!` and `precompile_service` now target the filled keywords,
+  fresh or memoized call, and inferred response renderer of an ordinary
+  request. Default selections in both functions and in `ServiceSlice` leave
+  mounted routes from another package to that package's own workload.
+  Explicit selections still compile them. No route body runs.
+- The package workload exercises live service observations, manifest reads
+  and replacement control requests on private loopback listeners when
+  available.
+
 ## 0.1.290
 
 - `OperationPolicy` accepts `grace_period` (non-negative finite seconds,

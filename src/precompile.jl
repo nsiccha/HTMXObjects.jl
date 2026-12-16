@@ -77,6 +77,17 @@ function _served_workload_request(port, (method, path, headers, body), timeout)
     parse(Int, m[1])
 end
 
+function _with_served_workload(f)
+    saved = _served_workload_settings()
+    try
+        # The server's tasks inherit this logger: its access-log lines are
+        # formatted, as in a live app, but not printed into the build log.
+        Base.CoreLogging.with_logger(f, Base.CoreLogging.SimpleLogger(devnull))
+    finally
+        _restore_served_workload_settings!(saved)
+    end
+end
+
 function _precompile_served_requests(; timeout::Float64=60.0)
     router = HTTP.Router()
     page = repeat("<p>precompile</p>\n", 128) # over _COMPRESS_MIN_BYTES
@@ -84,35 +95,20 @@ function _precompile_served_requests(; timeout::Float64=60.0)
         HTTP.register!(router, method, path, _ ->
             HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], body))
     end
-    tracker = runtime_tracker()
-    counts = lock(() -> (tracker.next_request, tracker.total_requests), tracker.lock)
-    saved = _served_workload_settings()
     statuses = Int[]
-    try
-        # The server's tasks inherit this logger: its access-log lines are
-        # formatted, as in a live app, but not printed into the build log.
-        Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(devnull)) do
-            server = _serve(router; workload=true, host="127.0.0.1", port=0,
-                            listenany=true, async=true, revise=nothing,
-                            parallel=:interactive)
-            finished = false
-            try
-                for request in _SERVED_WORKLOAD_REQUESTS
-                    push!(statuses, _served_workload_request(HTTP.port(server), request, timeout))
-                end
-                finished = true
-            finally
-                # After a failure a request may still be open: close at once.
-                finished ? close(server) : HTTP.forceclose(server)
+    _with_served_workload() do
+        server = _serve(router; workload=true, host="127.0.0.1", port=0,
+                        listenany=true, async=true, revise=nothing,
+                        parallel=:interactive)
+        finished = false
+        try
+            for request in _SERVED_WORKLOAD_REQUESTS
+                push!(statuses, _served_workload_request(HTTP.port(server), request, timeout))
             end
-        end
-    finally
-        _restore_served_workload_settings!(saved)
-        # The workload's requests are the ones numbered after `counts`.
-        lock(tracker.lock) do
-            filter!(r -> r.id <= counts[1], tracker.history)
-            filter!(p -> p.first <= counts[1], tracker.inflight)
-            tracker.next_request, tracker.total_requests = counts
+            finished = true
+        finally
+            # After a failure a request may still be open: close at once.
+            finished ? close(server) : HTTP.forceclose(server)
         end
     end
     all(==(200), statuses) || error("served workload answered $statuses")
@@ -126,9 +122,8 @@ end
 end
 
 # A small package-owned multi-level `@include` hierarchy exercises
-# `service_plan`, `ServiceRuntime`, local request execution and draining
-# without opening a listener, mutating `ROUTER`, or leaving entries in any
-# root/memo table.
+# `service_plan`, `ServiceRuntime`, local request execution and draining.
+# The optional served workload uses only private loopback listeners.
 @htmx struct _PrecompileServiceChild
     "Precompile service index."
     @get index() = h.p("ok")
@@ -146,7 +141,61 @@ end
     @include group = _PrecompileServiceGroup()
 end
 
-function _precompile_service_paths()
+# Keep the HTTP client from pooling a workload socket. Closing the entire
+# pool here would disturb other users of HTTP in the same process.
+_workload_connection(next) = function (req)
+    response = next(req)
+    HTTP.setheader(response, "Connection" => "close")
+    response
+end
+
+# Use the same handler and control state as run_service, without waiting for
+# an exit command or starting a task. Neither runtime declares any tasks.
+function _with_workload_service(f, runtime)
+    runtime.control = _ServiceControl(Pair{Symbol,Function}[], Channel{Tuple{Float64,Float64}}(1), false)
+    try
+        server = serve(runtime; workload=true, port=0, async=true)
+        try
+            f("http://127.0.0.1:$(HTTP.port(server))")
+        finally
+            HTTP.forceclose(server)
+        end
+    finally
+        runtime.control = nothing
+    end
+end
+
+# Local dispatch misses both HTTP.jl's service handler and the replacement
+# client. Switch a private reader to a private writer so the reader also
+# performs the candidate observation over HTTP, as a remote caller would.
+function _precompile_service_requests(reader, writer)
+    ctx = _ReplaceContext(writer.name, writer.token, writer.contract, Pair{String,String}[], 60.0)
+    _with_served_workload() do
+        _with_workload_service(writer) do origin
+            observation = _service_observe_origin(ctx, writer.name, origin;
+                headers=ctx.headers, timeout=ctx.timeout)
+            observation.status === :ok || error("service observation failed: $(observation.status)")
+            manifest = service_manifest(reader; peer=writer.name, origin, timeout=ctx.timeout)
+            manifest.status === :ok || error("service manifest failed: $(manifest.status)")
+            _with_workload_service(reader) do caller
+                target = RemoteRuntime(caller)
+                previous = _replace_current(target, ctx)
+                switched = _replace_switch(target, ctx, origin; expected_origin=previous.origin,
+                    candidate_generation=writer.generation)
+                switched.switched || error("service workload switch failed: $(switched.status)")
+                _replace_drain(target, ctx, switched, ctx.timeout) || error("peer did not drain")
+            end
+            for action in ("start_tasks", "stop_tasks", "exit")
+                response = _replace_control(ctx, origin, ["action" => action])
+                response.status == (action == "exit" ? 202 : 200) ||
+                    error("service workload $action failed: $(_replace_refused(response))")
+            end
+        end
+    end
+    nothing
+end
+
+function _precompile_service_paths(served=nothing)
     app = _PrecompileServiceApp()
     try
         single = service_plan(_PrecompileServiceApp,
@@ -165,10 +214,13 @@ function _precompile_service_paths()
         drain_service!(runtime; timeout=1) || error("service workload did not drain")
         fwd_runtime = ServiceRuntime(split, :reader, app;
             endpoints=Dict(:writer => "http://127.0.0.1:1"),
-            token="precompile-token", contract="precompile/1")
-        drain_service!(fwd_runtime; timeout=1) || error("forwarded service workload did not drain")
+            token="precompile-token", contract="precompile/1", middleware=[_workload_connection])
         writer_runtime = ServiceRuntime(split, :writer, app;
-            token="precompile-token", contract="precompile/1")
+            token="precompile-token", contract="precompile/1", middleware=[_workload_connection])
+        r_post = writer_runtime(HTTP.Request("POST", "/group/child/update"))
+        r_post.status == 200 || error("service workload POST answered $(r_post.status)")
+        served === nothing || served(fwd_runtime, writer_runtime)
+        drain_service!(fwd_runtime; timeout=1) || error("forwarded service workload did not drain")
         drain_service!(writer_runtime; timeout=1) || error("writer service workload did not drain")
         # Manifests: derive, serialize, read back and compose without the root.
         manifests = [_service_manifest_from_json(JSON.parse(
@@ -225,7 +277,13 @@ end
         catch err
             @warn "HTMXObjects could not precompile `serve`'s request path; an app's first served request compiles it" exception=(err, catch_backtrace())
         end
-        _precompile_service_paths()
+        _precompile_service_paths() do reader, writer
+            try
+                _precompile_service_requests(reader, writer)
+            catch err
+                @warn "HTMXObjects could not precompile live service requests" exception=(err, catch_backtrace())
+            end
+        end
         table = master_detail_table(["Name", "Amount"], rows;
             key=x -> x.id, master=x -> h.tr(h.td(x.name), number_cell(x.amount)),
             detail=x -> h.p(x.name), id="precompile-table")

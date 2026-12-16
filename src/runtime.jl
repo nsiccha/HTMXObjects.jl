@@ -648,8 +648,10 @@ _runtime_untracked(_) = false
 
 # Run `f` as an operation execution: registered at start, ended on return or
 # throw. Tracking is guarded: a ledger failure never affects the operation.
-function _with_runtime_job(f, req, descriptor, name, context, prop, keys,
-        call_kwargs; leaf=nothing, track::Bool=true)
+function _with_runtime_job(@nospecialize(f), req, @nospecialize(descriptor), name,
+        @nospecialize(context), @nospecialize(prop), @nospecialize(keys),
+        @nospecialize(call_kwargs); leaf=nothing, track::Bool=true)
+    @nospecialize leaf
     # Only `@queued` (heavy) computations are jobs; an ordinary operation is
     # recorded as the request it is.
     track || return f(nothing)

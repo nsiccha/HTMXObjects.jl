@@ -62,6 +62,42 @@ With `build=true`, the default, the project is precompiled in its own process
 first, so a compile error fails the `build` phase and its time is measured
 apart from the start.
 
+## Preparing a standby before an edit
+
+With HTMXObjects 0.1.291 or newer, [`ServiceStandby`](@ref) can load Julia,
+HTMXObjects and a shared package before you edit the service. Pass it the
+same `ServiceLaunch` you would use for a fresh process. Only preload packages
+that stay the same between replacements. Leave the service package and any
+package that imports it out of `preload`.
+
+```@example service-replace
+function edit_counter!(edit!, launch, targets, actor)
+    standby = ServiceStandby(launch; preload=[:SharedCore], idle_timeout=900)
+    try
+        edit!()
+        replace_service!(targets, :counter; launch=standby, headers=actor)
+    finally
+        close(standby)
+    end
+end
+```
+
+The child waits without running the entry script, binding a port or starting
+tasks. The build still runs when `launch.build` is true. At `start` the child
+checks the active project, manifests and local preferences, and the project
+files and Julia sources under `src` and `ext` of HTMXObjects and the named
+packages. A change aborts activation. Prepare a new standby when other
+inputs to those packages change, such as generated data or a dependency
+outside the list.
+
+Each standby activates once. `close` stops a child still waiting after a
+failed build or an abandoned edit. It leaves an activated service alone.
+An unused child exits after `idle_timeout` seconds (default 600).
+`receipt.standby.prepare` is the time spent before the call and is outside
+`phases.total`. Once the child announces itself, `receipt.standby.activate`
+equals `phases.start`. Compare `start + bind` with a fresh launch, whose
+`receipt.standby` is `nothing`.
+
 ## Replacing
 
 `replace_service!(targets, name; launch, …)` takes the callers to switch: a
@@ -150,7 +186,11 @@ replaces the counter with release 2 while requests keep arriving:
 
 ```sh
 julia --project=. -t2,1 examples/service_replace/replace.jl
+julia --project=. -t2,1 examples/service_replace/replace.jl --standby
 ```
+
+The second command prepares a standby with HTMXObjects loaded before the
+requests start. It prints the preparation time separately.
 
 It prints the receipt's phases, the answers the front gave during the
 replacement, and the compactor's runs by process. `test/service_replace.jl`
