@@ -505,7 +505,11 @@ function _serve(router; workload=false, host="127.0.0.1", port=8080, async=false
         error("`serve(; revise=$(repr(revise)))` needs Revise: run `using Revise` before loading the app.")
 
     OPERATION_LOG[] = operation_log
-    tracker = runtime_tracking ? runtime_tracker() : nothing
+    # Package-owned workloads use private routers. Their synthetic requests
+    # must neither evict real history nor rewind the live request counter.
+    tracker = if runtime_tracking
+        workload && router !== ROUTER ? RuntimeTracker() : runtime_tracker()
+    end
     _PRESTART_APP[] = prestart ? _prestart_pipeline(middleware) : nothing
     _OPERATION_STREAM[] = operation_stream
     _OPERATION_PUSH_APP[] = operation_stream ? _inner_pipeline(middleware, router) : nothing

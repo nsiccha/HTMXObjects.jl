@@ -538,6 +538,19 @@ end
     try
         before = (ledger(), HTMXObjects._served_workload_settings())
         @test HTMXObjects._precompile_served_requests() == fill(200, length(HTMXObjects._SERVED_WORKLOAD_REQUESTS))
+        # A build can skip loopback. Here require the live control, switch,
+        # manifest and observation requests to succeed on private listeners.
+        HTMXObjects._precompile_service_paths() do reader, writer
+            @test HTMXObjects._precompile_service_requests(reader, writer) === nothing
+            @test service_peer(reader, :writer).generation == writer.generation
+            @test reader.control === writer.control === nothing
+            @test_throws ErrorException HTMXObjects._with_served_workload() do
+                HTMXObjects._with_workload_service(writer) do origin
+                    error("injected workload failure")
+                end
+            end
+            @test writer.control === nothing
+        end
         @test ledger() == before[1]
         @test all(map(===, HTMXObjects._served_workload_settings(), before[2]))
         @test HTMXObjects._SERVER[] === running && isopen(running)
