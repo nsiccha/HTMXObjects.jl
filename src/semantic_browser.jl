@@ -321,12 +321,14 @@ bound_columns_attrs(b::BoundColumns; dataset::AbstractString="source_0") =
 # where an empty cell sits and whether its cells are the rows' headers
 # (`row_header`); and the column whose value keys a row's hover link.
 # The browser runs no Julia, so the table's functions are refused.
-function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_aligns; cell, search_text, link_key, kwargs)
+function _bound_table_attrs(b::BoundColumns, cols, headers, formats, empty_aligns; cell, search_text, search_text_url=nothing, link_key, kwargs)
     refuse(what, instead) = throw(ArgumentError(string("render_table: the table of ", _bound_label(b.path),
         " is written again in the browser, which runs no Julia, so it takes no ", what, "; ", instead)))
     isnothing(cell) || refuse("`cell` function",
         "say how a column's numbers are written with `columns = [name => ColumnSpec(label; digits, sigdigits, percent)]`")
     isnothing(search_text) || refuse("`search_text` function", "the search reads the cells' text")
+    isnothing(search_text_url) || refuse("`search_text_url`",
+        "a browser-computed table runs without a server; the search reads the cells' text")
     link_key isa Union{Nothing,Symbol} || refuse("`link_key` function",
         "name the column whose value keys each row (`link_key = :$(first(cols))`)")
     isnothing(get(kwargs, :selectable, nothing)) || refuse("`selectable`", "its rows change with each computation")

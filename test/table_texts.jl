@@ -61,6 +61,16 @@ end
     en = table_texts()
     @test en isa TableTexts && en == table_texts(:en)
     @test en.search == "Search" && en.count == "{shown} of {total} rows match" && en.empty == "No matching rows"
+    @test en.search_loading == "Loading search details…"
+    @test en.search_failed == "Details unavailable — visible cells only"
+    @test en.search_partial == "Some details unavailable — visible cells only"
+    @test en.search_retry == "Retry"
+    de_default = table_texts(:de)
+    @test de_default.search_loading == "Suchdetails werden geladen…"
+    @test de_default.search_failed == "Details nicht verfügbar — nur sichtbare Zellen"
+    @test de_default.search_partial == "Einige Details nicht verfügbar — nur sichtbare Zellen"
+    @test de_default.search_retry == "Erneut versuchen"
+    @test table_texts(:en; search_retry="Try again").search_retry == "Try again"
     de = table_texts(:de; search="Einrichtungen filtern", count="{shown} von {total} Einrichtungen")
     @test de.search == "Einrichtungen filtern" && de.empty == "Keine passenden Zeilen"
     @test HTMXObjects._table_text(de, :count; shown=3, total=42) == "3 von 42 Einrichtungen"

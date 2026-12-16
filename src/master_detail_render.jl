@@ -25,6 +25,8 @@ function _master_detail_table(headers, items;
                              detail_toggle::Symbol=:button,
                              searchable::Bool=false,
                              search_text=nothing,
+                             search_text_url=nothing,
+                             search_key=nothing,
                              selectable=nothing,
                              select_form=nothing,
                              select_value=nothing,
@@ -62,10 +64,13 @@ function _master_detail_table(headers, items;
     # Refused: a link key with no link group would highlight nothing.
     isnothing(link) && !isnothing(link_key) && throw(ArgumentError(
         "master_detail_table: `link_key(item)` keys the rows of the link group `link`; give `link` too"))
+    isnothing(search_text_url) && !isnothing(search_key) && throw(ArgumentError(
+        "master_detail_table: `search_key(item)` keys rows for `search_text_url`; give `search_text_url` too"))
     # `id=nothing` is no id: no element is named after it, and the names a
     # table without an id makes for itself are not overridden by it.
     get(kwargs, :id, missing) === nothing && (kwargs = pairs(Base.structdiff(values(kwargs), NamedTuple{(:id,)})))
     _check_search_param("master_detail_table", search_param, searchable)
+    _check_search_text_url("master_detail_table", search_text_url, searchable)
     if !isnothing(groupings)
         # A `name => :children` grouping regroups the leaves of the tree
         # `children` builds: the other groupings list each leaf once.
@@ -73,7 +78,7 @@ function _master_detail_table(headers, items;
         return _grouped_master_detail_table(headers, isnothing(tree) ? items : tree.leaves;
             key = isnothing(tree) ? key : tree.leaf, master, detail, detail_url, detail_instance, master_attrs, master_class, detail_class,
             initially_open, initially_open_detail, outline=tree, branches_collapsible, detail_toggle, searchable,
-            search_text, selectable, select_form, select_value, select_submit,
+            search_text, search_text_url, search_key, selectable, select_form, select_value, select_submit,
             expand_controls, search_query, search_param, groupings, group_by, group_master, group_by_url,
             group_rows_url, group_rows, group_summary, group_order, group_masters, update_rows, update_groups, link, link_key, sticky, texts,
             column_menu, hidden_columns, kwargs...)
@@ -162,6 +167,17 @@ function _master_detail_table(headers, items;
             any(k -> _md_attr_name(k) === Symbol("data-htmxo-link-key"), keys(attrs)) && throw(ArgumentError(
                 "master_detail_table: with `link`, a row's `data-htmxo-link-key` is its `link_key` (default: its `key`); `master_attrs` may not set it"))
             attrs[Symbol("data-htmxo-link-key")] = string(item_link)
+        end
+        # `search_text_url`: the row's key for on-demand search text,
+        # `search_key(item)` else its `key` (a group row has none).
+        if !isnothing(search_text_url)
+            any(k -> _md_attr_name(k) === Symbol("data-htmxo-search-key"), keys(attrs)) && throw(ArgumentError(
+                "master_detail_table: with `search_text_url`, a row's `data-htmxo-search-key` is its `search_key` (default: its `key`); `master_attrs` may not set it"))
+            item_search_key = something(search_key, key)(item)
+            if !isnothing(item_search_key)
+                skey = string(item_search_key)
+                isempty(skey) || (attrs[Symbol("data-htmxo-search-key")] = skey)
+            end
         end
         if !isnothing(children)
             attrs[:data_htmxo_parent] = parent
@@ -437,7 +453,7 @@ function _master_detail_table(headers, items;
     menu = _table_end_controls(relative, menu_on, texts)
     searched = scaffold ?
         _searchable_table(table, rows; field=searchable, controls, query=search_query, texts, pending,
-            sticky, selection=bar, columns=menu, search_param) : table
+            sticky, selection=bar, columns=menu, search_param, search_text_url) : table
     _with_table_texts(selecting ?
         _selectable_table(searched, rows, selectable; form=select_form, texts, sticky, toolbar=!scaffold,
             columns=scaffold ? nothing : menu) :

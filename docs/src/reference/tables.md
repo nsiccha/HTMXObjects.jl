@@ -83,6 +83,25 @@ followed on the same one, opens that row in whatever grouping the table shows,
 with its groups and its detail, and scrolls it in just below the sticky toolbar
 and header.
 
+Tables whose rows carry large hidden bodies can load extra searchable text on
+demand with `search_text_url` (with `searchable=true`) on `sortable_table`,
+`master_detail_table` and `render_table` instead of embedding every row's full
+body in the initial HTML. Rows opt in with `data-htmxo-search-key`
+(`master_detail_table` stamps it from `search_key`, defaulting to `key` and
+skipping generated group rows; `render_table` takes `search_key` as a column
+`Symbol` or `row -> key`; hand-built `sortable_table` rows set
+`data_htmxo_search_key`, and optionally `data_htmxo_search_rev` for in-place
+morph invalidation). An empty query makes no requests; the first non-empty
+query sends one coalesced `POST` JSON request (`{"keys": [...]}`) and caches
+the `{key: text}` response per table `id` and page path, augmenting visible
+cell text and `data-htmxo-search`. Later edits, sorts and browser regroups make
+no further requests; replaced, updated, lazy-loaded or rev-changed rows fetch
+only their missing or stale keys in one batch. Errors and missing keys show a
+localized toolbar status (`TableTexts` `search_loading`, `search_failed`,
+`search_partial`, `search_retry`) with a Retry button without per-keystroke
+retries. Static exports strip `data-htmxo-search-text-url` and the status node
+so static search continues over visible cells.
+
 Entries show the signature and opening contract. The source link on each entry
 opens the full docstring; the guides contain executed usage examples.
 

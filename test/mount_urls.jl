@@ -39,6 +39,10 @@ using TestItemRunner
             h.a("built"; href=__self__/"mount_run"),
             h.a("built"; href=string(__self__/"mount_run")),
             h.div(; hx_get=query_url(__self__/"mount_run"; n=3)),
+            sortable_table(["Name"], [h.tr(h.td("Row"); data_htmxo_search_key="r1")];
+                searchable=true, search_text_url="/mount_search_texts"),
+            sortable_table(["Name"], [h.tr(h.td("Ok"); data_htmxo_search_key="r2")];
+                searchable=true, search_text_url=string(__self__/"mount_run")),
         )
         "A target"
         @get mount_run(; n::Int=1) = h.p("run $n")
@@ -85,7 +89,7 @@ end
 
     for attr in (:href, :src, :action, :formaction, :hx_get, :hx_post, :hx_put,
                  :hx_patch, :hx_delete, :hx_push_url, :hx_replace_url,
-                 :ws_connect, :sse_connect)
+                 :ws_connect, :sse_connect, :data_htmxo_search_text_url)
         warnings = lint_warnings(:(h.div(; $attr = "/websockets/ws")))
         @test length(warnings) == 1
         @test contains(only(warnings),
@@ -132,10 +136,11 @@ end
     nav = ("Accept" => "text/html", "X-Forwarded-Prefix" => "/p/app")
     warnings, response = mount_warnings(() -> served("/mount_page", nav...))
     @test response.status == 200
-    @test length(warnings) == 3
+    @test length(warnings) == 4
     @test any(contains("`hx-get=\"/mount_run\"`"), warnings)
     @test any(contains("`ws-connect=\"/mount_ws\"`"), warnings)
     @test any(contains("`href=\"/p/apple\"`"), warnings)
+    @test any(contains("`data-htmxo-search-text-url=\"/mount_search_texts\"`"), warnings)
     @test all(contains("GET /p/app/mount_page was served under the mount prefix `/p/app`"), warnings)
     @test all(contains("`__self__/\"…\"`"), warnings)
     # The page itself is unchanged.
@@ -153,7 +158,7 @@ end
         try
             found, _ = mount_warnings(() -> served("/mount_page", "HX-Request" => "true",
                 "X-Forwarded-Prefix" => "/p/app/"))
-            @test length(found) == 3
+            @test length(found) == 4
         finally
             HTMXObjects._PRESTART_APP[] = previous
         end
