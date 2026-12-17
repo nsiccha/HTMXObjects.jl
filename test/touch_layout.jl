@@ -9,7 +9,8 @@
 # glyph takes no room, so a table's heading is the same with a finger as with
 # a mouse (snag help-mark-44px-g-e892bc1c, reporter Portfolio:mobile: a 44 px
 # inline box made headings 20 px higher and pushed a 13-column table out of
-# its frame).
+# its frame). The pills of a choice are such controls too (snag
+# choice-pills-34p-187ea69a, reporter Portfolio:brr-caesium).
 
 @testitem "touch targets and the swiping tab row are rules for touch screens only" tags=[:unit] begin
     using HTMXObjects
@@ -27,10 +28,16 @@
     for selector in (".htmxo-term[data-htmxo-term-pinned] .htmxo-term-more",
                      ".htmxo-column-menu-holder > .htmxo-column-menu-toggle",
                      ".htmxo-column-menu > .htmxo-column-reset", ".htmxo-column-menu label",
-                     "nav.htmxo-contents li > a", ".htmxo-column-help-glyph::before")
+                     "nav.htmxo-contents li > a", ".htmxo-column-help-glyph::before",
+                     "fieldset:not([role]) > label:has(> input[type=\"radio\"])",
+                     "fieldset[data-htmxo-checkbox-group] > label")
         @test occursin(selector, block)
     end
-    @test count("min-height: 44px", block) == 4
+    @test count("min-height: 44px", block) == 5
+    # A choice's pills keep round corners at that height, after the rules that
+    # shape them for a mouse.
+    @test occursin("fieldset[data-htmxo-checkbox-group] > label { box-sizing: border-box; min-height: 44px; border-radius: 22px; }", block)
+    @test first(at) > first(findfirst(".htmxo-record fieldset[data-htmxo-checkbox-group] > label {", utility))
     # The ⓘ's target: a 44 px square on its glyph, out of the line's flow, at
     # the glyph's start and on its line. The mark itself keeps its mouse size.
     @test occursin(r"\.htmxo-column-help-glyph \{ position: relative; white-space: nowrap; \}", block)
@@ -84,6 +91,8 @@ end
         cdp = parentmodule(Browser).call
 
         G = Glossary([GlossaryTerm("biomarker", "A measured quantity that follows the effect of a drug.")])
+        choice = ["level" => "Network level", "slope" => "Network extra slope", "long" => "Ploughed-soil slope difference"]
+        soils = (; options=[(; value="a", label="Sand"), (; value="b", label="Clay")])
         rows = [h.tr(h.td("Historical population PK/PD"), h.td("1.008"), h.td("480"), h.td("945"), h.td("0"))]
         inner = tabset("Calibrated lot" => h.p("c"), "New lot with standards" => h.p("n"),
                        "New lot without standards" => h.p("w"); id="inner", url_param=nothing)
@@ -99,6 +108,13 @@ end
                          h.a("Data"; href="#", role="button", class="outline caption-action")), id="fig-response"),
             sortable_table(["Run", "Max R-hat", "Min bulk ESS", "Min tail ESS",
                             ColumnSpec("Divergences"; help="A move of the sampler that failed numerically.")], rows; id="diag"),
+            # A choice's pills: of one option, of several, the smaller ones of
+            # a record's card, and the switch between a deck's views.
+            h.div(; id="one")(radio_group("prior", choice; label="Declared prior", value="level")),
+            h.div(; id="several")(HTMXObjects._semantic_checkboxes(:soils, "Soils", soils, ["a"])),
+            h.div(; id="record", class="htmxo-record")(radio_group("rows.1.prior", choice; label="Prior", value="level"),
+                HTMXObjects._semantic_checkboxes("rows.1.soils", "Soils", soils, ["a"])),
+            card_deck([("a", "Group A", h.p("a")), ("b", "Group B", h.p("b"))]; id="deck"),
             h.div(; style="height: 1200px"),
             tabset("Four spots + references" => h.p("one"), "One assay spot and references" => inner,
                    "Four assay spots" => h.p("three"), "Asymmetric response" => h.p("four"),
@@ -147,7 +163,16 @@ end
             const row = tall('.htmxo-column-menu label'), reset = tall('.htmxo-column-menu > .htmxo-column-reset');
             htmxoColumnMenu(toggle);
             const mark = document.querySelector('.htmxo-column-help-mark');
-            return ['coarse=' + matchMedia('(pointer: coarse)').matches, 'lines=' + lines,
+            /* Every pill of a choice: the lowest one's height; and over all of them, round ends, the text in the middle, the widths. */
+            const pills = s => Array.from(document.querySelectorAll(s + ' fieldset > label'));
+            const low = s => Math.min(...pills(s).map(e => Math.round(e.getBoundingClientRect().height)));
+            const all = ['#one', '#several', '#record', '#deck .htmxo-deck-views'].flatMap(pills);
+            const centred = e => { const r = document.createRange(); r.selectNode(Array.from(e.childNodes).find(n => n.nodeType === 3));
+                const t = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return Math.abs(t.top + t.bottom - b.top - b.bottom) <= 4; };
+            return ['one=' + low('#one'), 'several=' + low('#several'), 'record=' + low('#record'), 'views=' + low('#deck .htmxo-deck-views'),
+                'round=' + all.every(e => 2 * parseFloat(getComputedStyle(e).borderTopLeftRadius) >= e.getBoundingClientRect().height - .5),
+                'centred=' + all.every(centred), 'pillw=' + all.map(e => e.getBoundingClientRect().width.toFixed(1)).join(','),
+                'coarse=' + matchMedia('(pointer: coarse)').matches, 'lines=' + lines,
                 'swipes=' + (ul.scrollWidth > ul.clientWidth + 1), 'cut=' + (ul.getAttribute('data-htmxo-swipe-cut') || 'none'),
                 'more=' + more, 'toggle=' + tall('.htmxo-column-menu-toggle'), 'row=' + row, 'reset=' + reset,
                 'contents=' + tall('nav.htmxo-contents li > a'), 'csv=' + tall('#tbl-doses .caption-actions > .caption-action'),
@@ -205,6 +230,8 @@ end
         helpopen(b) = evaluate(b, "String(document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').hasAttribute('data-htmxo-term-open'))")
         sorted(b) = evaluate(b, "String(document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').closest('th').hasAttribute('aria-sort'))")
         num(f, k) = parse(Int, f[k])
+        SMALL = ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link",
+                 "one", "several", "record", "views")
         # Whether `#<id>`'s open tab lies inside its row.
         INVIEW = raw"""
         (id => { const ul = document.querySelector('#' + id + ' > nav > ul'), a = ul.querySelector('[aria-selected=true]');
@@ -252,7 +279,7 @@ end
                     f = facts(b)
                     @test f["coarse"] == "true"
                     @test f["lines"] == "1" && f["swipes"] == "true" && f["cut"] == "right"
-                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
+                    for k in SMALL
                         @test num(f, k) >= 44
                     end
                     # A finger 20 px from the ⓘ, in every direction inside the
@@ -268,8 +295,9 @@ end
                     tap(b, xy[1], xy[2])
                     @test wait_for(b, "!document.querySelector('#diag').closest('table').querySelector('.htmxo-column-help').hasAttribute('data-htmxo-term-open')")
                     @test sorted(b) == "false"
-                    # Each caption control's label stays in its middle.
-                    @test f["mid"] == "true"
+                    # Each caption control's label stays in its middle, as each
+                    # pill's does between its round ends.
+                    @test f["mid"] == "true" && f["centred"] == "true" && f["round"] == "true"
                     # The bar's cut edge shows its 44 px › (snag
                     # swipe-row-cut-sh-0acbadf0); a tap on it scrolls the bar,
                     # opens no tab and leaves the page where it was.
@@ -330,7 +358,7 @@ end
                     @test open_page(b, "$base/control"; ready)
                     c = facts(b)
                     @test parse(Int, c["lines"]) > 1 && c["swipes"] == "false" && c["cut"] == "none"
-                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
+                    for k in SMALL
                         @test 0 < num(c, k) < 44
                     end
                     # The ⓘ's target takes no room: its mark, the table, every
@@ -346,7 +374,7 @@ end
                     @test length(unique(split(r, ':')[4] for r in split(c["sweep"], ';'))) > 1
                     @test length(unique(split(r, ':')[2] for r in split(c["sweep"], ';'))) > 1
                     # Taller, not wider: the Export button keeps its label's spaces.
-                    @test f["exportw"] == c["exportw"]
+                    @test f["exportw"] == c["exportw"] && f["pillw"] == c["pillw"]
 
                     # A phone's desktop view (980 px, touch): the bar wraps as on
                     # a desktop, and the controls are 44 px for the finger.
@@ -354,7 +382,7 @@ end
                     @test open_page(b, "$base/"; ready)
                     d = facts(b)
                     @test d["coarse"] == "true" && d["swipes"] == "false" && d["cut"] == "none"
-                    for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
+                    for k in SMALL
                         @test num(d, k) >= 44
                     end
                     @test d["hits"] == d["inside"] && length(d["inside"]) >= 3
@@ -365,7 +393,7 @@ end
                         @test open_page(b, "$base/"; ready)
                         m = facts(b)
                         @test m["coarse"] == "false" && m["swipes"] == "false" && m["cut"] == "none"
-                        for k in ("more", "toggle", "row", "reset", "contents", "csv", "long", "export", "link")
+                        for k in SMALL
                             @test 0 < num(m, k) < 44
                         end
                         @test m["hits"] == "-"
