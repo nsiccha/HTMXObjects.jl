@@ -129,8 +129,13 @@ _pdf_texts(::Nothing) = pdf_panel_texts(_lang_locale(_PDF_TEXT_LOCALES, page_lan
 _pdf_texts(texts::PdfPanelTexts) = texts
 _pdf_texts(texts) = throw(ArgumentError("pdf_panel: `texts` takes a PdfPanelTexts (pdf_panel_texts(…)), got $(repr(texts))"))
 
-# PDF.js, loaded from jsDelivr the first time a panel shows a file.
-const _PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/"
+# PDF.js, loaded the first time a panel shows a PDF: from here, unless the
+# page's shell names its own copy (`htmx(...; assets)`).
+const _PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@$(_PDFJS_VERSION)/$(_PDFJS_MODULE)"
+
+# A panel's element, as the rendered HTML holds it: a bundle carries PDF.js
+# when one of its pages or fragments has one. LOCKSTEP: `pdf_panel`.
+const _PDF_PANEL_MARK = "data-htmxo-pdf-viewer=\"\""
 
 # A file's address without its fragment: a reference's `#page=` is its own.
 _pdf_url(url::AbstractString) = String(first(split(url, '#'; limit=2)))
@@ -170,12 +175,12 @@ _pdf_document(d) = throw(ArgumentError(
     "pdf_panel: a document is its address, `title => address` or `(; url, title, kind)`, got $(repr(d))"))
 
 """
-    pdf_panel(documents=(); id, link=id, texts=nothing, pdfjs, pdfjs_resources=:auto, class="", assets=true)
+    pdf_panel(documents=(); id, link=id, texts=nothing, pdfjs=nothing, pdfjs_resources=:auto, class="", assets=true)
 
 A side panel that shows a document beside the content that quotes it, with
 the passage of every [`pdf_ref`](@ref) to it marked in the reference's colour.
 A PDF is every page of the file one below the other, each drawn as it comes
-into view (PDF.js, loaded from jsDelivr the first time the panel shows a PDF),
+into view (PDF.js, loaded the first time the panel shows a PDF),
 each passage marked on its page. An HTML document (`kind=:html`) is the
 fragment its address answers to an htmx GET, as an [`htmx`](@ref) page would
 swap it in: its code is highlighted as the page highlights code, and each
@@ -199,8 +204,11 @@ between those placements, and the panel's inner edge resizes it.
   marks and any table rows showing the same items; defaults to `id`.
 - `texts`: a [`pdf_panel_texts`](@ref); by default those of the page's
   language.
-- `pdfjs`: the base address of PDF.js's `build/` directory, including a
-  self-hosted or custom version. Relative addresses resolve against the page.
+- `pdfjs`: where PDF.js comes from. By default it comes from where the page's
+  other libraries do: under `htmx(...; assets=:vendor)` or a mount path, the
+  pinned copy [`vendorfiles`](@ref) serves or [`copy_vendorfiles`](@ref)
+  wrote, else jsDelivr. Or the base address of a `build/` directory, for a
+  custom version. Relative addresses resolve against the page.
 - `pdfjs_resources=:auto`: load `wasm/`, `standard_fonts/` and packed `cmaps/`
   from that distribution's root when `pdfjs` ends in `/build/` or
   `/legacy/build/`. For another layout, supply that root explicitly, e.g.
@@ -279,8 +287,9 @@ export wrote, served from the bundle's root or a subdirectory, and
 `export_site` follows every one of them. An HTML document's address is
 rewritten as an `hx-get` is, to the fragment the export writes below `hx/`,
 while a reference's link names the page. A document keeps the title the live
-page gives it. PDF.js still comes from `pdfjs` (by default jsDelivr), which is
-not rewritten.
+page gives it. PDF.js is part of the bundle when the pages take their libraries
+from a vendor mount, so the panel works without a network; a `pdfjs` address
+given here is not rewritten.
 
 ```julia
 @get bericht() = pdf_beside(
@@ -295,7 +304,7 @@ not rewritten.
 ```
 """
 function pdf_panel(documents=(); id::AbstractString, link::AbstractString=id, texts=nothing,
-                   pdfjs::AbstractString=_PDFJS_URL, pdfjs_resources=:auto,
+                   pdfjs::Union{Nothing,AbstractString}=nothing, pdfjs_resources=:auto,
                    class::AbstractString="", assets::Bool=true)
     isempty(id) && throw(ArgumentError("pdf_panel: `id` must not be empty"))
     isempty(link) && throw(ArgumentError("pdf_panel: `link` must not be empty"))
@@ -310,7 +319,7 @@ function pdf_panel(documents=(); id::AbstractString, link::AbstractString=id, te
     first_url = isempty(docs) ? nothing : first(urls)
     panel = h.aside(; id, class=isempty(class) ? "htmxo-pdf-panel" : "htmxo-pdf-panel " * class,
                     hidden=true, aria_label=t.label, data_htmxo_pdf_viewer="", data_htmxo_pdf_link=link,
-                    data_htmxo_pdfjs=endswith(pdfjs, '/') ? pdfjs : pdfjs * "/",
+                    data_htmxo_pdfjs=isnothing(pdfjs) || endswith(pdfjs, '/') ? pdfjs : pdfjs * "/",
                     data_htmxo_pdfjs_resources=pdfjs_resources isa AbstractString ? pdfjs_resources : nothing,
                     data_htmxo_pdfjs_resources_auto=pdfjs_resources === :auto ? "" : nothing,
                     data_htmxo_pdf_hues="on",
@@ -860,22 +869,30 @@ every panel and reference however it reaches the page (page load, htmx swap,
 a [`live_thread`](@ref) item), and `window.htmxoPdf`. Safe to include more than
 once.
 """
-pdf_panel_script() = _dom_membership_script(raw"""
+pdf_panel_script() = _dom_membership_script(replace(raw"""
 (function () {
   if (window.htmxoPdf) return;
   var libraries = {}, files = {};
   var panels = window.__htmxoDomMembers('[data-htmxo-pdf-viewer]', ['data-htmxo-pdf-viewer']);
   var references = window.__htmxoDomMembers('[data-htmxo-pdf-ref][data-htmxo-pdf-panel]',
     ['data-htmxo-pdf-ref', 'data-htmxo-pdf-panel']);
-  function pdfjs(base) {
-    if (!libraries[base]) {
-      libraries[base] = import(base + 'pdf.min.mjs').then(function (lib) {
-        lib.GlobalWorkerOptions.workerSrc = base + 'pdf.worker.min.mjs';
+  // A panel's PDF.js module: in the build directory its `pdfjs=` names, else
+  // the one the page's shell names (its `assets`), else jsDelivr's.
+  function source(aside) {
+    var own = aside.dataset.htmxoPdfjs, shell = document.getElementById('htmxo-pdfjs');
+    return new URL(own !== undefined ? own + 'pdf.min.mjs' :
+      shell ? shell.dataset.htmxoPdfjsModule : '{{PDFJS_URL}}', document.baseURI).href;
+  }
+  // The worker is beside the module, with the same extension and version query.
+  function pdfjs(module) {
+    if (!libraries[module]) {
+      libraries[module] = import(module).then(function (lib) {
+        lib.GlobalWorkerOptions.workerSrc = module.replace(/\/pdf\.min\.(?=m?js(?:$|\?))/, '/pdf.worker.min.');
         return lib;
       });
-      libraries[base].catch(function () { delete libraries[base]; });
+      libraries[module].catch(function () { delete libraries[module]; });
     }
-    return libraries[base];
+    return libraries[module];
   }
   function resourceRoot(aside, base) {
     var root = aside.dataset.htmxoPdfjsResources;
@@ -892,7 +909,7 @@ pdf_panel_script() = _dom_membership_script(raw"""
     return directory.href;
   }
   function load(aside, url) {
-    var base = new URL(aside.dataset.htmxoPdfjs, document.baseURI).href;
+    var module = source(aside), base = new URL('.', module).href;
     var root = resourceRoot(aside, base), options = {url: url};
     if (root !== null) {
       options.wasmUrl = new URL('wasm/', root).href;
@@ -902,7 +919,7 @@ pdf_panel_script() = _dom_membership_script(raw"""
     }
     var id = JSON.stringify([base, url, root]);
     if (!files[id]) {
-      files[id] = pdfjs(base).then(function (lib) {
+      files[id] = pdfjs(module).then(function (lib) {
         return lib.getDocument(options).promise.then(function (doc) { return {lib: lib, doc: doc}; });
       });
       files[id].catch(function () { delete files[id]; });
@@ -2209,7 +2226,7 @@ pdf_panel_script() = _dom_membership_script(raw"""
     place: function (panel, placement) { var aside = element(panel); if (aside && wrapOf(aside)) choose(aside, placement); }
   };
 })();
-""")
+""", "{{PDFJS_URL}}" => _PDFJS_URL))
 
 """
     pdf_panel_assets()

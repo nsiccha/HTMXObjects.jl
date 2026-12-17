@@ -135,3 +135,100 @@
         @test !any(path -> startswith(path, "/docs/flat/wasm/") || startswith(path, "/docs/flat/cmaps/"), seen)
     end
 end
+
+# Snag vendor-pdfjs-for-bd3f7bb3: a static folder that must work with no CDN.
+# Its page and `copy_vendorfiles` are all there is: Chrome resolves no other
+# host, and the server's types are nginx's own, which has none for `.mjs`.
+@testitem "pdf_panel browser: a static folder draws its PDFs without the internet" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        driver = h.script(Raw(raw"""
+        window.addEventListener('DOMContentLoaded', async function () {
+          const checks = [];
+          const check = (name, value) => checks.push(name + ':' + Boolean(value));
+          const wait = async condition => {
+            for (let i = 0; i < 400 && !condition(); i++) { await fetch('/tick'); await new Promise(r => setTimeout(r, 20)); }
+            if (!condition()) throw new Error('render timed out: ' + document.querySelector('[data-htmxo-pdf-note]').textContent);
+          };
+          try {
+            const online = await fetch('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/package.json', {mode: 'no-cors'}).then(() => true, () => false);
+            check('cdn-unreachable', !online);
+            const aside = document.getElementById('plan');
+            for (let n = 1; n <= 3; n++) {
+              window.htmxoPdf.show(aside, {url: 'plan.pdf', page: n});
+              await wait(() => aside.htmxoPdfFile && aside.htmxoPdfFile.boxes.length === 3 &&
+                aside.htmxoPdfFile.boxes[n - 1].box.hasAttribute('data-htmxo-pdf-drawn'));
+              const canvas = aside.htmxoPdfFile.boxes[n - 1].box.querySelector('canvas'), ctx = canvas.getContext('2d');
+              const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+              let ink = 0;
+              for (let i = 0; i < pixels.length; i += 4)
+                if (pixels[i] < 240 || pixels[i + 1] < 240 || pixels[i + 2] < 240) ink++;
+              const center = ctx.getImageData(Math.floor(canvas.width / 3), Math.floor(canvas.height / 2), 1, 1).data;
+              if (n === 1) check('jpx-image', ink > 1000 && center[0] > 200 && center[1] < 60);
+              if (n === 2) check('symbol-font', ink > 100);
+              if (n === 3) check('japanese-map', ink > 100);
+            }
+          } catch (e) { check('error ' + e.message, false); }
+          const result = document.createElement('pre'); result.id = 'checks';
+          result.textContent = checks.join('\n'); document.body.append(result);
+          await fetch('/checks-done');
+        });
+        """))
+        # As the snag's bundle: a page in a folder, the libraries beside it. The
+        # async script holds the load event until the checks finish, as above.
+        dir = mktempdir()
+        page = repr("text/html", static_transform(pico_page((pdf_overlay(pdf_panel("plan.pdf"; id="plan")), driver);
+            extra_head=(h.script(src="/await-checks.js", async=true),),
+            assets="../assets/vendor", runtime=:linked), StaticExport(; runtime=:linked)))
+        mkpath(joinpath(dir, "pages"))
+        write(joinpath(dir, "pages", "index.html"), page)
+        cp(joinpath(@__DIR__, "fixtures", "pdf_resources.pdf"), joinpath(dir, "pages", "plan.pdf"))
+        copy_vendorfiles(joinpath(dir, "assets", "vendor"); pages=page)
+        types = Dict(".html" => "text/html; charset=utf-8", ".js" => "application/javascript", ".css" => "text/css",
+                     ".pdf" => "application/pdf", ".woff2" => "font/woff2")
+        done = Base.Event()
+        seen = Dict{String,Int}()
+        lk = ReentrantLock()
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.unescapeuri(HTTP.URI(req.target).path)
+            path == "/await-checks.js" && return (wait(done); HTTP.Response(200, ["Content-Type" => "text/javascript"], ""))
+            path == "/checks-done" && return (notify(done); HTTP.Response(200, "ok"))
+            path == "/tick" && return (sleep(0.05); HTTP.Response(200, "ok"))
+            file = joinpath(dir, split(path, '/'; keepempty=false)...)
+            status = isfile(file) ? 200 : 404
+            lock(() -> seen[path] = status, lk)
+            status == 404 && return HTTP.Response(404)
+            HTTP.Response(200, ["Content-Type" => get(types, last(splitext(file)), "application/octet-stream")], read(file))
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,980 $("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1") --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/pages/index.html`; timeout=180)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                lines = split(checks[1], '\n')
+                @test length(lines) == 4
+                for line in lines
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("pdf_panel static folder: ", line)
+                end
+            end
+        finally
+            notify(done)
+            close(server)
+        end
+        for f in ("build/pdf.min.js", "build/pdf.worker.min.js", "standard_fonts/FoxitSymbol.pfb", "cmaps/UniJIS-UCS2-H.bcmap")
+            @test get(seen, "/assets/vendor/pdfjs/$f", 0) == 200
+        end
+        missing_files = sort!([p for (p, status) in seen if status == 404 && p != "/favicon.ico"])
+        @test isempty(missing_files)
+        isempty(missing_files) || println("pdf_panel static folder: not in the folder: ", missing_files)
+    end
+end

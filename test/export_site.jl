@@ -357,6 +357,11 @@ end
     # The head's libraries and the linked runtime, fetched from vendorfiles.
     @test "vendor/htmx.min.js" in files && "vendor/pico.min.css" in files
     @test "vendor/htmxo/live_region.js" in files
+    # PDF.js only for a site with a `pdf_panel` (test/pdf_panel.jl): here
+    # neither its files nor the name the live page's shell gives it.
+    @test !any(startswith("vendor/pdfjs/"), files)
+    @test occursin("id=\"htmxo-pdfjs\"", String(dispatch(:GET, "/").body))
+    @test !any(f -> occursin("htmxo-pdfjs", read(joinpath(dir, f), String)), filter(endswith(".html"), files))
     # Treebars' own assets, but not the scripts that drive a live server's
     # pollers: every operation is answered blocking, so no page holds one.
     @test "vendor/htmxo/treebars_script.js" in files && "vendor/htmxo/treebars_styles.css" in files

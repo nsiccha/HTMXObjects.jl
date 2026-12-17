@@ -80,7 +80,8 @@ KaTeX only when a page or fragment shows math (an element with class
 service worker reads them); and of PrismJS's grammars only those of the
 languages the pages' and fragments' code elements name (`language-julia`),
 with the grammars each builds on and under PrismJS's own name for an alias,
-both read from the bundle's copy of the PrismJS autoloader. A file a script
+both read from the bundle's copy of the PrismJS autoloader; and PDF.js only
+when a page or fragment holds a [`pdf_panel`](@ref). A file a script
 loads that no page names (math or code a browser-side computation shows)
 is cached the first time it loads online. Files and folders whose name
 starts with `.` (`.nojekyll`) are left out.
@@ -154,7 +155,8 @@ function offline_site(dir::AbstractString; name::AbstractString, short_name::Abs
     files = _offline_bundle_files(root)
     math = any(r -> r.math, values(read_html))
     languages = reduce(union!, (r.languages for r in values(read_html)); init=Set{String}())
-    cached = _offline_selected(root, files, math, languages)
+    panel = any(r -> r.panel, values(read_html))
+    cached = _offline_selected(root, files, math, languages, panel)
     versioned = _offline_versioned(root, pages)
     entries, immutable = _offline_entries(root, cached, versioned)
     manifest = _offline_manifest(; name, short_name, description, icons, theme_color, background_color, display)
@@ -225,13 +227,15 @@ end
 # offline cannot load.
 _offline_external(address::AbstractString) = occursin(r"^(?:https?:)?//"i, strip(address))
 
-# What one HTML file uses and is: whether it shows math, the languages its
-# code elements name, the scripts and stylesheets it loads from other sites,
-# whether it is a page (has an `<html>` element), whether it links a manifest,
-# and where its `</head>` starts. Only markup counts: not the text of a
-# `<script>` or `<style>`, nor a comment (`_site_raw_texts`).
+# What one HTML file uses and is: whether it shows math, whether it holds a
+# `pdf_panel`, the languages its code elements name, the scripts and
+# stylesheets it loads from other sites, whether it is a page (has an `<html>`
+# element), whether it links a manifest, and where its `</head>` starts. Only
+# markup counts: not the text of a `<script>` or `<style>`, nor a comment
+# (`_site_raw_texts`).
 function _offline_read_html(html::AbstractString)
     math = false
+    panel = false
     page = false
     manifest = false
     head_end = nothing
@@ -249,6 +253,7 @@ function _offline_read_html(html::AbstractString)
             "manifest" in rel && (manifest = true)
             "stylesheet" in rel && !isnothing(href) && _offline_external(href) && push!(external, href)
         end
+        panel |= occursin(_PDF_PANEL_MARK, text)
         page |= occursin(r"<html[\s>]"i, text)
         if isnothing(head_end)
             r = findfirst(r"</head\s*>"i, text)
@@ -263,7 +268,7 @@ function _offline_read_html(html::AbstractString)
         end
     end
     markup(rest)
-    (; math, languages, external, page, manifest, head_end)
+    (; math, panel, languages, external, page, manifest, head_end)
 end
 
 # The page's registration of the worker (and its manifest), inserted before
@@ -289,18 +294,22 @@ function _offline_register!(path, up, theme_color)
 end
 
 # The files the worker caches on install: every file of the bundle, but for
-# the files of a KaTeX or PrismJS copy no page uses. KaTeX is the folder of a
+# the files of a KaTeX, PrismJS or PDF.js copy no page uses. PDF.js is the
+# folder `pdfjs` of a `build/pdf.min.js`, KaTeX the folder of a
 # `katex.min.js` named `katex`; PrismJS the folder of a
 # `plugins/autoloader/prism-autoloader.min.js`, as `copy_vendorfiles` and the
 # vendor mount lay them out.
-function _offline_selected(root, files, math::Bool, languages)
+function _offline_selected(root, files, math::Bool, languages, panel::Bool)
     katex = unique!([dirname(f) * "/" for f in files
                      if basename(f) == "katex.min.js" && basename(dirname(f)) == "katex"])
     prism = Set(f[1:end-ncodeunits(_PRISM_AUTOLOADER)] for f in files
                 if f == _PRISM_AUTOLOADER || endswith(f, "/" * _PRISM_AUTOLOADER))
     grammars = Dict(p => _offline_prism_grammars(joinpath(root, p * _PRISM_AUTOLOADER), languages)
                     for p in prism)
+    module_path = _VENDOR_ASSETS[:pdfjs].file * "/" * _PDFJS_SERVED
+    pdfjs = [chopsuffix(f, _PDFJS_SERVED) for f in files if f == module_path || endswith(f, "/" * module_path)]
     filter(files) do f
+        any(r -> startswith(f, r), pdfjs) && return panel
         k = findfirst(r -> startswith(f, r), katex)
         if !isnothing(k)
             rest = f[ncodeunits(katex[k])+1:end]

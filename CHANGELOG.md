@@ -144,6 +144,29 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.304
+
+- PDF.js, which draws the PDFs of a `pdf_panel`, is vendored like the other
+  libraries. On a page whose `assets` name a vendor mount (`:vendor` or a
+  prefix), a panel loads PDF.js 4.10.38 from that mount instead of jsDelivr, so
+  a static folder shows its PDFs without the internet. The shell names the copy
+  in an inert `<template id="htmxo-pdfjs">`, and panels in fragments find it
+  too. A page that takes its libraries from the CDN is unchanged, and
+  `pdf_panel(...; pdfjs)` still names another build.
+
+- `vendorfiles()` serves PDF.js below `/vendor/pdfjs/`, and
+  `copy_vendorfiles` and `vendor_head` know it as `:pdfjs`.
+  `copy_vendorfiles(dir; pages)`, `export_site` and `offline_site` carry its
+  3.7 MB only when a page or fragment holds a `pdf_panel`;
+  `copy_vendorfiles` without `pages` writes it with the rest. The first
+  `vendorfiles()` or `copy_vendorfiles` on a machine downloads 10.3 MB more
+  than before.
+
+- **Breaking:** a bundle with a `pdf_panel` whose vendor folder was copied
+  with a `packages` list, or by an earlier version, lacks PDF.js, and the
+  panel no longer falls back to jsDelivr. Add `:pdfjs` to the list, or copy
+  the folder again.
+
 ## 0.1.303
 
 - On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop
