@@ -2,7 +2,7 @@ using TestItemRunner
 
 @testmodule BoolSwitchFixtures begin
     using HTMXObjects
-    export SwitchPage, WrongControl
+    export SwitchPage, WrongControl, RowGapPage
 
     # `ploughed` and `boxed` are read by two results, so they sit in the
     # sidebar; `above` is `trend`'s own input and follows `level`; `archive`
@@ -35,6 +35,47 @@ using TestItemRunner
         @get index() = semantic_app(__self__; presentation=:tabs,
             select=entry -> entry.name in (:first, :second))
     end
+
+    # On/off controls between sliders and pills: in the sidebar (a switch, a
+    # box, one with help text, one that depends on another) and in a form a
+    # button sends.
+    @htmx struct RowGapPage
+        "Level"
+        @param level::Float64 = 1.0
+        @options(level) = number_domain(0, 10)
+        "Show the ploughed-soil difference"
+        @param ploughed::Bool = true
+        "Difference"
+        @param difference::Float64 = 1.0
+        @options(difference) = number_domain(0, 10)
+        @relevant(difference) = ploughed
+        "Boxed"
+        @param boxed::Bool = false
+        @control(boxed) = :checkbox
+        """
+        Apply a detection limit
+
+        Values below it count as censored.
+        """
+        @param has_limit::Bool = true
+        "Prior"
+        @param prior::String = "level"
+        @options(prior) = ["level", "slope"]
+        "Only with a limit"
+        @param strict::Bool = false
+        @relevant(strict) = has_limit
+        "Seed"
+        @param seed::Int = 1
+        values = (level, ploughed, difference, boxed, has_limit, prior, strict, seed)
+        @get trend() = h.p(join(values, ":"))
+        @get table() = h.p(join(values, ":"))
+        "Amount"
+        @param amount::Float64 = 1.0
+        @options(amount) = number_domain(0, 10)
+        "Archive"
+        @param archive::Bool = false
+        @post save() = h.p(amount, ":", archive)
+    end
 end
 
 @testitem "a generated Bool is a switch where a change applies at once and a checkbox where a button sends it" setup=[BoolSwitchFixtures, SemanticPageFixtures] tags=[:unit, :semantic] begin
@@ -49,7 +90,7 @@ end
     # The sidebar applies a change at once: a switch, the same box with
     # `role="switch"`, submitting "true", its label after it.
     sidebar = sidebar_of(html)
-    @test contains(sidebar, "<label><input type=\"checkbox\" name=\"ploughed\" checked=\"true\" role=\"switch\" value=\"true\">Show the ploughed-soil difference</label>")
+    @test contains(sidebar, "<label class=\"htmxo-on-off\"><input type=\"checkbox\" name=\"ploughed\" checked=\"true\" role=\"switch\" value=\"true\">Show the ploughed-soil difference</label>")
     # `@control(boxed) = :checkbox` keeps a box there.
     @test field(sidebar, "boxed")["type"] == "checkbox"
     @test !haskey(field(sidebar, "boxed"), "role")
@@ -200,5 +241,51 @@ end
                 @test contains(dom, "data-$marker=\"true\"")
             end
         end
+    end
+end
+
+@testitem "a generated on/off control is as far from the next control as a slider or a row of pills" setup=[BoolSwitchFixtures, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        # The room under each visible control of a form, in rem (Pico's spacing
+        # is 1), by the name of the control above it: from its border box to the
+        # next control's, or to the button.
+        driver = h.script(Raw(raw"""
+            window.addEventListener('load', function() {
+                const out = document.body.dataset, box = e => e.getBoundingClientRect();
+                const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+                const gaps = form => {
+                    const rows = Array.from(form.querySelectorAll('label, fieldset, button[type="submit"]'))
+                        .filter(e => box(e).height > 0)
+                        .filter((e, i, all) => !all.some(o => o !== e && o.contains(e)));
+                    return rows.slice(0, -1).map((e, i) =>
+                        (e.querySelector('[name]') || e).getAttribute('name') + '=' +
+                        Math.round((box(rows[i + 1]).top - box(e).bottom) / rem * 100) / 100).join(' ');
+                };
+                out.sidebar = gaps(document.querySelector('.htmxo-semantic-sidebar'));
+                out.sent = gaps(document.querySelector('input[name="archive"]').closest('form'));
+                out.done = '1';
+            });
+            """))
+        content = h.main(; class="container")(
+            semantic_app(RowGapPage(); presentation=:tabs, active="save", url_state=false, reset=false,
+                select=entry -> entry.name in (:trend, :table, :save)), driver)
+        dom = mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            fixture = joinpath(directory, "page.html")
+            write(fixture, repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing)))
+            profile = joinpath(directory, "profile")
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1600 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
+        end
+        @test contains(dom, "data-done=\"1\"")
+        gaps(form) = match(Regex("data-$form=\"([^\"]*)\""), dom).captures[1]
+        @test gaps("sidebar") == "level=1 ploughed=1 difference=1 boxed=1 has_limit=1 prior=1 strict=1"
+        @test gaps("sent") == "amount=1 archive=1"
     end
 end

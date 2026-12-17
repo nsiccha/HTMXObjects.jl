@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A generated `Bool` control, switch or checkbox, has the same room below it as
+  a generated slider or row of pills (`--pico-spacing`, 16 px). Before, it had
+  only the 6 px Pico puts under any label, so in a sidebar the switch read as
+  the heading of the control below it. A hand-placed `cinput` keeps Pico's
+  spacing (snag `switch-row-gap-s-74f80899`).
+
 - A `ServiceLaunch` with `build=true` now builds when its process inherits a
   `JULIA_LOAD_PATH` without `@stdlib`, as under `Pkg.test`, and the project
   does not depend on `Pkg`. Before, `replace_service!` rolled back at `build`

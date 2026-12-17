@@ -39087,10 +39087,11 @@ end
 _typed_control(T, name, label, value, required_attrs) =
     linput(name; label, value=something(value, ""), required_attrs...)
 # A checked box submits "true", which a `Bool` input parses; the browser's
-# default "on" does not. A switch is the same box, drawn as Pico's switch.
+# default "on" does not. A switch is the same box, drawn as Pico's switch. Its
+# class gives either a slider's room below it (`htmxo_utility_styles`).
 _typed_control(::Type{Bool}, name, label, value, required_attrs; switch::Bool=false) =
-    cinput(name; label, checked=something(value, false), value="true", switch,
-           required_attrs...)
+    _with_class(cinput(name; label, checked=something(value, false), value="true", switch,
+                       required_attrs...), "htmxo-on-off")
 _typed_control(::Type{T}, name, label, value, required_attrs) where {T<:Number} =
     ninput(name; label, value=something(value, 0), step=_number_step(T), required_attrs...)
 
@@ -48240,6 +48241,12 @@ input[type="checkbox"][role="switch"] {
 input[type="checkbox"][role="switch"]:checked {
     --pico-switch-color: var(--pico-contrast-inverse, Canvas);
 }
+/* A generated on/off control (a `Bool` input's switch or checkbox) stands as
+   far from the control below it as a slider or a row of pills does. Pico gives
+   fields and fieldsets that room, but a box only its label's small margin, so
+   the box read as the heading of the next control. UNLAYERED: Pico styles
+   `label` unlayered. */
+.htmxo-on-off { margin-bottom: var(--pico-spacing, 1rem); }
 /* Give the sizing text the same line breaks and box as the native editor,
    including on pages where Pico styles textareas. */
 .htmxo-record-name::before, .htmxo-record-name > textarea {
