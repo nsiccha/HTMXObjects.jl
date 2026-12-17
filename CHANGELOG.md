@@ -132,6 +132,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.302
+
+- A `tabset` can stand in its title's row and look like small buttons.
+  `tabset(…; title=h.h4("Decay"))` puts the heading at the left end of a row
+  and the tabs at its right, or below the heading where the two do not fit.
+  `bar=:buttons` draws the tabs as small buttons, the open one filled in the
+  text color, at least 44 px on a touch screen. `sidebar=controls` puts content
+  beside the panels, below that row, as `app_layout` does. Each works alone.
+  The tabs' place in the URL, their keyboard use, lazy tabs and static export
+  are unchanged, and so is a tabset that passes none of the three. A custom
+  `layout` of `semantic_app(…; presentation=:tabs)` can draw a card this way:
+  title and tabs, controls, result.
+
 ## 0.1.301
 
 - A `pdf_report` PDF writes every hyphen as the page does. Before, Typst read a

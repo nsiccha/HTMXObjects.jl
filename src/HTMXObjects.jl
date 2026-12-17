@@ -41376,8 +41376,8 @@ end
 function _default_semantic_tabs_layout(parts)
     heading = isnothing(parts.title) ? Any[] : Any[h.header(h.h1(parts.title))]
     sidebar = _semantic_sidebar(parts, get(parts, :reset, nothing))
-    tabs = _tabset(sidebar, parts.tabs; id=parts.id * "-tabs", names=parts.tab_names,
-                   active=parts.active, url_scope=get(parts, :url_scope, nothing))
+    tabs = tabset(parts.tabs...; sidebar, id=parts.id * "-tabs", names=parts.tab_names,
+                  active=parts.active, url_scope=get(parts, :url_scope, nothing))
     body = if !isnothing(sidebar)
         h.div(tabs; id=parts.id * "-content")
     else
@@ -41470,7 +41470,8 @@ one app, the app's own page included, writes `?rate=5&tab=other`. An app reads
 its own name first, else the plain one, so a link written with plain names
 opens as before. The browser decides which to write, since it sees the whole
 page. A custom `layout(parts)` that draws its own [`tabset`](@ref) keeps the
-open tab so with `url_scope=parts.url_scope`. Its Reset button
+open tab so with `url_scope=parts.url_scope`, and puts the tabs in its title
+row with that function's `title`, `sidebar` and `bar`. Its Reset button
 (`reset=true`, the default; words: `__error_texts__`'s `reset_inputs`)
 returns every one of those inputs, each tab's included, to what the page shows
 when its address names nothing: a `values=` entry or the declared default, a
@@ -47854,10 +47855,11 @@ td[data-status], th[data-status], span[data-status], small[data-status] { font-w
    becomes a 2-col grid above. Pair with `app_layout(sidebar, content)`.
    As the page's shell it is at least as tall as the window, so the sidebar's
    divider reaches the window's bottom. A semantic app's layout
-   (`semantic_app(…; presentation=:tabs)`) is one part of a page, under its
-   title or between paragraphs, and is as tall as its inputs and results. */
+   (`semantic_app(…; presentation=:tabs)`) and a `tabset` with a `sidebar` are
+   one part of a page, under its title or between paragraphs, and as tall as
+   their inputs and results. */
 .htmxo-app-layout { display: block; min-height: 100vh; }
-.htmxo-semantic-app .htmxo-app-layout { min-height: auto; }
+.htmxo-semantic-app .htmxo-app-layout, .tabset.htmxo-app-layout { min-height: auto; }
 .htmxo-app-layout > aside { padding: 1rem 0; }
 .htmxo-app-layout > main { min-width: 0; padding: 1rem 0; }
 @media (min-width: 768px) {
@@ -50274,6 +50276,12 @@ underline (`--htmxo-accent`) over the rule. The panel below is unframed.
 The rule's color is `--htmxo-tab-rule`, by default the text color at 20%;
 set it on `.tabset` (or `:root`) to change it.
 
+`tabset(…; bar=:buttons)` draws each tab as a small button instead, outlined
+in the text color, and the open one, or the one under the pointer, filled with
+it (Pico's contrast colors, never its blue). On a touch screen a button is at
+least 44 px in both directions. `tabset(…; title)` puts the title and the tabs in one
+row, and the tabs below the title where the two do not fit.
+
 Scoped to `.tabset` on the outer `<div>`, so plain `<nav><ul>` menus elsewhere
 are untouched, and complete without Pico. Intentionally unlayered: Pico
 spaces `nav li` and `nav a` unlayered, and an unlayered declaration beats
@@ -50334,6 +50342,63 @@ tabset_styles() = h.style(Raw("""
 }
 .tabset > .tab-panel {
     padding: 1rem 0 0;
+}
+/* `bar=:buttons`: the neutral fill and the focus ring of a chosen pill. */
+.htmxo-tabset-buttons > nav { box-shadow: none; }
+.htmxo-tabset-buttons > nav > ul { gap: 0.35rem; }
+.tabset.htmxo-tabset-buttons > nav > ul > li > a {
+    padding: 0.22rem 0.7rem;
+    border: 1px solid currentColor;
+    border-radius: 6px;
+    color: inherit;
+    font-size: 0.94em;
+}
+.tabset.htmxo-tabset-buttons > nav > ul > li > a:hover,
+.tabset.htmxo-tabset-buttons > nav > ul > li > a.contrast {
+    border-color: var(--pico-contrast-background, CanvasText);
+    background: var(--pico-contrast-background, CanvasText);
+    color: var(--pico-contrast-inverse, Canvas);
+}
+.tabset.htmxo-tabset-buttons > nav > ul > li > a:focus-visible {
+    outline: 2px solid var(--pico-contrast, currentColor);
+    outline-offset: 2px;
+}
+@media (pointer: coarse) {
+    .tabset.htmxo-tabset-buttons > nav > ul > li > a {
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 44px;
+        min-height: 44px;
+    }
+}
+/* `title`: the title and the tabs share the first line, the sidebar and the
+   panel follow on the next. The empty `::before` is as wide as the tabset and
+   ordered between the two, so a line always ends there, and the tabs wrap
+   below a title that leaves them too little room. */
+.tabset.htmxo-tabset-titled {
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 0 1rem;
+    min-height: 0;
+}
+.htmxo-tabset-titled::before { content: ""; order: 1; flex: 0 0 100%; }
+.htmxo-tabset-titled > .htmxo-tabset-title { align-self: center; min-width: 0; }
+.htmxo-tabset-title > * { margin: 0; }
+.htmxo-tabset-titled > nav { align-self: center; min-width: 0; margin: 0.2rem 0 0.2rem auto; }
+.htmxo-tabset-titled > :is(aside, .tab-panel) {
+    box-sizing: border-box;
+    order: 2;
+    flex: 0 0 100%;
+    min-width: 0;
+    border-right: 0;
+}
+@media (min-width: 768px) {
+    .htmxo-tabset-titled.htmxo-app-layout { column-gap: 2rem; }
+    .tabset.htmxo-tabset-titled > aside { flex-basis: var(--htmxo-sidebar-width, 12rem); }
+    .htmxo-tabset-titled > aside ~ .tab-panel { flex: 1 1 0; }
 }
 @media $(_SWIPE_ROW_MEDIA) {
     .tabset > nav > ul {
@@ -50644,6 +50709,10 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
 
 _tabset_panel_id(id, i) = "$id-tab-$i"
 _tabset_tab_id(id, i) = "$id-tablink-$i"
+_tabset_title_id(id) = "$id-title"
+# The layout places an `<aside>`; any other content is put in one.
+_tabset_sidebar(sidebar::Node) = HTMX.tag(sidebar) === :aside ? sidebar : h.aside(sidebar)
+_tabset_sidebar(sidebar) = h.aside(sidebar)
 # What ties a panel to its tab for assistive technology; `tabindex` puts a panel
 # with no control in it on the keyboard's way too.
 _tabset_panel_role(id, i) = (; role="tabpanel", aria_labelledby=_tabset_tab_id(id, i), tabindex="0")
@@ -50865,18 +50934,20 @@ function _tabset_key(x::SemanticNode, h::UInt)
 end
 
 # What a call names the tabset by counts too: its tab bar's `label`, its
-# `url_param`, its tabs' `names` and its `url_scope`, so tabsets a page tells
-# apart by one of them have ids of their own. Each counts only when the call
-# passes it (the default `url_param="tab"` does not), so a tabset that passes
-# none keeps the id its tabs give it. Which tab is open (`active`, which may
-# follow the request) and `preload` do not count.
+# `url_param`, its tabs' `names`, its `url_scope` and its `title`, so tabsets a
+# page tells apart by one of them have ids of their own. Each counts only when
+# the call passes it (the default `url_param="tab"` does not), so a tabset that
+# passes none keeps the id its tabs give it. Which tab is open (`active`, which
+# may follow the request), `preload`, and what stands beside the panels or how
+# the bar looks (`sidebar`, `bar`) do not count.
 function _tabset_default_id(tabs, label=nothing, url_param="tab", names=nothing,
-                            url_scope=nothing)
+                            url_scope=nothing, title=nothing)
     key = _tabset_key(tabs, zero(UInt))
     isnothing(label) || (key = _tabset_key(label, hash("label", key)))
     isequal(url_param, "tab") || (key = _tabset_key(url_param, hash("url_param", key)))
     isnothing(names) || (key = _tabset_key(names, hash("names", key)))
     isnothing(url_scope) || (key = _tabset_key(url_scope, hash("url_scope", key)))
+    isnothing(title) || (key = _tabset_key(title, hash("title", key)))
     "tabset-" * string(key; base=36)
 end
 
@@ -50891,7 +50962,8 @@ include("semantic_report.jl")
 
 """
     tabset(tabs::Pair...; active=1, id=<from the labels, names and content>, preload=nothing,
-           url_param="tab", names=nothing, label=nothing, url_scope=nothing)
+           url_param="tab", names=nothing, label=nothing, url_scope=nothing,
+           title=nothing, sidebar=nothing, bar=:underline)
 
 Client-side tabs: a tab bar over its panels, one panel shown at a time. A tab
 click shows its panel in the browser. The tabset's own script does that
@@ -50917,11 +50989,33 @@ Mixed (eager + lazy):
 `preload=true` starts fetching a lazy tab while the pointer rests on it (see
 [`hx_link`](@ref) for the other values and what the route does with it).
 
+`title=h.h4("Decay")` puts a heading and the tabs in one row, the heading at
+its left end and the tabs at its right. Where the tabs do not fit beside the
+heading they stand below it. `bar=:buttons` draws the tabs as small buttons,
+the open one filled in the text color, instead of the underlined bar
+(`bar=:underline`). `sidebar=controls` puts content beside the panels, under
+the title row or the bar, as [`app_layout`](@ref) does: as wide as
+`--htmxo-sidebar-width`, and above the panels in a window narrower than
+768 px. A card with its title, a Picture / Table choice, its controls and its
+result, as a `layout` function of [`semantic_app`](@ref) draws it:
+
+    layout(parts) = h.article(
+        tabset(parts.tabs...; id=parts.id * "-tabs", names=parts.tab_names,
+               active=parts.active, url_scope=parts.url_scope,
+               title=h.h4(parts.title), sidebar=h.aside(parts.sidebar, parts.reset),
+               bar=:buttons);
+        id=parts.id, class="htmxo-semantic-app htmxo-semantic-page")
+
+The three work alone and together, and the tabs open, keep their place in the
+URL and answer the keyboard as they do without them. In Markdown the title and
+the sidebar's content come before the tabs.
+
 Each tabset switches only its own panels, also beside tabsets with the same
 labels. `id` comes from the labels, from what the panels say and from the
-`label`, `url_param`, `names` and `url_scope` the call passes, so it stays the same from one
-render to the next as long as they do, and it changes with them. Which tab is
-open (`active`) and `preload` do not count. [`private`](@ref Private) content
+`label`, `url_param`, `names`, `url_scope` and `title` the call passes, so it
+stays the same from one render to the next as long as they do, and it changes
+with them. Which tab is open (`active`), `preload`, `sidebar` and `bar` do not
+count. [`private`](@ref Private) content
 does not count, only its public stand-in. Tabsets alike in all of it share an
 id, and still work, but assistive technology takes each one's tabs to the first
 one's panels: give each its own `label` (which also names its tab bar to that
@@ -50976,7 +51070,8 @@ which [`htmx`](@ref) pages carry.
 Assistive technology reads the tabs as tabs: the tab bar is a `tablist`, each
 tab a `tab` that says whether it is selected and which panel it controls, and
 each panel a `tabpanel` named by its tab. `label="Auswertungen"` names the tab
-bar when several tabs on a page need telling apart. The keyboard reaches the open
+bar when several tabs on a page need telling apart; without it a `title` names
+the bar. The keyboard reaches the open
 tab with Tab; the arrow keys, Home and End move along the tabs, and Enter or
 Space opens the one in focus. Moving along them opens nothing, so a lazy tab is
 fetched only when it is opened. A page with its own `<head>` adds
@@ -50993,19 +51088,27 @@ Plain text (`repr("text/plain", …)` of the semantic content holding the tabset
 writes the same without the markup: each label on its own line over its
 content, a lazy tab as `Details (/api/details)`.
 """
-tabset(tabs::Pair...; kwargs...) = _tabset(nothing, tabs; kwargs...)
-
-function _tabset(sidebar, tabs; active=1, preload=nothing, url_param="tab", names=nothing,
+function tabset(tabs::Pair...; active=1, preload=nothing, url_param="tab", names=nothing,
                 label::Union{Nothing,AbstractString}=nothing,
                 url_scope::Union{Nothing,AbstractString}=nothing,
-                id=_tabset_default_id(tabs, label, url_param, names, url_scope)) # after what it reads
+                title=nothing, sidebar=nothing, bar::Symbol=:underline,
+                id=_tabset_default_id(tabs, label, url_param, names, url_scope, title)) # after what it reads
+    bar in (:underline, :buttons) || throw(ArgumentError(
+        "tabset: `bar` is :underline or :buttons, not $(repr(bar))"))
     tab_names = isnothing(url_param) && isnothing(names) && active isa Integer ? nothing :
         _tabset_checked_names(_tabset_names(tabs, names))
     active = _tabset_active_index(active, tab_names)
-    classes = isnothing(sidebar) ? "tabset" : "tabset htmxo-app-layout"
+    classes = join(("tabset", (isnothing(sidebar) ? () : ("htmxo-app-layout",))...,
+                    (isnothing(title) ? () : ("htmxo-tabset-titled",))...,
+                    (bar === :buttons ? ("htmxo-tabset-buttons",) : ())...), " ")
+    # The title names the tab bar to assistive technology unless `label` does.
+    titled = isnothing(label) && !isnothing(title) ? (; aria_labelledby=_tabset_title_id(id)) : (;)
+    # The title, the bar, the sidebar and the panels are the tabset's own
+    # children, also in a title row: `tabset_script` and the styles find them so.
     h.div(; id, class=classes, _tabset_url_attrs(url_param, preload, url_scope)...)(
+        (isnothing(title) ? () : (h.div(title; id=_tabset_title_id(id), class="htmxo-tabset-title"),))...,
         _TabsetPart(h.nav(; role="none")(
-            h.ul(; role="tablist", aria_label=label)([
+            h.ul(; role="tablist", aria_label=label, titled...)([
                 h.li(h.a(tab_label;
                     href="#",
                     class = i == active ? "contrast" : "secondary",
@@ -51021,7 +51124,7 @@ function _tabset(sidebar, tabs; active=1, preload=nothing, url_param="tab", name
                 for (i, (tab_label, content)) in enumerate(tabs)
             ]...)
         ), nothing),
-        (isnothing(sidebar) ? () : (sidebar,))...,
+        (isnothing(sidebar) ? () : (_tabset_sidebar(sidebar),))...,
         [_TabsetPart(_tabset_panel(content, i, active, id), _tabset_markdown(tab_label, content))
          for (i, (tab_label, content)) in enumerate(tabs)]...,
         h.script(Raw(_TABSET_INSERTED)),

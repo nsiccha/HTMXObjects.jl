@@ -106,12 +106,13 @@ end
             h.div(; style="height: 2000px"))
         page = repr("text/html", htmx(body; assets=:vendor, pico_version=HTMXObjects._PICO_VERSION,
             feedback=false, compose=false, thread=false, treebars_assets=false, preload_version=nothing))
-        # The control: the same page without the two new rule blocks (the
-        # touch targets, and the tab bar's own swipe rules, not a deck's).
+        # The control: the same page without the rule blocks for touch (the
+        # shared controls', the captions' and a button tab bar's targets, and
+        # the tab bar's own swipe rules, not a deck's).
         coarse = r"\n@media \(pointer: coarse\) \{.*?\n\}"s
         swipe = match(Regex("\\n@media \\Q$(HTMXObjects._SWIPE_ROW_MEDIA)\\E \\{\\n    \\.tabset > nav > ul \\{.*?\\n\\}", "s"), page).match
         control = replace(page, coarse => "", swipe => "")
-        @test count("@media (pointer: coarse) {", page) == 2 && occursin(swipe, page)
+        @test count("@media (pointer: coarse) {", page) == 3 && occursin(swipe, page)
         @test !occursin("@media (pointer: coarse) {", control) && !occursin(swipe, control)
         vendorfiles()
         pages = Dict("/" => page, "/control" => control)
