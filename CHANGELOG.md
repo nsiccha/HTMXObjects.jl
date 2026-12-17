@@ -132,6 +132,37 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.293
+
+- Pages with browser-computed (`@browser`) `semantic_app` results emit smaller
+  static and live HTML with less duplication across mounts, variants and tabs:
+  - `semantic_browser_script()` is now a registered `htmx()` shell runtime
+    block (`htmxo/semantic_browser.js` under `runtime=:linked`, loaded lazily
+    for `[data-htmxo-browser]` under `scripts=:after_paint`) instead of being
+    inlined inside each mounted `semantic_app`. **Breaking for hand-built
+    `<head>`s without `htmx()`**: pages that build their own `<head>` and mount
+    `@browser` results now include `semantic_browser_script()` once per page,
+    alongside `semantic_follow_script()`.
+  - Identical `browser_module` sources shared across several `semantic_app`
+    mounts on the same HTTP request are embedded once per page instead of once
+    per mount.
+  - Finite inputs read only inside `bound(...)` (and `@relevant` dependencies
+    behind them) are probed like `@browser` reads instead of blindly
+    multiplying variant templates.
+  - Multi-variant browser views that share a common wrapper and child sequence
+    automatically decompose into per-child `data-htmxo-slot` slots: invariant
+    children emit once directly in `.htmxo-browser-view` (zero templates,
+    never swapped), varying children get independent templates keyed only by
+    the minimal subset of finite inputs that changes them, caption numbers in
+    `numbered(...)` documents stay aligned per slot, and structurally differing
+    variants fall back to whole-view swaps.
+  - `render_table(bound(...))` omits `<tbody>` rows inside inert variant
+    `<template>`s and inside initially inactive tab panels
+    (`data-htmxo-browser-hydrate`), hydrating them in the browser on swap or
+    tab reveal (including `?tab=...` loads) and re-measuring column widths,
+    while keeping server-rendered rows in the initially open tab and full
+    Markdown/PDF output.
+
 ## 0.1.292
 
 - Searchable tables (`sortable_table`, `master_detail_table`, and `render_table`)

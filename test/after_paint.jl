@@ -73,6 +73,8 @@ end
     @test entries["hyperscript"]["data-htmxo-uses"] == "[_], [script], [data-script], script[type=\"text/hyperscript\"]"
     @test entries["table_runtime"]["data-htmxo-uses"] == "table"
     @test entries["table_runtime"]["data-htmxo-needs"] == "comparison toast_script"
+    @test entries["semantic_browser"]["data-htmxo-uses"] == "[data-htmxo-browser]"
+    @test entries["semantic_browser"]["data-htmxo-needs"] == "comparison semantic_refresh semantic_follow"
     @test entries["treebars_script"]["data-htmxo-uses"] ==
         ".treebar-node, .treebar-ws-frame, .treebar-board, .treebar-poller"
     @test entries["treebars_script"]["data-htmxo-with"] == "htmx"

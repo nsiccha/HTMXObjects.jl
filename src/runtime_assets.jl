@@ -39,6 +39,7 @@ _runtime_blocks() = (
     operation_stream = (:js, operation_stream_script),
     sent_ahead = (:js, sent_ahead_script),
     semantic_refresh = (:js, semantic_refresh_script),
+    semantic_browser = (:js, semantic_browser_script),
     semantic_follow = (:js, semantic_follow_script),
     show_when = (:js, show_when_script),
     choice_list = (:js, choice_list_script),

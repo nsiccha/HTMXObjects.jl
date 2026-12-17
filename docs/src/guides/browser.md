@@ -97,14 +97,29 @@ println(String(response.body))
   value such as a rule. One table holds vectors of one length or single
   values, not both, so a plot of both takes two: one per kind.
 - **Finite inputs** (a `Bool`, an enum, `@options`) that a result's view reads
-  itself are views of their own: the page carries the result rendered for
-  each value (at most 64) and shows the one the inputs select. A finite input
-  the view reads only through `@browser` properties, shown with `bound`, is
-  computed in the browser like a continuous one, however many such pills a
-  page has: the page renders the view at each of its values once and keeps
-  one view when they differ only in bound values. Where the view changes with
-  it otherwise, for instance by reading the property's value outside `bound`,
-  it is a view of its own too.
+  outside `bound` are views of their own: the page carries the result rendered
+  for each value (at most 64) and shows the one the inputs select. A finite
+  input the view reads only through `bound(...)` (whether a `@browser` property
+  or a `@param`, together with any `@relevant` input behind it) is computed in
+  the browser like a continuous one, however many such pills a page has: the
+  page renders the view at each of its values once and keeps one view when they
+  differ only in bound values. Where the view changes with it otherwise, for
+  instance by reading the value outside `bound`, it is a view of its own too.
+  When several variants share a common wrapper and child sequence and at least
+  one child depends on fewer inputs than the whole region, each invariant child
+  is emitted once (with no templates and never swapped), and each varying child
+  gets its own `data-htmxo-slot` templates keyed only by the finite inputs that
+  change it; structurally different variants swap the whole view.
+- **Bound tables and page weight:** `render_table(bound(…))` keeps its
+  server-rendered rows in the initially open tab (and full Markdown/PDF output),
+  but omits `<tbody>` rows inside inert variant `<template>` elements and inside
+  initially inactive tab panels, hydrating them from the module when a variant
+  swaps in or the reader opens the tab (including `?tab=…`). The browser
+  runtime (`semantic_browser_script()`) is installed once by `htmx()` (linked
+  under `runtime=:linked`, lazy under `scripts=:after_paint`), and identical
+  `browser_module` sources are shared across `semantic_app` mounts on the same
+  page; a hand-built `<head>` without `htmx()` includes
+  `semantic_browser_script()` once alongside `semantic_follow_script()`.
 - **While an input moves** (a slider held down, a number being typed), the
   result follows each of its `input` events, redrawn once an animation frame at
   most. A result asked of the server and the page address wait for the release
