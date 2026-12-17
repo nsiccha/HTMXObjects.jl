@@ -91,10 +91,10 @@ absent; existing `X-Forwarded-Prefix`, `-Proto` and `-Host` headers are never
 changed. A request body with a `Content-Length` of at most `buffer_body_bytes`
 is read whole and forwarded with its length; a larger or chunked body streams.
 WebSocket upgrades are relayed frame by frame and event streams flow as they
-are written; the front gzips an `@sse` stream itself for a client that accepts
-gzip, so one it ends while draining is still complete. Each request carries an
-`X-HTMXO-Front` hop header; a request that already passed this front is refused
-with 508.
+are written; the front compresses an `@sse` stream itself for a client that
+accepts zstd or gzip, so one it ends while draining is still complete. Each
+request carries an `X-HTMXO-Front` hop header; a request that already passed
+this front is refused with 508.
 
 The target is chosen per request, so after [`switch_front_target!`](@ref) the
 next request of a kept-alive connection reaches the new target. A request is
@@ -445,7 +445,7 @@ function _front_request_body(front::ServiceFront, stream, req)
 end
 
 # The response body as the backend writes it, chunk by chunk; an event stream
-# the front compresses goes through its gzip stream, flushed at every write
+# the front compresses goes through its compressor, flushed at every write
 # so each event reaches the client at once.
 struct _FrontSink <: IO
     front::ServiceFront
@@ -454,9 +454,9 @@ struct _FrontSink <: IO
 end
 function Base.unsafe_write(sink::_FrontSink, p::Ptr{UInt8}, n::UInt)
     _front_upstream_byte!(sink.front)
-    gz = sink.attempt.gzip
-    gz === nothing && return unsafe_write(sink.stream, p, n)
-    _gzip_write(gz, sink.stream, p, n, CodecZlib.Z_SYNC_FLUSH)
+    compressor = sink.attempt.compressor
+    compressor === nothing && return unsafe_write(sink.stream, p, n)
+    _compress_write(compressor, sink.stream, p, n)
     n
 end
 Base.write(sink::_FrontSink, x::UInt8) = write(sink, UInt8[x])
@@ -686,23 +686,23 @@ mutable struct _FrontAttempt
     mismatch::Bool
     ended::Bool
     stream_id::Int
-    compress::Bool
-    gzip::Union{Nothing,_GzipFrames}
+    coding::Union{Nothing,String}
+    compressor::Union{Nothing,_StreamCompressor}
 end
-_FrontAttempt(ctx; compress::Bool=false) =
-    _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, 0, compress, nothing)
+_FrontAttempt(ctx; coding::Union{Nothing,String}=nothing) =
+    _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, 0, coding, nothing)
 
-# An event stream the front compresses itself ends with the gzip trailer, so a
-# client can tell a finished stream (or one a drain ended) from a cut one,
-# which ends without it. Either way zlib's memory is freed.
-function _front_end_gzip!(attempt::_FrontAttempt, stream; trailer::Bool)
-    gz = attempt.gzip
-    gz === nothing && return nothing
-    attempt.gzip = nothing
+# An event stream the front compresses itself is ended as its coding ends one,
+# so a client can tell a finished stream (or one a drain ended) from a cut one,
+# which stops without it. Either way the compressor's memory is freed.
+function _front_end_compression!(attempt::_FrontAttempt, stream; finish::Bool)
+    compressor = attempt.compressor
+    compressor === nothing && return nothing
+    attempt.compressor = nothing
     try
-        trailer && _gzip_write(gz, stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+        finish && _compress_finish(compressor, stream)
     finally
-        CodecZlib.deflate_end!(gz.zstream)
+        _compress_free!(compressor)
     end
     nothing
 end
@@ -798,10 +798,10 @@ function (trace::_FrontTrace)(event)
         lowercase(k) in drop || push!(stream.response.headers, String(k) => String(v))
     end
     if startswith(lowercase(HTTP.header(response, "Content-Type", "")), "text/event-stream")
-        if attempt.compress && isempty(HTTP.header(response, "Content-Encoding", ""))
-            HTTP.setheader(stream, "Content-Encoding" => "gzip")
+        if attempt.coding !== nothing && isempty(HTTP.header(response, "Content-Encoding", ""))
+            HTTP.setheader(stream, "Content-Encoding" => attempt.coding)
             HTTP.setheader(stream, "Vary" => "Accept-Encoding")
-            attempt.gzip = _GzipFrames()
+            attempt.compressor = _stream_compressor(attempt.coding)
         end
         attempt.stream_id = _front_stream_open!(front, () -> begin
             attempt.ended = true
@@ -830,8 +830,8 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
     body = _front_request_body(front, stream, req)
     headers = _front_request_headers(front, stream, req)
     # The front compresses an event stream itself, so that when it ends one
-    # (`drain_front!`) the client still gets a complete gzip stream.
-    compress = events && _accepts_gzip(HTTP.header(req, "Accept-Encoding", ""))
+    # (`drain_front!`) the client still gets a complete compressed stream.
+    coding = events ? _stream_coding(HTTP.header(req, "Accept-Encoding", "")) : nothing
     if events
         filter!(h -> lowercase(first(h)) != "accept-encoding", headers)
         push!(headers, "Accept-Encoding" => "identity")
@@ -850,7 +850,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 _front_mark_transport!()
                 return _front_refuse!(front, stream, req, service, outcome, :known_clean)
             end
-            attempt = _FrontAttempt(HTTP.RequestContext(); compress)
+            attempt = _FrontAttempt(HTTP.RequestContext(); coding)
             client = safe && body === nothing ? front.pooled : front.fresh
             sent = client === front.fresh ? vcat(headers, ["Connection" => "close"]) : headers
             try
@@ -861,7 +861,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                     status_exception=false, retry=false, redirect=false, decompress=false,
                     cookies=false, connect_timeout=front.connect_timeout)
                 _front_settle!(attempt)
-                _front_end_gzip!(attempt, stream; trailer=true)
+                _front_end_compression!(attempt, stream; finish=true)
                 if !isempty(response.trailers) && isempty(HTTP.header(stream.response, "Content-Length", ""))
                     HTTP.addtrailer(stream, response.trailers)
                 end
@@ -873,7 +873,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 if attempt.head
                     if attempt.ended
                         # `drain_front!` ended this event stream: finish it cleanly.
-                        _front_end_gzip!(attempt, stream; trailer=true)
+                        _front_end_compression!(attempt, stream; finish=true)
                         HTTP.closewrite(stream)
                         outcome = "answered"
                         return (; status=stream.response.status)
@@ -907,8 +907,8 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                         safe ? :known_clean : :unknown)
                 end
             finally
-                # A stream cut by its backend ends without the trailer.
-                _front_end_gzip!(attempt, stream; trailer=false)
+                # A stream cut by its backend stops without that end.
+                _front_end_compression!(attempt, stream; finish=false)
                 attempt.stream_id == 0 || _front_stream_close!(front, attempt.stream_id)
                 leased && _service_release_peer!(front, service, target)
             end

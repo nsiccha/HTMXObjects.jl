@@ -10,9 +10,14 @@ end
 _AssetEncoding(text::String) =
     _AssetEncoding(text, Ref{Union{Nothing,String}}(nothing), ReentrantLock())
 
-function _gzip_bytes(req, bytes)
+# `bytes` in a coding the client admits (`_accepted_codings`), as
+# `(coding, encoded)`; `encoded` is `nothing` when it admits none, or when a
+# retained asset does not shrink.
+function _encoded_bytes(req, bytes, accepted)
     asset = get(req.context, :htmxo_asset_encoding, nothing)
-    if asset isa _AssetEncoding && bytes == codeunits(asset.text)
+    # A retained asset is compressed once and reused, so gzip's time does not
+    # matter for it, and one representation serves every client.
+    if accepted.gzip && asset isa _AssetEncoding && bytes == codeunits(asset.text)
         encoded = lock(asset.lock) do
             if asset.gzip[] === nothing
                 compressed = transcode(CodecZlib.GzipCompressor, codeunits(asset.text))
@@ -21,9 +26,20 @@ function _gzip_bytes(req, bytes)
             end
             asset.gzip[]::String
         end
-        return isempty(encoded) ? nothing : codeunits(encoded)
+        return "gzip", isempty(encoded) ? nothing : codeunits(encoded)
     end
     # A dynamic response, or middleware changed the asset's bytes. Never
     # retain request-dependent content or apply the old asset's encoding.
-    transcode(CodecZlib.GzipCompressor, bytes)
+    accepted.zstd && return "zstd", _zstd_bytes(bytes)
+    accepted.gzip && return "gzip", transcode(CodecZlib.GzipCompressor, bytes)
+    return "", nothing
+end
+
+# `bytes` as one zstd frame. The one-shot call knows the size, so zstd fits its
+# tables to it and records it in the frame.
+function _zstd_bytes(bytes)
+    out = Vector{UInt8}(undef, CodecZstd.LibZstd.ZSTD_compressBound(length(bytes)))
+    written = GC.@preserve bytes out CodecZstd.LibZstd.ZSTD_compress(
+        pointer(out), length(out), pointer(bytes), length(bytes), _ZSTD_LEVEL)
+    return resize!(out, _zstd_checked(written))
 end

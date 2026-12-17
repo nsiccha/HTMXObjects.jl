@@ -7,10 +7,9 @@
 @testmodule KeptFixtures begin
     using HTMXObjects, HTTP, Sockets, Treebars
     import HTMXObjects: h
-    import CodecZlib
 
     export KeptApp, reset_kept!, release!, release_all!, runs, raw_get, until_body,
-        response_parts, gunzip_prefix, text_of, closed
+        response_parts, text_of, closed
 
     const kept_lock = ReentrantLock()
     const GATES = Dict{String,Base.Event}()
@@ -141,27 +140,11 @@
         timedwait(() -> istaskdone(stream.reader), timeout; pollint=0.01) === :ok ||
             error("the server never closed the connection; it sent:\n" * String(stream.received()))
 
-    # The text a gzip stream decodes to so far: everything up to its last
-    # flush, also when it has no end yet.
     # A response body as text: bytes on a raw connection, a `String` or bytes
     # from `dispatch` (HTTP.jl 2 keeps a buffered body as it was given).
     text_of(body::AbstractVector{UInt8}) = String(copy(body))
     text_of(body::AbstractString) = String(body)
     text_of(r::HTTP.Response) = text_of(r.body)
-
-    function gunzip_prefix(bytes::Vector{UInt8})
-        stream = CodecZlib.GzipDecompressorStream(IOBuffer(bytes))
-        out = UInt8[]
-        try
-            while !eof(stream)
-                push!(out, read(stream, UInt8))
-            end
-        catch err
-            # A stream without its end yet: what came before it was decoded.
-            err isa CodecZlib.ZlibError || err isa EOFError || rethrow()
-        end
-        String(out)
-    end
 end
 
 @testitem "send_ahead(content; keep=true) needs a route computation, and blocks join with one blank line" setup=[HTMXOTestImports] tags=[:unit] begin
@@ -293,32 +276,32 @@ end
     end
 end
 
-@testitem "a streamed answer is gzipped as one stream, flushed per part" setup=[HTMXOTestImports, HTMXOTestPorts, KeptFixtures] tags=[:integration, :server] begin
-    import CodecZlib
-
+@testitem "a streamed answer is one compressed stream, flushed per part" setup=[HTMXOTestImports, HTMXOTestPorts, KeptFixtures, SSECompression] tags=[:integration, :server] begin
     reset_kept!()
     route!(KeptApp())
     port = free_port()
     operation_log = HTMXObjects.OPERATION_LOG[]
     serve(; port, async=true, access_log=nothing, operation_log=nothing)
     try
-        stream = raw_get(port, "/kept_status?key=g&plain"; headers=["Accept-Encoding" => "gzip"])
-        early = until_body(r -> contains(gunzip_prefix(r.body), "a node part for g"), stream)
-        @test early.headers["content-encoding"] == "gzip"
-        @test early.headers["vary"] == "Accept-Encoding"
-        @test !contains(gunzip_prefix(early.body), "slow line")
-        release!("g")
-        done = until_body(r -> r.ended, stream)
-        text = String(transcode(CodecZlib.GzipDecompressor, done.body))
-        @test text == text_of(dispatch(:GET, "/kept_status?key=g&plain"))
-        @test endswith(text, "- slow line for g\n")
+        for (coding, accept, key) in (("gzip", "gzip", "g"), ("zstd", "gzip, deflate, br, zstd", "z"))
+            stream = raw_get(port, "/kept_status?key=$key&plain"; headers=["Accept-Encoding" => accept])
+            early = until_body(r -> contains(decode_so_far(coding, r.body), "a node part for $key"), stream)
+            @test early.headers["content-encoding"] == coding
+            @test early.headers["vary"] == "Accept-Encoding"
+            @test !contains(decode_so_far(coding, early.body), "slow line")
+            release!(key)
+            done = until_body(r -> r.ended, stream)
+            text = decode_whole(coding, done.body)
+            @test text == text_of(dispatch(:GET, "/kept_status?key=$key&plain"))
+            @test endswith(text, "- slow line for $key\n")
 
-        # Without gzip in Accept-Encoding the stream is plain, and says it varies.
-        stream = raw_get(port, "/kept_status?key=g&plain")
-        plain = until_body(r -> r.ended, stream)
-        @test !haskey(plain.headers, "content-encoding")
-        @test plain.headers["vary"] == "Accept-Encoding"
-        @test String(copy(plain.body)) == text
+            # With no coding in Accept-Encoding the stream is plain, and says it varies.
+            stream = raw_get(port, "/kept_status?key=$key&plain")
+            plain = until_body(r -> r.ended, stream)
+            @test !haskey(plain.headers, "content-encoding")
+            @test plain.headers["vary"] == "Accept-Encoding"
+            @test String(copy(plain.body)) == text
+        end
     finally
         release_all!()
         terminate()
@@ -326,9 +309,7 @@ end
     end
 end
 
-@testitem "a failure after the first part is recorded, written last and leaves the body unterminated" setup=[HTMXOTestImports, HTMXOTestPorts, KeptFixtures] tags=[:integration, :server] begin
-    import CodecZlib
-
+@testitem "a failure after the first part is recorded, written last and leaves the body unterminated" setup=[HTMXOTestImports, HTMXOTestPorts, KeptFixtures, SSECompression] tags=[:integration, :server] begin
     reset_kept!()
     route!(KeptApp())
     port = free_port()
@@ -353,14 +334,16 @@ end
             @test contains(read(joinpath(dir, only(logs)), String), "the slow read failed for f")
             @test contains(text, uid)
 
-            # Gzipped, the stream has no trailer either, so a decoder reports
+            # Compressed, the stream has no end either, so a decoder reports
             # it truncated; what it decodes holds the part and the failure.
-            stream = raw_get(port, "/kept_fails?key=f&plain"; headers=["Accept-Encoding" => "gzip"])
-            closed(stream)
-            gz = response_parts(stream.received())
-            @test gz.headers["content-encoding"] == "gzip" && !gz.ended
-            @test_throws Exception transcode(CodecZlib.GzipDecompressor, gz.body)
-            @test startswith(gunzip_prefix(gz.body), "cheap line before the failure\n\n")
+            for coding in ("gzip", "zstd")
+                stream = raw_get(port, "/kept_fails?key=f&plain"; headers=["Accept-Encoding" => coding])
+                closed(stream)
+                compressed = response_parts(stream.received())
+                @test compressed.headers["content-encoding"] == coding && !compressed.ended
+                @test_throws Exception decode_whole(coding, compressed.body)
+                @test startswith(decode_so_far(coding, compressed.body), "cheap line before the failure\n\n")
+            end
 
             # A failure before the first part is the ordinary error answer,
             # with its status.

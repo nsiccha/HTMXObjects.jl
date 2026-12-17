@@ -15,9 +15,12 @@ function _precompile_page_paths()
         response = HTTP.Response{HTTP.EmptyBody}
         precompile(_frame_buffered!, (request, response))
         precompile(_compress_buffered, (request, response))
-        precompile(_sse_gzip_headers!, (stream, request))
+        precompile(_sse_coding!, (stream, request))
         precompile(_end_sse_response, (stream,))
-        precompile(_gzip_write, (_GzipFrames, stream, Ptr{UInt8}, UInt, Cint))
+        for compressor in (_GzipFrames, _ZstdFrames)
+            precompile(_compress_write, (compressor, stream, Ptr{UInt8}, UInt))
+            precompile(_compress_finish, (compressor, stream))
+        end
         precompile(_finish_sse_body, (SSEStream, Nothing, request, Nothing))
         precompile(_operation_pushable, (HTTP.Response{String},))
         precompile(_store_pushed_answer!, (String, String, HTTP.Response{String}, Dict{Symbol,Any}))
@@ -36,7 +39,9 @@ end
 # routes stay empty, and everything `serve` and the requests change in the
 # process is put back before the image is written.
 const _SERVED_WORKLOAD_REQUESTS = (
-    # A browser's page and fragment requests: compressed answers.
+    # A browser's page and fragment requests: compressed answers, with zstd
+    # over HTTPS or on localhost and with gzip otherwise.
+    ("GET", "/page", "Accept: text/html\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n", ""),
     ("GET", "/page", "Accept: text/html\r\nAccept-Encoding: gzip\r\n", ""),
     ("GET", "/small", "HX-Request: true\r\nAccept-Encoding: gzip\r\n", ""),
     # A script's request: an uncompressed answer.
