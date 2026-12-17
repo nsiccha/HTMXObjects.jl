@@ -4566,6 +4566,9 @@ function htmx(args...;
         # Semantic shared context groups follow their live declared
         # domains; inert on pages without a refreshable group.
         :semantic_refresh,
+        # Results declared with `@browser` compute in the browser and update
+        # bound values, plots and tables; inert on pages without one.
+        :semantic_browser,
         # A `presentation=:tabs` page's results follow their inputs;
         # inert on pages without one.
         :semantic_follow,
@@ -40949,7 +40952,7 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
 
     open = _semantic_open_tab(obj, names, active)
     # Results that read `@browser` properties are computed in the browser.
-    browser_page = _BrowserPage(context_id, _browser_static(obj))
+    browser_page = _browser_page(obj, context_id)
     browser_regions = falses(length(specs))
     operations = map(enumerate(specs)) do (i, spec)
         base = spec.base_entry
@@ -40994,7 +40997,8 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
             if !isempty(browser)
                 browser_regions[i] = true
                 form, _browser_region(browser_page, spec, route, current, target, sent,
-                                      region_attrs, browser; markdown)
+                                      region_attrs, browser; markdown,
+                                      initial_open=(names[i] == open))
             else
                 initial = Any[]
                 if names[i] == open
@@ -45223,8 +45227,10 @@ semantic_follow_script() = h.script(Raw(raw"""
   // and merely focusing a tab never shows or requests its panel.
   window.htmxoFollowTab = function(panel, on) {
     panel.querySelectorAll('[data-htmxo-follow]').forEach(function(region) {
-      if (on) revisit(region);
-      else feedback(region, null);
+      if (on) {
+        if (region.hasAttribute('data-htmxo-browser')) consider(region);
+        else revisit(region);
+      } else feedback(region, null);
     });
   };
   function trackResult(region, key) {
@@ -45313,18 +45319,21 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   }, true);
   function consider(region) {
-    if (!window.htmx || !visible(region) || !valid(region) || formsOf(region).some(busy)) return;
+    var browser = region.hasAttribute('data-htmxo-browser');
+    if ((!browser && !window.htmx) || !visible(region) || !valid(region) || formsOf(region).some(busy)) return;
     var pairs = pairsOf(region);
     var key = keyOf(region, pairs);
     if (revisiting.has(region)) revisit(region, key);
     var opened = region.__htmxoOpened;
     delete region.__htmxoOpened;
     if (region.getAttribute('data-htmxo-shown') === key) return;
-    region.setAttribute('data-htmxo-shown', key);
     // A result computed in the browser (`@browser`) asks nothing of the server.
-    if (region.hasAttribute('data-htmxo-browser') && window.__htmxoBrowserCompute) {
+    if (browser) {
+      if (!window.__htmxoBrowserCompute) return;
+      region.setAttribute('data-htmxo-shown', key);
       return window.__htmxoBrowserCompute(region, pairs);
     }
+    region.setAttribute('data-htmxo-shown', key);
     // The tab a mutation's `open_tab` opens for other inputs shows its new
     // result as a tab opened for the first time does: what it showed belongs
     // to the old ones. With its inputs unchanged it keeps its result.
@@ -45416,10 +45425,13 @@ semantic_follow_script() = h.script(Raw(raw"""
     found.forEach(function(region) {
       if (seen.has(region)) return;
       seen.add(region);
-      if ((region.children.length || holdsResult(region)) && !region.hasAttribute('data-htmxo-shown')) {
+      if ((region.children.length || holdsResult(region)) &&
+          !region.hasAttribute('data-htmxo-shown') &&
+          !region.hasAttribute('data-htmxo-browser-hydrate')) {
         region.__htmxoKey = keyOf(region, pairsOf(region));
         region.setAttribute('data-htmxo-shown', region.__htmxoKey);
       }
+      if (region.hasAttribute('data-htmxo-browser-hydrate') && visible(region)) consider(region);
       if (observer) observer.observe(region);
       else later(region);
     });

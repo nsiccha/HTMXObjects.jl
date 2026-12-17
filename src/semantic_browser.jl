@@ -421,8 +421,9 @@ Base.print(io::IO, b::BoundValue) = print(io, _bound_text(b))
 # --- The regions of a page whose results the browser computes ---
 
 # What one `semantic_app(…; presentation=:tabs)` render has emitted of its
-# browser parts, so each binding, module and the runtime go into the page once,
-# and what a static export of it cannot serve.
+# browser parts, so each binding goes into the page once, identical modules are
+# shared across mounts on the same HTTP request, and what a static export of it
+# cannot serve.
 struct _BrowserPage
     id::String
     static::Any                      # the request's `StaticExport`, or `nothing`
@@ -430,11 +431,26 @@ struct _BrowserPage
     payloads::Dict{String,Any}       # binding element id => what it says
     modules::Dict{String,String}     # module source => its element id
     written::Set{String}             # element ids already in the page
-    runtime::Base.RefValue{Bool}
     problems::Vector{String}
 end
-_BrowserPage(id, static) = _BrowserPage(id, static, Dict{Symbol,String}(), Dict{String,Any}(),
-    Dict{String,String}(), Set{String}(), Ref(false), String[])
+_BrowserPage(id, static) = _BrowserPage(String(id), static, Dict{Symbol,String}(), Dict{String,Any}(),
+    Dict{String,String}(), Set{String}(), String[])
+
+function _browser_page(obj, id::AbstractString)
+    req = _req_of(obj)
+    static = req isa HTTP.Request ? get(req.context, :htmxo_static_export, nothing) : nothing
+    if req isa HTTP.Request
+        modules = get!(req.context, :htmxo_browser_modules) do
+            Dict{String,String}()
+        end::Dict{String,String}
+        written = get!(req.context, :htmxo_browser_written) do
+            Set{String}()
+        end::Set{String}
+        return _BrowserPage(String(id), static, Dict{Symbol,String}(), Dict{String,Any}(),
+                            modules, written, String[])
+    end
+    _BrowserPage(String(id), static)
+end
 
 _browser_static(obj) = (req = _req_of(obj); req isa HTTP.Request ?
     get(req.context, :htmxo_static_export, nothing) : nothing)
@@ -487,15 +503,104 @@ function _browser_variant_key(names, values)
     Dict{String,Any}(string(n) => _option_wire_string(values[n]) for n in names)
 end
 
+_is_bound_callee(f) = f === _bound || f == GlobalRef(@__MODULE__, :_bound)
+
+_expr_has_bound(x) = false
+function _expr_has_bound(ex::Expr)
+    ex.head in (:quote, :inert) && return false
+    Meta.isexpr(ex, :call) && !isempty(ex.args) && _is_bound_callee(ex.args[1]) && return true
+    any(_expr_has_bound, ex.args)
+end
+
+function _collect_non_bound_symbols!(used::Set{Symbol}, x)
+    x isa Symbol && push!(used, x)
+    nothing
+end
+function _collect_non_bound_symbols!(used::Set{Symbol}, ex::Expr)
+    ex.head in (:quote, :inert) && return nothing
+    if Meta.isexpr(ex, :call) && !isempty(ex.args) && _is_bound_callee(ex.args[1])
+        # Positional arguments are `(path, value)` — only keyword arguments
+        # (such as `labels=...` or `texts=...`) are read outside `bound`.
+        for arg in ex.args[2:end]
+            if Meta.isexpr(arg, :parameters)
+                for kw in arg.args
+                    _collect_non_bound_symbols!(used, kw)
+                end
+            elseif Meta.isexpr(arg, :kw) && length(arg.args) >= 2
+                _collect_non_bound_symbols!(used, arg.args[2])
+            end
+        end
+        return nothing
+    elseif Meta.isexpr(ex, :.) && length(ex.args) == 2
+        if ex.args[1] === :__self__ && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+            push!(used, ex.args[2].value)
+        else
+            _collect_non_bound_symbols!(used, ex.args[1])
+        end
+        return nothing
+    elseif Meta.isexpr(ex, :kw) && length(ex.args) >= 2
+        _collect_non_bound_symbols!(used, ex.args[2])
+        return nothing
+    elseif Meta.isexpr(ex, :parameters)
+        for arg in ex.args
+            _collect_non_bound_symbols!(used, arg)
+        end
+        return nothing
+    end
+    for arg in ex.args
+        _collect_non_bound_symbols!(used, arg)
+    end
+    nothing
+end
+
+function _non_bound_dependencies(T::Type, prop::Symbol, deps::Vector{Symbol})
+    isempty(deps) && return deps
+    isdefined(DynamicObjects, :meta) && Base.invokelatest(applicable, DynamicObjects.meta, T) || return deps
+    infos = Any[info for (n, info) in Base.invokelatest(DynamicObjects.meta, T) if n === prop]
+    isempty(infos) && return deps
+    any(info -> _expr_has_bound(info.rhs), infos) || return deps
+    used = Set{Symbol}()
+    for info in infos
+        info.rhs === nothing && continue
+        _collect_non_bound_symbols!(used, info.rhs)
+    end
+    Symbol[d for d in deps if d in used]
+end
+
+# Dependency closure of `operation` stopping at `@browser` properties and at
+# reads that appear only as the value argument of `bound(...)`: a `@param` read
+# only via `bound(p)` (and any `@relevant` chain behind `p`) stays in `all` so
+# `_browser_finite_change` probes it instead of multiplying variants blindly.
+function _browser_own_closure(T::Type, operation::Symbol, browser)
+    isdefined(DynamicObjects, :_semantic_dependency_closure) &&
+        return _dependency_closure(T, (operation,); stop=browser)
+    Base.invokelatest(applicable, DynamicObjects.meta, T) || return nothing
+    index = _shared_property_index(T)
+    closure = Set{Symbol}()
+    pending = Symbol[operation]
+    while !isempty(pending)
+        current = pop!(pending)
+        current in closure && continue
+        dependencies = get(index.dependencies, current, nothing)
+        dependencies === nothing && continue
+        push!(closure, current)
+        current in browser && continue
+        for dependency in _non_bound_dependencies(T, current, dependencies)
+            push!(pending, dependency)
+        end
+    end
+    unique!(Symbol[d.name for d in index.descriptors if d.name in closure])
+end
+
 # What the view of `operation` on `T` reads: `own`, the properties it reads
-# outside its `@browser` properties `browser` (the closure, not followed into
-# those, which the browser computes: the view gets only their values), and
+# outside its `@browser` properties `browser` and outside `bound(...)` value
+# marks (the closure, not followed into those, which the browser computes), and
 # `all`, everything it reads. Either is `nothing` when no static scan sees
 # every read: a property in it hands `__self__` to other code or reads through
 # `__parent__`.
 function _browser_view_reads(T::Type, operation::Symbol, browser)
     isnothing(_opaque_properties(T)) && return (; own=nothing, all=nothing)
-    own = _dependency_closure(T, (operation,); stop=browser)
+    own = _browser_own_closure(T, operation, browser)
     own = isnothing(own) || !_closure_complete(T, setdiff(own, browser)) ? nothing : Set{Symbol}(own)
     found = _operation_reads(T, operation)
     (; own, all=found.complete ? found.names : nothing)
@@ -539,7 +644,7 @@ is computed in the browser, as a continuous input is. Under a static export it
 also records in `page.problems` what of the view would still need the server.
 """
 function _browser_region(page::_BrowserPage, spec, route, current, target, sent, attrs, browser;
-                         markdown=nothing)
+                         markdown=nothing, initial_open::Bool=true)
     obj = spec.mounted
     T = typeof(obj)
     operation = spec.base_entry.name
@@ -596,7 +701,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         "that the view shows only with `bound(...)` of a `@browser` property needs no views. ",
         "Read fewer of them in its view.")))
     names = Symbol[first(f) for f in finite]
-    views = Tuple{String,String,Bool}[]   # variant key, markup, at the current values
+    views = NamedTuple[]   # values, key_dict, key_json, body, at_current
     for combo in (isempty(finite) ? ((),) : combos)
         values = copy(current)
         for (n, v) in zip(names, combo)
@@ -608,11 +713,13 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         _semantic_unfollow!(values, (n for n in names if !isequal(get(current, n, nothing), values[n])))
         at_current = all(n -> isequal(get(current, n, nothing), values[n]), names)
         rendered = at_current && first_view !== nothing ? first_view : view_at(values)
-        push!(views, (_browser_json(_browser_variant_key(names, values)), rendered.body, at_current))
+        key_dict = _browser_variant_key(names, values)
+        push!(views, (; values, key_dict, key_json=_browser_json(key_dict),
+                        body=rendered.body, at_current))
     end
     # The current values may be none of the finite ones (a value the address
     # named that the domain no longer offers): show the first view then.
-    shown = something(findfirst(last, views), 1)
+    shown = something(findfirst(v -> v.at_current, views), 1)
     # The export's check changes each continuous input; the finite ones were
     # rendered at each value above.
     page.static === nothing ||
@@ -621,17 +728,87 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
     # the view's HTML, which a Markdown reader or a PDF cannot carry. In a
     # numbered document the view's captions take the document's numbers, and
     # the Markdown continues from where the view's start.
-    view = _marked_html(views[shown][2])
-    nodes = Any[h.div(view; class="htmxo-browser-view", data_htmxo_variant=views[shown][1])]
-    isnothing(markdown) || push!(nodes, _TabResultMarkdown(markdown.renderings, markdown.static, view))
-    # Each view's markup as rendered, the shown one's too: the browser shows
-    # a view again from its template, never from what the page made of it.
-    # Every view's captions read the shown view's numbers.
-    if length(views) > 1
-        for (key, body, _) in views
-            push!(nodes, h.template(_marked_html(body; like=view); data_htmxo_variant=key))
+    #
+    # When several finite-input views share a common wrapper and child sequence
+    # and at least one child depends on fewer inputs than the whole region,
+    # decompose into per-child slots: invariant children emit once directly in
+    # `.htmxo-browser-view` (zero templates, never swapped), and varying
+    # children get independent `data-htmxo-slot` templates keyed only by the
+    # finite inputs that change them. Bound-table `<tbody>` rows are omitted in
+    # inert `<template>`s and in initially inactive (hidden) tab panels, where
+    # the browser populates them from the module on reveal or swap.
+    slot_plan = length(views) > 1 ? _browser_decompose_slots(views, names, view_at) : nothing
+    hydrate = false
+    templates = Any[]
+    if slot_plan !== nothing
+        wrappers, children, slot_deps = slot_plan
+        effective_names = Symbol[n for n in names if any(d -> n in d, slot_deps)]
+        shown_marked = Vector{_MarkedHtml}(undef, length(slot_deps))
+        slot_num = 0
+        for c in eachindex(slot_deps)
+            deps_c = slot_deps[c]
+            if isempty(deps_c)
+                shown_c = children[shown][c][2]
+                if !initial_open
+                    shown_c, ch = _browser_empty_bound_tbodies(shown_c)
+                    hydrate |= ch
+                end
+                shown_marked[c] = _marked_html(shown_c)
+            else
+                slot_num += 1
+                slot_id = string(slot_num)
+                inputs_json = _browser_json(string.(deps_c))
+                sub_key_dict(m) = Dict{String,Any}(string(n) => views[m].key_dict[string(n)] for n in deps_c)
+                shown_sub_json = _browser_json(sub_key_dict(shown))
+                shown_c = _browser_stamp_slot(children[shown][c][2], slot_id, shown_sub_json, inputs_json)
+                if !initial_open
+                    shown_c, ch = _browser_empty_bound_tbodies(shown_c)
+                    hydrate |= ch
+                end
+                shown_marked[c] = _marked_html(shown_c)
+                seen_keys = Set{String}()
+                for m in eachindex(views)
+                    sub_json = _browser_json(sub_key_dict(m))
+                    sub_json in seen_keys && continue
+                    push!(seen_keys, sub_json)
+                    tmpl_c = _browser_stamp_slot(children[m][c][2], slot_id, sub_json, inputs_json)
+                    tmpl_c, _ = _browser_empty_bound_tbodies(tmpl_c)
+                    push!(templates, h.template(_marked_html(tmpl_c; like=shown_marked[c]);
+                                                data_htmxo_slot=slot_id, data_htmxo_variant=sub_json))
+                end
+            end
+        end
+        view_parts = Any[]
+        for (open_tag, _) in wrappers
+            push!(view_parts, open_tag)
+        end
+        for sm in shown_marked
+            append!(view_parts, sm.parts)
+        end
+        for (_, close_tag) in Iterators.reverse(wrappers)
+            push!(view_parts, close_tag)
+        end
+        view = _MarkedHtml(view_parts)
+        names = effective_names
+        shown_key_json = _browser_json(Dict{String,Any}(string(n) => views[shown].key_dict[string(n)] for n in names))
+    else
+        shown_body = views[shown].body
+        if !initial_open
+            shown_body, hydrate = _browser_empty_bound_tbodies(shown_body)
+        end
+        view = _marked_html(shown_body)
+        shown_key_json = views[shown].key_json
+        if length(views) > 1
+            for v in views
+                tmpl_body, _ = _browser_empty_bound_tbodies(v.body)
+                push!(templates, h.template(_marked_html(tmpl_body; like=view);
+                                            data_htmxo_variant=v.key_json))
+            end
         end
     end
+    nodes = Any[h.div(view; class="htmxo-browser-view", data_htmxo_variant=shown_key_json)]
+    isnothing(markdown) || push!(nodes, _TabResultMarkdown(markdown.renderings, markdown.static, view))
+    append!(nodes, templates)
     # What an input sends when its control sends nothing (hidden, or not on
     # the page): its default, for the finite inputs' view and the bound values.
     defaults = Dict{String,Any}()
@@ -644,11 +821,8 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         wire === nothing || (defaults[string(n)] = wire)
     end
     append!(nodes, _browser_scripts!(page, bindings))
-    if !page.runtime[]
-        page.runtime[] = true
-        push!(nodes, semantic_browser_script())
-    end
     h.div(nodes...; attrs..., data_htmxo_browser=join(bindings, ' '),
+          (hydrate ? (; data_htmxo_browser_hydrate="") : (;))...,
           data_htmxo_browser_inputs=_browser_json(Dict("names" => string.(names),
                                                        "defaults" => defaults)))
 end
@@ -782,32 +956,374 @@ function _browser_skeleton(html::AbstractString)
     String(take!(out))
 end
 
+const _HTML_VOID_TAGS = Set{String}([
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+])
+const _BROWSER_WRAPPER_TAGS = Set{String}(["div", "section", "article", "main", "aside"])
+
+# Index of the closing `>` of the tag starting at `i` (skipping quotes), or `nothing`.
+function _browser_tag_end(s::AbstractString, i::Int)
+    quote_char = '\0'
+    j = i
+    last_idx = lastindex(s)
+    while j <= last_idx
+        c = s[j]
+        if quote_char != '\0'
+            c == quote_char && (quote_char = '\0')
+        elseif c == '"' || c == '\''
+            quote_char = c
+        elseif c == '>'
+            return j
+        end
+        j = nextind(s, j)
+    end
+    nothing
+end
+
 # Where the element `tag` opened just before `i` closes (the index of its `</`),
-# skipping script and style text; `nothing` when it never does.
+# skipping comments, script and style text; `nothing` when it never does.
 function _browser_closing(s, i, tag)
     depth = 1
     while true
         j = findnext('<', s, i)
         j === nothing && return nothing
         rest = SubString(s, j)
+        if startswith(rest, "<!--")
+            k = j + 4 <= lastindex(s) ? findnext("-->", s, j + 4) : nothing
+            k === nothing && return nothing
+            i = nextind(s, last(k))
+            continue
+        end
         m = match(r"^<(/?)([A-Za-z][A-Za-z0-9-]*)", rest)
         if m === nothing
             i = nextind(s, j)
             continue
         end
         name = lowercase(m.captures[2])
-        if m.captures[1] == "" && name in ("script", "style")
+        if m.captures[1] == "" && name in ("script", "style") && name != tag
             k = findnext(Regex("</" * name * "\\s*>", "i"), s, j)
             k === nothing && return nothing
             i = nextind(s, last(k))
             continue
         end
+        tag_end = _browser_tag_end(s, j)
+        tag_end === nothing && return nothing
         if name == tag
-            depth += m.captures[1] == "/" ? -1 : 1
-            depth == 0 && return j
+            if m.captures[1] == "/"
+                depth -= 1
+                depth == 0 && return j
+            elseif !(name in _HTML_VOID_TAGS) && !(tag_end > j && s[prevind(s, tag_end)] == '/')
+                depth += 1
+            end
         end
-        i = nextind(s, j)
+        i = nextind(s, tag_end)
     end
+end
+
+# Split an HTML fragment into its top-level nodes (`:element`, `:comment`, `:text`),
+# preserving every byte inside each node; `nothing` on malformed markup.
+function _browser_top_children(html::AbstractString)
+    s = String(strip(html))
+    isempty(s) && return Tuple{Symbol,String}[]
+    out = Tuple{Symbol,String}[]
+    i = firstindex(s)
+    last_idx = lastindex(s)
+    while i <= last_idx
+        if s[i] != '<'
+            nxt = findnext('<', s, i)
+            stop = nxt === nothing ? last_idx : prevind(s, nxt)
+            push!(out, (:text, String(SubString(s, i, stop))))
+            nxt === nothing && break
+            i = nxt
+            continue
+        end
+        rest = SubString(s, i)
+        if startswith(rest, "<!--")
+            k = i + 4 <= last_idx ? findnext("-->", s, i + 4) : nothing
+            k === nothing && return nothing
+            push!(out, (:comment, String(SubString(s, i, last(k)))))
+            i = nextind(s, last(k))
+            continue
+        end
+        m = match(r"^<([A-Za-z][A-Za-z0-9-]*)", rest)
+        m === nothing && return nothing
+        name = lowercase(m.captures[1])
+        tag_end = _browser_tag_end(s, i)
+        tag_end === nothing && return nothing
+        self_closing = tag_end > i && s[prevind(s, tag_end)] == '/'
+        if self_closing || name in _HTML_VOID_TAGS
+            push!(out, (:element, String(SubString(s, i, tag_end))))
+            i = nextind(s, tag_end)
+        elseif name in ("script", "style")
+            k = findnext(Regex("</" * name * "\\s*>", "i"), s, nextind(s, tag_end))
+            k === nothing && return nothing
+            push!(out, (:element, String(SubString(s, i, last(k)))))
+            i = nextind(s, last(k))
+        else
+            close_at = _browser_closing(s, nextind(s, tag_end), name)
+            close_at === nothing && return nothing
+            close_end = _browser_tag_end(s, close_at)
+            close_end === nothing && return nothing
+            push!(out, (:element, String(SubString(s, i, close_end))))
+            i = nextind(s, close_end)
+        end
+    end
+    out
+end
+
+# If `elem` is a plain container element eligible to unwrap (same tag and attrs
+# across every variant, not a bound element), return `(open_tag, inner, close_tag)`.
+function _browser_unwrap_element(elem::String)
+    tag_end = _browser_tag_end(elem, firstindex(elem))
+    tag_end === nothing && return nothing
+    tag_end > firstindex(elem) && elem[prevind(elem, tag_end)] == '/' && return nothing
+    m = match(r"^<([A-Za-z][A-Za-z0-9-]*)", SubString(elem, firstindex(elem), tag_end))
+    m === nothing && return nothing
+    name = lowercase(m.captures[1])
+    name in _BROWSER_WRAPPER_TAGS || return nothing
+    open_tag = String(SubString(elem, firstindex(elem), tag_end))
+    occursin("data-htmxo-bound", open_tag) && return nothing
+    close_at = _browser_closing(elem, nextind(elem, tag_end), name)
+    close_at === nothing && return nothing
+    close_end = _browser_tag_end(elem, close_at)
+    close_end == lastindex(elem) || return nothing
+    inner = nextind(elem, tag_end) <= prevind(elem, close_at) ?
+        String(SubString(elem, nextind(elem, tag_end), prevind(elem, close_at))) : ""
+    (open_tag, inner, String(SubString(elem, close_at, close_end)))
+end
+
+function _browser_unwrap_common(bodies::Vector{String})
+    wrappers = Tuple{String,String}[]
+    current = bodies
+    while true
+        parsed = [_browser_top_children(b) for b in current]
+        any(isnothing, parsed) && return nothing
+        if all(p -> length(p) == 1 && p[1][1] === :element, parsed)
+            unwrapped = [_browser_unwrap_element(p[1][2]) for p in parsed]
+            if !any(isnothing, unwrapped)
+                first_open, _, first_close = unwrapped[1]
+                if all(u -> u[1] == first_open && u[3] == first_close, unwrapped)
+                    push!(wrappers, (first_open, first_close))
+                    current = String[u[2] for u in unwrapped]
+                    continue
+                end
+            end
+        end
+        return (wrappers, Vector{Tuple{Symbol,String}}[p for p in parsed])
+    end
+end
+
+function _browser_unwrap_depth(body::AbstractString, depth::Int)
+    cur = String(body)
+    for _ in 1:depth
+        parsed = _browser_top_children(cur)
+        (parsed === nothing || length(parsed) != 1 || parsed[1][1] !== :element) && return nothing
+        u = _browser_unwrap_element(parsed[1][2])
+        u === nothing && return nothing
+        cur = u[2]
+    end
+    _browser_top_children(cur)
+end
+
+# Strip direct `<tbody>` inner rows inside a `table[data-htmxo-bound-table]`.
+function _strip_direct_tbodies(inner::AbstractString)
+    s = String(inner)
+    occursin("<tbody", lowercase(s)) || return (s, false)
+    out = IOBuffer()
+    changed = false
+    i = firstindex(s)
+    last_idx = lastindex(s)
+    while i <= last_idx
+        j = findnext('<', s, i)
+        if j === nothing
+            write(out, SubString(s, i))
+            break
+        end
+        j > i && write(out, SubString(s, i, prevind(s, j)))
+        rest = SubString(s, j)
+        if startswith(rest, "<!--")
+            k = j + 4 <= last_idx ? findnext("-->", s, j + 4) : nothing
+            k === nothing && (write(out, SubString(s, j)); break)
+            write(out, SubString(s, j, last(k)))
+            i = nextind(s, last(k))
+            continue
+        end
+        m = match(r"^<([A-Za-z][A-Za-z0-9-]*)", rest)
+        if m === nothing
+            write(out, '<')
+            i = nextind(s, j)
+            continue
+        end
+        name = lowercase(m.captures[1])
+        tag_end = _browser_tag_end(s, j)
+        tag_end === nothing && (write(out, SubString(s, j)); break)
+        if name == "tbody"
+            close_at = _browser_closing(s, nextind(s, tag_end), "tbody")
+            close_at === nothing && (write(out, SubString(s, j)); break)
+            close_end = _browser_tag_end(s, close_at)
+            close_end === nothing && (write(out, SubString(s, j)); break)
+            write(out, SubString(s, j, tag_end))
+            if nextind(s, tag_end) <= prevind(s, close_at)
+                changed = true
+            end
+            write(out, SubString(s, close_at, close_end))
+            i = nextind(s, close_end)
+        elseif name == "table"
+            close_at = _browser_closing(s, nextind(s, tag_end), "table")
+            close_at === nothing && (write(out, SubString(s, j)); break)
+            close_end = _browser_tag_end(s, close_at)
+            close_end === nothing && (write(out, SubString(s, j)); break)
+            write(out, SubString(s, j, close_end))
+            i = nextind(s, close_end)
+        else
+            write(out, SubString(s, j, tag_end))
+            i = nextind(s, tag_end)
+        end
+    end
+    (String(take!(out)), changed)
+end
+
+function _browser_empty_bound_tbodies(html::AbstractString)
+    s = String(html)
+    occursin("data-htmxo-bound-table=", s) || return (s, false)
+    out = IOBuffer()
+    changed = false
+    i = firstindex(s)
+    last_idx = lastindex(s)
+    while i <= last_idx
+        j = findnext("data-htmxo-bound-table=", s, i)
+        if j === nothing
+            write(out, SubString(s, i))
+            break
+        end
+        open_start = findprev('<', s, first(j))
+        open_end = open_start === nothing ? nothing : _browser_tag_end(s, open_start)
+        if open_start === nothing || open_start < i || open_end === nothing || open_end < last(j)
+            write(out, SubString(s, i, last(j)))
+            i = nextind(s, last(j))
+            continue
+        end
+        m = match(r"^<([A-Za-z][A-Za-z0-9-]*)", SubString(s, open_start, open_end))
+        if m === nothing || lowercase(m.captures[1]) != "table"
+            write(out, SubString(s, i, open_end))
+            i = nextind(s, open_end)
+            continue
+        end
+        close_at = _browser_closing(s, nextind(s, open_end), "table")
+        if close_at === nothing
+            write(out, SubString(s, i))
+            break
+        end
+        close_end = _browser_tag_end(s, close_at)
+        close_end === nothing && (write(out, SubString(s, i)); break)
+        write(out, SubString(s, i, open_end))
+        if nextind(s, open_end) <= prevind(s, close_at)
+            inner, inner_changed = _strip_direct_tbodies(SubString(s, nextind(s, open_end), prevind(s, close_at)))
+            write(out, inner)
+            changed |= inner_changed
+        end
+        write(out, SubString(s, close_at, close_end))
+        i = nextind(s, close_end)
+    end
+    (String(take!(out)), changed)
+end
+
+# Structural key of a child for slot comparison: strips bound-span text,
+# table counts and bound-table `<tbody>` rows (which `patch()` always replaces),
+# while keeping `data-htmxo-bound-columns` scripts intact so plot layer/spec
+# differences driven by finite inputs (such as a detection-limit line) remain visible.
+function _browser_slot_key_html(html::AbstractString)
+    stripped, _ = _browser_empty_bound_tbodies(html)
+    replace(stripped, _BOUND_SPAN => s"\1\2", _TABLE_COUNT => s"\1\2")
+end
+
+_browser_escape_attr(s::AbstractString) =
+    replace(String(s), "&" => "&amp;", "\"" => "&quot;", "<" => "&lt;", ">" => "&gt;")
+
+function _browser_stamp_slot(html::AbstractString, slot_id::AbstractString,
+                             variant_json::AbstractString, inputs_json::AbstractString)
+    s = String(html)
+    tag_end = _browser_tag_end(s, firstindex(s))
+    tag_end === nothing && return s
+    insert_at = tag_end > firstindex(s) && s[prevind(s, tag_end)] == '/' ? prevind(s, tag_end) : tag_end
+    attrs = string(" data-htmxo-slot=\"", _browser_escape_attr(slot_id),
+                   "\" data-htmxo-variant=\"", _browser_escape_attr(variant_json),
+                   "\" data-htmxo-slot-inputs=\"", _browser_escape_attr(inputs_json), "\"")
+    string(SubString(s, firstindex(s), prevind(s, insert_at)), attrs, SubString(s, insert_at))
+end
+
+# Decompose a multi-variant view into per-child slots when all variants share a
+# common wrapper and child count `K >= 2`, every varying child is a single HTML
+# element, and at least one child depends on strictly fewer inputs than `names`.
+# Returns `(wrappers, children_per_variant, slot_deps)` or `nothing`.
+function _browser_decompose_slots(views, names::Vector{Symbol}, view_at)
+    isempty(names) && return nothing
+    unwrapped = _browser_unwrap_common(String[v.body for v in views])
+    unwrapped === nothing && return nothing
+    wrappers, children = unwrapped
+    K = length(children[1])
+    K >= 2 && all(ch -> length(ch) == K, children) || return nothing
+    M = length(views)
+    depth = length(wrappers)
+    slot_keys = [String[_browser_slot_key_html(children[m][c][2]) for c in 1:K] for m in 1:M]
+    # Lazily render a second control copy of variant `m` only when two child
+    # keys differ with equal piece count (such as random glossary tooltip IDs).
+    control_renders = Dict{Int,Union{Nothing,Vector{String}}}()
+    child_controls = Dict{Tuple{Int,Int},Union{Nothing,_BrowserControl}}()
+    function get_child_control(m::Int, c::Int)
+        get!(child_controls, (m, c)) do
+            again_keys = get!(control_renders, m) do
+                r = view_at(views[m].values)
+                r.status == 200 && isempty(r.error) || return nothing
+                ch = _browser_unwrap_depth(r.body, depth)
+                (ch === nothing || length(ch) != K) && return nothing
+                String[_browser_slot_key_html(ch[i][2]) for i in 1:K]
+            end
+            again_keys === nothing && return nothing
+            _browser_learn!(_BrowserControl(slot_keys[m][c]), again_keys[c])
+        end
+    end
+    function same_child(m1::Int, m2::Int, c::Int)
+        slot_keys[m1][c] == slot_keys[m2][c] && return true
+        p1 = _browser_pieces(slot_keys[m1][c])
+        p2 = _browser_pieces(slot_keys[m2][c])
+        length(p1) == length(p2) || return false
+        ctrl = get_child_control(m1, c)
+        ctrl !== nothing && ctrl.unlike === nothing && _browser_same(ctrl, p2)
+    end
+    slot_deps = Vector{Vector{Symbol}}(undef, K)
+    for c in 1:K
+        deps_c = Symbol[]
+        for n in names
+            others = Symbol[o for o in names if o !== n]
+            groups = Dict{Vector{String},Vector{Int}}()
+            for m in 1:M
+                gkey = String[views[m].key_dict[string(o)] for o in others]
+                push!(get!(Vector{Int}, groups, gkey), m)
+            end
+            varies = false
+            for ms in values(groups)
+                m1 = ms[1]
+                for k in 2:length(ms)
+                    if !same_child(m1, ms[k], c)
+                        varies = true
+                        break
+                    end
+                end
+                varies && break
+            end
+            varies && push!(deps_c, n)
+        end
+        # Varying slots swap via `outerHTML`, so every variant of a varying
+        # child must be a single HTML element (not a bare text node).
+        if !isempty(deps_c) && !all(m -> children[m][c][1] === :element, 1:M)
+            return nothing
+        end
+        slot_deps[c] = deps_c
+    end
+    any(d -> length(d) < length(names), slot_deps) || return nothing
+    (wrappers, children, slot_deps)
 end
 
 # The probes of an input's value: changed values its route should accept.
@@ -1039,13 +1555,15 @@ end
 
 The runtime of the results a `semantic_app` page computes in the browser
 (`@browser`): it loads each property's module once, calls it with the page's
-inputs, shows the view of the finite inputs' values and writes the bound
-values into it, numbers as `format_number` writes them and values with
-`labels` as the texts they name, and the rows of each `render_table` of bound
-columns. [`semantic_follow_script`](@ref) calls it on each `input`
-event of an input the result reads, at most once an animation frame, so the
-result moves with a slider held down. A page that has such a result carries
-it in that result; nothing to add by hand.
+inputs, shows the view (or changed child slots) of the finite inputs' values
+and writes the bound values into it, numbers as `format_number` writes them
+and values with `labels` as the texts they name, and the rows of each
+`render_table` of bound columns. [`semantic_follow_script`](@ref) calls it on
+each `input` event of an input the result reads, at most once an animation
+frame, so the result moves with a slider held down. Automatic — no consumer
+wiring. The `htmx()` shell installs it (linked under `runtime=:linked`, lazy
+under `scripts=:after_paint`); include it once per page when building a
+`<head>` by hand.
 """
 semantic_browser_script() = h.script(Raw(raw"""
 (function() {
@@ -1255,12 +1773,13 @@ semantic_browser_script() = h.script(Raw(raw"""
       rows.push(tr);
     }
     var body = table.tBodies[0];
+    var wasEmpty = body.rows.length === 0;
     body.replaceChildren.apply(body, rows);
     // Written for the columns the reader hid (`column_menu`).
     if (typeof htmxoColumnsShow === 'function') htmxoColumnsShow(table);
-    // A numeric result can become words: size label columns for their new
+    // A newly populated or label-bearing table sizes its columns for its new
     // text before holding their widths through sorting and searching again.
-    if (spec.columns.some(function(c) { return c.labels; }) && typeof htmxoColumnsMeasure === 'function')
+    if ((wasEmpty || spec.columns.some(function(c) { return c.labels; })) && typeof htmxoColumnsMeasure === 'function')
       htmxoColumnsMeasure(table, true);
     if (typeof htmxoResort === 'function') htmxoResort(table);
     if (typeof htmxoFilterTable === 'function' && table.closest('.htmxo-searchable-table')) htmxoFilterTable(table);
@@ -1305,23 +1824,67 @@ semantic_browser_script() = h.script(Raw(raw"""
     var ka = Object.keys(a), kb = Object.keys(b);
     return ka.length === kb.length && ka.every(function(k) { return a[k] === b[k]; });
   }
-  // The view rendered for the finite inputs' current values; the shown one
-  // is replaced by its template when they change.
-  function viewFor(region, values, inputs) {
+  function keyFor(names, values, defaults) {
     var key = {};
-    inputs.names.forEach(function(name) {
-      var wire = values[name] || inputs.defaults[name];
+    names.forEach(function(name) {
+      var wire = values[name] || defaults[name];
       key[name] = wire && wire.length ? wire[0] : '';
     });
+    return key;
+  }
+  function swapTemplate(target, template, outer) {
+    if (window.htmx && typeof window.htmx.swap === 'function') {
+      window.htmx.swap(target, template.innerHTML, {swapStyle: outer ? 'outerHTML' : 'innerHTML'});
+      return;
+    }
+    var frag = document.importNode(template.content, true);
+    var inserted = Array.prototype.filter.call(frag.childNodes, function(n) { return n.nodeType === 1; });
+    Array.prototype.slice.call(frag.querySelectorAll('script')).forEach(function(old) {
+      var s = document.createElement('script');
+      Array.prototype.forEach.call(old.attributes, function(a) { s.setAttribute(a.name, a.value); });
+      s.text = old.textContent;
+      old.parentNode.replaceChild(s, old);
+    });
+    var host = outer ? target.parentNode : target;
+    if (outer) target.parentNode.replaceChild(frag, target);
+    else { target.textContent = ''; target.appendChild(frag); }
+    (outer ? inserted : [target]).forEach(function(el) {
+      if (el && el.isConnected) el.dispatchEvent(new CustomEvent('htmx:load', {bubbles: true, detail: {elt: el}}));
+    });
+    if (host && host.isConnected) host.dispatchEvent(new CustomEvent('htmx:afterSettle', {bubbles: true, detail: {elt: host}}));
+  }
+  // The view rendered for the finite inputs' current values: when decomposed
+  // into per-child slots (`data-htmxo-slot`), only slots whose own inputs
+  // changed are replaced; otherwise the whole view is replaced by its template.
+  function viewFor(region, values, inputs) {
     var view = region.querySelector(':scope > .htmxo-browser-view');
-    if (!view || sameKey(JSON.parse(view.getAttribute('data-htmxo-variant')), key)) return view;
-    var template = Array.prototype.find.call(region.querySelectorAll(':scope > template[data-htmxo-variant]'),
+    if (!view) return null;
+    var slots = Array.prototype.filter.call(view.querySelectorAll('[data-htmxo-slot]'),
+      function(el) { return el.closest('[data-htmxo-browser]') === region; });
+    if (slots.length) {
+      var fullKey = keyFor(inputs.names, values, inputs.defaults);
+      for (var i = 0; i < slots.length; i++) {
+        var slot = slots[i];
+        var id = slot.getAttribute('data-htmxo-slot');
+        var names = JSON.parse(slot.getAttribute('data-htmxo-slot-inputs') || '[]');
+        var subKey = keyFor(names, values, inputs.defaults);
+        if (sameKey(JSON.parse(slot.getAttribute('data-htmxo-variant')), subKey)) continue;
+        var template = Array.prototype.find.call(
+          region.querySelectorAll(':scope > template[data-htmxo-slot="' + id + '"][data-htmxo-variant]'),
+          function(t) { return sameKey(JSON.parse(t.getAttribute('data-htmxo-variant')), subKey); });
+        if (!template) return null;
+        swapTemplate(slot, template, true);
+      }
+      view.setAttribute('data-htmxo-variant', JSON.stringify(fullKey));
+      return view;
+    }
+    var key = keyFor(inputs.names, values, inputs.defaults);
+    if (sameKey(JSON.parse(view.getAttribute('data-htmxo-variant')), key)) return view;
+    var template = Array.prototype.find.call(region.querySelectorAll(':scope > template[data-htmxo-variant]:not([data-htmxo-slot])'),
       function(t) { return sameKey(JSON.parse(t.getAttribute('data-htmxo-variant')), key); });
     if (!template) return null;
     view.setAttribute('data-htmxo-variant', template.getAttribute('data-htmxo-variant'));
-    if (window.htmx && typeof window.htmx.swap === 'function')
-      window.htmx.swap(view, template.innerHTML, {swapStyle: 'innerHTML'});
-    else view.innerHTML = template.innerHTML;
+    swapTemplate(view, template, false);
     return view;
   }
   function fault(region, error) {
@@ -1369,6 +1932,7 @@ semantic_browser_script() = h.script(Raw(raw"""
       var view = viewFor(region, values, inputs);
       if (!view) throw new Error('no view of this result was rendered for these values');
       patch(view, results, values, inputs.defaults);
+      region.removeAttribute('data-htmxo-browser-hydrate');
       clear(region);
       region.dispatchEvent(new CustomEvent('htmxo:browser-computed', {bubbles: true, detail: {results: results}}));
     }).catch(function(error) {

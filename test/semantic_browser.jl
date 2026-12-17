@@ -651,7 +651,12 @@ end
     @test binding["inputs"][1]["value"] == [0.0, 1.0, 2.0]
     @test binding["inputs"][2]["param"] == "a" && binding["inputs"][2]["default"] == ["2.0"]
     @test count("data-htmxo-browser-module=\"\"", html) == 1
-    @test count("window.__htmxoSemanticBrowser = true", html) == 1
+    # The runtime lives in the `htmx()` page shell, never inline in each mount.
+    @test !occursin("window.__htmxoSemanticBrowser = true", html)
+    full = String(HTMXObjects._response_bytes(dispatch(:GET, "/")))
+    @test count("htmxo/semantic_browser.js", full) == 1
+    @test !occursin("window.__htmxoSemanticBrowser = true", full)
+    @test count("window.__htmxoSemanticBrowser = true", repr("text/html", htmx(h.p("x")))) == 1
     # Arithmetic relevance is a browser predicate, not a server refresh.
     @test occursin("&quot;cmp&quot;:&quot;gt&quot;", html)
     @test !occursin("data-htmxo-depends", html)
@@ -999,10 +1004,14 @@ end
     @test [get(i, "param", nothing) for i in binding["inputs"]] == ["limit", "test", "delay", "profile", "a"]
     # A pill the view reads itself is a view of its own, and so is one whose
     # view changes with it outside `bound` (the server's value of the browser
-    # property, read as it is): 3 × 3 views. The browser computes the others.
+    # property, read as it is). Per-child slots separate `profile` (3 templates)
+    # and `delay` (3 templates) while keeping `.total` once (6 templates, not 9).
     html = page(Pills(; tabs = (:shown,)))
     @test Set(keys(JSON.parse(first(variants(html))))) == Set(["delay", "profile"])
-    @test count("<template data-htmxo-variant=", html) == 9
+    @test count("<template ", html) == 6
+    @test count("<template data-htmxo-slot=\"1\"", html) == 3
+    @test count("<template data-htmxo-slot=\"2\"", html) == 3
+    @test count("class=\"total\"", html) == 1
     @test Set(inputs(html)["names"]) == Set(["delay", "profile"])
     @test occursin(">long delay<", html) && occursin(">other profile<", html)
     # A static export of either has nothing it would show stale.
@@ -2233,6 +2242,391 @@ end
                 close(server)
             end
             # Between the marks the page computed and redrew without a single request.
+            start = findfirst(==("/mark?phase=start"), requests)
+            stop = findfirst(==("/mark?phase=end"), requests)
+            @test start !== nothing && stop !== nothing && stop == start + 1
+        end
+    end
+end
+
+@testitem "multiple browser mounts share the shell runtime and deduplicate identical modules" setup=[BrowserFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, JSON
+    const ALT_JS = """
+    export function alt(x) { return { y: x + 1 }; }
+    export const INPUTS = [{ name: "x", type: "Float64" }];
+    """
+    @htmx struct SharedMountChild
+        "Slope"
+        @param a::Float64 = 2.0
+        "Intercept"
+        @param b::Float64 = 1.0
+        grid = [0.0, 1.0]
+        lim = Inf
+        z = -0.0
+        line = (; x = grid, y = a .* grid .+ b, total = a + b, at = [a + b, 2a + b], lim, z,
+                ok = [1, 1])
+        @browser(line) = browser_module(; source = TOY_JS, entry = :toy)
+        "Result"
+        @get result() = h.p("total ", bound(line.total))
+    end
+    @htmx struct DistinctMountChild
+        "X"
+        @param x::Float64 = 3.0
+        out = (; y = x + 1)
+        @browser(out) = browser_module(; source = ALT_JS, entry = :alt)
+        "Result"
+        @get result() = h.p("y ", bound(out.y))
+    end
+    @htmx struct MultiMountPage
+        @include first = SharedMountChild()
+        @include second = SharedMountChild(; a = 4.0)
+        @include third = DistinctMountChild()
+        __page__(content) = HTMXObjects.htmx(content; title = "Multi", assets = "assets/vendor",
+                                             runtime = :linked)
+        @get index() = h.main(
+            h.section(semantic_app(first; presentation = :tabs, select = e -> e.name == :result)),
+            h.section(semantic_app(second; presentation = :tabs, select = e -> e.name == :result)),
+            h.section(semantic_app(third; presentation = :tabs, select = e -> e.name == :result)))
+    end
+    route!(MultiMountPage(); operation_policy = :blocking)
+    HTMXObjects.vendorfiles("assets/vendor")
+    page = String(HTMXObjects._response_bytes(dispatch(:GET, "/")))
+    # One shell script link in <head>, zero inline runtime copies in the body.
+    @test count("htmxo/semantic_browser.js", page) == 1
+    @test !occursin("window.__htmxoSemanticBrowser = true", page)
+    # Identical `TOY_JS` module emitted once across `first` and `second`; `ALT_JS` once.
+    @test count("data-htmxo-browser-module=\"\"", page) == 2
+    bindings = [JSON.parse(m.captures[1]) for m in eachmatch(
+        r"<script type=\"application/json\" id=\"[^\"]*\" data-htmxo-browser-binding=\"\">([^<]*)</script>", page)]
+    @test length(bindings) == 3
+    @test bindings[1]["module"] == bindings[2]["module"]
+    @test bindings[1]["module"] != bindings[3]["module"]
+    # Static export with linked runtime succeeds and keeps deduplication.
+    mktempdir() do dir
+        out = export_site(joinpath(dir, "site"); pages = ["/"])
+        @test out.files > 0
+        exported = read(joinpath(dir, "site", "index.html"), String)
+        @test count("htmxo/semantic_browser.js", exported) == 1
+        @test count("data-htmxo-browser-module=\"\"", exported) == 2
+        @test !occursin("window.__htmxoSemanticBrowser = true", exported)
+    end
+end
+
+@testitem "finite inputs read only via bound(@param) or @relevant behind bound add no views" setup=[BrowserFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, JSON
+    const BOUND_PARAM_JS = """
+    export function bp(ploughed, soil_level, mode) {
+      return { total: (ploughed ? soil_level : 0) + (mode === 'a' ? 1 : 2) };
+    }
+    export const INPUTS = [
+      { name: "ploughed", type: "Bool" },
+      { name: "soil_level", type: "Float64" },
+      { name: "mode", type: "String" }
+    ];
+    """
+    @htmx struct BoundParamFinite
+        "Ploughed"
+        @param ploughed::Bool = false
+        "Soil level"
+        @param soil_level::Float64 = 1.5
+        @relevant(soil_level) = ploughed
+        "Mode"
+        @param mode::Symbol = :a
+        @options(mode) = [:a => "Alpha", :b => "Beta"]
+        fit = (; total = (ploughed ? soil_level : 0.0) + (mode == :a ? 1.0 : 2.0))
+        @browser(fit) = browser_module(; source = BOUND_PARAM_JS, entry = :bp)
+        __glossary__ = Glossary([GlossaryTerm("Soil", "Top layer."; forms = ["soil"])]; href = "", title = "Glossary")
+        __page__(content) = HTMXObjects.htmx(content; title = "BoundParam", assets = "assets/vendor",
+                                             runtime = :linked)
+        @get index() = h.main(semantic_app(__self__; presentation = :tabs,
+                                           select = e -> e.name in (:only_bound, :kw_read)))
+        # Reads `ploughed` directly via `bound`, `soil_level` (whose @relevant
+        # reads `ploughed`) via `bound`, and `mode` via `@browser` `fit`: zero variants.
+        "Only bound"
+        @get only_bound() = h.p("Soil total ", bound(fit.total; digits = 1),
+                                " ploughed=", bound(ploughed), " level=", bound(soil_level; digits = 1))
+        # Keyword argument `labels` reads `mode` outside `bound`, so `mode` stays a
+        # variant while `ploughed` (only positional inside `bound`) does not.
+        "Keyword read"
+        @get kw_read() = h.p("flag ", bound(ploughed; labels = mode == :a ?
+                             [false => "No", true => "Yes"] : [false => "Nein", true => "Ja"]),
+                             " total ", bound(fit.total; digits = 1))
+    end
+    route!(BoundParamFinite(); operation_policy = :blocking)
+    HTMXObjects.vendorfiles("assets/vendor")
+    page = String(HTMXObjects._response_bytes(dispatch(:GET, "/")))
+    function region_inputs(html, op)
+        m = match(Regex("<div id=\"[^\"]*-get-$(op)-result\"[^>]*data-htmxo-browser-inputs=\"([^\"]*)\""), html)
+        m === nothing ? nothing : JSON.parse(replace(m.captures[1], "&quot;" => "\""))["names"]
+    end
+    @test region_inputs(page, "only-bound") == Any[]
+    @test region_inputs(page, "kw-read") == Any["mode"]
+    mktempdir() do dir
+        @test export_site(joinpath(dir, "site"); pages = ["/"]).files > 0
+    end
+end
+
+@testitem "multi-variant browser views decompose into per-child slots with numbered captions and empty bound tbodies" setup=[BrowserFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, JSON
+    const SLOT_JS = """
+    export function slotfit(grid, has_limit, prior, scale) {
+      const k = (prior === 'sigma' ? 1 : 2) * scale + (has_limit ? 10 : 0);
+      return { x: grid, y: grid.map(g => g * k), total: k };
+    }
+    export const INPUTS = [
+      { name: "grid", type: "Vector{Float64}" },
+      { name: "has_limit", type: "Bool" },
+      { name: "prior", type: "String" },
+      { name: "scale", type: "Float64" }
+    ];
+    """
+    @htmx struct MultiSlotApp
+        "Limit"
+        @param has_limit::Bool = false
+        "Prior"
+        @param prior::Symbol = :sigma
+        @options(prior) = [:sigma => "Sigma", :nu => "Nu"]
+        "Scale"
+        @param scale::Float64 = 1.0
+        @options(scale) = number_domain(0.5, 5.0; step = 0.5)
+        grid = [0.0, 1.0, 2.0]
+        fit = (; x = grid, y = grid .* ((prior == :sigma ? 1.0 : 2.0) * scale + (has_limit ? 10.0 : 0.0)),
+                 total = (prior == :sigma ? 1.0 : 2.0) * scale + (has_limit ? 10.0 : 0.0))
+        @browser(fit) = browser_module(; source = SLOT_JS, entry = :slotfit)
+        __page__(content) = HTMXObjects.htmx(content; title = "Slots", assets = "assets/vendor",
+                                             runtime = :linked)
+        @get index() = h.main(numbered(
+            with_caption("Intro", h.p("intro")),
+            semantic_app(__self__; presentation = :tabs, select = e -> e.name in (:figure, :numbers))))
+        "Figure"
+        @get figure() = h.div(
+            with_caption("Main", h.div(
+                h.div(h.script(Raw(has_limit ? "window.__slotMain='limit';" : "window.__slotMain='plain';"));
+                      id = "main-plot", bound_columns_attrs(bound(fit; columns = (:x, :y)))...),
+                h.p(has_limit ? "With limit" : "No limit"; class = "limit-note")); id = "fig-main"),
+            with_caption("Prior", h.div(
+                h.script(Raw(prior == :sigma ? "window.__slotPrior='sigma';" : "window.__slotPrior='nu';")),
+                h.p(prior == :sigma ? "Sigma prior" : "Nu prior"; class = "prior-note")); id = "fig-prior"),
+            h.p("Invariant summary ", bound(fit.total; digits = 1); class = "invariant-child"))
+        "Numbers"
+        @get numbers() = h.div(
+            h.p(prior == :sigma ? "Sigma table" : "Nu table"; class = "tbl-note"),
+            render_table(bound(fit; columns = (:x, :y)); id = "slot-tbl",
+                         columns = [:x => ColumnSpec("x"; digits = 0), :y => ColumnSpec("y"; digits = 1)]))
+    end
+    route!(MultiSlotApp(); operation_policy = :blocking)
+    HTMXObjects.vendorfiles("assets/vendor")
+    html = String(HTMXObjects._response_bytes(dispatch(:GET, "/")))
+    # Extract the figure region vs numbers region.
+    fig_start = findfirst("-get-figure-result\"", html).start
+    num_start = findfirst("-get-numbers-result\"", html).start
+    fig_chunk = html[fig_start:num_start]
+    num_chunk = html[num_start:end]
+
+    # Figure decomposes into 2 slots (has_limit: 2 templates, prior: 2 templates),
+    # keeping `.invariant-child` once with zero templates.
+    @test count("<template ", fig_chunk) == 4
+    @test count("class=\"invariant-child\"", fig_chunk) == 1
+    slot1_tmpls = [m.match for m in eachmatch(r"<template[^>]*data-htmxo-slot=\"1\"[^>]*>.*?</template>"s, fig_chunk)]
+    slot2_tmpls = [m.match for m in eachmatch(r"<template[^>]*data-htmxo-slot=\"2\"[^>]*>.*?</template>"s, fig_chunk)]
+    @test length(slot1_tmpls) == 2 && length(slot2_tmpls) == 2
+    # Each slot keeps its own document figure number (Figure 2 for Main, Figure 3 for Prior).
+    @test all(t -> occursin("Figure 2:", t) && !occursin("Figure 1:", t), slot1_tmpls)
+    @test all(t -> occursin("Figure 3:", t) && !occursin("Figure 1:", t) && !occursin("Figure 2:", t), slot2_tmpls)
+    # `data-htmxo-bound-columns` script changes with `has_limit` were NOT collapsed.
+    @test any(t -> occursin("__slotMain='limit'", t), slot1_tmpls)
+    @test any(t -> occursin("__slotMain='plain'", t), slot1_tmpls)
+
+    # Inactive tab (`numbers`) strips `<tbody>` rows and stamps `data-htmxo-browser-hydrate`,
+    # while templates also keep empty `<tbody>`.
+    @test occursin("data-htmxo-browser-hydrate=\"\"", num_chunk)
+    @test occursin("<tbody id=\"slot-tbl\"></tbody>", num_chunk)
+    @test !occursin("<tbody id=\"slot-tbl\"><tr", num_chunk)
+    # When `numbers` is the initially open tab (`?tab=numbers`), its `<tbody>` IS
+    # pre-rendered and `data-htmxo-browser-hydrate` is absent.
+    html_num = String(HTMXObjects._response_bytes(dispatch(:GET, "/?tab=numbers")))
+    num_open_chunk = html_num[findfirst("-get-numbers-result\"", html_num).start:end]
+    @test !occursin("data-htmxo-browser-hydrate=", num_open_chunk)
+    @test occursin("<tbody id=\"slot-tbl\"><tr", num_open_chunk)
+    # Markdown projection still renders every row of `numbers` and continuous figure numbers.
+    md = String(HTMXObjects._response_bytes(dispatch(:GET, "/"; headers = ["Accept" => "text/markdown"])))
+    @test occursin("Figure 1: Intro", md) && occursin("Figure 2: Main", md) && occursin("Figure 3: Prior", md)
+    @test occursin("| 2 | 2.0 |", md)
+
+    # Regression: non-tag text mentioning `data-htmxo-bound-table=` never loops or strips.
+    plain_text = "<p>literal data-htmxo-bound-table=foo</p><table><tbody><tr><td>keep</td></tr></tbody></table>"
+    @test HTMXObjects._browser_empty_bound_tbodies(plain_text) == (plain_text, false)
+end
+
+@testitem "per-child slot swaps preserve invariant DOM nodes and inactive bound tables hydrate offline under after_paint" setup=[BrowserFixtures] tags=[:browser] begin
+    using HTMXObjects, HTTP, Sockets
+    const SLOT_BR_JS = """
+    export function slotbr(grid, has_limit, prior, scale) {
+      const k = (prior === 'sigma' ? 1 : 2) * scale + (has_limit ? 10 : 0);
+      return { x: grid, y: grid.map(g => g * k), total: k };
+    }
+    export const INPUTS = [
+      { name: "grid", type: "Vector{Float64}" },
+      { name: "has_limit", type: "Bool" },
+      { name: "prior", type: "String" },
+      { name: "scale", type: "Float64" }
+    ];
+    """
+    @htmx struct AfterPaintSlotsApp
+        "Limit"
+        @param has_limit::Bool = false
+        "Prior"
+        @param prior::Symbol = :sigma
+        @options(prior) = [:sigma => "Sigma", :nu => "Nu"]
+        "Scale"
+        @param scale::Float64 = 1.0
+        @options(scale) = number_domain(0.5, 5.0; step = 0.5)
+        grid = [0.0, 1.0, 2.0]
+        fit = (; x = grid, y = grid .* ((prior == :sigma ? 1.0 : 2.0) * scale + (has_limit ? 10.0 : 0.0)),
+                 total = (prior == :sigma ? 1.0 : 2.0) * scale + (has_limit ? 10.0 : 0.0))
+        @browser(fit) = browser_module(; source = SLOT_BR_JS, entry = :slotbr)
+        __page__(content) = HTMXObjects.htmx(content; title = "AfterPaintSlots", assets = "assets/vendor",
+                                             runtime = :linked, scripts = :after_paint)
+        @get index() = h.main(semantic_app(__self__; presentation = :tabs,
+                                           select = e -> e.name in (:figure, :numbers)))
+        "Figure"
+        @get figure() = h.div(
+            h.div(h.script(Raw(has_limit ? "window.__mainRuns=(window.__mainRuns||0)+1;window.__mainMode='limit';" :
+                                           "window.__mainRuns=(window.__mainRuns||0)+1;window.__mainMode='plain';")),
+                  h.p(has_limit ? "With limit" : "No limit"; class = "limit-note"); class = "slot-main"),
+            h.div(h.script(Raw(prior == :sigma ? "window.__priorRuns=(window.__priorRuns||0)+1;window.__priorMode='sigma';" :
+                                                 "window.__priorRuns=(window.__priorRuns||0)+1;window.__priorMode='nu';")),
+                  h.p(prior == :sigma ? "Sigma prior" : "Nu prior"; class = "prior-note"); class = "slot-prior"),
+            h.p("Invariant ", bound(fit.total; digits = 1); class = "invariant-child"))
+        "Numbers"
+        @get numbers() = h.div(
+            h.p(prior == :sigma ? "Sigma table" : "Nu table"; class = "tbl-note"),
+            render_table(bound(fit; columns = (:x, :y)); id = "ap-tbl",
+                         columns = [:x => ColumnSpec("x"; digits = 0), :y => ColumnSpec("y"; digits = 1)]))
+    end
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        route!(AfterPaintSlotsApp(); operation_policy = :blocking)
+        HTMXObjects.vendorfiles("assets/vendor")
+        driver = """
+        <script>
+        window.addEventListener('load', function() {
+          htmxoReady(async function() {
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            async function until(check, label) {
+              const end = Date.now() + 10000;
+              while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
+            }
+            const figRegion = () => document.querySelector('[id\$="-get-figure-result"]');
+            const numRegion = () => document.querySelector('[id\$="-get-numbers-result"]');
+            const tblBody = () => document.getElementById('ap-tbl');
+            const tblRows = () => Array.from(tblBody().querySelectorAll('tr'))
+              .map(tr => Array.from(tr.cells).map(td => td.textContent.trim()).join(':')).join(',');
+            try {
+              // `scripts=:after_paint` loaded the linked `semantic_browser` runtime block.
+              if (!document.querySelector('head > script[data-htmxo-block="semantic_browser"]'))
+                throw new Error('semantic_browser block not loaded under after_paint');
+              if (typeof window.__htmxoBrowserCompute !== 'function') throw new Error('semantic_browser missing');
+              const directTab = new URLSearchParams(location.search).get('tab');
+              if (directTab === 'numbers') {
+                await until(() => tblRows() === '0:0.0,1:1.0,2:2.0' &&
+                                  !numRegion().hasAttribute('data-htmxo-browser-hydrate'),
+                            'direct ?tab=numbers hydration: ' + tblRows());
+                await fetch('/complete?case=direct&status=passed');
+                return;
+              }
+              const inv = figRegion().querySelector('.invariant-child');
+              const mainBefore = figRegion().querySelector('.slot-main');
+              const priorBefore = figRegion().querySelector('.slot-prior');
+              if (inv.querySelector('[data-htmxo-bound]').textContent !== '1.0')
+                throw new Error('initial total: ' + inv.textContent);
+              // Inactive Numbers tab starts with empty tbody and hydrate marker.
+              if (!tblBody() || tblBody().rows.length !== 0)
+                throw new Error('inactive tab was not empty');
+              if (!numRegion().hasAttribute('data-htmxo-browser-hydrate'))
+                throw new Error('inactive tab missing hydrate marker');
+
+              await fetch('/mark?phase=start');
+              // Switch `prior` -> only slot-prior swaps; invariant + slot-main keep exact DOM identity.
+              document.querySelector('input[name="prior"][value="nu"]').click();
+              await until(() => figRegion().querySelector('.prior-note').textContent === 'Nu prior' &&
+                                inv.querySelector('[data-htmxo-bound]').textContent === '2.0' &&
+                                window.__priorMode === 'nu', 'prior=nu');
+              if (figRegion().querySelector('.invariant-child') !== inv) throw new Error('invariant node replaced on prior');
+              if (figRegion().querySelector('.slot-main') !== mainBefore) throw new Error('slot-main replaced on prior');
+              if (figRegion().querySelector('.slot-prior') === priorBefore) throw new Error('slot-prior not swapped');
+
+              // Switch `has_limit` -> only slot-main swaps; invariant + new slot-prior keep exact DOM identity.
+              const priorAfter = figRegion().querySelector('.slot-prior');
+              document.querySelector('input[name="has_limit"]').click();
+              await until(() => figRegion().querySelector('.limit-note').textContent === 'With limit' &&
+                                inv.querySelector('[data-htmxo-bound]').textContent === '12.0' &&
+                                window.__mainMode === 'limit', 'has_limit=true');
+              if (figRegion().querySelector('.invariant-child') !== inv) throw new Error('invariant node replaced on limit');
+              if (figRegion().querySelector('.slot-prior') !== priorAfter) throw new Error('slot-prior replaced on limit');
+
+              // Click Numbers tab -> hydrates empty tbody immediately for current state (k = 12.0).
+              document.querySelector('.tabset [data-tab-name="numbers"]').click();
+              await until(() => tblRows() === '0:0.0,1:12.0,2:24.0' &&
+                                numRegion().querySelector('.tbl-note').textContent === 'Nu table' &&
+                                !numRegion().hasAttribute('data-htmxo-browser-hydrate'),
+                          'tab hydrate: ' + tblRows());
+              await fetch('/mark?phase=end');
+              await fetch('/complete?case=main&status=passed');
+              location.href = '/index.html?tab=numbers';
+            } catch (error) {
+              await fetch('/complete?case=err&status=' + encodeURIComponent(String(error)));
+            }
+          });
+        }, {once: true});
+        </script>
+        """
+        mktempdir() do dir
+            site = joinpath(dir, "site")
+            export_site(site; pages = ["/"])
+            receipts = Channel{String}(4)
+            failed = Threads.Atomic{Bool}(false)
+            requests = String[]
+            socket = listen(Sockets.localhost, 0)
+            port = Int(getsockname(socket)[2])
+            close(socket)
+            server = HTTP.serve!("127.0.0.1", port; verbose = false) do req
+                path = HTTP.URI(req.target).path
+                push!(requests, req.target)
+                if path == "/complete"
+                    target_str = String(req.target)
+                    occursin("case=err", target_str) && (failed[] = true)
+                    put!(receipts, target_str)
+                    return HTTP.Response(204)
+                end
+                path == "/mark" && return HTTP.Response(204)
+                file = joinpath(site, lstrip(path == "/" ? "/index.html" : HTTP.URIs.unescapeuri(path), '/'))
+                isfile(file) || return HTTP.Response(404)
+                body = read(file, String)
+                endswith(file, "index.html") && (body = replace(body, "</body>" => driver * "</body>"))
+                type = endswith(file, ".js") ? "application/javascript" : endswith(file, ".css") ? "text/css" : "text/html"
+                HTTP.Response(200, ["Content-Type" => type], body)
+            end
+            try
+                mktempdir() do profile
+                    cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=$profile http://127.0.0.1:$port/index.html`
+                    browser_log = joinpath(profile, "browser.log")
+                    process = run(pipeline(cmd; stdout = devnull, stderr = browser_log); wait = false)
+                    try
+                        @test timedwait(() -> Base.n_avail(receipts) >= 2 || failed[] || process_exited(process), 90; pollint = 0.05) === :ok
+                        got = [HTTP.URIs.unescapeuri(take!(receipts)) for _ in 1:Base.n_avail(receipts)]
+                        @test got == ["/complete?case=main&status=passed", "/complete?case=direct&status=passed"]
+                    finally
+                        process_exited(process) || kill(process)
+                        wait(process)
+                    end
+                end
+            finally
+                close(server)
+            end
             start = findfirst(==("/mark?phase=start"), requests)
             stop = findfirst(==("/mark?phase=end"), requests)
             @test start !== nothing && stop !== nothing && stop == start + 1
