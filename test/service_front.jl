@@ -282,7 +282,8 @@ end
         # Streams: events arrive as they are written, request bodies stream, sockets relay.
         events = HTTP.request("GET", front.url * "/progress?steps=3", streaming; retry=false, request_timeout=60)
         @test startswith(HTTP.header(events, "Content-Type"), "text/event-stream")
-        @test String(events.body) == join(["data: step $i of 3\n\n" for i in 1:3]) *
+        written = String(events.body)
+        @test written == join(["data: step $i of 3\n\n" for i in 1:3]) *
               "event: done\ndata: done\n\nevent: close\ndata: \n\n"
         # What a browser asks for over HTTPS or on localhost: the front's own zstd.
         zstd = HTTP.request("GET", front.url * "/progress?steps=3",
@@ -290,8 +291,7 @@ end
             retry=false, request_timeout=60, decompress=false)
         @test HTTP.header(zstd, "Content-Encoding") == "zstd"
         @test HTTP.header(zstd, "Vary") == "Accept-Encoding"
-        @test transcode(HTMXObjects.CodecZstd.ZstdDecompressor, Vector{UInt8}(zstd.body)) ==
-              Vector{UInt8}(events.body)
+        @test String(transcode(HTMXObjects.CodecZstd.ZstdDecompressor, Vector{UInt8}(zstd.body))) == written
         hold(reader)
         streamed = follow("/progress?steps=3&hold=true")
         @test occursin("step 1 of 3", taken(streamed.first, streamed.task))
