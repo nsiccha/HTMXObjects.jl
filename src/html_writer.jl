@@ -16,7 +16,8 @@
 #
 # A page then allocates its own size once, plus the chunks that hold its newly
 # generated markup. The bytes are those `repr` writes: the same `show` methods
-# run in the same order, and only the destination differs.
+# run in the same order, and only the destination differs. The one exception is
+# an element the page holds once (`_PageOnce`), which `repr` writes each time.
 
 const _HTML_RETAIN_BYTES = 512
 const _HTML_FIRST_CHUNK = 256
@@ -30,9 +31,10 @@ mutable struct _HTMLWriter <: IO
     # Retained strings, each with the number of copied bytes written before it.
     retained::Vector{Pair{Int,Union{String,SubString{String}}}}
     size::Int      # bytes written in total
+    once::Set{String}   # ids of the `_PageOnce` elements written so far
 end
 
-_HTMLWriter() = _HTMLWriter(Vector{UInt8}[], 0, 0, Pair{Int,Union{String,SubString{String}}}[], 0)
+_HTMLWriter() = _HTMLWriter(Vector{UInt8}[], 0, 0, Pair{Int,Union{String,SubString{String}}}[], 0, Set{String}())
 
 Base.iswritable(::_HTMLWriter) = true
 Base.position(w::_HTMLWriter) = w.size
@@ -121,3 +123,26 @@ function _html_repr(x)
     return _html_take!(w)
 end
 _html_repr(x::AbstractString) = repr(MIME"text/html"(), x)
+
+# An element that several parts of one page need and the page holds once, such
+# as the module or a large fixed argument of the results a browser computes.
+# Each part carries it whole. Only the answer being written knows which parts
+# reach the reader (a public export leaves private ones out, a layout may drop
+# a tab), so `_HTMLWriter` writes the first of each `id` it meets. Any other
+# sink (a `repr` some code embeds or throws away) writes every one, so what it
+# renders is complete on its own. `id` is the element's own, named from its
+# content: two elements with one id are the same element.
+struct _PageOnce
+    id::String
+    node::Node
+end
+
+_write_once!(::IO, id) = true
+_write_once!(io::IOContext, id) = _write_once!(io.io, id)
+_write_once!(w::_HTMLWriter, id) = id in w.once ? false : (push!(w.once, id); true)
+
+Base.show(io::IO, m::MIME"text/html", x::_PageOnce) =
+    _write_once!(io, x.id) ? show(io, m, x.node) : nothing
+Base.show(io::IO, m::MIME"application/vnd.hyperview+xml", x::_PageOnce) = show(io, m, x.node)
+Base.show(::IO, ::MIME"text/markdown", ::_PageOnce) = nothing
+Base.show(::IO, ::MIME"text/plain", ::_PageOnce) = nothing

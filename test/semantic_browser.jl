@@ -2633,3 +2633,213 @@ end
         end
     end
 end
+
+@testmodule SharedArgumentFixtures begin
+    using HTMXObjects, JSON
+    export SharedArgumentPage, SERIES, bindings_of, values_of, missing_parts
+
+    # Over 1 KB as JSON, with a value JSON cannot carry.
+    const SERIES = [i == 7 ? Inf : 1.0 + i / 8 for i in 1:400]
+    # It changes its argument in place: the page must hand it a fresh copy each time.
+    const FIRST_JS = """
+    export function first(series, few, rate) {
+      const before = series[0];
+      series[0] = before * rate;
+      series.length = 1;
+      return { total: series[0], before, few: few.length };
+    }
+    export const INPUTS = [{ name: "series", type: "Vector{Float64}" }, { name: "few", type: "Vector{Float64}" },
+      { name: "rate", type: "Float64" }];
+    """
+    @htmx struct SharedPicture
+        "Rate"
+        @param rate::Float64 = 2.0
+        @options(rate) = number_domain(0, 100; step = 1)
+        series = copy(SERIES)    # equal in every picture, never the same object
+        few = [1.0, 2.0]
+        fit = (; total = series[1] * rate, before = series[1], few = length(few))
+        @browser(fit) = browser_module(; source = FIRST_JS, entry = :first)
+        "Result"
+        @get result() = h.p(h.strong(bound(fit.total; digits = 3); data_total = true), " ",
+                            h.em(bound(fit.before; digits = 3); data_before = true))
+        "Again"
+        @get again() = h.p(bound(fit.few))
+    end
+    picture(x) = semantic_app(x; presentation = :tabs, url_state = false,
+                              select = e -> e.name in (:result, :again))
+    @htmx struct SharedArgumentPage
+        @include first = SharedPicture()
+        @include second = SharedPicture()
+        @include third = SharedPicture()
+        __page__(content) = HTMXObjects.htmx(content; title = "Shared", assets = "assets/vendor",
+                                             runtime = :linked)
+        @get index() = h.main(h.section(picture(first); id = "one"), h.section(picture(second); id = "two"),
+                              h.section(; id = "three"))
+        @get gone() = h.p("no picture")
+        @get late() = picture(third)
+        # The only copy must not sit in what a public reader does not get.
+        @get hidden() = h.main(private(picture(first)), h.section(picture(second)))
+        @get standin() = h.main(private(h.div(h.p("all"), picture(first)); public = picture(first)))
+        # Markup rendered on the side is complete on its own, and takes nothing from the page.
+        @get aside() = (repr("text/html", picture(first)); h.main(picture(second)))
+        # The first copy stands in a `<template>`, which a document lookup does not see.
+        @get stored() = h.main(h.template(picture(first)), h.section(picture(second)))
+    end
+
+    elements(html, kind) = [m.captures[1] => m.captures[2] for m in eachmatch(
+        Regex("<script type=\"[^\"]*\" id=\"([^\"]*)\" data-htmxo-browser-$kind=\"\">(.*?)</script>", "s"), html)]
+    bindings_of(html) = [JSON.parse(last(b)) for b in elements(html, "binding")]
+    values_of(html) = elements(html, "value")
+    # What the page's regions and bindings name and the page does not hold.
+    function missing_parts(html)
+        held = Set(first(e) for kind in ("binding", "module", "value") for e in elements(html, kind))
+        named = String[id for m in eachmatch(r" data-htmxo-browser=\"([^\"]*)\"", html) for id in split(m.captures[1])]
+        for b in bindings_of(html)
+            push!(named, b["module"])
+            append!(named, String[i["shared"] for i in b["inputs"] if haskey(i, "shared")])
+        end
+        setdiff(named, held)
+    end
+end
+
+@testitem "a large fixed argument several browser results share is in the page once" setup=[SharedArgumentFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP, JSON
+    route!(SharedArgumentPage(); operation_policy = :blocking)
+    HTMXObjects.vendorfiles("assets/vendor")
+    body(url; kwargs...) = String(HTMXObjects._response_bytes(dispatch(:GET, url; kwargs...)))
+    page = body("/")
+    @test length(bindings_of(page)) == 2 && isempty(missing_parts(page))
+    # Two pictures with equal data: one copy, which both bindings name.
+    @test length(values_of(page)) == 1
+    @test count("data-htmxo-browser-module=\"\"", page) == 1
+    input(b, name) = only(i for i in b["inputs"] if i["name"] == name)
+    for b in bindings_of(page)
+        @test input(b, "series")["shared"] == first(only(values_of(page)))
+        @test !haskey(input(b, "series"), "value")
+        # A small value stays in the binding.
+        @test input(b, "few")["value"] == [1.0, 2.0]
+    end
+    data = JSON.parse(last(only(values_of(page))))
+    @test data[7] == Dict("\$f" => "Inf") && data[[1:6; 8:400]] == SERIES[[1:6; 8:400]]
+    # An answer swapped in later carries what it needs, under the same id.
+    late = body("/late"; headers = ["HX-Request" => "true"])
+    @test isempty(missing_parts(late))
+    @test first.(values_of(late)) == first.(values_of(page))
+    # The copy is in what the reader gets, whichever pictures that is.
+    for url in ("/hidden", "/standin"), audience in (:public, :private)
+        html = body(url; audience)
+        @test isempty(missing_parts(html))
+        @test length(values_of(html)) == 1
+    end
+    @test isempty(missing_parts(body("/aside")))
+    @test isempty(missing_parts(body("/stored")))
+    mktempdir() do dir
+        export_site(joinpath(dir, "site"); pages = ["/", "/hidden", "/standin"])
+        for file in ("index.html", "hidden.html", "standin.html")
+            path = joinpath(dir, "site", file)
+            isfile(path) || (path = joinpath(dir, "site", splitext(file)[1], "index.html"))
+            html = read(path, String)
+            @test isempty(missing_parts(html))
+            @test length(values_of(html)) == 1
+        end
+    end
+end
+
+@testitem "browser results that share a fixed argument each compute with it, whatever leaves or joins the page" setup=[SharedArgumentFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP, Sockets
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        route!(SharedArgumentPage(); operation_policy = :blocking)
+        HTMXObjects.vendorfiles("assets/vendor")
+        driver = raw"""
+        <script>
+        window.addEventListener('load', async function() {
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          const text = s => (document.querySelector(s) || {}).textContent;
+          async function until(check, label) {
+            const end = Date.now() + 10000;
+            while (!check()) {
+              if (Date.now() > end) throw new Error('timeout: ' + label + ': ' +
+                Array.from(document.querySelectorAll('.htmxo-browser-fault')).map(e => e.textContent).join(' | '));
+              await sleep(25);
+            }
+          }
+          function type(root, value) {
+            const c = document.querySelector(root + ' input[name="rate"]:not([type="range"])');
+            c.value = value;
+            c.dispatchEvent(new Event('input', {bubbles: true}));
+            c.dispatchEvent(new Event('change', {bubbles: true}));
+          }
+          const values = () => document.querySelectorAll('script[data-htmxo-browser-value]').length;
+          // The first value is 1.125; `before` is what the module was handed.
+          const shows = (root, total) => () => text(root + ' [data-total]') === total &&
+                                               text(root + ' [data-before]') === '1.125';
+          try {
+            if (location.pathname === '/stored') {
+              type('section', '8');
+              await until(shows('section', '9.000'), 'first copy in a template');
+              await fetch('/complete?status=passed');
+              return;
+            }
+            if (values() !== 1) throw new Error('copies: ' + values());
+            // The module changes its argument in place; each call still reads the data.
+            type('#one', '8');
+            await until(shows('#one', '9.000'), 'first');
+            type('#one', '16');
+            await until(shows('#one', '18.000'), 'first again');
+            // The picture that carried the copy leaves before the other computed.
+            await htmx.ajax('GET', '/gone', {target: '#one', swap: 'innerHTML'});
+            await until(() => text('#one') === 'no picture' && values() === 0, 'gone');
+            type('#two', '24');
+            await until(shows('#two', '27.000'), 'second without the first');
+            // A picture that joins the page brings its own.
+            await htmx.ajax('GET', '/late', {target: '#three', swap: 'innerHTML'});
+            await until(() => document.querySelector('#three input[name="rate"]') && values() === 1, 'late');
+            type('#three', '32');
+            await until(shows('#three', '36.000'), 'third');
+            type('#two', '40');
+            await until(shows('#two', '45.000'), 'second again');
+            location.href = '/stored';
+          } catch (error) {
+            await fetch('/complete?status=' + encodeURIComponent(String(error)));
+          }
+        }, {once: true});
+        </script>
+        """
+        receipt = Channel{String}(1)
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2])
+        close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose = false) do req
+            path = HTTP.URI(req.target).path
+            if path == "/complete"
+                isready(receipt) || put!(receipt, String(req.target))
+                return HTTP.Response(204)
+            end
+            path == "/favicon.ico" && return HTTP.Response(204)
+            response = dispatch(req.method, req.target; headers = collect(req.headers),
+                                body = HTMXObjects._request_body_bytes(req))
+            path in ("/", "/stored") || return response
+            HTTP.Response(200, ["Content-Type" => "text/html"],
+                          replace(String(HTMXObjects._response_bytes(response)), "</body>" => driver * "</body>"))
+        end
+        try
+            mktempdir() do profile
+                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --user-data-dir=$profile http://127.0.0.1:$port/`
+                process = run(pipeline(cmd; stdout = devnull, stderr = joinpath(profile, "browser.log")); wait = false)
+                try
+                    timedwait(() -> isready(receipt) || process_exited(process), 90; pollint = 0.05)
+                    @test isready(receipt) && HTTP.URIs.unescapeuri(take!(receipt)) == "/complete?status=passed"
+                finally
+                    process_exited(process) || kill(process)
+                    wait(process)
+                end
+            end
+        finally
+            close(server)
+        end
+    end
+end
