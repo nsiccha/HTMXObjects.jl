@@ -703,3 +703,95 @@ end
         @test raced == Dict("help"=>"b is 2")
     end
 end
+
+@testitem "the help text of a checkbox or a switch covers none of its label in a browser" setup=[ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+
+        # A switch whose label wraps in the sidebar, a checkbox, a text field
+        # to compare them with, and a checkbox in a record's card.
+        @htmx struct BoxHelpPage
+            """
+            Apply a detection limit to every sample
+
+            Values below it count as censored.
+            """
+            @param has_limit::Bool = true
+            """
+            Boxed
+
+            Draws a frame.
+            """
+            @param boxed::Bool = false
+            @control(boxed) = :checkbox
+            """
+            Note
+
+            Shown under the figure.
+            """
+            @param note::String = "n"
+            "Censored"
+            @param censored::Bool = false
+            @help(censored) = "Below the limit."
+            "Samples"
+            @param samples::Records = Records(:censored; label="Sample")
+            @get trend() = h.p(has_limit, boxed, note, length(samples))
+            @get table() = h.p(has_limit, boxed, note, length(samples))
+        end
+
+        # The room between the end of what a note follows (the last line of the
+        # label's text, or the field) and the note, in px, by its field's name.
+        driver = h.script(Raw(raw"""
+            window.addEventListener('load', function() {
+                const out = document.body.dataset;
+                const bottom = label => {
+                    const text = Array.from(label.childNodes).filter(n => n.nodeType === 3 && n.data.trim());
+                    const range = document.createRange();
+                    range.selectNodeContents(text[text.length - 1]);
+                    return Math.max(...Array.from(range.getClientRects()).map(r => r.bottom));
+                };
+                const gap = (note, end) => Math.round((note.getBoundingClientRect().top - end) * 10) / 10;
+                const all = {};
+                document.querySelectorAll('label > .htmxo-help').forEach(note => {
+                    const label = note.parentElement, field = label.querySelector('[name]');
+                    all[field.name] = gap(note, field.type === 'checkbox' ? bottom(label) :
+                        field.getBoundingClientRect().bottom);
+                });
+                const fault = document.querySelector('#fault .htmxo-field-error');
+                all.fault = gap(fault, fault.previousElementSibling.getBoundingClientRect().bottom);
+                out.gaps = Object.keys(all).sort().map(k => k + '=' + all[k]).join(' ');
+                out.done = '1';
+            });
+            """))
+        content = h.main(; class="container")(
+            semantic_app(BoxHelpPage(); presentation=:tabs, url_state=false, reset=false,
+                select=entry -> entry.name in (:trend, :table)),
+            # A fault's message as the page's script puts it at a box.
+            h.label(h.input(; type="checkbox", name="faulty"),
+                    h.small("must be off here"; class="htmxo-field-error"), "Faulty"; id="fault"),
+            driver)
+        for pico in (HTMXObjects._PICO_VERSION, nothing)
+            dom = mktempdir() do directory
+                copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+                fixture = joinpath(directory, "page.html")
+                write(fixture, repr("text/html", htmx(content; assets="vendor",
+                    pico_version=pico, htmx_version=nothing,
+                    hyperscript_version=nothing, preload_version=nothing)))
+                profile = joinpath(directory, "profile")
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1600 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
+            end
+            @test contains(dom, "data-done=\"1\"")
+            gaps = Dict(String(k) => parse(Float64, v) for (k, v) in
+                split.(split(match(r"data-gaps=\"([^\"]*)\"", dom).captures[1]), '='))
+            @test issetequal(keys(gaps), ["has_limit", "boxed", "note", "samples.1.censored", "fault"])
+            # Nothing is covered, and each note is as close as a text field's.
+            for (name, gap) in gaps
+                @test 0 <= gap <= 8
+            end
+        end
+    end
+end

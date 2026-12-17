@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The help text of a generated `Bool` control, switch or checkbox, stands below
+  the control's label. Before, Pico's rule for the text under a field pulled it
+  up by 12 px (`--pico-spacing` × 0.75), over the last line of the label. A
+  fault message at such a control no longer covers its box either (snag
+  `generated-bool-h-227b1448`).
+
 - A generated `Bool` control, switch or checkbox, has the same room below it as
   a generated slider or row of pills (`--pico-spacing`, 16 px). Before, it had
   only the 6 px Pico puts under any label, so in a sidebar the switch read as
