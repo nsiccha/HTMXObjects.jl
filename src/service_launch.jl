@@ -16,29 +16,8 @@ mutable struct _ServiceControl
     exiting::Bool
 end
 
-_service_text_response(status, text) =
-    HTTP.Response(status, ["Content-Type" => "text/plain; charset=utf-8"], text)
-
 _service_form(req) =
     Dict(String(k) => String(v) for (k, v) in HTTP.URIs.queryparams(String(copy(req.body))))
-
-# A copy of `answer` with detached headers, stamped with this generation, as
-# the observation route answers.
-function _service_stamped(service::ServiceRuntime, answer)
-    response = typeof(answer)(map(fieldnames(typeof(answer))) do name
-        name === :headers ? copy(answer.headers) : getfield(answer, name)
-    end...)
-    HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
-    response
-end
-
-function _service_control_answer(service::ServiceRuntime, req)
-    caller = _service_authenticate!(service, req; observations=true)
-    caller isa HTTP.Response && return caller
-    answer = _service_run(service, request -> request.method == "POST" ?
-        _service_control(service, request) : HTTP.Response(405), req)
-    _service_stamped(service, answer)
-end
 
 _service_request_identity(service::ServiceRuntime, req) = Pair{String,String}[
     h => String(HTTP.header(req, h)) for h in service.identity_headers if !isempty(HTTP.header(req, h, ""))]

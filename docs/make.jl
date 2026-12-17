@@ -15,6 +15,7 @@ pages = [
         "Service streams" => "guides/service-streams.md",
         "Service packages" => "guides/service-packages.md",
         "Service tasks" => "guides/service-tasks.md",
+        "Service events" => "guides/service-events.md",
         "Service front" => "guides/service-front.md",
         "Replacing a service process" => "guides/service-replace.md",
         "Service mounts and raw handlers" => "guides/service-mounts.md",

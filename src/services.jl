@@ -654,7 +654,10 @@ const _SERVICE_OBSERVATIONS_PATH = "/__htmxobjects/services/observations"
 const _SERVICE_MANIFEST_PATH = "/__htmxobjects/services/manifest"
 # Task, peer and exit requests a process run by `run_service` answers.
 const _SERVICE_CONTROL_PATH = "/__htmxobjects/services/control"
-const _SERVICE_RESERVED_PATHS = (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH, _SERVICE_CONTROL_PATH)
+# Event batches another service of the plan posts to a channel's owner.
+const _SERVICE_EVENTS_PATH = "/__htmxobjects/services/events"
+const _SERVICE_RESERVED_PATHS = (_SERVICE_OBSERVATIONS_PATH, _SERVICE_MANIFEST_PATH,
+    _SERVICE_CONTROL_PATH, _SERVICE_EVENTS_PATH)
 
 mutable struct _ServicePeerTarget
     id::Int
@@ -790,6 +793,32 @@ _ServiceTaskState(name::Symbol, resource::Union{Nothing,Symbol}) =
     _ServiceTaskState(name, resource, :declared, nothing, false, Threads.Condition(),
                       nothing, nothing, nothing, 0)
 
+# Event counts of one channel on one runtime (`publish_event!`,
+# service_events.jl), changed under the runtime's lock.
+Base.@kwdef mutable struct _ServiceEventCounts
+    owner::Symbol
+    published::Int = 0
+    delivered::Int = 0
+    received::Int = 0
+    forwarded::Int = 0
+    coalesced::Int = 0
+    dropped::Int = 0
+    subscriber_errors::Int = 0
+    total_seconds::Float64 = 0.0
+    max_seconds::Float64 = 0.0
+    last_error::Union{Nothing,String} = nothing
+end
+
+# Markers waiting for one owner service: `(channel, marker, queued_at)` in
+# first-arrival order, the same pairs as a set for coalescing, and whether a
+# sender task is running. Changed under the runtime's lock.
+Base.@kwdef mutable struct _ServiceEventOutbox
+    pending::Vector{Tuple{Symbol,String,UInt64}} = Tuple{Symbol,String,UInt64}[]
+    queued::Set{Tuple{Symbol,String}} = Set{Tuple{Symbol,String}}()
+    sending::Bool = false
+    warned::Bool = false
+end
+
 """
     ServiceRuntime(plan, service, app; endpoints=Dict(), token,
                    contract, middleware=[], root_provider=nothing,
@@ -905,6 +934,11 @@ mutable struct ServiceRuntime
     # GET resumes (`__htmxo_verb`) of the slice's own public mutations, at
     # their paths (`_service_public_answer`).
     resumes::HTTP.Router
+    # Index the plan's resources by their wire names once, so validating a
+    # batch never scans the plan per marker or interns a peer's strings.
+    event_channels::Dict{String,@NamedTuple{name::Symbol, owner::Symbol}}
+    events::Dict{Symbol,_ServiceEventCounts}
+    outboxes::Dict{Symbol,_ServiceEventOutbox}
 end
 
 struct _ServiceStaticResponse
@@ -1216,7 +1250,9 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
         Float64(request_timeout), ReentrantLock(), true, 0, metrics_map, time(),
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
         Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
-        nothing, mount_routers, policy, HTTP.Router(_no_get_route, _no_get_route))
+        nothing, mount_routers, policy, HTTP.Router(_no_get_route, _no_get_route),
+        Dict(String(r.name) => (; r.name, r.owner) for r in plan.resources),
+        Dict{Symbol,_ServiceEventCounts}(), Dict{Symbol,_ServiceEventOutbox}())
     setup === nothing || setup(service)
     if !isempty(slice.mounts)
         lock(service.lock) do
@@ -1562,6 +1598,18 @@ function _service_authenticate!(service, req; observations=false)
     caller
 end
 
+_service_text_response(status, text) =
+    HTTP.Response(status, ["Content-Type" => "text/plain; charset=utf-8"], text)
+
+# Stamp detached headers so a retained answer keeps its original metadata.
+function _service_stamped(service::ServiceRuntime, answer)
+    response = typeof(answer)(map(fieldnames(typeof(answer))) do name
+        name === :headers ? copy(answer.headers) : getfield(answer, name)
+    end...)
+    HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
+    response
+end
+
 function (service::ServiceRuntime)(req::HTTP.Request)
     path = HTTP.URI(req.target).path
     if path == _SERVICE_OBSERVATIONS_PATH || path == _SERVICE_MANIFEST_PATH
@@ -1572,13 +1620,15 @@ function (service::ServiceRuntime)(req::HTTP.Request)
             () -> service_observations(service)
         answer = _service_run(service, request -> request.method == "GET" ?
             _service_json(read_state()) : HTTP.Response(405), req)
-        response = typeof(answer)(map(fieldnames(typeof(answer))) do name
-            name === :headers ? copy(answer.headers) : getfield(answer, name)
-        end...)
-        HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
-        return response
-    elseif path == _SERVICE_CONTROL_PATH
-        return _service_control_answer(service, req)
+        return _service_stamped(service, answer)
+    elseif path == _SERVICE_CONTROL_PATH || path == _SERVICE_EVENTS_PATH
+        # A peer can post events or manage a process even while it drains.
+        caller = _service_authenticate!(service, req; observations=true)
+        caller isa HTTP.Response && return caller
+        handler = path == _SERVICE_EVENTS_PATH ? _service_receive_events : _service_control
+        answer = _service_run(service, request -> request.method == "POST" ?
+            handler(service, request) : HTTP.Response(405), req)
+        return _service_stamped(service, answer)
     elseif haskey(service.monitors, path)
         if any(h -> _service_header(first(h)), req.headers)
             caller = _service_authenticate!(service, req; observations=true)
@@ -1613,10 +1663,7 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         # and compression middleware do, without rewriting that shared answer.
         # Preserve the complete response, including the metadata added in
         # HTTP 2.x, while sharing bodies (which may be streams) unchanged.
-        response = typeof(answer)(map(fieldnames(typeof(answer))) do name
-            name === :headers ? copy(answer.headers) : getfield(answer, name)
-        end...)
-        HTTP.setheader(response, "X-HTMXO-Service-Generation" => service.generation)
+        response = _service_stamped(service, answer)
         HTTP.setheader(response, "X-Request-ID" => HTTP.header(req, "X-Request-ID"))
         response
     finally
@@ -1736,7 +1783,7 @@ function _service_snapshot(service)
             streams=length(service.streams),
             metrics=service.metrics !== nothing, window_seconds=60,
             manifest=slice.manifest.contract, tasks=_service_task_records(service),
-            operations, forwards)
+            events=_service_event_records(service), operations, forwards)
     end
 end
 
@@ -1766,7 +1813,9 @@ function _service_valid_snapshot(snapshot)
         get(snapshot, "window_seconds", nothing) == 60 &&
         (!haskey(snapshot, "manifest") || snapshot["manifest"] isa AbstractString) &&
         (!haskey(snapshot, "tasks") || (snapshot["tasks"] isa AbstractVector &&
-            all(_service_valid_task, snapshot["tasks"]))) || return false
+            all(_service_valid_task, snapshot["tasks"]))) &&
+        (!haskey(snapshot, "events") || (snapshot["events"] isa AbstractVector &&
+            all(_service_valid_event, snapshot["events"]))) || return false
     operations, forwards = get(snapshot, "operations", nothing), get(snapshot, "forwards", nothing)
     operations isa AbstractVector && forwards isa AbstractVector || return false
     all(op -> _service_valid_metric(op) && get(op, "verb", nothing) isa AbstractString &&
@@ -1852,7 +1901,14 @@ service's [`service_manifest`](@ref); absent from older peers), per-route
 task's `name`, `resource` (`nothing` for a local task), `state` (`declared`,
 `running`, `stopping`, `stopped`, `finished` or `failed`), `started_at`,
 `ended_at`, `starts` and `error` (absent from older peers; see
-[`start_service_tasks!`](@ref)). A stream route's latency is the
+[`start_service_tasks!`](@ref)), and `events`: one record per event channel
+this runtime published to or delivered on (see [`publish_event!`](@ref)), with
+its `channel`, `owner`, the counts `published`, `delivered`, `received` (from
+other services), `forwarded` (to the owner, answered), `coalesced`, `dropped`,
+`subscriber_errors` and `pending`, this process's `subscribers` and `feeds`,
+the `latency` from queueing to the owner's answer (`mean_seconds`,
+`max_seconds`) and the `last_error` that dropped markers (absent from older
+peers). A stream route's latency is the
 length of its sessions, and a finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
 (HTTP >=400 or thrown exceptions), client/server/exception/transport categories,

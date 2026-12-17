@@ -1,18 +1,24 @@
-# julia --project=. -t2,1 examples/service_slices/server.jl ROLE PORT CONTROL_DIR [WRITER_URL]
-# ROLE is whole, writer or reader. Set HTMXO_SERVICE_TOKEN in the environment.
+# julia --project=. -t2,1 examples/service_slices/server.jl ROLE PORT CONTROL_DIR [PEER_URL]
+# ROLE is whole, writer or reader. PEER_URL is the other service's address: the
+# writer's for the reader, the reader's (which owns the `appends` event channel)
+# for the writer. Set HTMXO_SERVICE_TOKEN in the environment.
 started = time()
 include("application.jl")
 using .ServiceExample
 using HTMXObjects
 import JSON
 
-length(ARGS) in (3, 4) || error("expected ROLE PORT CONTROL_DIR [WRITER_URL]")
+length(ARGS) in (3, 4) || error("expected ROLE PORT CONTROL_DIR [PEER_URL]")
 role = Symbol(ARGS[1])
 port = parse(Int, ARGS[2])
 control = abspath(ARGS[3])
 mkpath(control)
-runtime = ServiceExample.runtime(role; writer_url=length(ARGS) == 4 ? ARGS[4] : "",
-    token=ENV["HTMXO_SERVICE_TOKEN"], gate_dir=control)
+peer_url = length(ARGS) == 4 ? ARGS[4] : ""
+runtime = ServiceExample.runtime(role; writer_url=role === :reader ? peer_url : "",
+    reader_url=role === :writer ? peer_url : "", token=ENV["HTMXO_SERVICE_TOKEN"], gate_dir=control)
+# The channel's owner counts each marker before its feeds relay it.
+service_owns(runtime, :appends) &&
+    subscribe_events(_ -> Threads.atomic_add!(ServiceExample.APPENDS_SEEN, 1), runtime, :appends)
 compiled = precompile_routes!(runtime.plan, role)
 # Allow first-use compilation on the example's cold peer processes.
 mount_service_monitor!(runtime; timeout=30)

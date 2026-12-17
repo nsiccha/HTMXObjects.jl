@@ -54,6 +54,36 @@ function _service_task_table(snapshot)
 end
 _service_task_time(seconds) = seconds === nothing ? "—" : _service_time(seconds)
 
+function _service_event_table(snapshot)
+    events = _service_get(snapshot, :events, ())
+    isempty(events) && return ""
+    h.div(h.h4("Events"), h.table(
+        h.thead(h.tr(h.th("Channel"), h.th("Owner"), h.th("Published"), h.th("Delivered"),
+            h.th("Forwarded"), h.th("Coalesced"), h.th("Dropped"), h.th("Pending"),
+            h.th("Latency (mean / max)"))),
+        h.tbody([begin
+            failure = _service_get(event, :last_error)
+            latency = _service_get(event, :latency)
+            received = _service_get(event, :received, 0)
+            h.tr(h.th(h.code(string(_service_get(event, :channel))),
+                    h.div(string("Subscribers ", _service_get(event, :subscribers, 0),
+                        " · Feeds ", _service_get(event, :feeds, 0))); scope="row"),
+                h.td(string(_service_get(event, :owner))),
+                h.td(_service_get(event, :published, 0)),
+                h.td(_service_get(event, :delivered, 0),
+                    received > 0 ? string(" (", received, " from peers)") : "",
+                    _service_get(event, :subscriber_errors, 0) > 0 ?
+                        h.div(string("Subscriber errors: ", _service_get(event, :subscriber_errors))) : ""),
+                h.td(_service_get(event, :forwarded, 0)),
+                h.td(_service_get(event, :coalesced, 0)),
+                h.td(_service_get(event, :dropped, 0),
+                    failure === nothing ? "" : h.details(h.summary("Last error"), h.pre(failure))),
+                h.td(_service_get(event, :pending, 0)),
+                h.td(_service_ms(_service_get(latency, :mean_seconds)), " / ",
+                    _service_ms(_service_get(latency, :max_seconds))))
+        end for event in events]...)); class="htmxo-service-events")
+end
+
 function _service_operation_detail(operation, metric, names)
     destination = _service_get(operation, :destination)
     role = string(_service_get(operation, :role))
@@ -85,6 +115,7 @@ function _service_topology_styles()
 .htmxo-services code { white-space: normal; overflow-wrap: anywhere; }
 .htmxo-services article > header h3 { margin-bottom: 0.4rem; }
 .htmxo-services table { font-size: 0.85em; }
+.htmxo-services .htmxo-service-events { overflow-x: auto; }
 .htmxo-services summary code { color: inherit; }
 .htmxo-services [data-role="connection"] > header { border-inline-start: 0.25rem solid var(--pico-primary-border); }
 .htmxo-services [data-role="connection"] > header a { overflow-wrap: anywhere; }
@@ -138,6 +169,7 @@ function service_topology_view(plan_or_topology; observations=(), refresh="", st
                 _service_time(_service_get(snapshot, :started_at)), " · ",
                 _service_get(snapshot, :metrics, false) ? "Statistics enabled" : "Statistics disabled")),
             snapshot === nothing ? "" : _service_task_table(snapshot),
+            snapshot === nothing ? "" : _service_event_table(snapshot),
             h.h4("Operations"),
             [_service_operation_detail(op,
                 get(operation_metrics, (string(_service_get(op, :verb)), _service_get(op, :path)), nothing), names)

@@ -132,6 +132,35 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.293
+
+- Event channels between services. A channel is a declared resource with one
+  owning slice (`resources=[:panels => [:events]]`, `owns=[:panels]`).
+  `publish_event!(channel, marker)` announces a short string marker; it uses
+  the calling request's runtime, else `default_service_runtime()`, so loops
+  and data-layer writes publish without a runtime passed to them, and
+  `publish_event!(runtime, channel, marker)` names one. The owner, or an
+  unsplit process, delivers at once: each `subscribe_events(f, channel)`
+  callback runs, in registration order, before every open
+  `event_feed(channel)` gets the marker. A feed coalesces identical waiting
+  markers; `take_events!(feed; timeout=Inf)` takes everything waiting, and
+  returns `String[]` on timeout and `nothing` once closed. Any other service
+  queues the marker without blocking (`:queued`, or `:coalesced` when the same
+  one is waiting) and posts batches to the owner's current peer target over
+  the authenticated `POST /__htmxobjects/services/events`, so delivery
+  follows `switch_service_peer!`. Delivery is at most once: a failed or
+  refused batch is dropped and counted, never retried. Subscribing, or
+  opening a feed, outside the owner is an `ArgumentError`.
+- `service_observations` snapshots gain `events`, one record per channel with
+  published, delivered, received, forwarded, coalesced, dropped, pending and
+  subscriber-error counts, the process's subscribers and feeds, queueing-to-
+  answer latency and the last error. The Services page shows them as an Events
+  table. Older peers omit the key.
+- `examples/service_slices`: the reader owns an `appends` channel that the
+  writer publishes to on each append, relayed by the reader's `GET /appended`
+  event stream. `server.jl`'s optional fourth argument is now the other
+  service's address, also for the writer. New guide: Service events.
+
 ## 0.1.292
 
 - Searchable tables (`sortable_table`, `master_detail_table`, and `render_table`)

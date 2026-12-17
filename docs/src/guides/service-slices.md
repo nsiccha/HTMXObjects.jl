@@ -230,13 +230,15 @@ forecast, shared pure computation and an omitted route; `server.jl` runs it as
 `whole`, `writer` or `reader`. Set `HTMXO_SERVICE_TOKEN` in both shells:
 
 ```sh
-julia --project=. -t2,1 examples/service_slices/server.jl writer 9181 /tmp/slice-writer
+julia --project=. -t2,1 examples/service_slices/server.jl writer 9181 /tmp/slice-writer http://127.0.0.1:9182
 julia --project=. -t2,1 examples/service_slices/server.jl reader 9182 /tmp/slice-reader http://127.0.0.1:9181
 ```
 
-The example requires `X-Actor: demo`. Append with `POST /append?sequence=1&value=2`
-on the writer, then request `GET /forecast?scale=3` on the reader (or run `whole`
-as a colocated baseline). Each control directory writes `ready.json`; touching
+The last argument is the other service's address. The example requires
+`X-Actor: demo`. Append with `POST /append?sequence=1&value=2` on the writer,
+then request `GET /forecast?scale=3` on the reader (or run `whole` as a
+colocated baseline). Each append also publishes a marker that the reader's
+`GET /appended` event stream relays ([Service events](service-events.md)). Each control directory writes `ready.json`; touching
 `drain` stops gracefully. Use a fresh control directory per generation. Each
 process mounts `/services`.
 
