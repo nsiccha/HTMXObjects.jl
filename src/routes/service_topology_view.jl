@@ -72,6 +72,8 @@ function _service_event_table(snapshot)
                 h.td(_service_get(event, :published, 0)),
                 h.td(_service_get(event, :delivered, 0),
                     received > 0 ? string(" (", received, " from peers)") : "",
+                    _service_get(event, :gaps, 0) > 0 ?
+                        h.div(string("Delivery gaps: ", _service_get(event, :gaps))) : "",
                     _service_get(event, :subscriber_errors, 0) > 0 ?
                         h.div(string("Subscriber errors: ", _service_get(event, :subscriber_errors))) : ""),
                 h.td(_service_get(event, :forwarded, 0)),
@@ -141,6 +143,10 @@ function service_topology_view(plan_or_topology; observations=(), refresh="", st
     services = _service_get(topology, :services)
     resources = Dict(_service_get(r, :id) => r for r in _service_get(topology, :resources))
     names = Dict(_service_get(s, :id) => string(_service_get(s, :name)) for s in services)
+    subscriptions = Dict(id => String[] for id in keys(names))
+    for r in values(resources), id in _service_get(r, :listeners, ())
+        push!(subscriptions[id], string(_service_get(r, :name), " from ", names[_service_get(r, :owner)]))
+    end
     observed = Dict(string(_service_get(o, :service)) => o for o in observations)
     metrics = Dict{String,Any}()
     forwards = Dict{Tuple{String,String},Any}()
@@ -164,6 +170,8 @@ function service_topology_view(plan_or_topology; observations=(), refresh="", st
             h.header(h.h3(name), h.p(_service_observation_state(observation, now, stale_after))),
             isempty(owned) ? h.p("No owned resources") :
                 h.p("Owns: ", join((string(_service_get(resources[r], :name)) for r in owned), ", ")),
+            isempty(subscriptions[id]) ? "" :
+                h.p("Listens to ", join(sort!(subscriptions[id]), ", ")),
             snapshot === nothing ? "" : h.p(h.small(
                 "Generation ", h.code(_service_get(snapshot, :generation)), " · started ",
                 _service_time(_service_get(snapshot, :started_at)), " · ",

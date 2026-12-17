@@ -218,6 +218,7 @@ end
         notify(release)
         close(sub)
         close(feed)
+        foreach(drain_service!, (owner, writer))
         close(server)
     end
 end
@@ -300,7 +301,208 @@ end
     finally
         stop[] = true
         wait(publisher)
+        foreach(drain_service!, (owner_a, owner_b, writer))
         close(server_a)
         close(server_b)
+    end
+end
+
+@testitem "remote listeners validate sender, sequence and generation before delivery" setup=[HTMXOTestImports] tags=[:unit] begin
+    import JSON
+    @htmx struct EventReceiver
+        @get status() = "ok"
+    end
+    plan = service_plan(EventReceiver, [
+        ServiceSlice(:hub; owns=[:ev_news, :ev_other]),
+        ServiceSlice(:sink; routes=[:status], subscribes=[:ev_news]),
+        ServiceSlice(:writer),
+    ]; resources=[:ev_news => [], :ev_other => []])
+    sink = ServiceRuntime(plan, :sink, EventReceiver(); token="secret", contract="c")
+    # Drive a fixed sequence without the wall-clock watchdog. As in the
+    # process fixture, draining still accepts authenticated event batches.
+    @test drain_service!(sink)
+    state = String[]
+    feed = event_feed(sink, :ev_news)
+    @test_throws ErrorException subscribe_events(identity, sink, :ev_news; on_gap=() -> error("initial"))
+    sub = subscribe_events(sink, :ev_news; on_gap=() -> push!(state, "reload")) do marker
+        push!(state, isready(feed) ? "early feed" : marker)
+    end
+    function post(n, markers...; generation="a", caller="hub", token="secret", destination="sink",
+            contract="c", sequences=Dict("ev_news" => n))
+        headers = ["X-HTMXO-Service-Token" => token, "X-HTMXO-Service-Contract" => contract,
+            "X-HTMXO-Service-Caller" => caller, "X-HTMXO-Service-Audience" => "private"]
+        body = JSON.json((; destination, sequences, generation, events=[["ev_news", m] for m in markers]))
+        sink(HTTP.Request("POST", HTMXObjects._SERVICE_EVENTS_PATH, headers, body)).status
+    end
+    try
+        @test state == ["reload"]
+        @test post(1, "denied"; token="other") == 403
+        @test post(1, "denied"; contract="other") == 409
+        @test post(1, "denied"; caller="writer") == 409
+        @test post(1, "denied"; destination="writer") == 409
+        @test post(1, "denied"; sequences=Dict("ev_news" => 1, "ev_other" => 1)) == 409
+        @test post(1, "bad"; sequences=Dict()) == 400
+        @test post(true, "bad") == 400
+        @test post(0, "bad") == 400
+        @test post(1, "valid", "") == 400
+        @test post(1, "first") == 204
+        @test take_events!(feed; timeout=0) == ["first"]
+        @test post(1, "duplicate") == 204
+        @test post(1) == 204 # quiet pulse
+        @test state == ["reload", "first"]
+        @test post(3, "third") == 204
+        @test state[end-1:end] == ["reload", "third"]
+        @test take_events!(feed; timeout=0) == ["third"]
+        @test post(2, "late") == 409
+        @test post(4) == 204 # missing final batch discovered by an idle pulse
+        @test post(4) == 204
+        @test post(1, "replacement"; generation="b") == 204
+        @test state == ["reload", "first", "reload", "third", "reload", "reload", "replacement"]
+        @test take_events!(feed; timeout=0) == ["replacement"]
+        record = only(service_observations(sink).snapshot.events)
+        @test (record.gaps, record.received, record.subscribers, record.feeds) == (3, 3, 1, 1)
+        close(sub)
+        close(feed)
+        @test post(2, "closed"; generation="b") == 204
+        @test last(state) == "replacement" && !isopen(feed)
+        @test only(service_observations(sink).snapshot.events).subscribers == 0
+
+        # A failed reload must not let a later marker run on stale state.
+        attempts = Ref(0)
+        function reload()
+            attempts[] += 1
+            attempts[] in (2, 3) && error("cannot reload")
+        end
+        retried = String[]
+        retrying = subscribe_events(m -> push!(retried, m), sink, :ev_news; on_gap=reload)
+        try
+            @test_logs (:error, r"An event subscriber failed") post(4; generation="b")
+            @test_logs (:error, r"An event subscriber failed") post(5, "blocked"; generation="b")
+            @test isempty(retried)
+            @test post(6, "recovered"; generation="b") == 204
+            @test attempts[] == 4 && retried == ["recovered"]
+            @test only(service_observations(sink).snapshot.events).subscriber_errors == 2
+        finally
+            close(retrying)
+        end
+    finally
+        close(sub)
+        close(feed)
+        drain_service!(sink)
+    end
+    @test sink.event_timer === nothing
+end
+
+@testitem "a slow listener does not hold another listener or the publisher" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:unit, :server] begin
+    import JSON
+    @htmx struct FanoutEvents
+        @get status() = "ok"
+    end
+    plan = service_plan(FanoutEvents, [
+        ServiceSlice(:source; routes=[:status], owns=[:ev_fanout]),
+        ServiceSlice(:writer; routes=[:status]),
+        ServiceSlice(:fast; routes=[:status], subscribes=[:ev_fanout]),
+        ServiceSlice(:slow; routes=[:status], subscribes=[:ev_fanout]),
+    ]; resources=[:ev_fanout => []])
+    runtime(name; endpoints=Dict(), middleware=[]) = ServiceRuntime(plan, name, FanoutEvents();
+        endpoints, middleware, token="s", contract="v", request_timeout=120)
+    url(port) = "http://127.0.0.1:$port"
+    fast, slow, spare = runtime(:fast), runtime(:slow), runtime(:fast)
+    fast_port, slow_port, source_port = free_port(), free_port(), free_port()
+    # Refuse the last write but allow its sender's quiet heartbeat through.
+    refuse_one = next -> req -> begin
+        if req.target == HTMXObjects._SERVICE_EVENTS_PATH
+            batch = JSON.parse(String(copy(HTMXObjects._request_body_bytes(req))))
+            any(e -> e[2] == "lost", batch["events"]) && return HTTP.Response(503)
+        end
+        next(req)
+    end
+    source = runtime(:source; endpoints=Dict(:fast => url(fast_port), :slow => url(slow_port)),
+        middleware=[refuse_one])
+    writer = runtime(:writer; endpoints=Dict(:source => url(source_port)))
+    start(s, port) = serve(s; port, async=true, access_log=nothing, operation_log=nothing,
+        runtime_tracking=false)
+    servers = Any[]
+    local_feed = event_feed(source, :ev_fanout)
+    fast_feed = event_feed(fast, :ev_fanout)
+    spare_feed = event_feed(spare, :ev_fanout)
+    slow_feed = event_feed(slow, :ev_fanout)
+    entered, release = Channel{Nothing}(1), Base.Event()
+    slow_sub = subscribe_events(slow, :ev_fanout) do marker
+        marker == "hold" && (put!(entered, nothing); wait(release))
+    end
+    gaps = Threads.Atomic{Int}(0)
+    fast_sub = subscribe_events(identity, fast, :ev_fanout;
+        on_gap=() -> Threads.atomic_add!(gaps, 1))
+    events(s) = only(service_observations(s).snapshot.events)
+    try
+        push!(servers, start(fast, fast_port))
+        push!(servers, start(slow, slow_port))
+        push!(servers, start(source, source_port))
+        @test publish_event!(writer, :ev_fanout, "hold") == :queued
+        @test timedwait(() -> isready(entered), 90; pollint=0.05) == :ok
+        @test take_events!(local_feed; timeout=30) == ["hold"]
+        @test take_events!(fast_feed; timeout=30) == ["hold"]
+        @test !isready(slow_feed)
+        @test timedwait(() -> events(writer).forwarded == 1, 30) == :ok
+        lock(source.lock) do
+            for _ in 1:2
+                @test publish_event!(source, :ev_fanout, "same") == :delivered
+            end
+        end
+        @test take_events!(fast_feed; timeout=30) == ["same"]
+        @test !isready(slow_feed)
+        @test events(source).coalesced == 2
+        @test events(source).dropped == 0
+        notify(release)
+        @test timedwait(() -> events(source).forwarded == 4, 60) == :ok
+        @test take_events!(slow_feed; timeout=30) == ["hold", "same"]
+        before = gaps[]
+        previous = events(source).gaps
+        @test publish_event!(writer, :ev_fanout, "lost") == :queued
+        @test timedwait(() -> events(writer).dropped == 1, 60) == :ok
+        @test timedwait(() -> events(source).gaps > previous && gaps[] > before, 60) == :ok
+        @test events(source).received == 1
+        @test !isready(fast_feed) && !isready(slow_feed)
+        # The publisher stops without a final write. Its owner notices
+        # silence and propagates the discontinuity to listening peers.
+        before = gaps[]
+        previous = events(source).gaps
+        @test drain_service!(writer)
+        @test timedwait(() -> events(source).gaps > previous && gaps[] > before, 60; pollint=0.05) == :ok
+        @test !isready(fast_feed)
+        @test publish_event!(source, :ev_fanout, "after") == :delivered
+        @test take_events!(fast_feed; timeout=30) == ["after"]
+        # Route through a new listener process generation and then roll
+        # back. The previous listener must reload even without another write.
+        spare_port = free_port()
+        push!(servers, start(spare, spare_port))
+        @test switch_service_peer!(source, :fast, url(spare_port); timeout=60).switched
+        @test publish_event!(source, :ev_fanout, "on spare") == :delivered
+        @test take_events!(spare_feed; timeout=30) == ["on spare"]
+        @test !isready(fast_feed)
+        before = gaps[]
+        @test switch_service_peer!(source, :fast, url(fast_port);
+            expected_generation=spare.generation, timeout=60).switched
+        @test timedwait(() -> gaps[] > before, 30) == :ok
+        @test publish_event!(source, :ev_fanout, "back") == :delivered
+        @test take_events!(fast_feed; timeout=30) == ["back"]
+        @test !isready(spare_feed)
+        # The receiver also honors a switch pin on the sending peer.
+        @test switch_service_peer!(fast, :source, url(source_port); timeout=60).switched
+        headers = ["X-HTMXO-Service-Token" => "s", "X-HTMXO-Service-Contract" => "v",
+            "X-HTMXO-Service-Caller" => "source", "X-HTMXO-Service-Audience" => "private"]
+        old = JSON.json((; generation="previous", destination="fast",
+            sequences=Dict("ev_fanout" => 1), events=[["ev_fanout", "late"]]))
+        @test fast(HTTP.Request("POST", HTMXObjects._SERVICE_EVENTS_PATH, headers, old)).status == 409
+        @test !isready(fast_feed)
+        @test publish_event!(source, :ev_fanout, "live") == :delivered
+        @test take_events!(fast_feed; timeout=30) == ["live"]
+    finally
+        notify(release)
+        foreach(close, (slow_sub, fast_sub, fast_feed, spare_feed, slow_feed, local_feed))
+        foreach(drain_service!, (writer, source, fast, slow, spare))
+        @test all(rt -> rt.event_timer === nothing, (writer, source, fast, slow, spare))
+        foreach(close, servers)
     end
 end

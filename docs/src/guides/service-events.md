@@ -7,7 +7,8 @@ such as `"card:42"` to the channel's owner. The owner runs its subscribers
 first, then hands the marker to the feeds that its stream routes relay to
 browsers.
 
-This requires HTMXObjects 0.1.294 or newer.
+Local subscriptions and publication require HTMXObjects 0.1.294. Remote
+listeners and gap notifications require 0.1.298 on all participating services.
 
 ## Channels
 
@@ -77,9 +78,8 @@ publish_event!(reader, :board, "card:7")
 
 Keep callbacks short. Two publishers can call the same subscriber concurrently.
 If a callback throws, the runtime logs and counts the error and continues to
-the other subscribers and feeds. Registrations are process-wide. Opening a
-subscription or feed on a runtime that does not own the channel raises an
-`ArgumentError`.
+the other subscribers and feeds. Local owner registrations are process-wide.
+In another service, declare the channel before opening a subscription or feed.
 
 ## Publishing from another service
 
@@ -111,6 +111,61 @@ mismatch as a drop and never retries. A lost reply can mean the reader already
 ran its callbacks. A draining owner still accepts markers. Markers waiting
 when a process exits are lost. Use markers to trigger a fresh read of current
 state and resynchronise when a browser reconnects.
+
+## Receiving events in more than one service
+
+Suppose another process caches a summary of the board. Add `subscribes` to
+its [`ServiceSlice`](@ref) or [`service_manifest`](@ref). Both plan constructors
+check that each channel has an owner. Give the owner an endpoint for each
+listener. The owner sends to each independently, so a stalled summary service
+cannot hold up the reader's browser feeds.
+
+```@example service-events
+distributed = service_plan(Board, [
+    ServiceSlice(:writer; routes=[:move]),
+    ServiceSlice(:reader; routes=[:events, :updates], owns=[:board]),
+    ServiceSlice(:summary; subscribes=[:board]),
+]; resources=[:board => [:events, :updates]])
+owner = ServiceRuntime(distributed, :reader, Board(); token="t", contract="c",
+    endpoints=Dict(:summary => "http://127.0.0.1:9183"))
+summary_service = ServiceRuntime(distributed, :summary, Board(); token="t", contract="c")
+stale = Threads.Atomic{Bool}(false)
+invalidate() = (stale[] = true)
+listener = subscribe_events(summary_service, :board; on_gap=invalidate) do marker
+    startswith(marker, "card:") && invalidate()
+end
+@assert stale[]  # registration itself may follow missed changes
+close(listener)
+only(service_topology(distributed).resources).listeners
+```
+
+In the running deployment, serve the summary on port 9183 and keep the
+subscription open for its lifetime. Each listener runs its own callbacks
+before its local feeds. There is no ordering between processes. Keep cache
+invalidation and the browser feed it protects in the same service.
+
+### Recovering current state
+
+`on_gap` takes no arguments. It runs once at registration and again when
+continuity is uncertain, before later marker callbacks on that subscription.
+Invalidate the whole affected cache or read authoritative state. The callback
+may run more than once for an outage. A failed initial refresh aborts registration.
+If a later refresh throws, the next marker attempts the refresh again before
+calling the subscriber. Other subscribers and feeds continue.
+
+Each hop uses the sender's generation and a sequence per channel and
+destination. Coalescing identical pending markers consumes one sequence.
+Overflow, skipped batches, generation changes and switches can trigger a
+refresh. A gap at the owner also travels to the listeners. No markers are
+replayed. A feed receives only real markers.
+
+Every two seconds, an active link sends its latest sequence numbers, so even
+a lost final batch can be noticed. A serving owner announces its declared
+channels this way. Publishers join on first use. About six seconds of silence
+on an established link signals possible loss, as does reconnection. These
+are best-effort checks. Load and overlapping generations can cause extra
+refreshes. A sender that never reached a peer cannot signal its disappearance.
+Draining stops the periodic checks. Close subscriptions and feeds when done.
 
 ## Outside a request
 
@@ -145,9 +200,9 @@ timeout and `nothing` once the feed is closed.
 Each runtime's [`service_observations`](@ref) snapshot has an `events` record
 per channel it published to or delivered on: who owns it, how many markers it
 published, delivered (`received` of them from other services), forwarded to
-the owner, coalesced, dropped and still has waiting, failed subscribers, this
-process's subscribers and feeds, the latency from queueing to the owner's
-answer, and the error that last dropped markers. The page that
+peers, coalesced, dropped and still has waiting, possible delivery gaps,
+failed subscribers, local subscribers and feeds, the latency from queueing to
+the peer's answer, and the last transport error. The page that
 [`mount_service_monitor!`](@ref) mounts shows them as an Events table per
 service.
 
@@ -162,7 +217,7 @@ close(feed)
 nothing # hide
 ```
 
-`examples/service_slices` publishes a marker on each append in the writer, and
-the reader's `GET /appended` event stream relays it; `test/service_processes.jl`
-checks it across processes, including a marker dropped while the reader is
-replaced.
+`examples/service_slices` publishes a marker on each append in the writer.
+The reader's `GET /appended` event stream relays it. The writer also listens
+to the reader and reports markers and refreshes at `GET /notices`.
+`test/service_processes.jl` checks both directions across a reader replacement.

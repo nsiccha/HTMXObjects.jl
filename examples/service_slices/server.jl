@@ -16,9 +16,12 @@ mkpath(control)
 peer_url = length(ARGS) == 4 ? ARGS[4] : ""
 runtime = ServiceExample.runtime(role; writer_url=role === :reader ? peer_url : "",
     reader_url=role === :writer ? peer_url : "", token=ENV["HTMXO_SERVICE_TOKEN"], gate_dir=control)
-# The channel's owner counts each marker before its feeds relay it.
-service_owns(runtime, :appends) &&
-    subscribe_events(_ -> Threads.atomic_add!(ServiceExample.APPENDS_SEEN, 1), runtime, :appends)
+# The reader counts markers before waking its feeds. The writer also listens
+# to the owner's announcements. Count when it needs to refresh its view.
+subscription = subscribe_events(runtime, :appends;
+        on_gap=() -> Threads.atomic_add!(ServiceExample.REFRESHES, 1)) do marker
+    Threads.atomic_add!(ServiceExample.APPENDS_SEEN, 1)
+end
 compiled = precompile_routes!(runtime.plan, role)
 # Allow first-use compilation on the example's cold peer processes.
 mount_service_monitor!(runtime; timeout=30)
@@ -49,5 +52,6 @@ try
         sleep(0.02)
     end
 finally
+    close(subscription)
     close(server)
 end
