@@ -132,6 +132,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.301
+
+- A `pdf_report` PDF writes every hyphen as the page does. Before, Typst read a
+  `-` before a digit as the minus sign `−` in some places and not in others, so
+  one table cell printed `−0.012 (-0.024 to 0.000)`, and a bold `COVID` followed
+  by `-19` printed `COVID−19`. `-?` printed as nothing, and `-10–-5` lost the sign
+  of its second number. A negative number in an English PDF now has the `-` it
+  has on the page throughout; German tables write `−` as before, and
+  `table_texts(; minus="−")` writes it in an English table, on the page and in
+  the PDF. A script that reads such text from a PDF needs the new characters.
+  The alt text of an image written as `![…](…)` within a line of text also keeps
+  its typographic quotes, which the PDF left out.
+
 ## 0.1.300
 
 - Where no uncertainty or interval sets the digits, a rounded number keeps the

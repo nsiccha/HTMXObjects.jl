@@ -1462,6 +1462,54 @@ end
     end
 end
 
+@testitem "pdf_report writes a hyphen as the page does" tags=[:quarto] begin
+    if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+
+        # Typst reads `-` before a digit as the minus sign, but not after a
+        # bracket, `-?` as a soft hyphen and `–-` as a long dash: an interval
+        # printed `−0.012 (-0.024 to 0.000)` (snag pdf-report-mixes-278cbd16).
+        cells = [format_interval(-0.012, -0.024, 0.0), format_interval(-5.2, -8.1, -2.3)]
+        @test cells == ["-0.012 (-0.024 to 0.000)", "-5.2 (-8.1 to -2.3)"]
+        german = format_interval(-0.42, -0.61, -0.25; texts=table_texts(:de))
+        @test german == "−0,42 (−0,61 bis −0,25)"
+        prose = ["COVID-19", "2026-12-17", "well-known", "3–5", "-10–-5", "[-1, 1]", "(yes/no-?)", "“-5”"]
+
+        mktempdir() do dir
+            # An image's description is a string in Typst: it keeps its text, and
+            # so do the options Quarto's template writes as Typst code.
+            write(joinpath(dir, "alt.md"), "Text ![A long-term “x” of -5](bars.svg) here.\n")
+            typst = read(`$(Sys.which("quarto")) pandoc -f markdown -t typst --wrap=none
+                          --lua-filter=$(HTMXObjects._PDF_REPORT_QUOTES_FILTER) $(joinpath(dir, "alt.md"))`, String)
+            @test occursin("alt: \"A long-term “x” of -5\"", typst)
+
+            page = h.article(
+                h.h1("Change from -5 to -2"),
+                h.p(h.strong("COVID"), "-19 on 2026-12-17, a well-known case: 3–5, -10–-5, [-1, 1], (yes/no-?), “-5”, ",
+                    h.code("a -5"), "."),
+                render_table((Effect=["snow", "ice", "Eis"], Estimate=[cells; german]); id="effects"))
+            out = joinpath(dir, "effects.pdf")
+            # A page 16:9 wide keeps each line whole, and its name is code.
+            @test pdf_report(page, out; title="Range “-5” to -2", lang="en-GB",
+                             metadata=(subtitle="From -3", papersize="presentation-16-9")) == out
+            @test occursin("<pdfuaid:part>1</pdfuaid:part>", read(out, String))
+            if isnothing(Sys.which("pdftotext"))
+                @test_skip "pdftotext (poppler-utils) reads the text layer"
+            else
+                text = read(`pdftotext -enc UTF-8 -layout $out -`, String)
+                @testset "$written" for written in [cells; german; prose; "a -5";
+                        "Change from -5 to -2"; "Range “-5” to -2"; "From -3"]
+                    @test occursin(written, text)
+                end
+                # The only minus signs are the German cell's.
+                @test count(==('−'), text) == 3
+            end
+        end
+    end
+end
+
 @testitem "pdf_report writes metadata text so that it opens no math" tags=[:unit] begin
     using HTMXObjects
 

@@ -23946,8 +23946,9 @@ markdown_response(text) = HTTP.Response(200, ["Content-Type" => _MARKDOWN_CONTEN
 # --- Accessible PDF export ---
 
 # Pandoc's Typst writer turns “ ” ‘ ’ into straight quotes for Typst to quote
-# by `lang`, so a German „…“ came out „…„; this filter, run last, passes them
-# to Typst as written.
+# by `lang`, so a German „…“ came out „…„; and it leaves `-` for Typst to read as
+# a minus sign in some places (`−0.02 (-0.03 to 0.00)`). This filter, run last,
+# passes both to Typst as written.
 const _PDF_REPORT_QUOTES_FILTER = joinpath(dirname(@__DIR__), "assets", "quarto", "pdf-report-quotes.lua")
 
 # A semantic disclosure's label, and the "not public" label opening a block of
@@ -24448,7 +24449,9 @@ Quarto alone would read such text as a date: `"22.10.2026"` as "Invalid Date",
 The PDF is rendered by Quarto's Typst engine with `pdf-standard: [ua-1, a-2a]`
 (the `archival` level), plus a filter that gives every equation its TeX source as alt text. Typographic quotes
 read as written (`„Titel“`, `‚Wort‘`, `“title”`); straight quotes (`"Titel"`)
-become the quotes of `lang`, so `„Titel“` in a `de-DE` report. Tables are set
+become the quotes of `lang`, so `„Titel“` in a `de-DE` report. A hyphen stays the
+hyphen the page shows, before a number too (`-0.012 (-0.024 to 0.000)`), and the
+minus sign `−` of a German table stays that sign. Tables are set
 ragged-right, while the body text stays justified: a word in a table cell is
 hyphenated only when it is wider than its column, and code never is. A `<br>`
 in the Markdown, which is how a table cell's line break is written, is a line
