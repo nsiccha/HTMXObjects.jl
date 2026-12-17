@@ -284,6 +284,14 @@ end
         @test startswith(HTTP.header(events, "Content-Type"), "text/event-stream")
         @test String(events.body) == join(["data: step $i of 3\n\n" for i in 1:3]) *
               "event: done\ndata: done\n\nevent: close\ndata: \n\n"
+        # What a browser asks for over HTTPS or on localhost: the front's own zstd.
+        zstd = HTTP.request("GET", front.url * "/progress?steps=3",
+            vcat(streaming, ["Accept-Encoding" => "gzip, deflate, br, zstd"]);
+            retry=false, request_timeout=60, decompress=false)
+        @test HTTP.header(zstd, "Content-Encoding") == "zstd"
+        @test HTTP.header(zstd, "Vary") == "Accept-Encoding"
+        @test transcode(HTMXObjects.CodecZstd.ZstdDecompressor, Vector{UInt8}(zstd.body)) ==
+              Vector{UInt8}(events.body)
         hold(reader)
         streamed = follow("/progress?steps=3&hold=true")
         @test occursin("step 1 of 3", taken(streamed.first, streamed.task))
@@ -440,7 +448,7 @@ end
         open_stream = follow("/progress?steps=3&hold=true")
         taken(open_stream.first, open_stream.task)
         touch(joinpath(front.control, "drain"))
-        # The front ends it with a complete gzip stream, which the client decodes.
+        # The front ends it as a complete compressed stream, which the client decodes.
         @test timedwait(() -> istaskdone(open_stream.task), 30) === :ok
         ended = open_stream.text[]
         @test ended isa String

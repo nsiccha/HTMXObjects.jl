@@ -132,6 +132,23 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.296
+
+- `serve(; compress=true)`, the default, now compresses answers with zstd for a
+  client that lists `zstd` in `Accept-Encoding` and does not prefer gzip by
+  q-value. Browsers list it over HTTPS and on localhost. Every other client gets
+  gzip level 6 as before. Compressing a 793 KB page of inline chart data takes
+  3.4 ms instead of 27.6 ms and gives 281.0 KB instead of 282.4 KB. This covers
+  buffered answers, event streams (`@sse` routes, the page's operation stream,
+  answers streamed from `send_ahead(...; keep=true)`) and the event streams a
+  `ServiceFront` compresses. The package's own script and style files stay
+  gzip, compressed once and reused. `compress=false` still turns all of it off.
+  A client that announces `zstd` must be able to decode it, so a script that
+  copies a browser's `Accept-Encoding` now receives zstd.
+
+- New dependency: CodecZstd. An app that pins its dependencies in a
+  `Manifest.toml` resolves it when it moves to this version.
+
 ## 0.1.295
 
 - Pages with browser-computed (`@browser`) `semantic_app` results emit smaller

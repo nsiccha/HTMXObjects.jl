@@ -38,8 +38,8 @@ mutable struct _KeptStream
     # The route computation that writes here (`_keeping_parts`); a nested
     # route's computation keeps its parts in its own value.
     claimed::Bool
-    # The `@sse` writer: each write is flushed, through one gzip stream when
-    # the client admits gzip. `nothing` until the first part.
+    # The `@sse` writer: each write is flushed, through one compressed stream
+    # when the client admits zstd or gzip. `nothing` until the first part.
     writer::Union{Nothing,SSEStream}
     # Parts of the answer handled so far, in order.
     sent::Int
@@ -258,11 +258,11 @@ function _start_kept_response!(s::_KeptStream)
     stream = s.request.context[:stream]
     try
         HTTP.setheader(stream, "Content-Type" => _MARKDOWN_CONTENT_TYPE)
-        gzip = _sse_gzip_headers!(stream, s.request)
+        coding = _sse_coding!(stream, s.request)
         _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
         _stamp_stream_head!(stream, s.request)
         HTTP.startwrite(stream)
-        s.writer = SSEStream(stream, s.request; gzip)
+        s.writer = SSEStream(stream, s.request; coding)
         true
     catch err
         # The client left before the first byte. The route still finishes,
@@ -304,7 +304,7 @@ function _finish_kept_stream(s::_KeptStream, val, answer_for)
     _write_kept_block!(s, _kept_answer_text(answer); part=false)
     @lock s.lock begin
         close(s.writer)
-        _end_sse_gzip!(s.writer)
+        _end_sse_compression!(s.writer)
         _end_sse_response(s.request.context[:stream])
     end
     # The response is written; HTTP.jl ignores this one (as for `@sse`).
@@ -335,8 +335,8 @@ function _cut_kept_stream(s::_KeptStream, answer::HTTP.Response)
     reached = @lock s.lock begin
         alive = isopen(s.writer)
         close(s.writer)
-        # No gzip trailer either: a decoder reports the stream as truncated.
-        _end_sse_gzip!(s.writer; trailer=false)
+        # No end of the compressed stream either: a decoder reports it truncated.
+        _end_sse_compression!(s.writer; finish=false)
         alive
     end
     # A reader who has left needs no signal; the failure is recorded.

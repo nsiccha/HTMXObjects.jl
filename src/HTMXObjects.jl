@@ -115,8 +115,9 @@ import Markdown
 # unparsed, or `nothing`. `Base.Docs.formatdoc` is also implemented there.
 import REPL
 import JSON
-# gzip for `serve`'s response compression. HTTP.jl depends on it already.
+# gzip and zstd for `serve`'s response compression.
 import CodecZlib
+import CodecZstd
 # The file extension `export_site` gives an answer whose `Content-Type` its own
 # table does not name (mime-db, the media-type database).
 import MIMEs
@@ -279,8 +280,9 @@ Start an HTTP server for the routes registered on `ROUTER`. When
   handling times in [`runtime_tracker`](@ref) for the [`RuntimeRoutes`](@ref)
   dev dashboard. Pass `false` to skip it. Long-running `@queued` operations are
   recorded as jobs either way.
-- `compress=true` (the default) gzips text responses for clients that accept
-  gzip (see below). Pass `false` to send every body as the route produced it.
+- `compress=true` (the default) compresses text responses with zstd or gzip for
+  clients that accept one of them (see below). Pass `false` to send every body
+  as the route produced it.
 - `prestart=true` (the default) starts a page's load-triggered fragments with
   the page (see below). Pass `false` to leave each one to the browser's request.
 - `operation_stream=true` (the default) gives each page one event stream that
@@ -362,20 +364,26 @@ each part as it is kept, with content negotiation, compression and failures
 handled as for any answer.
 
 With `compress=true`, such a body of at least 1 KiB whose `Content-Type` is
-text (`text/*`, JSON, JavaScript, XML or SVG) is gzipped when the request's
-`Accept-Encoding` admits gzip. The response then carries `Content-Encoding:
-gzip`, the compressed `Content-Length`, and a weak `ETag` in place of a strong
-one. Every such response carries `Vary: Accept-Encoding`, compressed or not,
-so a cache keeps the two forms apart. A client that sends no
+text (`text/*`, JSON, JavaScript, XML or SVG) is compressed when the request's
+`Accept-Encoding` admits it: with zstd (level 3) for a client that lists
+`zstd` and does not prefer gzip, and otherwise with gzip (level 6). zstd takes
+a fraction of gzip's time at about the same size. Browsers list it over HTTPS
+and on localhost; a page read over plain HTTP from another host gets gzip. The
+package's own script and style files are gzipped once and reused, so they stay
+gzip for every client that admits it. The response then carries
+`Content-Encoding`, the compressed `Content-Length`, and a weak `ETag` in place
+of a strong one. Every such response carries `Vary: Accept-Encoding`,
+compressed or not, so a cache keeps the forms apart. A client that sends no
 `Accept-Encoding` (plain `curl`, for example) gets the body unchanged. Left
 alone: HEAD answers, `206` and `Content-Range` answers, responses that
 already carry `Content-Encoding` or `Cache-Control: no-transform`, a body
 not held in memory, and WebSocket upgrades. An event stream (an `@sse` route,
 and the page's operation stream with the answers it pushes) and a Markdown
-answer streamed from kept parts are gzipped as one stream for a client that
-admits gzip, each write flushed through the compressor so an event or part
-arrives as soon as it is sent; they carry `Vary: Accept-Encoding` too. [`dispatch`](@ref) and static recording do not go through `serve` and
-always see the uncompressed body.
+answer streamed from kept parts are compressed as one zstd or gzip stream,
+chosen the same way, each write flushed through the compressor so an event or
+part arrives as soon as it is sent; they carry `Vary: Accept-Encoding` too.
+[`dispatch`](@ref) and static recording do not go through `serve` and always
+see the uncompressed body.
 
 With `prestart=true`, a response a browser receives — a page navigation
 (`Accept: text/html`) or an htmx request — starts the operations of its
@@ -717,12 +725,12 @@ _carries_content(status::Integer) = !(100 <= status < 200 || status == 204 || st
 
 include("asset_encoding.jl")
 
-# `serve(; compress=true)`: the response to send for `response`, gzipped when
-# the client admits gzip. Runs after every middleware, before
+# `serve(; compress=true)`: the response to send for `response`, compressed
+# when the client admits zstd or gzip. Runs after every middleware, before
 # `_frame_buffered!`, so the compressed length is the one that is framed. An
 # eligible response (a text body of at least `_COMPRESS_MIN_BYTES` held in
 # memory, see `_compression_eligible`) gets `Vary: Accept-Encoding` whether or
-# not this client takes gzip, so a cache never hands one client's form to
+# not this client takes either, so a cache never hands one client's form to
 # another. A compressed answer is a NEW response: a route may return a
 # response it keeps (a cached page, a constant), and rewriting its body or
 # headers in place would compress it for every later request too.
@@ -730,8 +738,8 @@ function _compress_buffered(req::HTTP.Request, response::HTTP.Response)
     _compression_eligible(req, response) || return response
     bytes = _buffered_bytes(response.body)
     (bytes === nothing || length(bytes) < _COMPRESS_MIN_BYTES) && return response
-    gzip = _accepts_gzip(HTTP.header(req, "Accept-Encoding", ""))
-    compressed = gzip ? _gzip_bytes(req, bytes) : nothing
+    accepted = _accepted_codings(HTTP.header(req, "Accept-Encoding", ""))
+    coding, compressed = _encoded_bytes(req, bytes, accepted)
     # Highly random text can come out larger; the original is the better answer.
     compressed !== nothing && length(compressed) >= length(bytes) && (compressed = nothing)
     headers = Pair{String,String}[]
@@ -747,7 +755,7 @@ function _compress_buffered(req::HTTP.Request, response::HTTP.Response)
     push!(headers, "Vary" => _vary_with_accept_encoding(join(vary, ", ")))
     compressed === nothing && return HTTP.Response(response.status, headers, bytes;
         request=response.request)
-    push!(headers, "Content-Encoding" => "gzip")
+    push!(headers, "Content-Encoding" => coding)
     return HTTP.Response(response.status, headers, compressed; request=response.request)
 end
 # Not a response: HTTP.jl's adapter reports it.
@@ -792,11 +800,13 @@ function _buffered_bytes(body)
     return nothing
 end
 
-# Whether an `Accept-Encoding` value admits gzip (RFC 9110 §12.5.3): its own
-# entry, or else a `*` entry, with a nonzero q-value. No header, no entry, or
-# a malformed q-value: no.
-function _accepts_gzip(accept::AbstractString)
-    gzip_q = star_q = nothing
+# The codings an `Accept-Encoding` value admits (RFC 9110 §12.5.3), as
+# `(; gzip, zstd)`. gzip: its own entry, or else a `*` entry, with a nonzero
+# q-value. zstd: its own entry with a nonzero q-value, unless the client prefers
+# gzip by q-value; `*` does not count, because a client that predates zstd sends
+# it too. No header, no entry, or a malformed q-value: no.
+function _accepted_codings(accept::AbstractString)
+    gzip_q = zstd_q = star_q = nothing
     for entry in split(accept, ',')
         coding, params... = split(entry, ';')
         coding = lowercase(strip(coding))
@@ -806,9 +816,18 @@ function _accepts_gzip(accept::AbstractString)
             lowercase(strip(key)) == "q" && (q = something(tryparse(Float64, strip(value)), 0.0))
         end
         coding in ("gzip", "x-gzip") && (gzip_q = q)
+        coding == "zstd" && (zstd_q = q)
         coding == "*" && (star_q = q)
     end
-    return something(gzip_q, star_q, 0.0) > 0
+    gzip, zstd = something(gzip_q, star_q, 0.0), something(zstd_q, 0.0)
+    return (; gzip=gzip > 0, zstd=zstd > 0 && zstd >= gzip)
+end
+
+# The `Content-Encoding` of an answer compressed while it is written, or
+# `nothing` for a client that admits none.
+function _stream_coding(accept::AbstractString)
+    accepted = _accepted_codings(accept)
+    accepted.zstd ? "zstd" : accepted.gzip ? "gzip" : nothing
 end
 
 # A `Vary` value naming `Accept-Encoding` besides what `vary` names already.
@@ -4031,7 +4050,7 @@ end
 function _vendor_file_response(req, path, asset::_AssetEncoding, version, headers)
     response = _vendor_file_response(req, path, asset.text, version, headers)
     # A hint only: compression still runs after middleware, which can replace
-    # or edit this response. `_gzip_bytes` checks the final bytes before reuse.
+    # or edit this response. `_encoded_bytes` checks the final bytes before reuse.
     response.status == 200 && (req.context[:htmxo_asset_encoding] = asset)
     response
 end
@@ -13145,13 +13164,22 @@ const _TRANSPORT_HTTP_METHODS = Dict("WEBSOCKET" => "GET", "SSE" => "GET")
 
 # --- Server-sent events ------------------------------------------------------
 
-# `serve(; compress)` on an event stream: one gzip stream (RFC 1952) for the
-# whole response, with a zlib sync flush after every write, so each frame
-# leaves the compressor whole as soon as it is written. CodecZlib's stream API
-# cannot sync-flush (its `flush` keeps the bytes deflate still holds), so this
-# drives zlib through CodecZlib's own binding. A separate gzip member per frame
-# is no way around it: Chrome decodes only the first member of a response.
-mutable struct _GzipFrames
+# `serve(; compress)` on an event stream: one compressed stream for the whole
+# response, flushed after every write, so each frame leaves the compressor whole
+# as soon as it is written. A compressor has three operations:
+# - `_compress_write(c, io, p, n)`: compress `n` bytes at `p` into `io`, flushed.
+# - `_compress_finish(c, io)`: the end of the stream, by which a client can tell
+#   a finished stream from a cut one.
+# - `_compress_free!(c)`: give the C library's memory back; `c` is unusable then.
+abstract type _StreamCompressor end
+
+_stream_compressor(coding::String) = coding == "zstd" ? _ZstdFrames() : _GzipFrames()
+
+# gzip (RFC 1952), with a zlib sync flush after every write. CodecZlib's stream
+# API cannot sync-flush (its `flush` keeps the bytes deflate still holds), so
+# this drives zlib through CodecZlib's own binding. A separate gzip member per
+# frame is no way around it: Chrome decodes only the first member of a response.
+mutable struct _GzipFrames <: _StreamCompressor
     zstream::CodecZlib.ZStream
     out::Vector{UInt8}
 end
@@ -13165,8 +13193,14 @@ function _GzipFrames()
     _GzipFrames(zstream, Vector{UInt8}(undef, 64 * 1024))
 end
 
+_compress_write(gz::_GzipFrames, io, p::Ptr{UInt8}, n::UInt) =
+    _gzip_write(gz, io, p, n, CodecZlib.Z_SYNC_FLUSH)
+_compress_finish(gz::_GzipFrames, io) =
+    _gzip_write(gz, io, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+_compress_free!(gz::_GzipFrames) = (CodecZlib.deflate_end!(gz.zstream); nothing)
+
 # Compress `n` bytes at `p` into `io`, ending with `flush`: `Z_SYNC_FLUSH`
-# after a write, `Z_FINISH` for the trailer (`_end_sse_gzip!`).
+# after a write, `Z_FINISH` for the trailer.
 function _gzip_write(gz::_GzipFrames, io, p::Ptr{UInt8}, n::UInt, flush::Cint)
     z = gz.zstream
     while true
@@ -13204,6 +13238,66 @@ function _gzip_deflate!(gz::_GzipFrames, io, mode::Cint)
     end
 end
 
+# zstd (RFC 8878): one frame for the whole response, flushed after every write.
+# CodecZstd's stream API cannot flush without ending the frame, so this drives
+# the library through CodecZstd's own binding.
+mutable struct _ZstdFrames <: _StreamCompressor
+    cctx::Ptr{CodecZstd.LibZstd.ZSTD_CCtx}
+    out::Vector{UInt8}
+end
+
+# Level 3, as for buffered answers. The window, how far back a frame can refer,
+# is 1 MiB instead of the level's 2 MiB: that caps an open stream at 2.5 MiB of
+# memory, and an answer pushed again still costs only what changed in it when it
+# fits the window.
+const _ZSTD_LEVEL = 3
+const _ZSTD_STREAM_WINDOW_LOG = 20
+
+function _ZstdFrames()
+    cctx = CodecZstd.LibZstd.ZSTD_createCCtx()
+    cctx == C_NULL && error("zstd could not start a stream (out of memory)")
+    zstd = _ZstdFrames(cctx, Vector{UInt8}(undef, 64 * 1024))
+    try
+        for (parameter, value) in ((CodecZstd.LibZstd.ZSTD_c_compressionLevel, _ZSTD_LEVEL),
+                                   (CodecZstd.LibZstd.ZSTD_c_windowLog, _ZSTD_STREAM_WINDOW_LOG))
+            _zstd_checked(CodecZstd.LibZstd.ZSTD_CCtx_setParameter(cctx, parameter, value))
+        end
+    catch
+        _compress_free!(zstd)
+        rethrow()
+    end
+    zstd
+end
+
+_compress_write(zstd::_ZstdFrames, io, p::Ptr{UInt8}, n::UInt) =
+    _zstd_write(zstd, io, p, n, CodecZstd.LibZstd.ZSTD_e_flush)
+_compress_finish(zstd::_ZstdFrames, io) =
+    _zstd_write(zstd, io, Ptr{UInt8}(C_NULL), UInt(0), CodecZstd.LibZstd.ZSTD_e_end)
+_compress_free!(zstd::_ZstdFrames) = (CodecZstd.LibZstd.ZSTD_freeCCtx(zstd.cctx); nothing)
+
+# `code`, the result of a zstd call, unless it reports an error.
+function _zstd_checked(code::Csize_t)
+    CodecZstd.LibZstd.ZSTD_isError(code) == 0 && return code
+    error("zstd failed to compress an answer (",
+        unsafe_string(CodecZstd.LibZstd.ZSTD_getErrorName(code)), ")")
+end
+
+# Compress `n` bytes at `p` into `io`, then flush or end the frame (`directive`).
+function _zstd_write(zstd::_ZstdFrames, io, p::Ptr{UInt8}, n::UInt, directive)
+    input = CodecZstd.LibZstd.ZSTD_inBuffer(p, n, 0)
+    GC.@preserve zstd begin
+        output = CodecZstd.LibZstd.ZSTD_outBuffer(pointer(zstd.out), length(zstd.out), 0)
+        while true
+            output.pos = 0
+            # How much zstd still holds back from this flush.
+            held = _zstd_checked(CodecZstd.LibZstd.ZSTD_compressStream2(
+                zstd.cctx, output, input, directive))
+            output.pos > 0 && unsafe_write(io, pointer(zstd.out), output.pos)
+            held == 0 && return nothing
+        end
+    end
+end
+
 """
     SSEStream
 
@@ -13225,22 +13319,23 @@ instead), followed by `event: close`, which tells the client the stream is
 over. `close(__sse__)` instead ends the stream without those frames, so the
 browser reconnects (sending [`last_event_id`](@ref)).
 
-Under `serve(; compress=true)` the stream is gzipped for a client that accepts
-gzip, and every write is flushed through the compressor, so each frame still
-reaches the browser the moment it is written.
+Under `serve(; compress=true)` the stream is compressed with zstd or gzip for a
+client that accepts one of them, and every write is flushed through the
+compressor, so each frame still reaches the browser the moment it is written.
 """
 mutable struct SSEStream <: IO
     stream::Any
     request::HTTP.Request
     lock::ReentrantLock
     open::Bool
-    gzip::Union{Nothing,_GzipFrames}
+    compressor::Union{Nothing,_StreamCompressor}
 end
 
-# `gzip=true`: the response announced `Content-Encoding: gzip`
-# (`_sse_gzip_headers!`), and every write goes through one gzip stream.
-SSEStream(stream, request::HTTP.Request; gzip::Bool=false) =
-    SSEStream(stream, request, ReentrantLock(), true, gzip ? _GzipFrames() : nothing)
+# `coding`: the `Content-Encoding` the response announced (`_sse_coding!`), or
+# `nothing`; every write goes through that coding's compressor.
+SSEStream(stream, request::HTTP.Request; coding::Union{Nothing,String}=nothing) =
+    SSEStream(stream, request, ReentrantLock(), true,
+        coding === nothing ? nothing : _stream_compressor(coding))
 
 Base.isopen(sse::SSEStream) = @lock sse.lock sse.open
 
@@ -13256,8 +13351,8 @@ function Base.unsafe_write(sse::SSEStream, p::Ptr{UInt8}, n::UInt)
     try
         sse.open || throw(Base.IOError("SSE client disconnected", 0))
         try
-            sse.gzip === nothing && return unsafe_write(sse.stream, p, n)
-            _gzip_write(sse.gzip, sse.stream, p, n, CodecZlib.Z_SYNC_FLUSH)
+            sse.compressor === nothing && return unsafe_write(sse.stream, p, n)
+            _compress_write(sse.compressor, sse.stream, p, n)
             return n
         catch
             # A failed write means the client went away; nothing more can
@@ -13430,11 +13525,11 @@ function _serve_sse(req::HTTP.Request, body; error_obj=nothing)
     for header in _SSE_HEADERS
         HTTP.setheader(stream, header)
     end
-    gzip = _sse_gzip_headers!(stream, req)
+    coding = _sse_coding!(stream, req)
     _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
     _stamp_stream_head!(stream, req)
     HTTP.startwrite(stream)
-    sse = SSEStream(stream, req; gzip)
+    sse = SSEStream(stream, req; coding)
     heartbeat = _start_sse_heartbeat(sse)
     try
         _with_stream_session(req, () -> _end_sse_early!(sse, stream)) do
@@ -13444,7 +13539,7 @@ function _serve_sse(req::HTTP.Request, body; error_obj=nothing)
     finally
         heartbeat === nothing || close(heartbeat)
         close(sse)
-        _end_sse_gzip!(sse)
+        _end_sse_compression!(sse)
         _end_sse_response(stream)
     end
     HTTP.Response(200)
@@ -13457,37 +13552,37 @@ end
 # `_serve_sse`'s own ending afterwards finds this one done.
 function _end_sse_early!(sse::SSEStream, stream)
     close(sse)
-    _end_sse_gzip!(sse)
+    _end_sse_compression!(sse)
     _end_sse_response(stream)
 end
 
 # `serve(; compress)` (`_stream_handler` records it on the request) for an
 # event stream: `Vary: Accept-Encoding` on every stream, as on a buffered
-# answer, and `Content-Encoding: gzip` when the client admits gzip. Whether
-# the stream is gzipped.
-function _sse_gzip_headers!(stream, req::HTTP.Request)
-    get(req.context, :htmxo_compress, false) === true || return false
+# answer, and the stream's `Content-Encoding`, which is returned (`nothing` when
+# the stream goes out as it is).
+function _sse_coding!(stream, req::HTTP.Request)
+    get(req.context, :htmxo_compress, false) === true || return nothing
     HTTP.setheader(stream, "Vary" => "Accept-Encoding")
-    _accepts_gzip(HTTP.header(req, "Accept-Encoding", "")) || return false
-    HTTP.setheader(stream, "Content-Encoding" => "gzip")
-    return true
+    coding = _stream_coding(HTTP.header(req, "Accept-Encoding", ""))
+    coding === nothing || HTTP.setheader(stream, "Content-Encoding" => coding)
+    return coding
 end
 
-# A gzipped stream's trailer, written before the response ends, and zlib's
-# memory freed whether or not the client is still there to take it.
-# `trailer=false` only frees it: a cut answer (`_cut_kept_stream`) ends
-# without one.
-function _end_sse_gzip!(sse::SSEStream; trailer::Bool=true)
+# The end of a compressed stream, written before the response ends, and the
+# compressor's memory freed whether or not the client is still there to take it.
+# `finish=false` only frees it: a cut answer (`_cut_kept_stream`) ends without
+# one.
+function _end_sse_compression!(sse::SSEStream; finish::Bool=true)
     @lock sse.lock begin
-        gz = sse.gzip
-        gz === nothing && return nothing
-        sse.gzip = nothing
+        compressor = sse.compressor
+        compressor === nothing && return nothing
+        sse.compressor = nothing
         try
-            trailer && _gzip_write(gz, sse.stream, Ptr{UInt8}(C_NULL), UInt(0), CodecZlib.Z_FINISH)
+            finish && _compress_finish(compressor, sse.stream)
         catch err
-            @debug "SSE client left before the gzip trailer" exception=(err, catch_backtrace())
+            @debug "SSE client left before the end of the compressed stream" exception=(err, catch_backtrace())
         finally
-            CodecZlib.deflate_end!(gz.zstream)
+            _compress_free!(compressor)
         end
     end
     nothing
@@ -18128,12 +18223,12 @@ A part is rendered as a returned value is, in the format the request asks
 for, so the route needs no `wants_markdown` branch. In Markdown each part,
 then the returned value's own answer, is a block, and blocks are separated by
 one blank line. The status (200) and headers go out with the first part.
-Under `serve(; compress=true)` a client that admits gzip gets one gzip stream,
-flushed after every part. A failure before the first part is the route's
-ordinary error answer. A failure after it is recorded like any route error,
-its Markdown is the last block, and the response ends without its terminating
-chunk, so the reader can tell the answer is incomplete (`curl` exits with
-status 18).
+Under `serve(; compress=true)` a client that admits zstd or gzip gets one
+compressed stream, flushed after every part. A failure before the first part
+is the route's ordinary error answer. A failure after it is recorded like any
+route error, its Markdown is the last block, and the response ends without its
+terminating chunk, so the reader can tell the answer is incomplete (`curl`
+exits with status 18).
 
 Every other read gets the same answer whole. A browser read under `:auto`
 shows kept parts above its poller like any part, then the parts followed by

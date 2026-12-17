@@ -10,6 +10,20 @@ using TestItemRunner
     body(r) = Vector{UInt8}(_buffered_bytes(r.body))
     decoded(r) = String(transcode(HTMXObjects.CodecZlib.GzipDecompressor, body(r)))
 
+    # A client that also lists zstd gets the retained gzip; one that admits only
+    # zstd gets a frame of its own, and nothing is retained for it.
+    let only_zstd = request("zstd"), retained = _AssetEncoding(asset.text)
+        respond(req) = _compress_buffered(req, _vendor_file_response(req, "asset.js", retained, "one", []))
+        r = respond(only_zstd)
+        @test HTTP.header(r, "Content-Encoding") == "zstd"
+        @test String(transcode(HTMXObjects.CodecZstd.ZstdDecompressor, body(r))) == asset.text
+        @test retained.gzip[] === nothing
+        r = respond(request("gzip, deflate, br, zstd"))
+        @test HTTP.header(r, "Content-Encoding") == "gzip"
+        @test decoded(r) == asset.text
+        @test retained.gzip[] isa String
+    end
+
     # Route construction and identity/conditional requests do no compression.
     @test asset.gzip[] === nothing
     for accept in ("", "br", "gzip;q=0")
