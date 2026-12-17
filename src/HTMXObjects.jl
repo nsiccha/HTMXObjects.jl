@@ -32466,17 +32466,23 @@ function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.fl
 function htmxoSetsDigits(u, x) { return isFinite(u) && u > 1e-12 * Math.abs(x); }
 // `_DEFAULT_DIGITS`: the rounding of a number nothing sets the digits of.
 function htmxoDefaultRounding() { return {kind: 'default', k: 3}; }
-// `_default_round`: v to k significant digits, never cutting a whole unit 10^u.
+// `_default_round`: v to k significant digits, never cutting a whole unit 10^u,
+// as [negative, digits, point, place]: `place` is the last place kept when the
+// rounding changed the number (1.0004 is 1.00), else null (2 and 12.5). Digits
+// beyond the 12th are rounding error (`_NOISE_DIGITS`).
 function htmxoDefaultRound(v, k, u) {
-    const [negative, ds, point] = htmxoShortestDigits(v);
-    return [negative].concat(htmxoLimitIntervalDigits(ds, point, point <= -4 || point >= 16 ? k : Math.max(k, point - u)));
+    const kept = point => point <= -4 || point >= 16 ? k : Math.max(k, point - u);
+    const [negative, digits, rawPoint] = htmxoShortestDigits(v);
+    const [ds, point] = htmxoLimitIntervalDigits(digits, rawPoint, kept(rawPoint));
+    const exact = htmxoLimitIntervalDigits(digits, rawPoint, 12)[0].length <= kept(rawPoint);
+    return [negative, ds, point, exact ? null : point - kept(point)];
 }
 // `_compact_round`: v rounded for the unit 10^u as `f` says (`kind`: the
 // rounding rules of an interval or an uncertainty; else `{sigdigits, digits}`
 // or two significant digits that never cut a whole unit), as [negative,
 // digits, point, place] (`place` null: as they are).
 function htmxoCompactRound(v, f, u) {
-    if (f.kind === 'default') return htmxoDefaultRound(v, f.k, u).concat([null]);
+    if (f.kind === 'default') return htmxoDefaultRound(v, f.k, u);
     if (f.kind === 'capped') {
         const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
         const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, f.place === null ? f.k : rawPoint - f.place);
@@ -32726,7 +32732,8 @@ function htmxoIntervalNumber(v, t, rounding) {
     const integer = typeof v === 'bigint';
     if (rounding.kind === 'default') {
         if (integer) return htmxoNumberText(v, {texts: t}, true);
-        const [neg, ds, point] = htmxoDefaultRound(v, rounding.k, 0);
+        const [neg, ds, point, place] = htmxoDefaultRound(v, rounding.k, 0);
+        if (place !== null) return htmxoPlaceText(neg, ds, point, place, t.decimal, t.thousands, t.minus, false);
         return htmxoDigitsText(neg, ds, point, t.decimal, t.thousands, point <= -4 || point >= 16, t.minus);
     }
     if (rounding.kind === 'fixed') return htmxoNumberText(v, {texts: t, digits: rounding.k}, integer);
@@ -34159,7 +34166,8 @@ struct _SigDigits; k::Int; end
 # `uncertainty`, or the interval it is written with, sets no digits. `k`
 # significant digits that never cut a whole unit (4,490.3 is 4,490), and an
 # integer in full. Three, so a table never shows every digit of a Float64
-# (decision `0ucanog`). `htmxoDefaultRounding` is the same in the browser.
+# (decision `0ucanog`). `_default_round` says when their zeros are written.
+# `htmxoDefaultRounding` is the same in the browser.
 struct _DefaultDigits; k::Int; end
 const _DEFAULT_DIGITS = _DefaultDigits(3)
 
@@ -34654,7 +34662,8 @@ writes `0,156`, `1.234.567` and `3,81·10⁻⁵`; the default English texts writ
   zero, or at most 10⁻¹² of `x` (the rounding error in the standard deviation
   of a constant), sets no digits: `x` then keeps three significant digits and
   every whole unit, `65.9`, `0.0912` and `4,490`, and an integer is written in
-  full. A negative uncertainty throws, and so does one given together with
+  full. A rounded number keeps its zeros, so `1.0004` is `1.00`; one that three
+  digits state exactly stays short, `2` and `12.5`. A negative uncertainty throws, and so does one given together with
   `digits` or `sigdigits`. With `percent=true`, `u` is a share as `x` is:
   `0.4517` with `0.0123` writes `45.2%`. Where an estimate has an interval,
   show the two in one cell instead ([`IntervalEstimate`](@ref)).
@@ -34854,17 +34863,29 @@ _format_finite(x::AbstractFloat, texts, ::Nothing) = let (negative, ds, point) =
     _format_digits(negative, ds, point, texts.decimal, texts.thousands, _float_sci(point); texts.minus)
 end
 _format_finite(x::Integer, texts, ::_DefaultDigits) = _format_finite(x, texts, nothing)
-_format_finite(x::AbstractFloat, texts, r::_DefaultDigits) = let (negative, ds, point) = _default_round(x, r, 0)
-    _format_digits(negative, ds, point, texts.decimal, texts.thousands, _float_sci(point); texts.minus)
+_format_finite(x::AbstractFloat, texts, r::_DefaultDigits) = let (negative, ds, point, place) = _default_round(x, r, 0)
+    isnothing(place) ? _format_digits(negative, ds, point, texts.decimal, texts.thousands, _float_sci(point); texts.minus) :
+        _format_place((negative, ds, point), place, texts)
 end
 # `v` rounded as `_DefaultDigits` says when it is written in the unit 10^u
 # (0: in full), where no whole unit is cut. A power of ten has none to cut.
+# `(negative, digits, point, place)` as `_compact_round` gives it: a number the
+# rounding changed keeps every decimal of its last place, so 1.0004 is `1.00`
+# and not an exact `1` (snag `format-number-un-35433759`); one that those
+# digits state exactly stays as it is, `2` and `12.5`. What is left beyond
+# `_NOISE_DIGITS` is rounding error, not a change.
 # `htmxoDefaultRound` is the same in the browser.
 function _default_round(v, r::_DefaultDigits, u::Int)
-    negative, ds, point = _shortest_digits(v)
-    ds, point = _limit_interval_digits(ds, point, _float_sci(point) ? r.k : max(r.k, point - u))
-    (negative, ds, point)
+    kept(point) = _float_sci(point) ? r.k : max(r.k, point - u)
+    negative, digits, raw_point = _shortest_digits(v)
+    ds, point = _limit_interval_digits(digits, raw_point, kept(raw_point))
+    exact = length(first(_limit_interval_digits(digits, raw_point, _NOISE_DIGITS))) <= kept(raw_point)
+    (negative, ds, point, exact ? nothing : point - kept(point))
 end
+# The significant digits of a Float64 that a computation leaves meaningful: a
+# constant computed two ways differs beyond them (2.5 and 2.5000000000000004).
+# The same limit as `_sets_digits`'s 10⁻¹².
+const _NOISE_DIGITS = 12
 
 # A share as a percent: 100x, filled into the `percent` text; a value that is
 # not a finite number is written as it is. `htmxoNumberText` writes the same.
@@ -35139,7 +35160,8 @@ Without a finite width to set the digits, each number keeps three significant
 digits and every whole unit, as [`format_number`](@ref) writes an estimate
 whose `uncertainty` sets none: `65.89553420425894` is `65.9` without bounds,
 `65.9 (65.9–65.9)` with both bounds equal to it, and `65.9 (61.2–∞)` with an
-upper bound of `Inf`. The same holds for a width of at most 10⁻¹² of the
+upper bound of `Inf`. A rounded number keeps its zeros (`1.0004` is `1.00`),
+one that three digits state exactly stays short (`120 (80–∞)`). The same holds for a width of at most 10⁻¹² of the
 bounds, which is rounding error. In full, an integer keeps every digit. A
 compact estimate without bounds is written as `format_number(x; compact =
 true)` writes it from `compact_from` on: `22k`.
@@ -35379,7 +35401,7 @@ _compact_power(point::Int) = point <= 3 ? 0 : min(3 * fld(point - 1, 3), 12)
 # `v` (finite) rounded as `rounding` says when it is written in the unit
 # 10^u, as `(negative, digits, point, place)`: written with every decimal
 # down to 10^place, or with its digits as they are for `place = nothing`.
-_compact_round(v, r::_DefaultDigits, u) = (_default_round(v, r, u)..., nothing)
+_compact_round(v, r::_DefaultDigits, u) = _default_round(v, r, u)
 _compact_round(v, r::_SigDigits, u) = (_round_sig(Float64(v), r.k)..., nothing)
 _compact_round(v, r::_PlaceDigits, u) = (_round_place(Float64(v), r.p)..., r.p)
 _compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), -r.k)..., -r.k)

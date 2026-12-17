@@ -132,6 +132,19 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.300
+
+- Where no uncertainty or interval sets the digits, a rounded number keeps the
+  zeros of its three significant digits: an R-hat of 1.0004 is `1.00`, where
+  0.1.297 wrote `1`, which reads as exact. A number that three digits state
+  exactly stays short, `2` and `12.5`. This is `format_number` and
+  `number_cell` with an `uncertainty` that is missing, `NaN`, zero or infinite,
+  `format_interval`, `interval_cell` and `IntervalEstimate` cells without
+  bounds, with a width of zero or with an open end (`120 (81.0–∞)`, before
+  `120 (81–∞)`), and their browser twins `htmxoFormatNumber` and
+  `htmxoFormatInterval`. `sigdigits` and `max_sigdigits` write what they wrote.
+  An app that compares such text in its tests needs the new text.
+
 ## 0.1.299
 
 - `serve(; compress=true)`, the default, now compresses answers with zstd for a

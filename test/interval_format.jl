@@ -62,8 +62,13 @@ end
     # No bounds, width zero, a width of rounding error, an open end (decision `0ucanog`).
     @test f(x, missing, missing) == f(x, NaN, NaN) == f(x, 61.2345, missing) == "65.9" && f(x, missing, missing; texts=de) == "65,9"
     @test f(x, x, x) == "65.9 (65.9–65.9)" && f(2.5, 2.5, nextfloat(2.5)) == "2.5 (2.5–2.5)"
-    @test f(x, 61.2345, Inf) == "65.9 (61.2–∞)" && f(120.123456789, 80.987654321, Inf; texts=de) == "120 (81–∞)"
+    @test f(x, 61.2345, Inf) == "65.9 (61.2–∞)" && f(120.123456789, 80.987654321, Inf; texts=de) == "120 (81,0–∞)"
     @test f(x, x, x; log=true) == "65.9 (65.9–65.9)" && f(missing, x, Inf) == "– (65.9–∞)"
+    # A rounded number keeps its zeros; one that three digits state exactly
+    # stays short (snag format-number-un-35433759).
+    @test f(1.0004, 1.0004, 1.0004) == "1.00 (1.00–1.00)" && f(1.0004, missing, missing) == "1.00" && f(1.5, 1.0, Inf) == "1.5 (1–∞)"
+    @test f(76_034.567, 76_034.567, 76_034.567) == "76.0k (76.0–76.0k)" && f(999_960.0, 999_960.0, Inf) == "1.00M (1.00M–∞)"
+    @test f(0.3, 0.3, 0.1 + 0.2) == "0.3 (0.3–0.3)"
     # Whole units are never cut, and an integer in full keeps every digit.
     @test f(4490.304489850998, missing, missing) == "4,490" && f(22_430.123, nothing, nothing; compact=false) == "22,430"
     @test f(123_456, 123_456, Inf; compact=false) == "123,456 (123,456–∞)"
@@ -72,7 +77,7 @@ end
     @test f(22_430.123, missing, missing) == "22k" && f(76_234.567, 76_234.567, 76_234.567) == "76.2k (76.2–76.2k)"
     @test f(263_456, 263_456, Inf) == "263k (263k–∞)" && f(1_682_946, 1_682_946, 1_682_946) == "1.68M (1.68–1.68M)"
     # As `format_number` writes an estimate whose uncertainty sets no digits.
-    for y in (x, 0.0912345678, 4490.304489850998, 3.12345e-5, 2.23456e16, 22_430.123, 12.5, 7)
+    for y in (x, 1.0004123, 0.0912345678, 4490.304489850998, 3.12345e-5, 2.23456e16, 22_430.123, 12.5, 7)
         @test f(y, missing, missing) == format_number(y; uncertainty=missing, compact=true)
         @test f(y, missing, missing; compact=false) == format_number(y; uncertainty=missing)
     end
@@ -558,6 +563,11 @@ end
             (65.89553420425894, 65.89553420425894, 65.89553420425894, (; log=true)),
             (65.89553420425894, 65.89553420425894, 65.89553420425894, (; max_sigdigits=5)),
             (2.5, 2.5, nextfloat(2.5), (;)),
+            (1.0004, 1.0004, 1.0004, (;)),
+            (120.123456789, 80.987654321, Inf, (;)),
+            (76_034.567, 76_034.567, 76_034.567, (;)),
+            (999_960.0, 999_960.0, Inf, (;)),
+            (1.0004e-5, missing, missing, (;)),
             (4490.304489850998, missing, missing, (;)),
             (22_430.123, missing, missing, (; compact=false)),
             (76_234.567, 76_234.567, 76_234.567, (;)),
@@ -611,6 +621,7 @@ end
         estimates = Any[(x, u) for x in num_xs for u in (1.2050013976236442, 0.0123, 70.2, 1235, 4.4e-16, 0, NaN, Inf, missing)]
         append!(estimates, [(65.89553420425894, 5.2), (-8773.06227224518, 70.22618776810617), (-58_773, 1_235), (3.2, 0.14),
                             (3.12345e-5, 2.1e-6), (0.4517, big(1)), (4490.304489850998, missing), (0.0912345678, 1e-14)])
+        append!(estimates, [(x, missing) for x in (1.0004123, -1.0004123, 12.04, 0.2004, 0.99996, 9.9996e-5, 1.0004e-5, 2.0004e16, 0.1 + 0.2)])
         for _ in 1:150
             x = (rand(rng) - 0.5) * 10.0^rand(rng, -7:17)
             push!(estimates, (x, rand(rng, Bool) ? abs(x) * 10.0^(-6 * rand(rng)) : missing))
