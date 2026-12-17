@@ -152,7 +152,9 @@
   a static folder shows its PDFs without the internet. The shell names the copy
   in an inert `<template id="htmxo-pdfjs">`, and panels in fragments find it
   too. A page that takes its libraries from the CDN is unchanged, and
-  `pdf_panel(...; pdfjs)` still names another build.
+  `pdf_panel(...; pdfjs)` still names another build. A panel still carries
+  `data-htmxo-pdfjs`, empty without `pdfjs`, so an app that rewrites it to
+  its own build keeps that build.
 
 - `vendorfiles()` serves PDF.js below `/vendor/pdfjs/`, and
   `copy_vendorfiles` and `vendor_head` know it as `:pdfjs`.

@@ -317,9 +317,13 @@ function pdf_panel(documents=(); id::AbstractString, link::AbstractString=id, te
     length(unique(urls)) == length(docs) || throw(ArgumentError(
         "pdf_panel: a document is listed twice: $(join(unique(filter(u -> count(==(u), urls) > 1, urls)), ", "))"))
     first_url = isempty(docs) ? nothing : first(urls)
+    # Without `pdfjs` the attribute stays, empty: an app that points its panels
+    # at its own build by rewriting it (GebaeudeProjektionen's `local_viewer!`)
+    # finds it as before 0.1.304. `source` in `pdf_panel_script` reads empty as
+    # unset.
     panel = h.aside(; id, class=isempty(class) ? "htmxo-pdf-panel" : "htmxo-pdf-panel " * class,
                     hidden=true, aria_label=t.label, data_htmxo_pdf_viewer="", data_htmxo_pdf_link=link,
-                    data_htmxo_pdfjs=isnothing(pdfjs) || endswith(pdfjs, '/') ? pdfjs : pdfjs * "/",
+                    data_htmxo_pdfjs=isnothing(pdfjs) ? "" : endswith(pdfjs, '/') ? pdfjs : pdfjs * "/",
                     data_htmxo_pdfjs_resources=pdfjs_resources isa AbstractString ? pdfjs_resources : nothing,
                     data_htmxo_pdfjs_resources_auto=pdfjs_resources === :auto ? "" : nothing,
                     data_htmxo_pdf_hues="on",
@@ -877,10 +881,11 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   var references = window.__htmxoDomMembers('[data-htmxo-pdf-ref][data-htmxo-pdf-panel]',
     ['data-htmxo-pdf-ref', 'data-htmxo-pdf-panel']);
   // A panel's PDF.js module: in the build directory its `pdfjs=` names, else
-  // the one the page's shell names (its `assets`), else jsDelivr's.
+  // the one the page's shell names (its `assets`), else jsDelivr's. An empty
+  // `data-htmxo-pdfjs` names none (`pdf_panel` without `pdfjs`).
   function source(aside) {
     var own = aside.dataset.htmxoPdfjs, shell = document.getElementById('htmxo-pdfjs');
-    return new URL(own !== undefined ? own + 'pdf.min.mjs' :
+    return new URL(own ? own + 'pdf.min.mjs' :
       shell ? shell.dataset.htmxoPdfjsModule : '{{PDFJS_URL}}', document.baseURI).href;
   }
   // The worker is beside the module, with the same extension and version query.

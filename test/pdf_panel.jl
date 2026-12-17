@@ -138,7 +138,9 @@ end
     @test occursin("value=\"/code/raw?path=docs/a%20b/plan.pdf\">plan.pdf</label>", s)               # named by its file
     @test occursin("href=\"/files/k.pdf\"", s)                                                       # "open file", the first
     @test occursin("aria-label=\"Document\"", s) && occursin("data-text-page=\"page {page} of {pages}\"", s)
-    @test !occursin("data-htmxo-pdfjs=", s)                                                          # PDF.js from where the page's libraries come
+    @test occursin("data-htmxo-pdfjs=\"\"", s)                                                       # PDF.js from where the page's libraries come
+    # an app that rewrites the attribute to its own build still finds it
+    @test haskey(HTMXObjects.HTMX.attrs(pdf_panel(; id="x", assets=false).content), Symbol("data-htmxo-pdfjs"))
     @test !occursin("window.htmxoPdf", s)                                                            # assets=false
     @test occursin("window.htmxoPdf", html(pdf_panel(; id="x")))                                     # carried by default
     @test occursin("data-htmxo-pdf-link=\"crosswalk\"", html(pdf_panel(; id="x", link="crosswalk", pdfjs="/vendor/pdfjs")))
