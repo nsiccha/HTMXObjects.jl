@@ -54,6 +54,38 @@
     @test_throws ArgumentError table_texts(; interval="{estimate} ({low}–{upper})")
 end
 
+@testitem "an interval that sets no digits leaves three, never every digit" tags=[:unit] begin
+    using HTMXObjects
+    de = table_texts(:de)
+    f(args...; kw...) = format_interval(args...; kw...)
+    x = 65.89553420425894
+    # No bounds, width zero, a width of rounding error, an open end (decision `0ucanog`).
+    @test f(x, missing, missing) == f(x, NaN, NaN) == f(x, 61.2345, missing) == "65.9" && f(x, missing, missing; texts=de) == "65,9"
+    @test f(x, x, x) == "65.9 (65.9–65.9)" && f(2.5, 2.5, nextfloat(2.5)) == "2.5 (2.5–2.5)"
+    @test f(x, 61.2345, Inf) == "65.9 (61.2–∞)" && f(120.123456789, 80.987654321, Inf; texts=de) == "120 (81–∞)"
+    @test f(x, x, x; log=true) == "65.9 (65.9–65.9)" && f(missing, x, Inf) == "– (65.9–∞)"
+    # Whole units are never cut, and an integer in full keeps every digit.
+    @test f(4490.304489850998, missing, missing) == "4,490" && f(22_430.123, nothing, nothing; compact=false) == "22,430"
+    @test f(123_456, 123_456, Inf; compact=false) == "123,456 (123,456–∞)"
+    # Compact: the estimate alone as `format_number` writes it, the others in
+    # their unit, whose whole units are kept.
+    @test f(22_430.123, missing, missing) == "22k" && f(76_234.567, 76_234.567, 76_234.567) == "76.2k (76.2–76.2k)"
+    @test f(263_456, 263_456, Inf) == "263k (263k–∞)" && f(1_682_946, 1_682_946, 1_682_946) == "1.68M (1.68–1.68M)"
+    # As `format_number` writes an estimate whose uncertainty sets no digits.
+    for y in (x, 0.0912345678, 4490.304489850998, 3.12345e-5, 2.23456e16, 22_430.123, 12.5, 7)
+        @test f(y, missing, missing) == format_number(y; uncertainty=missing, compact=true)
+        @test f(y, missing, missing; compact=false) == format_number(y; uncertainty=missing)
+    end
+    # A rule the caller names decides instead, with more digits or fewer.
+    @test f(x, x, x; max_sigdigits=5) == "65.896 (65.896–65.896)" && f(x, missing, missing; digits=3) == "65.896"
+    @test f(x, missing, missing; sigdigits=2) == "66" && f(x, missing, missing; max_sigdigits=15) == "65.8955342042589"
+    # A width beyond the largest Float64 sets none either.
+    @test f(0.0, -1e308, 1e308) == "0 (-1·10³⁰⁸ to 1·10³⁰⁸)"
+    # The exact numbers stay in the cell.
+    cell = repr("text/html", interval_cell(x, missing, missing))
+    @test HTMXObjects._html_text_content(cell) == "65.9" && contains(cell, "data-sort-value=\"65.89553420425894\"")
+end
+
 @testitem "a NaN in an interval is no value; an infinite bound is one" tags=[:unit] begin
     using HTMXObjects
     de = table_texts(:de)
@@ -520,6 +552,21 @@ end
             (120_000.0, -Inf, 150_000.0, (;)),
             (120_000.0, -Inf, Inf, (;)),
             (Inf, 1.0, 2.0, (;)),
+            (65.89553420425894, missing, missing, (;)),
+            (65.89553420425894, 65.89553420425894, 65.89553420425894, (;)),
+            (65.89553420425894, 61.2345, Inf, (;)),
+            (65.89553420425894, 65.89553420425894, 65.89553420425894, (; log=true)),
+            (65.89553420425894, 65.89553420425894, 65.89553420425894, (; max_sigdigits=5)),
+            (2.5, 2.5, nextfloat(2.5), (;)),
+            (4490.304489850998, missing, missing, (;)),
+            (22_430.123, missing, missing, (; compact=false)),
+            (76_234.567, 76_234.567, 76_234.567, (;)),
+            (263_456, 263_456, Inf, (;)),
+            (big(123_456), big(123_456), Inf, (; compact=false)),
+            (0.0912345678, 0.0012345678, Inf, (;)),
+            (3.12345e-5, missing, missing, (;)),
+            (2.23456e16, missing, missing, (;)),
+            (0.0, -1e308, 1e308, (;)),
             (big(12345) * big(10)^396, nothing, nothing, (; digits=3, max_sigdigits=4)),
         ]
         for (est, lo, hi, kw) in curated, (name, texts) in (("en", en), ("de", de))
@@ -557,6 +604,22 @@ end
         for x in num_xs, kw in num_opts, (name, texts) in (("en", en), ("de", de))
             x isa BigInt && haskey(kw, :percent) && continue
             add_num(x, name, texts; kw...)
+        end
+
+        # An estimate with its uncertainty: every rule and every kind of
+        # unusable uncertainty, then a sweep across sizes.
+        estimates = Any[(x, u) for x in num_xs for u in (1.2050013976236442, 0.0123, 70.2, 1235, 4.4e-16, 0, NaN, Inf, missing)]
+        append!(estimates, [(65.89553420425894, 5.2), (-8773.06227224518, 70.22618776810617), (-58_773, 1_235), (3.2, 0.14),
+                            (3.12345e-5, 2.1e-6), (0.4517, big(1)), (4490.304489850998, missing), (0.0912345678, 1e-14)])
+        for _ in 1:150
+            x = (rand(rng) - 0.5) * 10.0^rand(rng, -7:17)
+            push!(estimates, (x, rand(rng, Bool) ? abs(x) * 10.0^(-6 * rand(rng)) : missing))
+        end
+        for (x, u) in estimates, kw in ((;), (; percent=true), (; compact=true)), (name, texts) in (("en", en), ("de", de))
+            x isa BigInt && haskey(kw, :percent) && continue
+            # JSON has no NaN or infinity; those uncertainties are checked below.
+            u isa AbstractFloat && !isfinite(u) && (u = missing)
+            add_num(x, name, texts; uncertainty=u isa BigInt ? Int(u) : u, kw...)
         end
 
         # A table with custom German texts to verify DOM-element `texts` lookup.
@@ -622,6 +685,14 @@ end
                 checks.push(throws(() => htmxoFormatNumber(0.45, {percent: true, compact: true})));
                 checks.push(throws(() => htmxoFormatNumber(1, {digits: 1, sigdigits: 2})));
                 checks.push(throws(() => htmxoFormatNumber(1, {bogus: 1})));
+                // An uncertainty named without a value sets no digits; it is never read as left out.
+                const est = u => htmxoFormatNumber(65.89553420425894, {uncertainty: u, texts: 'en'});
+                checks.push([undefined, null, NaN, Infinity, 0, -0, 1e-14].every(u => est(u) === '65.9') && est(1.2) === '65.9' && est(12n) === '66');
+                checks.push(htmxoFormatNumber(65.89553420425894, {texts: 'en'}) === '65.89553420425894');
+                checks.push([-1, -Infinity, -1n, true, '1'].every(u => throws(() => est(u))));
+                checks.push(throws(() => htmxoFormatNumber(1, {uncertainty: 0.1, digits: 1})));
+                checks.push(throws(() => htmxoFormatNumber(1, {uncertainty: undefined, sigdigits: 2})));
+                checks.push(throws(() => htmxoFormatNumber(0.4, {uncertainty: 0.1, percent: true, compact: true})));
                 checks.push(throws(() => htmxoFormatNumber(true)));
                 checks.push(throws(() => htmxoFormatNumber('1')));
                 checks.push(throws(() => htmxoTableTexts('fr')));
