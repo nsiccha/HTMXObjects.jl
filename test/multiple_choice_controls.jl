@@ -77,6 +77,11 @@ end
         chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
         isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires Chrome")
         route!(MultipleChoicePage(); operation_policy=:blocking)
+        long = [(value="x$i", label="Option #$i", disabled=i == 350) for i in 1:500]
+        answer = repr("text/html", choice_options(long))
+        extra = h.form(choice_list((; extra=["x500", "x1"]), "/long"; multiple=true, required=true),
+            h.div("First"; id="first", HTMXObjects._show_when_attrs((:extra, ==, "x1"))...);
+            id="extra", class="htmxo-semantic-inputs")
         assets = Dict("/test-assets/htmx.min.js" => read(HTMXObjects._vendor_file(:htmx), String),
             "/test-assets/_hyperscript.min.js" => read(HTMXObjects._vendor_file(:hyperscript), String))
         receipt = Channel{String}(1)
@@ -136,6 +141,41 @@ end
             const url = new URL(location.href);
             check(!url.searchParams.has('quantities') && url.searchParams.getAll('__htmxo_empty').includes('quantities'), 'empty address');
             check(!url.searchParams.has('states') && url.searchParams.getAll('__htmxo_empty').includes('states'), 'empty boolean vector address');
+            const form = document.getElementById('extra'), field = form.querySelector('button');
+            const sent = () => new FormData(form).getAll('extra').join();
+            const filter = text => {
+              const s = form.querySelector('input[type="search"]');
+              s.value = text;
+              s.dispatchEvent(new Event('input', {bubbles:true}));
+            };
+            const set = values => {
+              const t = document.createElement('template');
+              t.dataset.htmxoSetInputs = JSON.stringify({extra:values});
+              document.body.appendChild(t);
+              t.dispatchEvent(new Event('htmx:load', {bubbles:true}));
+            };
+            field.click();
+            set(['x500', 'x1', 'x405']);
+            await until(() => form.querySelector('.htmxo-choice-loading').hidden, 'long list');
+            check(sent() === 'x1,x405,x500' && form.checkValidity(), 'set while loading in answer order');
+            filter('#405');
+            form.querySelector('input[value="x405"]').click();
+            check(sent() === 'x1,x500' && form.querySelector(':popover-open'), 'keep offscreen boxes');
+            filter('absent');
+            check(form.querySelectorAll('input[type="checkbox"]').length < 10, 'only retained boxes');
+            set(['x430', 'x103']);
+            await until(() => sent() === 'x103,x430', 'set unseen choices');
+            check(field.title === '2 selected: Option #103, Option #430' &&
+                  document.getElementById('first').hidden, 'summary and condition');
+            set([]);
+            check(!form.checkValidity() && new FormData(form).get('__htmxo_empty') === 'extra',
+                  'required and explicit empty');
+            filter('#350');
+            form.querySelector('input[value="x350"]').click();
+            check(!sent(), 'disabled');
+            form.reset();
+            await until(() => sent() === 'x1,x500' && form.checkValidity() &&
+                field.title === '2 selected: Option #1, Option #500', 'restore defaults');
             sessionStorage.setItem('empty', '1'); location.reload();
           } catch (error) {
             await fetch('/complete?status=' + encodeURIComponent(String(error)));
@@ -149,10 +189,11 @@ end
             if path == "/"
                 content = String(dispatch(:GET, req.target; headers=["HX-Request" => "true"]).body)
                 return HTTP.Response(200, ["Content-Type" => "text/html"], repr("text/html",
-                    htmx(Raw(content), driver; assets="/test-assets", sse_version=nothing,
+                    htmx(Raw(content), extra, driver; assets="/test-assets", sse_version=nothing,
                         ws_version=nothing, preload_version=nothing, pico_version=nothing,
                         feedback=false, compose=false, overlay=false)))
             end
+            path == "/long" && return HTTP.Response(200, ["Content-Type" => "text/html"], answer)
             haskey(assets, path) && return HTTP.Response(200, ["Content-Type" => "application/javascript"], assets[path])
             path == "/favicon.ico" && return HTTP.Response(204)
             if path == "/complete"
