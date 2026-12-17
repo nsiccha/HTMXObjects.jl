@@ -48230,6 +48230,12 @@ fieldset[data-htmxo-checkbox-group] > label:has(> input:disabled) {
     opacity: .5;
     cursor: not-allowed;
 }
+/* The help text and the fault message of a checkbox or a switch start below
+   what they follow. Pico pulls every `small` after a field up, to take back the
+   margin under a text field, but a box has no such margin, so the note covered
+   the last line of the box's label (text between the two does not stop `+`).
+   UNLAYERED: so is Pico's rule. */
+input[type="checkbox"] + :is(.htmxo-help, .htmxo-field-error) { margin-top: 0; }
 /* A switch (`cinput(…; switch=true)`, and the `Bool` control of a form that
    applies a change at once): Pico draws the box as a switch, and its "on"
    track takes the text colour with a knob in the page colour, as a chosen
