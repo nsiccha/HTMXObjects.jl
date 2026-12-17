@@ -32367,12 +32367,21 @@ function htmxoAbsNumber(v) {
 }
 // `_compact_power`: the unit (3, 6, 9 or 12) of ±0.d × 10^point; 0 below 1,000.
 function htmxoCompactPower(point) { return point <= 3 ? 0 : Math.min(3 * Math.floor((point - 1) / 3), 12); }
-// `_compact_round`: v rounded for the unit 10^u as `f` says (`null`: every
-// digit; `kind`: interval rounding rules; else `{sigdigits, digits}` or two
-// significant digits that never cut a whole unit), as [negative, digits, point,
-// place] (`place` null: as they are).
+// `_sets_digits`: whether the spread u of a number of size x sets its digits.
+function htmxoSetsDigits(u, x) { return isFinite(u) && u > 1e-12 * Math.abs(x); }
+// `_DEFAULT_DIGITS`: the rounding of a number nothing sets the digits of.
+function htmxoDefaultRounding() { return {kind: 'default', k: 3}; }
+// `_default_round`: v to k significant digits, never cutting a whole unit 10^u.
+function htmxoDefaultRound(v, k, u) {
+    const [negative, ds, point] = htmxoShortestDigits(v);
+    return [negative].concat(htmxoLimitIntervalDigits(ds, point, point <= -4 || point >= 16 ? k : Math.max(k, point - u)));
+}
+// `_compact_round`: v rounded for the unit 10^u as `f` says (`kind`: the
+// rounding rules of an interval or an uncertainty; else `{sigdigits, digits}`
+// or two significant digits that never cut a whole unit), as [negative,
+// digits, point, place] (`place` null: as they are).
 function htmxoCompactRound(v, f, u) {
-    if (f === null) return htmxoShortestDigits(v).concat([null]);
+    if (f.kind === 'default') return htmxoDefaultRound(v, f.k, u).concat([null]);
     if (f.kind === 'capped') {
         const [neg, rawDs, rawPoint] = htmxoShortestDigits(v);
         const [ds, point] = htmxoLimitIntervalDigits(rawDs, rawPoint, f.place === null ? f.k : rawPoint - f.place);
@@ -32450,9 +32459,10 @@ function htmxoPercentValue(x, integer) {
     return ds ? Number((negative ? '-' : '') + '0.' + ds + 'e' + (point + 2)) : 0;
 }
 // `format_number`: the number `x` (`integer` when it is a Julia integer) with
-// `f.digits` or `f.sigdigits`, `f.percent` and `f.compact` (`f.below`: the
-// decimals of its default below `compact_from`), in the language of `f.texts`
-// (`decimal`, `thousands`, `minus`, `percent`, the `compact_` texts).
+// `f.digits` or `f.sigdigits` (or `f.kind`: the rounding its uncertainty
+// sets), `f.percent` and `f.compact` (`f.below`: the decimals of its default
+// below `compact_from`), in the language of `f.texts` (`decimal`,
+// `thousands`, `minus`, `percent`, the `compact_` texts).
 function htmxoNumberText(x, f, integer) {
     const t = f.texts || htmxoTableTextsDefault, minus = t.minus;
     if (x === null || x === undefined) return '–';
@@ -32461,12 +32471,14 @@ function htmxoNumberText(x, f, integer) {
     if (x === Infinity || x === -Infinity) return (x < 0 ? minus : '') + '∞';
     if (f.percent) x = htmxoPercentValue(x, integer);
     if (f.compact) {
-        const c = htmxoCompactValues([x], f, t.compact_from);
+        const c = htmxoCompactValues([x], f.kind === 'default' ? {} : f, t.compact_from);
         if (c) return htmxoCompactText(c[0][0], c[1], t, true);
-        f = htmxoCompactPlain(f);
+        if (!f.kind) f = htmxoCompactPlain(f);
     }
     let s;
-    if (integer && !f.sigdigits) {
+    if (f.kind) {
+        s = htmxoIntervalNumber(x, t, f);
+    } else if (integer && !f.sigdigits) {
         const neg = typeof x === 'bigint' ? x < 0n : x < 0;
         const abs = typeof x === 'bigint' ? (neg ? -x : x).toString() : String(Math.abs(x));
         s = (neg ? minus : '') + htmxoGrouped(abs, t.thousands);
@@ -32560,7 +32572,7 @@ function htmxoCheckBool(v, name, who) {
     return v;
 }
 function htmxoFormatNumber(x, opts) {
-    const o = htmxoCheckPlainOptions(opts, ['texts', 'digits', 'sigdigits', 'percent', 'compact'], 'htmxoFormatNumber');
+    const o = htmxoCheckPlainOptions(opts, ['texts', 'digits', 'sigdigits', 'uncertainty', 'percent', 'compact'], 'htmxoFormatNumber');
     if (x !== null && x !== undefined) {
         if (typeof x === 'boolean') throw new TypeError('htmxoFormatNumber: ' + x + ' is a boolean, not a number');
         if (typeof x !== 'number' && typeof x !== 'bigint')
@@ -32570,12 +32582,27 @@ function htmxoFormatNumber(x, opts) {
     const sigdigits = o.sigdigits === undefined || o.sigdigits === null ? null : htmxoCheckIntRange(o.sigdigits, 'sigdigits', 1, 15, 'htmxoFormatNumber');
     if (digits !== null && sigdigits !== null)
         throw new RangeError('htmxoFormatNumber: give digits or sigdigits, not both');
+    const estimate = Object.prototype.hasOwnProperty.call(o, 'uncertainty');
+    if (estimate && (digits !== null || sigdigits !== null))
+        throw new RangeError('htmxoFormatNumber: give uncertainty or digits/sigdigits, not both');
+    const u = estimate ? htmxoUncertaintyValue(o.uncertainty) : null;
     const percent = o.percent === undefined || o.percent === null ? false : htmxoCheckBool(o.percent, 'percent', 'htmxoFormatNumber');
     const compact = o.compact === undefined || o.compact === null ? false : htmxoCheckBool(o.compact, 'compact', 'htmxoFormatNumber');
     if (percent && compact)
         throw new RangeError('htmxoFormatNumber: give compact or percent, not both');
     const texts = htmxoTableTexts(o.texts);
-    return htmxoNumberText(x, {texts, digits, sigdigits, percent, compact}, typeof x === 'bigint');
+    const rounding = !estimate ? {digits, sigdigits} :
+        u !== null && x !== null && x !== undefined && htmxoSetsDigits(u, Number(x)) ?
+            {kind: 'place', p: htmxoDecade(u) - 1 + (percent ? 2 : 0)} : htmxoDefaultRounding();
+    return htmxoNumberText(x, Object.assign({texts, percent, compact}, rounding), typeof x === 'bigint');
+}
+// `_uncertainty_value`: the uncertainty as a number, null for none.
+function htmxoUncertaintyValue(u) {
+    if (u === null || u === undefined) return null;
+    if (typeof u !== 'number' && typeof u !== 'bigint')
+        throw new TypeError('htmxoFormatNumber: expected a number, null or undefined as the uncertainty; got ' + typeof u);
+    if (u < 0) throw new RangeError('htmxoFormatNumber: the uncertainty must not be negative, got ' + u);
+    return Number(u);
 }
 function htmxoIntervalValue(v) {
     if (v === null || v === undefined) return null;
@@ -32602,7 +32629,11 @@ function htmxoIntervalNumber(v, t, rounding) {
     if (v === null || v === undefined) return '–';
     if (typeof v === 'number' && !isFinite(v)) return htmxoNumberText(v, {texts: t}, false);
     const integer = typeof v === 'bigint';
-    if (rounding === null) return htmxoNumberText(v, {texts: t}, integer);
+    if (rounding.kind === 'default') {
+        if (integer) return htmxoNumberText(v, {texts: t}, true);
+        const [neg, ds, point] = htmxoDefaultRound(v, rounding.k, 0);
+        return htmxoDigitsText(neg, ds, point, t.decimal, t.thousands, point <= -4 || point >= 16, t.minus);
+    }
     if (rounding.kind === 'fixed') return htmxoNumberText(v, {texts: t, digits: rounding.k}, integer);
     if (rounding.kind === 'sig') return htmxoNumberText(v, {texts: t, sigdigits: rounding.k}, integer);
     if (rounding.kind === 'place') {
@@ -32641,7 +32672,8 @@ function htmxoFormatInterval(estimate, lower, upper, opts) {
     let rounding = null;
     if (digits !== null) rounding = {kind: 'fixed', k: digits};
     else if (sigdigits !== null) rounding = {kind: 'sig', k: sigdigits};
-    else if (lo !== null && hi !== null && htmxoIsFiniteNumber(lo) && htmxoIsFiniteNumber(hi) && lo !== hi && Number(lo) !== Number(hi)) {
+    else if (lo !== null && hi !== null && htmxoIsFiniteNumber(lo) && htmxoIsFiniteNumber(hi) &&
+        htmxoSetsDigits(Number(hi) - Number(lo), Math.max(Math.abs(Number(lo)), Math.abs(Number(hi))))) {
         const lof = Number(lo), hif = Number(hi);
         if (!log) {
             rounding = {kind: 'place', p: htmxoDecade(hif - lof) - (width_digits - 1)};
@@ -32653,10 +32685,10 @@ function htmxoFormatInterval(estimate, lower, upper, opts) {
         }
     }
     const alone = lo === null || hi === null;
-    const displayRounding = max_sigdigits === null ? rounding :
+    const displayRounding = max_sigdigits === null ? (rounding === null ? htmxoDefaultRounding() : rounding) :
         htmxoCapIntervalRounding(rounding, max_sigdigits, alone ? [est] : [est, lo, hi]);
     const c = compact ?
-        htmxoCompactValues(alone ? [est] : [est, lo, hi], alone ? (displayRounding === null ? {} : displayRounding) : displayRounding, t.compact_from) :
+        htmxoCompactValues(alone ? [est] : [est, lo, hi], alone && displayRounding.kind === 'default' ? {} : displayRounding, t.compact_from) :
         null;
     let estText, loText, hiText;
     if (c !== null) {
@@ -34028,13 +34060,22 @@ end
 struct _FixedDigits; k::Int; end
 struct _SigDigits; k::Int; end
 
+# How a number is rounded when nothing says how precise it is: its
+# `uncertainty`, or the interval it is written with, sets no digits. `k`
+# significant digits that never cut a whole unit (4,490.3 is 4,490), and an
+# integer in full. Three, so a table never shows every digit of a Float64
+# (decision `0ucanog`). `htmxoDefaultRounding` is the same in the browser.
+struct _DefaultDigits; k::Int; end
+const _DEFAULT_DIGITS = _DefaultDigits(3)
+
 # How `compact = true` rounds a number when the call names no `digits` or
 # `sigdigits`: two significant digits that never cut a whole unit ("76 Tsd.",
 # "263 Tsd.", "1,7 Mio."), the default of RegionExplorer's `de_compact`
 # (decision `0okiig0`). Below `compact_from` the number is written as `below`
-# rounds it: every digit (`nothing`), or whole for a group summary.
+# rounds it: every digit (`nothing`), whole for a group summary, or
+# `_DEFAULT_DIGITS` for an estimate without a usable uncertainty.
 struct _CompactDigits
-    below::Union{Nothing,_FixedDigits}
+    below::Union{Nothing,_FixedDigits,_DefaultDigits}
 end
 
 # A rounding written in compact units: `nothing` (every digit), `_FixedDigits`
@@ -34474,6 +34515,7 @@ _summary_rounding_fields(c::_Compact) = (; compact=true, _summary_rounding_field
 
 """
     format_number(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false) -> String
+    format_number(x; uncertainty, texts=table_texts(), percent=false, compact=false) -> String
 
 Format a number using the decimal mark, grouping and rounding rules of the selected table language.
 
@@ -34496,6 +34538,31 @@ writes `0,156`, `1.234.567` and `3,81·10⁻⁵`; the default English texts writ
 - `digits=k` (0 to 10) writes exactly `k` decimals, halves away from zero:
   `0.15623` writes `0,16` with `digits=2`. It never switches to a power of
   ten.
+
+- `uncertainty=u` writes an estimate with the digits its uncertainty
+  supports, for a table that shows the two in separate columns: a mean beside
+  its standard deviation, a sum beside its standard error. `x` is rounded at
+  the second significant digit of `u`, halves away from zero, and written with
+  every decimal of that place, as [`format_interval`](@ref) rounds at its
+  interval's width:
+
+  | `x` | `u` | written |
+  | --- | --- | --- |
+  | `65.89553420425894` | `1.2050013976236442` | `65.9` |
+  | `-8773.06227224518` | `70.22618776810617` | `-8,773` |
+  | `-58_773` | `1_235` | `-58,800` |
+  | `3.2` | `0.14` | `3.20` |
+
+  Write the uncertainty's own column the same way, `format_number(u;
+  uncertainty=u)`: `1.2`, `70`, `1,200`. Any measure of spread in the unit of
+  `x` will do. An uncertainty that is `missing`, `nothing`, `NaN`, infinite or
+  zero, or at most 10⁻¹² of `x` (the rounding error in the standard deviation
+  of a constant), sets no digits: `x` then keeps three significant digits and
+  every whole unit, `65.9`, `0.0912` and `4,490`, and an integer is written in
+  full. A negative uncertainty throws, and so does one given together with
+  `digits` or `sigdigits`. With `percent=true`, `u` is a share as `x` is:
+  `0.4517` with `0.0123` writes `45.2%`. Where an estimate has an interval,
+  show the two in one cell instead ([`IntervalEstimate`](@ref)).
 
 - `percent=true` writes the share `x` as a percent: `0.45` writes `45%` with
   the default English texts and `45 %` with `table_texts(:de)` (their
@@ -34529,7 +34596,10 @@ page whose results the browser computes.
 **In browser scripts:** every [`htmx`](@ref) page shell (and
 [`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes
 `htmxoFormatNumber(x, options)` and `htmxoTableTexts(source, overrides)` with
-the same rules and option names (`{texts, digits, sigdigits, percent, compact}`).
+the same rules and option names (`{texts, digits, sigdigits, uncertainty, percent, compact}`).
+There `uncertainty` counts as given whenever the option is named, so
+`{uncertainty: row.se}` writes three digits, not every digit, where `row.se` is
+`undefined` or `null`.
 When `options.texts` is omitted, the language follows the page's `<html lang>`
 (`"de"` / `"de-*"` → German, else English); pass `'en'`, `'de'`, a DOM element
 inside a table, or an overrides object (or `htmxoTableTexts('de', {...})`) to
@@ -34546,15 +34616,22 @@ value. Unlike [`fmt_number`](@ref), which shortens a number with an English
 unit suffix (`1.5K`), `format_number` writes the number itself.
 """
 format_number(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-              sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false) =
-    _format_number(_number_value(x), texts, _number_format_rounding(digits, sigdigits, percent, compact), percent)
+              sigdigits::Union{Nothing,Integer}=nothing, uncertainty=_NotGiven(), percent::Bool=false, compact::Bool=false) =
+    let v = _number_value(x)
+        _format_number(v, texts, _estimate_rounding(v, uncertainty, digits, sigdigits, percent, compact), percent)
+    end
+
+# No `uncertainty` was passed. `nothing` and `missing` are uncertainties a
+# caller passes on from its data, so they cannot say it.
+struct _NotGiven end
 
 """
     number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false, attrs...)
+    number_cell(x; uncertainty, texts=table_texts(), percent=false, compact=false, attrs...)
 
 Render a numeric table cell with localized display text and its unformatted value for sorting and export.
 
-A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, percent, compact)`
+A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, uncertainty, percent, compact)`
 (see [`format_number`](@ref)) and keeps the exact value of `x` twice (the
 share itself under `percent=true`, `0.45` for `45%`):
 
@@ -34564,6 +34641,13 @@ share itself under `percent=true`, `0.45` for `45%`):
   shown text (`3.81e-5`, not `3,81·10⁻⁵`), so a spreadsheet or R/Python reads a
   number.
 
+An estimate and its uncertainty in two columns, both with the digits the
+uncertainty supports (`65.9` beside `1.2`):
+
+```julia
+h.tr(h.td(p.name), number_cell(p.mean; uncertainty=p.sd), number_cell(p.sd; uncertainty=p.sd))
+```
+
 `missing` and `nothing` show `–`, with no sort value and an empty CSV field.
 `attrs` are further attributes of the `<td>`. [`render_table`](@ref) and the
 master cells of [`master_detail_table`](@ref) make a float this cell by
@@ -34572,8 +34656,8 @@ pass the table's `texts` to cells you build for
 [`sortable_table`](@ref).
 """
 number_cell(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
-            sigdigits::Union{Nothing,Integer}=nothing, percent::Bool=false, compact::Bool=false, attrs...) =
-    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, percent, compact), attrs)
+            sigdigits::Union{Nothing,Integer}=nothing, uncertainty=_NotGiven(), percent::Bool=false, compact::Bool=false, attrs...) =
+    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, uncertainty, percent, compact), attrs)
 _number_cell(::Nothing, text, attrs) = h.td(; data_htmxo_number="", attrs...)(text)
 _number_cell(x, text, attrs) = let key = _number_key(x)
     h.td(; data_sort_value=key, data_htmxo_number=key, attrs...)(text)
@@ -34673,6 +34757,18 @@ _format_finite(x::AbstractFloat, texts, r::_SigDigits) = let (negative, ds, poin
 end
 _format_finite(x::AbstractFloat, texts, ::Nothing) = let (negative, ds, point) = _shortest_digits(x)
     _format_digits(negative, ds, point, texts.decimal, texts.thousands, _float_sci(point); texts.minus)
+end
+_format_finite(x::Integer, texts, ::_DefaultDigits) = _format_finite(x, texts, nothing)
+_format_finite(x::AbstractFloat, texts, r::_DefaultDigits) = let (negative, ds, point) = _default_round(x, r, 0)
+    _format_digits(negative, ds, point, texts.decimal, texts.thousands, _float_sci(point); texts.minus)
+end
+# `v` rounded as `_DefaultDigits` says when it is written in the unit 10^u
+# (0: in full), where no whole unit is cut. A power of ten has none to cut.
+# `htmxoDefaultRound` is the same in the browser.
+function _default_round(v, r::_DefaultDigits, u::Int)
+    negative, ds, point = _shortest_digits(v)
+    ds, point = _limit_interval_digits(ds, point, _float_sci(point) ? r.k : max(r.k, point - u))
+    (negative, ds, point)
 end
 
 # A share as a percent: 100x, filled into the `percent` text; a value that is
@@ -34927,7 +35023,8 @@ where a single [`format_number`](@ref) is written in full unless asked.
   `1.000 (1.000–1.000)`, while `1.7 (1.3–2.7)` keeps its coarser precision.
   With width-based rounding or `digits`, all three numbers share the place
   needed by the largest displayed magnitude. With `log=true`, `sigdigits`,
-  or no width to set the precision, the limit applies to each number.
+  or no width to set the precision, the limit applies to each number; in the
+  last case it replaces the three digits below.
 
 An [`IntervalEstimate`](@ref) keeps these options itself, and
 `format_interval(x)` writes it with them. A keyword given in the call replaces
@@ -34937,17 +35034,25 @@ log = true); digits = 1)` is `0.5 (0.0–3.1)`. The cap can be changed independe
 
 A number below 10⁻⁴ or from 10¹⁶ up is written as a power of ten
 (`1.20·10⁻⁵`), as `format_number` writes it, unless a unit writes it. Without
-both bounds the estimate is written alone (`format_number`'s digits, since
-there is no width; compact, `format_number(x; compact = true)`'s); without
-an estimate it is `–`. A `NaN` is no value, as `missing` is, the way a
-computation that returns numbers only says "none":
-`format_interval(5.0, NaN, NaN; texts = table_texts(:de))` is `5`, and a `NaN`
-estimate is `–`. An infinite bound is a value, an interval open at that end:
-`120 (80–∞)`. An interval of width zero, or with an infinite bound, sets no
-digits either. A negative number is written with the `minus` of
-`texts`, as `format_number` writes it: `-0.42` in English, `−0,42` (U+2212)
-in German. A negative bound changes the dash to a word (`-5 (-8 to -2)`,
-German `−5 (−8 bis −2)`): the `interval` and `interval_signed` texts.
+both bounds the estimate is written alone; without an estimate it is `–`. A
+`NaN` is no value, as `missing` is, the way a computation that returns numbers
+only says "none": `format_interval(5.0, NaN, NaN; texts = table_texts(:de))`
+is `5`, and a `NaN` estimate is `–`. An infinite bound is a value, an interval
+open at that end: `120 (80–∞)`.
+
+Without a finite width to set the digits, each number keeps three significant
+digits and every whole unit, as [`format_number`](@ref) writes an estimate
+whose `uncertainty` sets none: `65.89553420425894` is `65.9` without bounds,
+`65.9 (65.9–65.9)` with both bounds equal to it, and `65.9 (61.2–∞)` with an
+upper bound of `Inf`. The same holds for a width of at most 10⁻¹² of the
+bounds, which is rounding error. In full, an integer keeps every digit. A
+compact estimate without bounds is written as `format_number(x; compact =
+true)` writes it from `compact_from` on: `22k`.
+
+A negative number is written with the `minus` of `texts`, as `format_number`
+writes it: `-0.42` in English, `−0,42` (U+2212) in German. A negative bound
+changes the dash to a word (`-5 (-8 to -2)`, German `−5 (−8 bis −2)`): the
+`interval` and `interval_signed` texts.
 
 **In browser scripts:** every [`htmx`](@ref) page shell (and
 [`master_detail_js`](@ref) / [`sortable_table_js`](@ref)) exposes the same
@@ -34970,7 +35075,7 @@ function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_
                          compact::Union{Nothing,Bool}=nothing)
     rounding = _interval_rounding(lo, hi, _interval_options(x, width_digits, log, digits, sigdigits)..., "format_interval")
     display_rounding = if isnothing(max_sigdigits)
-        rounding
+        something(rounding, _DEFAULT_DIGITS)
     else
         _check_interval_cap(max_sigdigits, "format_interval")
         visible = isnothing(lo) || isnothing(hi) ? (est,) : (est, lo, hi)
@@ -34983,7 +35088,7 @@ function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_
     # the digits the rounding above keeps. An estimate alone rounds as
     # `format_number(x; compact = true)` does without `digits`.
     c = something(compact, x.compact) ?
-        _compact_values(alone ? (est,) : (est, lo, hi), alone ? something(display_rounding, _CompactDigits(nothing)) : display_rounding, texts) :
+        _compact_values(alone ? (est,) : (est, lo, hi), alone ? _compact_alone(display_rounding) : display_rounding, texts) :
         nothing
     if !isnothing(c)
         rounded, u = c
@@ -35011,8 +35116,9 @@ _interval_options(x::IntervalEstimate, width_digits, log, digits, sigdigits) =
 
 # How the numbers of an interval are rounded: the caller's `digits` or
 # `sigdigits`; else at the decimal place its width sets (`_PlaceDigits`), or
-# with `log` to the significant digits its ratio sets; `nothing` (every digit)
-# without a finite, nonzero width. `who` names the caller in what it refuses.
+# with `log` to the significant digits its ratio sets; `nothing` without a
+# width that sets digits (`_sets_digits`). `who` names the caller in what it
+# refuses.
 struct _PlaceDigits; p::Int; end
 function _interval_rounding(lo, hi, width_digits, log, digits, sigdigits, who)
     1 <= width_digits <= _MAX_SIGDIGITS || throw(ArgumentError(string(
@@ -35022,11 +35128,42 @@ function _interval_rounding(lo, hi, width_digits, log, digits, sigdigits, who)
     log && !isnothing(rounding) && throw(ArgumentError(
         "$who: give log=true or digits/sigdigits, not both"))
     isnothing(rounding) || return rounding
-    (isnothing(lo) || isnothing(hi) || !isfinite(lo) || !isfinite(hi) || hi == lo) && return nothing
-    log || return _PlaceDigits(_decade(Float64(hi) - Float64(lo)) - (width_digits - 1))
+    (isnothing(lo) || isnothing(hi) || !isfinite(lo) || !isfinite(hi)) && return nothing
+    width = Float64(hi) - Float64(lo)
+    _sets_digits(width, max(abs(Float64(lo)), abs(Float64(hi)))) || return nothing
+    log || return _PlaceDigits(_decade(width) - (width_digits - 1))
     lo > 0 || throw(ArgumentError(string(who, ": log=true is for positive quantities; the lower bound is ", lo)))
     _SigDigits(clamp(width_digits - 1 - _decade(log10(Float64(hi) / Float64(lo))), 1, _MAX_SIGDIGITS))
 end
+
+# Whether the spread `u` of a number of size `x` sets its digits: finite, and
+# more than the rounding error of computing it (the standard deviation of a
+# constant comes out near 10⁻¹⁶ of it, not zero). `htmxoSetsDigits` asks the
+# same in the browser.
+_sets_digits(u::Float64, x::Float64) = isfinite(u) && u > 1e-12 * abs(x)
+
+# How `format_number` rounds the estimate `x`: at the second significant digit
+# of its `uncertainty`, the place `_interval_rounding` takes from a width, or
+# to `_DEFAULT_DIGITS` where that sets none. Without one, as
+# `_number_format_rounding` says. A percent is 100x, so its place is two up.
+_estimate_rounding(x, ::_NotGiven, digits, sigdigits, percent::Bool, compact::Bool) =
+    _number_format_rounding(digits, sigdigits, percent, compact)
+function _estimate_rounding(x, uncertainty, digits, sigdigits, percent::Bool, compact::Bool)
+    isnothing(digits) && isnothing(sigdigits) || throw(ArgumentError(
+        "format_number: give uncertainty or digits/sigdigits, not both"))
+    u = _uncertainty_value(uncertainty)
+    rounding = !isnothing(u) && !isnothing(x) && _sets_digits(u, Float64(x)) ?
+        _PlaceDigits(_decade(u) - 1 + (percent ? 2 : 0)) : _DEFAULT_DIGITS
+    _compact_rounding(compact ? _compact_alone(rounding) : rounding, percent, compact, "format_number")
+end
+_uncertainty_value(::Union{Nothing,Missing}) = nothing
+function _uncertainty_value(u::Real)
+    u isa Bool && throw(ArgumentError("format_number: the uncertainty $u is a Bool, not a number"))
+    u < 0 && throw(ArgumentError("format_number: the uncertainty must not be negative, got $u"))
+    Float64(u)
+end
+_uncertainty_value(u) = throw(ArgumentError(string(
+    "format_number: expected a real number, missing or nothing as the uncertainty; got ", repr(u))))
 
 function _check_interval_cap(cap, who)
     isnothing(cap) || 1 <= cap <= _MAX_SIGDIGITS || throw(ArgumentError(
@@ -35079,8 +35216,8 @@ function _format_interval_number(v, texts, cap::_CappedDigits)
     end
     _format_digits(negative, digits, point, texts.decimal, texts.thousands, v isa AbstractFloat && _float_sci(point); texts.minus)
 end
-_format_interval_number(v::Real, texts, r::_PlaceDigits) =
-    isfinite(v) ? _format_place(Float64(v), r.p, texts) : _format_number(v, texts, nothing)
+_format_finite(x::Integer, texts, r::_PlaceDigits) = _format_place(Float64(x), r.p, texts)
+_format_finite(x::AbstractFloat, texts, r::_PlaceDigits) = _format_place(Float64(x), r.p, texts)
 
 # `x` rounded at the decimal place 10^p (p < 0: a decimal), halves away from
 # zero, as `(negative, digits, point)` like `_round_sig`.
@@ -35127,13 +35264,18 @@ end
 
 # `format_number`'s rounding with `compact` and `percent`: `who` names the
 # caller in what it refuses.
-function _number_format_rounding(digits, sigdigits, percent::Bool, compact::Bool, who="format_number")
-    rounding = _number_rounding(digits, sigdigits, who)
+_number_format_rounding(digits, sigdigits, percent::Bool, compact::Bool, who="format_number") =
+    _compact_rounding(_number_rounding(digits, sigdigits, who), percent, compact, who)
+function _compact_rounding(rounding, percent::Bool, compact::Bool, who)
     compact || return rounding
     percent && throw(ArgumentError(string(who, ": compact writes a large number in thousands or ",
         "millions and a percent is a share; give compact or percent, not both")))
     _Compact(something(rounding, _CompactDigits(nothing)))
 end
+# How a single estimate is rounded for a compact text: one nothing sets the
+# digits of takes compact's own two from `compact_from` on.
+_compact_alone(r) = r
+_compact_alone(r::_DefaultDigits) = _CompactDigits(r)
 
 # The power of ten (3, 6, 9 or 12) of the unit of ±0.d × 10^point: thousands
 # from 1.000 (point 4) on, at most trillions; 0 below 1.000.
@@ -35142,7 +35284,7 @@ _compact_power(point::Int) = point <= 3 ? 0 : min(3 * fld(point - 1, 3), 12)
 # `v` (finite) rounded as `rounding` says when it is written in the unit
 # 10^u, as `(negative, digits, point, place)`: written with every decimal
 # down to 10^place, or with its digits as they are for `place = nothing`.
-_compact_round(v, ::Nothing, u) = (_shortest_digits(v)..., nothing)
+_compact_round(v, r::_DefaultDigits, u) = (_default_round(v, r, u)..., nothing)
 _compact_round(v, r::_SigDigits, u) = (_round_sig(Float64(v), r.k)..., nothing)
 _compact_round(v, r::_PlaceDigits, u) = (_round_place(Float64(v), r.p)..., r.p)
 _compact_round(v, r::_FixedDigits, u) = (_round_place(Float64(v), -r.k)..., -r.k)

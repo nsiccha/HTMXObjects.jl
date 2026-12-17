@@ -61,6 +61,55 @@
     @test_throws ArgumentError f("1.5")
 end
 
+@testitem "format_number rounds an estimate at the digits its uncertainty supports" tags=[:unit] begin
+    using HTMXObjects
+    de = table_texts(:de)
+    f(x, u; kw...) = format_number(x; uncertainty=u, kw...)
+    # The second significant digit of the uncertainty, every decimal of that
+    # place kept (snag format-number-ca-3e563b74, decision `0ucanog`).
+    @test f(65.89553420425894, 1.2050013976236442) == "65.9" && f(65.89553420425894, 1.2050013976236442; texts=de) == "65,9"
+    @test f(-8773.06227224518, 70.22618776810617) == "-8,773" && f(-8773.06227224518, 70.22618776810617; texts=de) == "−8.773"
+    @test f(65.89553420425894, 5.2) == "65.9" && f(3.2, 0.14) == "3.20" && f(3.12345e-5, 2.1e-6) == "3.12·10⁻⁵"
+    # Above the units too, for an integer as for a float, halves away from zero.
+    @test f(-58_773, 1_235) == f(-58_773.0, 1_235.0) == "-58,800" && f(250, 1_000) == "300" && f(5, 0.12) == "5.00"
+    @test f(0.004, 123) == "0" && f(0.0, 0.5) == "0.00"
+    # The uncertainty's own column.
+    @test [f(u, u) for u in (1.2050013976236442, 70.22618776810617, 1235, 0.5)] == ["1.2", "70", "1,200", "0.50"]
+    # The place `format_interval` takes from a width of the same size.
+    for (x, u) in ((22.3, 21.1), (3.2, 0.53), (0.523, 0.351), (22_430, 1_810), (-5.2, 5.8))
+        @test startswith(format_interval(x, x - u / 2, x + u / 2; compact=false), f(x, u) * " (")
+    end
+    # With a percent, both are shares; compact moves the decimal point only.
+    @test f(0.4517, 0.0123; percent=true) == "45.2%" && f(0.4517, 0.0123; percent=true, texts=de) == "45,2\u00a0%"
+    @test f(1_682_946.0, 23_000; compact=true) == "1.683M" && f(4_200.4, 23; compact=true) == "4,200"
+    # No usable uncertainty: three significant digits, whole units never cut,
+    # integers in full. The last is the standard deviation of a constant.
+    for u in (missing, nothing, NaN, 0, 0.0, -0.0, Inf, 1e-14)
+        @test f(65.89553420425894, u) == "65.9" && f(4490.304489850998, u) == "4,490" && f(0.0912345678, u) == "0.0912"
+    end
+    @test f(617.8968493209208, missing) == "618" && f(12.5, missing) == "12.5" && f(2.0, missing) == "2" && f(0.0, missing) == "0"
+    @test f(1_234_567, missing) == "1,234,567" && f(1234567.8, missing; texts=de) == "1.234.568"
+    @test f(9.9996e-5, missing) == "0.0001" && f(2.23456e16, missing) == "2.23·10¹⁶" && f(big"1.23456e400", missing) == "1.23·10⁴⁰⁰"
+    @test f(0.4517123, missing; percent=true) == "45.2%" && f(22_430.123, missing; compact=true) == "22k" && f(65.89553, NaN; compact=true) == "65.9"
+    # No value and no finite number are written as without an uncertainty.
+    @test f(missing, 1.2) == f(nothing, missing) == "–" && f(Inf, 1.2) == "∞" && f(NaN, 1.2) == "NaN"
+    # Without the keyword every digit stays.
+    @test format_number(65.89553420425894) == "65.89553420425894"
+    # Refused: a negative uncertainty, one that is no number, and two rules
+    # for one number's digits, whether or not the uncertainty sets any.
+    for u in (-1, -Inf, true, "1")
+        @test_throws ArgumentError f(1.0, u)
+    end
+    for kw in ((; digits=1), (; sigdigits=2)), u in (0.1, missing)
+        @test_throws ArgumentError f(1.0, u; kw...)
+    end
+    @test_throws ArgumentError f(0.4, 0.1; percent=true, compact=true)
+    # The cell keeps the exact value for sorting and the CSV.
+    cell = repr("text/html", number_cell(65.89553420425894; uncertainty=1.2050013976236442, texts=de, class="num"))
+    @test HTMXObjects._html_text_content(cell) == "65,9" && contains(cell, "data-sort-value=\"65.89553420425894\"")
+    @test contains(cell, "data-htmxo-number=\"65.89553420425894\"") && contains(cell, "class=\"num\"") && !contains(cell, "uncertainty")
+end
+
 @testitem "number_cell keeps the exact value for sorting and the CSV" tags=[:unit] begin
     using HTMXObjects
     import HTMXObjects: h

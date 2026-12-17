@@ -132,6 +132,26 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.296
+
+- `format_number(x; uncertainty=se)` and `number_cell(x; uncertainty=se)`
+  write an estimate with the digits its uncertainty supports, for a table that
+  shows the two in separate columns: 65.89553420425894 with a standard
+  deviation of 1.205 is `65.9`, and -58,773 with a standard error of 1,235 is
+  `-58,800`. `x` is rounded at the second significant digit of the
+  uncertainty, as `format_interval` rounds at its interval's width. A missing,
+  `NaN`, zero or infinite uncertainty leaves three significant digits and
+  every whole unit. `htmxoFormatNumber(x, {uncertainty: se})` does the same in
+  the browser. Sorting and the ⬇ CSV keep the exact number.
+- `format_interval`, `interval_cell`, `IntervalEstimate` cells and
+  `htmxoFormatInterval` no longer write every digit where the interval sets
+  none: without bounds, with a width of zero (or of rounding error), or with
+  an open end. Each number then keeps three significant digits and every whole
+  unit: `65.9`, not `65.89553420425894`, and `120 (81–∞)`, not
+  `120.123456789 (80.987654321–∞)`. An app that compares such text in its
+  tests needs the new text. `digits`, `sigdigits` and `max_sigdigits` still
+  decide where they are given: `max_sigdigits=15` writes the long form.
+
 ## 0.1.295
 
 - Pages with browser-computed (`@browser`) `semantic_app` results emit smaller
