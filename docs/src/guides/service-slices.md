@@ -230,15 +230,16 @@ forecast, shared pure computation and an omitted route; `server.jl` runs it as
 `whole`, `writer` or `reader`. Set `HTMXO_SERVICE_TOKEN` in both shells:
 
 ```sh
-julia --project=. -t2,1 examples/service_slices/server.jl writer 9181 /tmp/slice-writer
+julia --project=. -t2,1 examples/service_slices/server.jl writer 9181 /tmp/slice-writer http://127.0.0.1:9182
 julia --project=. -t2,1 examples/service_slices/server.jl reader 9182 /tmp/slice-reader http://127.0.0.1:9181
 ```
 
-The example requires `X-Actor: demo`. Append with `POST /append?sequence=1&value=2`
-on the writer, then request `GET /forecast?scale=3` on the reader (or run `whole`
-as a colocated baseline). Each control directory writes `ready.json`; touching
-`drain` stops gracefully. Use a fresh control directory per generation. Each
-process mounts `/services`.
+The last argument is the peer's address. The example requires `X-Actor: demo`.
+Append with `POST /append?sequence=1&value=2` on the writer, then request
+`GET /forecast?scale=3` on the reader (or run `whole` as a colocated baseline).
+`GET /appended` streams a marker per append ([Service events](service-events.md)).
+Each control directory writes `ready.json`; touching `drain` stops gracefully.
+Use a fresh control directory per generation. Each process mounts `/services`.
 
 `test/service_processes.jl` verifies parity, same-origin reader replacement and
 live multi-origin peer switching while preserving caller identity, state and

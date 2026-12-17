@@ -20,7 +20,8 @@ using TestItemRunner
     @test occursin("service_plan(root, slices; resources=[]) -> ServicePlan",
                    string(@doc(HTMXObjects.service_plan)))
     @test !haskey(Base.Docs.meta(HTMXObjects), Base.Docs.Binding(HTMXObjects, :_service_observe_origin))
-    for sym in (:service_observations, :service_peer, :switch_service_peer!, :drain_service_peer!)
+    for sym in (:service_observations, :service_peer, :switch_service_peer!, :drain_service_peer!,
+                :publish_event!, :subscribe_events, :event_feed, :take_events!, :EventFeed, :EventSubscription)
         b = Base.Docs.Binding(HTMXObjects, sym)
         @test haskey(Base.Docs.meta(HTMXObjects), b)
         @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects)[b].docs))

@@ -75,6 +75,7 @@ export ServiceManifest, service_manifest, write_service_manifest, read_service_m
     precompile_service, service_warm_routes
 export start_service_tasks!, stop_service_tasks!, service_task_stopping, service_task_sleep,
     default_service_runtime, default_service_runtime!
+export publish_event!, subscribe_events, event_feed, take_events!, EventFeed, EventSubscription
 export ServiceLaunch, ServiceStandby, ServiceLaunchError, LaunchedService, launch_service, run_service,
     replace_service!, stop_service!, RemoteFront, RemoteRuntime
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
@@ -52056,6 +52057,7 @@ include("routes/editor_routes.jl")
 include("services.jl")
 include("service_manifests.jl")
 include("service_tasks.jl")
+include("service_events.jl")
 include("routes/service_topology_view.jl")
 include("service_front.jl")
 include("service_launch.jl")
