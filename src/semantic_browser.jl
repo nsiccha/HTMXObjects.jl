@@ -80,10 +80,12 @@ number, a `Bool`, text, or a vector or matrix of them. A matrix is the array of
 its rows, `m[i][j]` holding Julia's `m[i+1, j+1]`, as
 `ReactiveKernels.js_source` modules take it; one without rows is an empty array
 whose `cols` is its column count (`zeros(0, 3)` arrives as
-`Object.assign([], { cols: 3 })`). The module is embedded in the page, so it
-must be one self-contained file. The page imports it from an in-memory `blob:`
-address, once, on its first computation: a browser's request log lists that
-address, though nothing leaves the page.
+`Object.assign([], { cols: 3 })`). Data of 1 KB or more that several results of
+a page pass with equal values goes into it once; each call gets its own copy.
+The module is embedded in the page, so it must be one self-contained file. The
+page imports it from an in-memory `blob:` address, once, on its first
+computation: a browser's request log lists that address, though nothing leaves
+the page.
 """
 function browser_module(path::AbstractString, entry)
     full = abspath(path)
@@ -421,36 +423,20 @@ Base.print(io::IO, b::BoundValue) = print(io, _bound_text(b))
 # --- The regions of a page whose results the browser computes ---
 
 # What one `semantic_app(…; presentation=:tabs)` render has emitted of its
-# browser parts, so each binding goes into the page once, identical modules are
-# shared across mounts on the same HTTP request, and what a static export of it
-# cannot serve.
+# browser parts, so each binding goes into it once, and what a static export of
+# it cannot serve.
 struct _BrowserPage
     id::String
-    static::Any                      # the request's `StaticExport`, or `nothing`
-    bindings::Dict{Symbol,String}    # property => its binding's element id
-    payloads::Dict{String,Any}       # binding element id => what it says
-    modules::Dict{String,String}     # module source => its element id
-    written::Set{String}             # element ids already in the page
+    static::Any                        # the request's `StaticExport`, or `nothing`
+    bindings::Dict{Symbol,String}      # property => its binding's element id
+    scripts::Dict{String,Vector{Any}}  # binding element id => its elements
+    written::Set{String}               # ids of the elements already in the render
     problems::Vector{String}
 end
-_BrowserPage(id, static) = _BrowserPage(String(id), static, Dict{Symbol,String}(), Dict{String,Any}(),
-    Dict{String,String}(), Set{String}(), String[])
+_BrowserPage(id, static) = _BrowserPage(String(id), static, Dict{Symbol,String}(),
+    Dict{String,Vector{Any}}(), Set{String}(), String[])
 
-function _browser_page(obj, id::AbstractString)
-    req = _req_of(obj)
-    static = req isa HTTP.Request ? get(req.context, :htmxo_static_export, nothing) : nothing
-    if req isa HTTP.Request
-        modules = get!(req.context, :htmxo_browser_modules) do
-            Dict{String,String}()
-        end::Dict{String,String}
-        written = get!(req.context, :htmxo_browser_written) do
-            Set{String}()
-        end::Set{String}
-        return _BrowserPage(String(id), static, Dict{Symbol,String}(), Dict{String,Any}(),
-                            modules, written, String[])
-    end
-    _BrowserPage(String(id), static)
-end
+_browser_page(obj, id::AbstractString) = _BrowserPage(id, _browser_static(obj))
 
 _browser_static(obj) = (req = _req_of(obj); req isa HTTP.Request ?
     get(req.context, :htmxo_static_export, nothing) : nothing)
@@ -636,12 +622,13 @@ end
 The result region of an operation that reads `@browser` properties: its view
 rendered for the page's current values and for each value of the finite inputs
 that are views of their own, the bindings of those properties to their modules
-(once per page), the modules and the runtime (once per page). A finite input it
-is sent is a view of its own when the view reads it itself, or when the view,
-rendered at each of its other values, changes outside its bound values; one the
-view reads only through the `@browser` properties and shows only with `bound`
-is computed in the browser, as a continuous input is. Under a static export it
-also records in `page.problems` what of the view would still need the server.
+(once per mount), and the modules and large fixed arguments they name (once per
+page, `_PageOnce`). A finite input it is sent is a view of its own when the view
+reads it itself, or when the view, rendered at each of its other values, changes
+outside its bound values; one the view reads only through the `@browser`
+properties and shows only with `bound` is computed in the browser, as a
+continuous input is. Under a static export it also records in `page.problems`
+what of the view would still need the server.
 """
 function _browser_region(page::_BrowserPage, spec, route, current, target, sent, attrs, browser;
                          markdown=nothing, initial_open::Bool=true)
@@ -836,8 +823,8 @@ function _browser_param_default(obj, name::Symbol)
 end
 
 # The binding of the `@browser` property `name` of `obj`: which module computes
-# it and where each of the module's arguments comes from. Emitted once per page;
-# returns its element id.
+# it and where each of the module's arguments comes from. Emitted once per
+# mount, with the module and the large values it names; returns its element id.
 function _browser_binding!(page::_BrowserPage, obj, name::Symbol)
     haskey(page.bindings, name) && return page.bindings[name]
     T = typeof(obj)
@@ -847,6 +834,7 @@ function _browser_binding!(page::_BrowserPage, obj, name::Symbol)
         typeof(m))))
     params = Set{Symbol}(Base.invokelatest(_param_names, T))
     inputs = Any[]
+    scripts = Any[_browser_shared("module", m.source; type="text/plain", data_htmxo_browser_module="")]
     for (input, type) in m.inputs
         sym = Symbol(input)
         if sym in params
@@ -866,39 +854,57 @@ function _browser_binding!(page::_BrowserPage, obj, name::Symbol)
                 string("reads the input", length(changing) > 1 ? "s " : " ",
                        join((string("`", c, "`") for c in changing), ", ")),
             "; the page can pass a `@param` or fixed data, so compute it in the module")))
-        push!(inputs, Dict{String,Any}("name" => input, "type" => type,
-                                       "value" => _browser_data(getproperty(obj, sym), input)))
+        argument = Dict{String,Any}("name" => input, "type" => type)
+        push!(inputs, argument)
+        value = _browser_data(getproperty(obj, sym), input)
+        text = _browser_json(value)
+        if ncodeunits(text) < _BROWSER_SHARED_MIN
+            argument["value"] = value
+        else
+            shared = _browser_shared("value", text; type="application/json", data_htmxo_browser_value="")
+            argument["shared"] = shared.id
+            push!(scripts, shared)
+        end
     end
     id = string(page.id, "-browser-", name)
-    module_id = get!(page.modules, m.source) do
-        string(page.id, "-browser-module-", length(page.modules) + 1)
-    end
+    binding = Dict{String,Any}("property" => string(name), "module" => first(scripts).id,
+                               "entry" => m.entry, "inputs" => inputs)
+    push!(scripts, h.script(Raw(_browser_json(binding)); type="application/json", id,
+                            data_htmxo_browser_binding=""))
     page.bindings[name] = id
-    page.payloads[id] = Dict{String,Any}("property" => string(name), "module" => module_id,
-                                         "entry" => m.entry, "inputs" => inputs)
+    page.scripts[id] = scripts
     id
 end
+
+# A fixed argument whose JSON is at least this many bytes is an element of its
+# own, which every binding on the page that passes the same value names; a
+# smaller one stays in the binding, where the element's tag would outweigh it.
+const _BROWSER_SHARED_MIN = 1024
+
+# A module's text or an argument's JSON as an element the page holds once. Its
+# id names its content, so results of other mounts, and of answers swapped in
+# later, agree on it and never read another content under it.
+function _browser_shared(kind, text::AbstractString; type, attrs...)
+    id = string("htmxo-browser-", kind, "-", bytes2hex(SHA.sha256(text))[1:16])
+    _PageOnce(id, h.script(Raw(text); type, id, attrs...))
+end
+_semantic_show_leaf(::IO, ::MIME"text/plain", ::_PageOnce) = nothing
+_tabset_key(x::_PageOnce, h::UInt) = hash(x.id, hash("page-once", h))
 
 _browser_is_property(T::Type, name::Symbol) = isdefined(DynamicObjects, :metafirst) &&
     Base.invokelatest(getproperty(DynamicObjects, :metafirst), T, name) !== nothing
 
-# The bindings `ids` and their modules, as the elements the page has not
-# written yet: the first region that refers to one carries it.
+# The elements of the bindings `ids` this render has not written yet: the first
+# region that refers to a binding carries it.
 function _browser_scripts!(page::_BrowserPage, ids)
     nodes = Any[]
     for id in ids
         id in page.written && continue
         push!(page.written, id)
-        binding = page.payloads[id]
-        module_id = binding["module"]
-        if !(module_id in page.written)
-            push!(page.written, module_id)
-            source = only(s for (s, i) in page.modules if i == module_id)
-            push!(nodes, h.script(Raw(source); type="text/plain", id=module_id,
-                                  data_htmxo_browser_module=""))
+        for element in page.scripts[id]
+            element isa _PageOnce && (element.id in page.written ? continue : push!(page.written, element.id))
+            push!(nodes, element)
         end
-        push!(nodes, h.script(Raw(_browser_json(binding)); type="application/json", id=id,
-                              data_htmxo_browser_binding=""))
     end
     nodes
 end
@@ -1574,12 +1580,43 @@ semantic_browser_script() = h.script(Raw(raw"""
     '.htmxo-browser-fault{color:var(--pico-del-color,#c62828)}';
   document.head.appendChild(style);
   var has = function(o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+  // What several results need (a module, a large fixed argument) is on the page
+  // once, in the first result written. The page may drop that result while
+  // others still name it, so each such element is held from when it arrives: a
+  // removed script keeps its text. One that no binding names any more is let go.
+  var shared = new Map();
+  function hold(root) {
+    root.querySelectorAll('script[data-htmxo-browser-module],script[data-htmxo-browser-value]').forEach(function(el) {
+      var held = shared.get(el.id);
+      if (!held || !held.isConnected) shared.set(el.id, el);
+    });
+  }
+  function release() {
+    var bindings = null;
+    shared.forEach(function(el, id) {
+      if (el.isConnected) return;
+      bindings = bindings || Array.from(document.querySelectorAll('script[data-htmxo-browser-binding]'));
+      if (!bindings.some(function(b) { return b.textContent.indexOf('"' + id + '"') >= 0; })) shared.delete(id);
+    });
+  }
+  function sharedOf(id) {
+    if (!shared.has(id)) hold(document);
+    // The first result written may stand in a `<template>` the page has not opened.
+    if (!shared.has(id)) document.querySelectorAll('template').forEach(function(t) { hold(t.content); });
+    return shared.get(id);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function() { hold(document); });
+  else hold(document);
+  document.addEventListener('htmx:load', function(e) {
+    hold(e.detail && e.detail.elt && e.detail.elt.querySelectorAll ? e.detail.elt : document);
+    release();
+  });
   // Each module once per page, from the text the page embeds.
   var modules = new Map();
   function moduleOf(id) {
     var found = modules.get(id);
     if (found) return found;
-    var el = document.getElementById(id);
+    var el = sharedOf(id);
     if (!el) return Promise.reject(new Error('the page has no browser module ' + id));
     found = import(URL.createObjectURL(new Blob([el.textContent], {type: 'text/javascript'})));
     modules.set(id, found);
@@ -1612,8 +1649,15 @@ semantic_browser_script() = h.script(Raw(raw"""
     if (v !== null && typeof v === 'object' && has(v, '$cols')) return Object.assign([], {cols: v.$cols});
     return v;
   }
+  // Every call gets its own copy of embedded data, shared or not, so a module
+  // that changes an argument in place changes no other result's.
   function argument(input, values) {
     if (has(input, 'value')) return decoded(input.value);
+    if (has(input, 'shared')) {
+      var el = sharedOf(input.shared);
+      if (!el) throw new Error('the page has no value for the module argument ' + input.name);
+      return decoded(parsed(el));
+    }
     var given = values[input.param];
     var strings = given || input['default'] || [];
     var vector = /^(?:Abstract)?Vector\{(.+)\}$/.exec(input.type);

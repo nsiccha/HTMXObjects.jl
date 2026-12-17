@@ -132,6 +132,23 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.296
+
+- A page with several browser-computed (`@browser`) results that pass the same
+  data to their modules holds that data once. A fixed argument of 1 KB or more
+  as JSON is an element of its own, named from its content, and each binding
+  names it; smaller ones stay in the binding. An article of ten pictures that
+  share hourly weather series goes from 9.9 MB to 3.9 MB of HTML (1.43 to
+  0.68 MB with gzip). Applications change nothing, and a module still gets its
+  own copy of the data at each call.
+
+- A `@browser` result keeps its module, data and binding when another result
+  that shares them is left out of the page. In 0.1.295 the first `semantic_app`
+  built for a request carried them alone, so a public export that dropped it
+  (`private(semantic_app(a))`, or a `public=` stand-in showing the same app)
+  left the others without. The page now writes the copy with the first result
+  it shows, and keeps it when an htmx swap removes that result.
+
 ## 0.1.295
 
 - Pages with browser-computed (`@browser`) `semantic_app` results emit smaller

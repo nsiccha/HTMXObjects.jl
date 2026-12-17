@@ -118,8 +118,10 @@ println(String(response.body))
   runtime (`semantic_browser_script()`) is installed once by `htmx()` (linked
   under `runtime=:linked`, lazy under `scripts=:after_paint`), and identical
   `browser_module` sources are shared across `semantic_app` mounts on the same
-  page; a hand-built `<head>` without `htmx()` includes
-  `semantic_browser_script()` once alongside `semantic_follow_script()`.
+  page. So is a fixed argument of 1 KB or more that several of them pass with
+  equal values: five pictures of one hourly series carry it once. A hand-built
+  `<head>` without `htmx()` includes `semantic_browser_script()` once alongside
+  `semantic_follow_script()`.
 - **While an input moves** (a slider held down, a number being typed), the
   result follows each of its `input` events, redrawn once an animation frame at
   most. A result asked of the server and the page address wait for the release
