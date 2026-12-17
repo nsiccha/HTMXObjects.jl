@@ -132,6 +132,15 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.296
+
+- Declare remote event channels with `subscribes` on a `ServiceSlice` or
+  `service_manifest`. The owner sends markers to each declared listener
+  through the authenticated peer transport. Pass `on_gap` to
+  `subscribe_events` to refresh state on registration and after possible loss,
+  including a peer replacement while no markers are being published.
+  The service topology shows the listeners and the monitor counts gaps.
+
 ## 0.1.295
 
 - Pages with browser-computed (`@browser`) `semantic_app` results emit smaller

@@ -53,6 +53,7 @@ Its fields are:
 - `forwards` — each route the service calls on a peer, as `(; verb, path,
   destination, exposure)`; `destination` is `nothing` until a plan resolves it;
 - `owns` — the resources only this service initializes and writes;
+- `subscribes` — the event channels requested from their owners;
 - `tasks` — its background tasks, as `(; name, resource)`; `resource` is
   `nothing` for a local task;
 - `mounts` — normalized file/vendor mount prefixes this service serves (such as
@@ -73,6 +74,7 @@ struct ServiceManifest
     routes::Vector{NamedTuple}
     forwards::Vector{NamedTuple}
     owns::Vector{Symbol}
+    subscribes::Vector{Symbol}
     tasks::Vector{NamedTuple}
     mounts::Vector{String}
     handlers::Vector{NamedTuple}
@@ -80,20 +82,23 @@ struct ServiceManifest
 end
 
 function _service_manifest_contract(service, routes, forwards, owns, tasks,
-        mounts=String[], handlers=NamedTuple[])
+        mounts=String[], handlers=NamedTuple[], subscribes=Symbol[])
     payload = isempty(mounts) && isempty(handlers) ?
         (; schema=_SERVICE_MANIFEST_SCHEMA, service, routes, forwards, owns, tasks) :
         (; schema=_SERVICE_MANIFEST_SCHEMA, service, routes, forwards, owns, tasks, mounts, handlers)
+    # Preserve the hash of manifests written before remote listeners.
+    isempty(subscribes) || (payload = merge(payload, (; subscribes)))
     body = _schema_json(payload)
     bytes2hex(SHA.sha256(body))
 end
 
 function _service_build_manifest(service::Symbol, root::String, routes, forwards, owns, tasks;
         htmxobjects::String=string(pkgversion(@__MODULE__)),
-        mounts=String[], handlers=NamedTuple[])
+        mounts=String[], handlers=NamedTuple[], subscribes=Symbol[])
     routes = sort!(NamedTuple[r for r in routes]; by=_service_order)
     forwards = sort!(NamedTuple[f for f in forwards]; by=_service_order)
     owns = sort!(unique!(Symbol[o for o in owns]))
+    subscribes = _service_subscriptions(subscribes)
     tasks = sort!(NamedTuple[t for t in tasks]; by=t -> string(t.name))
     mounts = sort!(_service_mount_prefixes(mounts))
     handlers = sort!(NamedTuple[(; verb=_service_raw_method(h.verb),
@@ -101,8 +106,8 @@ function _service_build_manifest(service::Symbol, root::String, routes, forwards
         resources=sort!(unique!(Symbol[Symbol(r) for r in get(h, :resources, Symbol[])])))
         for h in handlers]; by=_service_order)
     _service_validate_manifest(service, routes, forwards, owns, tasks, mounts, handlers)
-    ServiceManifest(service, root, htmxobjects, routes, forwards, owns, tasks, mounts, handlers,
-        _service_manifest_contract(service, routes, forwards, owns, tasks, mounts, handlers))
+    ServiceManifest(service, root, htmxobjects, routes, forwards, owns, subscribes, tasks, mounts, handlers,
+        _service_manifest_contract(service, routes, forwards, owns, tasks, mounts, handlers, subscribes))
 end
 
 function _service_validate_manifest(service, routes, forwards, owns, tasks,
@@ -193,7 +198,7 @@ end
 
 """
     service_manifest(Root; name, routes=nothing, internal=[], forwards=[], owns=[],
-                     resources=[], tasks=[], streams=[], mounts=[], handlers=[]) -> ServiceManifest
+                     resources=[], subscribes=[], tasks=[], streams=[], mounts=[], handlers=[]) -> ServiceManifest
     service_manifest(plan::ServicePlan, service) -> ServiceManifest
 
 Describe one service as plain data, from the slice package's own root type.
@@ -205,6 +210,7 @@ a peer through [`dispatch`](@ref): an entry is `selection` or
 peer route given as `"GET /path/{id}"` or `(:GET, "/path/{id}")`. A forward
 without a destination is resolved when a plan composes the manifests.
 
+`subscribes` lists event channels to receive from the owning services.
 `owns` names the resources this service alone initializes and writes;
 `resources` maps each resource to the routes and declared raw handlers of
 `Root` that touch it (`resource => collection`), as in `service_plan`. A service
@@ -226,7 +232,7 @@ manifests returns the manifest it was given.
 Nothing is constructed or executed: the manifest comes from reflection only.
 """
 function service_manifest(root::Type; name, routes=nothing, internal=[], forwards=[],
-        owns=[], resources=[], tasks=[], streams=[], mounts=[], handlers=[])
+        owns=[], resources=[], subscribes=[], tasks=[], streams=[], mounts=[], handlers=[])
     service = Symbol(name)
     inv_ref = Ref{Union{Nothing,Vector{Tuple{Type,NamedTuple}}}}(nothing)
     resolve(selection) = _service_resolve_lazy!(inv_ref, root, selection)
@@ -283,7 +289,7 @@ function service_manifest(root::Type; name, routes=nothing, internal=[], forward
     _service_build_manifest(service, _service_root_name(root), records, forward_records,
         Symbol[Symbol(o) for o in owns],
         [(; name=t, resource=r) for (t, r) in _service_task_pairs(tasks)];
-        mounts=mount_prefixes, handlers=handler_records)
+        mounts=mount_prefixes, handlers=handler_records, subscribes)
 end
 service_manifest(root; kwargs...) = service_manifest(typeof(root); kwargs...)
 service_manifest(plan::ServicePlan, service) = _service_slice(plan, service).manifest
@@ -313,7 +319,7 @@ function _service_slice_manifest(slice::NamedTuple, resources::Vector{NamedTuple
         exposure=_service_route_key(route) in public ? :public : :internal)
         for route in slice.forward_routes]
     _service_build_manifest(slice.name, slice.root, routes, forwards, slice.owns, slice.tasks;
-        mounts=slice.mounts, handlers=slice.handlers)
+        mounts=slice.mounts, handlers=slice.handlers, subscribes=slice.subscribes)
 end
 
 # --- JSON ---------------------------------------------------------------------
@@ -321,7 +327,7 @@ end
 _service_manifest_value(m::ServiceManifest) = (; schema=_SERVICE_MANIFEST_SCHEMA,
     service=m.service, root=m.root, htmxobjects=m.htmxobjects, contract=m.contract,
     routes=m.routes, forwards=m.forwards, owns=m.owns, tasks=m.tasks,
-    mounts=m.mounts, handlers=m.handlers)
+    mounts=m.mounts, handlers=m.handlers, subscribes=m.subscribes)
 
 """
     write_service_manifest(path, manifest) -> path
@@ -363,6 +369,9 @@ function _service_manifest_from_json(d::AbstractDict)
         destination=f["destination"] === nothing ? nothing : sym(f["destination"]),
         exposure=sym(f["exposure"])) for f in _service_json_field(d, "forwards", AbstractVector)]
     owns = Symbol[sym(x) for x in _service_json_field(d, "owns", AbstractVector)]
+    channels = get(d, "subscribes", String[])
+    channels isa AbstractVector && all(x -> x isa AbstractString, channels) ||
+        throw(ArgumentError("service manifest field \"subscribes\" must be a vector of channel names"))
     tasks = NamedTuple[(; name=sym(t["name"]), resource=t["resource"] === nothing ? nothing : sym(t["resource"]))
                        for t in _service_json_field(d, "tasks", AbstractVector)]
     mounts_raw = get(d, "mounts", String[])
@@ -376,7 +385,7 @@ function _service_manifest_from_json(d::AbstractDict)
     manifest = _service_build_manifest(service,
         String(_service_json_field(d, "root", AbstractString)), routes, forwards, owns, tasks;
         htmxobjects=String(_service_json_field(d, "htmxobjects", AbstractString)),
-        mounts, handlers)
+        mounts, handlers, subscribes=channels)
     recorded = _service_json_field(d, "contract", AbstractString)
     manifest.contract == recorded || throw(ArgumentError(
         "service manifest for $service does not match its contract hash $(recorded); it was edited or written by an incompatible version"))
@@ -550,7 +559,7 @@ function service_plan(manifests::AbstractVector{ServiceManifest}; resources=[])
         internal = NamedTuple[r for r in m.routes if r.exposure === :internal]
         push!(slices, (; name=m.service, root=m.root, public, internal, local_routes,
             forwards, forward_routes, compile=copy(local_routes), owns=copy(m.owns),
-            tasks=copy(m.tasks), mounts=copy(m.mounts), handlers=copy(m.handlers),
+            subscribes=copy(m.subscribes), tasks=copy(m.tasks), mounts=copy(m.mounts), handlers=copy(m.handlers),
             execution=nothing, compilation=nothing,
             manifest=_service_resolved_manifest(m, forwards)))
     end
@@ -573,6 +582,7 @@ function service_plan(manifests::AbstractVector{ServiceManifest}; resources=[])
         end
         push!(resource_plans, (; name, owner=owner[name], routes, handlers=guarded_handlers))
     end
+    resource_plans = _service_event_listeners(slices, resource_plans)
     ServicePlan(nothing, slices, resource_plans, _service_manifest_descriptor(slices, resource_plans))
 end
 
@@ -582,7 +592,8 @@ function _service_resolved_manifest(m::ServiceManifest, forwards)
     all(f -> f.destination !== nothing, m.forwards) && return m
     resolved = NamedTuple[merge(f, (; destination=forwards[_service_route_key(f)])) for f in m.forwards]
     _service_build_manifest(m.service, m.root, m.routes, resolved, m.owns, m.tasks;
-                            htmxobjects=m.htmxobjects, mounts=m.mounts, handlers=m.handlers)
+                            htmxobjects=m.htmxobjects, mounts=m.mounts, handlers=m.handlers,
+                            subscribes=m.subscribes)
 end
 
 _service_route_node_id(key) = join(("htmx:route", "services", _architecture_component(key[1]),
@@ -652,6 +663,9 @@ function _service_manifest_descriptor(slices, resources)
         push!(nodes, _service_fragment(_architecture_node(id, :resource, string(resource.name),
             (; name=resource.name))))
         push!(edges, _service_fragment(_architecture_edge(:owns, service_ids[resource.owner], id)))
+        for listener in resource.listeners
+            push!(edges, _service_fragment(_architecture_edge(:subscribes, service_ids[listener], id)))
+        end
         for route in resource.routes
             push!(edges, _service_fragment(_architecture_edge(:guards, id,
                 _service_route_node_id(_service_route_key(route)))))

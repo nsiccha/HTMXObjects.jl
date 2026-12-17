@@ -3,7 +3,7 @@
 
 """
     ServiceSlice(name; routes=[], internal=[], forwards=[], compile=nothing,
-                 owns=[], tasks=[], mounts=[], handlers=[])
+                 owns=[], subscribes=[], tasks=[], mounts=[], handlers=[])
 
 Select a service's public routes, file/vendor mounts, raw HTTP handlers and
 additional internally callable operations. Collections use the same
@@ -13,7 +13,9 @@ cross an explicit HTTP boundary instead of running locally. `compile` defaults
 to the local public and internal routes declared in the root's package.
 An explicit list can include mounted routes from other packages and
 unexposed operations. `owns` names application resources whose initialization and writes
-belong to this service alone. `@ws` and `@sse` routes may be public `routes`
+belong to this service alone. `subscribes` lists event channels to receive
+from their owners (see [`subscribe_events`](@ref)). Owners receive their
+own channels without a declaration. `@ws` and `@sse` routes may be public `routes`
 (and compiled), never `internal` or forwarded: those are buffered calls.
 `tasks` declares the service's background tasks: a `task_name => resource` pair
 is a task on a resource this slice owns, and its name belongs to this service
@@ -46,15 +48,32 @@ struct ServiceSlice
     forwards::Vector{Pair}
     compile::Any
     owns::Vector{Symbol}
+    subscribes::Vector{Symbol}
     tasks::Vector{Pair{Symbol,Union{Nothing,Symbol}}}
     mounts::Vector{String}
     handlers::Vector{Tuple{Symbol,String}}
 end
 ServiceSlice(name; routes=[], internal=[], forwards=[], compile=nothing, owns=[], tasks=[],
-             mounts=[], handlers=[]) =
+             mounts=[], handlers=[], subscribes=[]) =
     ServiceSlice(Symbol(name), routes, internal, Pair[p for p in forwards],
-                 compile, Symbol[x for x in owns], _service_task_pairs(tasks),
+                 compile, Symbol[x for x in owns], _service_subscriptions(subscribes),
+                 _service_task_pairs(tasks),
                  _service_mount_prefixes(mounts), _service_raw_specs(handlers))
+
+_service_subscriptions(names) = sort!(unique!(Symbol[Symbol(x) for x in names]))
+
+# Resolve once per plan, never per publication. Both plan constructors have
+# already checked resource ownership by this point.
+function _service_event_listeners(slices, resources)
+    by_name = Dict(r.name => (; r.owner, listeners=Symbol[]) for r in resources)
+    for slice in slices, channel in slice.subscribes
+        resource = get(by_name, channel, nothing)
+        resource === nothing && throw(ArgumentError(
+            "service $(slice.name) subscribes to unknown event channel $channel"))
+        slice.name === resource.owner || push!(resource.listeners, slice.name)
+    end
+    NamedTuple[merge(r, (; listeners=sort!(by_name[r.name].listeners))) for r in resources]
+end
 
 """
     ServicePlan
@@ -174,6 +193,9 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
         push!(nodes, _architecture_node(id, :resource, string(resource.name),
             (; name=resource.name)))
         push!(edges, _architecture_edge(:owns, service_ids[resource.owner], id))
+        for listener in resource.listeners
+            push!(edges, _architecture_edge(:subscribes, service_ids[listener], id))
+        end
         for route in resource.routes, target in route_nodes[_service_route_key(route)]
             push!(edges, _architecture_edge(:guards, id, target))
         end
@@ -430,6 +452,7 @@ function service_plan(root::Type, slices; resources=[])
         _service_check_reserved_raw(slice.name, slice.handlers)
         push!(plans, (; name=slice.name, root=_service_root_name(root), public, internal,
                        local_routes, forwards, forward_routes, compile, owns=copy(slice.owns),
+                       subscribes=copy(slice.subscribes),
                        tasks=[(; name=t, resource=r) for (t, r) in slice.tasks],
                        mounts=copy(slice.mounts),
                        raw_keys=copy(slice.handlers)))
@@ -505,10 +528,11 @@ function service_plan(root::Type, slices; resources=[])
     end
     plans = NamedTuple[(; name=p.name, root=p.root, public=p.public, internal=p.internal,
             local_routes=p.local_routes, forwards=p.forwards, forward_routes=p.forward_routes,
-            compile=p.compile, owns=p.owns, tasks=p.tasks, mounts=p.mounts,
+            compile=p.compile, owns=p.owns, subscribes=p.subscribes, tasks=p.tasks, mounts=p.mounts,
             handlers=[(; verb=k[1], path=k[2],
                 resources=sort!(unique!(copy(get(raw_touched, k, Symbol[])))))
                 for k in sort!(copy(p.raw_keys); by=k -> (string(k[1]), k[2]))]) for p in plans]
+    resource_plans = _service_event_listeners(plans, resource_plans)
     (; descriptor, selected, properties) = _service_declarations(root, plans, resource_plans)
     for resource in resource_plans
         resource_properties = Set{String}()
@@ -538,7 +562,8 @@ constructing an application or evaluating properties. `services` contain `id`,
 `id`, `verb`, `path`, `role` (`:local`/`:forward`), `exposure`
 (`:public`/`:internal`) and `destination`. `connections` group forwarded
 operations by source/destination service ID. `resources` contain their owner
-service ID and guarded route IDs. Ordering is deterministic. Older fragments
+service ID, remote event listener IDs (`listeners`) and guarded route IDs.
+Ordering is deterministic. Older fragments
 without exposure metadata report `:unknown`, never an assumed public route.
 """
 service_topology(plan::ServicePlan) = service_topology(plan.descriptor)
@@ -555,12 +580,15 @@ function service_topology(descriptor::NamedTuple)
     owned = Dict(n.id => String[] for n in services)
     owners = Dict{String,String}()
     guarded = Dict(n.id => String[] for n in resources)
+    listeners = Dict(n.id => String[] for n in resources)
     connections = Dict{Tuple{String,String},Vector{NamedTuple}}()
     for edge in descriptor.edges
         edge.fragment == "htmxobjects.services" || continue
         if edge.kind === :owns
             push!(owned[edge.from], edge.to)
             owners[edge.to] = edge.from
+        elseif edge.kind === :subscribes
+            push!(listeners[edge.to], edge.from)
         elseif edge.kind === :guards
             push!(guarded[edge.from], edge.to)
         elseif haskey(operations, edge.from) && edge.kind === :depends_on
@@ -583,7 +611,7 @@ function service_topology(descriptor::NamedTuple)
         connections=[(; source=key[1], destination=key[2],
             operations=sort!(connections[key]; by=order)) for key in sort!(collect(keys(connections)))],
         resources=[(; id=n.id, name=n.metadata.name, owner=owners[n.id],
-            routes=sort!(guarded[n.id])) for n in resources])
+            routes=sort!(guarded[n.id]), listeners=sort!(listeners[n.id])) for n in resources])
 end
 
 # One implementation table serves every process (`start_service_tasks!`), so a
@@ -803,13 +831,14 @@ Base.@kwdef mutable struct _ServiceEventCounts
     forwarded::Int = 0
     coalesced::Int = 0
     dropped::Int = 0
+    gaps::Int = 0
     subscriber_errors::Int = 0
     total_seconds::Float64 = 0.0
     max_seconds::Float64 = 0.0
     last_error::Union{Nothing,String} = nothing
 end
 
-# Markers waiting for one owner service: `(channel, marker, queued_at)` in
+# Markers waiting for one peer: `(channel, marker, queued_at)` in
 # first-arrival order, the same pairs as a set for coalescing, and whether a
 # sender task is running. Changed under the runtime's lock.
 Base.@kwdef mutable struct _ServiceEventOutbox
@@ -817,6 +846,20 @@ Base.@kwdef mutable struct _ServiceEventOutbox
     queued::Set{Tuple{Symbol,String}} = Set{Tuple{Symbol,String}}()
     sending::Bool = false
     warned::Bool = false
+    # One sequence per channel, advanced only after coalescing. A gap
+    # skips a number, so it survives a lost notification of the gap itself.
+    sequences::Dict{Symbol,Int} = Dict{Symbol,Int}()
+    gaps::Set{Symbol} = Set{Symbol}()
+    pulse::Bool = false
+end
+
+Base.@kwdef mutable struct _ServiceEventInbox
+    lock::ReentrantLock = ReentrantLock()
+    generation::String = ""
+    target::Int = 0
+    sequence::Int = 0
+    seen::UInt64 = 0
+    disconnected::Bool = false
 end
 
 """
@@ -936,9 +979,11 @@ mutable struct ServiceRuntime
     resumes::HTTP.Router
     # Index the plan's resources by their wire names once, so validating a
     # batch never scans the plan per marker or interns a peer's strings.
-    event_channels::Dict{String,@NamedTuple{name::Symbol, owner::Symbol}}
+    event_channels::Dict{String,@NamedTuple{name::Symbol, owner::Symbol, listeners::Vector{Symbol}, listening::Bool}}
     events::Dict{Symbol,_ServiceEventCounts}
     outboxes::Dict{Symbol,_ServiceEventOutbox}
+    inboxes::Dict{Tuple{Symbol,Symbol},_ServiceEventInbox}
+    event_timer::Union{Nothing,Timer}
 end
 
 struct _ServiceStaticResponse
@@ -1218,6 +1263,13 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
     for peer in values(slice.forwards)
         haskey(addresses, peer) || throw(ArgumentError("missing endpoint for service $peer"))
     end
+    for r in plan.resources
+        r.owner === slice.name || continue
+        for peer in r.listeners
+            haskey(addresses, peer) || throw(ArgumentError(
+                "missing endpoint for service $peer, which subscribes to $(r.name)"))
+        end
+    end
     peers = Dict{Symbol,_ServicePeerState}()
     for (peer, origin) in addresses
         peers[peer] = _ServicePeerState(_ServicePeerTarget(1, origin, nothing, 0), _ServicePeerTarget[], 2)
@@ -1244,6 +1296,7 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
     else
         nothing
     end
+    subscriptions = Set(slice.subscribes)
     service = ServiceRuntime(plan, slice.name, HTTP.Router(), local_router, HTTP.Router(),
         Dict{Symbol,HTTP.Router}(), addresses, peers, String(token), String(contract),
         Random.randstring(24), collect(middleware), String[h for h in identity_headers],
@@ -1251,8 +1304,10 @@ function ServiceRuntime(setup::Union{Nothing,Function}, plan::ServicePlan, name,
         Dict{String,Function}(), Dict{Int,Any}(), 0, false,
         Dict{Symbol,_ServiceTaskState}(t.name => _ServiceTaskState(t.name, t.resource) for t in slice.tasks),
         nothing, mount_routers, policy, HTTP.Router(_no_get_route, _no_get_route),
-        Dict(String(r.name) => (; r.name, r.owner) for r in plan.resources),
-        Dict{Symbol,_ServiceEventCounts}(), Dict{Symbol,_ServiceEventOutbox}())
+        Dict(String(r.name) => (; r.name, r.owner, r.listeners, listening=r.name in subscriptions)
+            for r in plan.resources),
+        Dict{Symbol,_ServiceEventCounts}(), Dict{Symbol,_ServiceEventOutbox}(),
+        Dict{Tuple{Symbol,Symbol},_ServiceEventInbox}(), nothing)
     setup === nothing || setup(service)
     if !isempty(slice.mounts)
         lock(service.lock) do
@@ -1625,9 +1680,11 @@ function (service::ServiceRuntime)(req::HTTP.Request)
         # A peer can post events or manage a process even while it drains.
         caller = _service_authenticate!(service, req; observations=true)
         caller isa HTTP.Response && return caller
-        handler = path == _SERVICE_EVENTS_PATH ? _service_receive_events : _service_control
-        answer = _service_run(service, request -> request.method == "POST" ?
-            handler(service, request) : HTTP.Response(405), req)
+        answer = _service_run(service, request -> begin
+            request.method == "POST" || return HTTP.Response(405)
+            path == _SERVICE_EVENTS_PATH ? _service_receive_events(service, request, caller) :
+                _service_control(service, request)
+        end, req)
         return _service_stamped(service, answer)
     elseif haskey(service.monitors, path)
         if any(h -> _service_header(first(h)), req.headers)
@@ -1904,10 +1961,10 @@ task's `name`, `resource` (`nothing` for a local task), `state` (`declared`,
 [`start_service_tasks!`](@ref)), and `events`: one record per event channel
 this runtime published to or delivered on (see [`publish_event!`](@ref)), with
 its `channel`, `owner`, the counts `published`, `delivered`, `received` (from
-other services), `forwarded` (to the owner, answered), `coalesced`, `dropped`,
-`subscriber_errors` and `pending`, this process's `subscribers` and `feeds`,
-the `latency` from queueing to the owner's answer (`mean_seconds`,
-`max_seconds`) and the `last_error` that dropped markers (absent from older
+other services), `forwarded` (to a peer, answered), `coalesced`, `dropped`,
+`gaps` (possible interruptions), `subscriber_errors` and `pending`, this
+runtime's `subscribers` and `feeds`, the `latency` from queueing to the peer's
+answer (`mean_seconds`, `max_seconds`) and the `last_error` (absent from older
 peers). A stream route's latency is the
 length of its sessions, and a finished `@ws` session counts as status 101. Each metric
 contains `lifetime` and `recent` counts: requests begun, completed, failures
@@ -2070,6 +2127,7 @@ function _switch_peer!(owner, peer::Symbol, origin; expected_generation=nothing,
             previous = _service_target_snapshot(old)
         end
         owner.endpoints[peer] = origin
+        owner isa ServiceRuntime && _service_events_switched!(owner, peer)
         (:ok, previous, _service_target_snapshot(new_target))
     end
     status, previous, current = committed
@@ -2285,6 +2343,8 @@ function drain_service!(service::ServiceRuntime; timeout::Real=30,
     started = time()
     lock(service.lock) do
         service.accepting = false
+        service.event_timer === nothing || close(service.event_timer)
+        service.event_timer = nothing
     end
     idle() = lock(() -> service.active == 0, service.lock) &&
         _service_background_operations(service) == 0
@@ -2318,5 +2378,6 @@ function serve(service::ServiceRuntime; prestart=false, operation_stream=false,
         "replace a service process to load new definitions; Revise is not supported"))
     isempty(middleware) || throw(ArgumentError(
         "put service policy in ServiceRuntime(middleware=...), so it also protects internal calls"))
+    _service_event_listen!(service)
     _serve(service; prestart=false, operation_stream=false, revise, kwargs...)
 end

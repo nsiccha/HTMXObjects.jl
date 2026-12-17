@@ -15,6 +15,7 @@ OrderedStream() = OrderedStream(ReentrantLock(), Float64[])
 # How many `appends` markers the reader's event subscriber has seen; it counts
 # each one before the reader's feeds get it (see server.jl).
 const APPENDS_SEEN = Threads.Atomic{Int}(0)
+const REFRESHES = Threads.Atomic{Int}(0)
 
 # A test gate: mark `marker` in `gate_dir`, then wait for its `release` file.
 function hold_gate(gate_dir, marker)
@@ -35,6 +36,7 @@ end
     calibration(value::Float64) = value * 1.5
 
     @fresh @get status() = JSONResponse((; pid=getpid(), identity, cached_identity))
+    @fresh @get notices() = JSONResponse((; markers=APPENDS_SEEN[], refreshes=REFRESHES[]))
     @fresh @get overlap(; x::Float64=2) = JSONResponse((; value=calibration(x)))
     @post append(; sequence::Int, value::Float64) = lock(stream.lock) do
         sequence == length(stream.values) + 1 ||
@@ -108,8 +110,8 @@ function plan(; colocated=false)
                 :appended, :calibrated, :note],
             internal=[:assess], compile=[:forecast, :assess, :compile_only], owns=[:stream, :appends])]
     else
-        [ServiceSlice(:writer; routes=[:status, :overlap, :append], internal=[:assess],
-             owns=[:stream]),
+        [ServiceSlice(:writer; routes=[:status, :overlap, :append, :notices], internal=[:assess],
+             owns=[:stream], subscribes=[:appends]),
          ServiceSlice(:reader; routes=[:status, :overlap, :forecast, :held, :progress,
                  :appended, :calibrated, :note],
              forwards=[:assess => :writer], compile=[:forecast, :assess, :compile_only],

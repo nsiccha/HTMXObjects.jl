@@ -119,6 +119,12 @@ using TestItemRunner
         @test (writer_appends["channel"], writer_appends["owner"]) == ("appends", "reader")
         @test (writer_appends["forwarded"], writer_appends["dropped"], writer_appends["pending"]) == (2, 0, 0)
         @test only(reader_observation["snapshot"]["events"])["received"] == 2
+        # A writer can listen via the owner. It must not see a local copy
+        # on publication or send a received marker back to the owner.
+        @test timedwait(() -> payload(writer, "/notices")["markers"] == 2,
+            60; pollint=0.1) === :ok
+        @test appends_events(writer, "writer")["received"] == 2
+        @test payload(writer, "/notices")["refreshes"] >= 1
         @test only(service_events(whole, "whole"))["delivered"] == 2
         @test length(payload(reader, "/services/topology")["connections"]) == 1
         @test isempty(payload(whole, "/services/topology")["connections"])
@@ -136,6 +142,7 @@ using TestItemRunner
 
         held = @async request(reader, "/held")
         await_file(reader, "entered"; timeout=180)
+        before_gaps = appends_events(writer, "writer")["gaps"]
         touch(joinpath(reader.control, "drain"))
         pending = JSON.parse(read(await_file(reader, "drain.json"), String))
         @test pending["drained"] === false
@@ -149,6 +156,8 @@ using TestItemRunner
         # before letting it exit, so only the next append can count as a drop.
         @test timedwait(() -> appends_events(writer, "writer")["forwarded"] == 3,
             15; pollint=0.1) === :ok
+        @test timedwait(() -> payload(writer, "/notices")["markers"] == 3,
+            60; pollint=0.1) === :ok
         writer_at_replacement = payload(writer, "/status")
         @test writer_at_replacement["pid"] == writer_before["pid"]
         @test writer_at_replacement["identity"] == writer_before["identity"]
@@ -165,6 +174,11 @@ using TestItemRunner
         @test timedwait(() -> appends_events(writer, "writer")["dropped"] == 1, 60; pollint=0.1) === :ok
         @test startswith(appends_events(writer, "writer")["last_error"], "HTTP 502 from service reader")
 
+        # No later append is needed to reveal the interrupted owner link.
+        @test timedwait(() -> appends_events(writer, "writer")["gaps"] > before_gaps,
+            60; pollint=0.1) === :ok
+        interrupted = payload(writer, "/notices")
+        @test interrupted["markers"] == 3
         replacement = start_service(:reader; port=reader.port, peer_url=writer.url)
         replacement_ready = ready(replacement)
         @test replacement_ready["pid"] != reader_ready["pid"]
@@ -174,12 +188,18 @@ using TestItemRunner
         @test all(o -> o["lifetime"]["requests"] == 0, replaced["snapshot"]["operations"])
         @test payload(replacement, "/status")["identity"] != reader_before["identity"]
         @test payload(writer, "/status") == writer_at_replacement
+        @test timedwait(() -> payload(writer, "/notices")["refreshes"] > interrupted["refreshes"],
+            90; pollint=0.1) === :ok
+        @test payload(writer, "/notices")["markers"] == 3
         @test payload(replacement, "/forecast?scale=3") ==
               Dict("sequence" => 4, "forecast" => 54.0, "actor" => "demo")
         # The replacement receives the writer's markers again.
         @test payload(writer, "/append?sequence=5&value=0"; method="POST")["sequence"] == 5
         @test timedwait(() -> something(appends_events(replacement, "reader"),
             Dict("received" => 0))["received"] == 1, 60; pollint=0.1) === :ok
+        @test timedwait(() -> payload(writer, "/notices")["markers"] == 4,
+            60; pollint=0.1) === :ok
+        @test appends_events(writer, "writer")["published"] == 5
         println("SERVICE_REPLACEMENT ", JSON.json((; writer_pid=writer_ready["pid"],
             old_reader_pid=reader_ready["pid"], new_reader_pid=replacement_ready["pid"],
             replacement_startup_seconds=replacement_ready["startup_seconds"])))

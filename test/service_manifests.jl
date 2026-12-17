@@ -617,3 +617,46 @@ end
         rm(dir; recursive=true, force=true)
     end
 end
+
+@testitem "both service plan constructors resolve and persist event listeners" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    import JSON
+    @htmx struct ListenerPlan
+        @get status() = "ok"
+    end
+    owner = ServiceSlice(:source; routes=[:status], owns=[:news])
+    listener = ServiceSlice(:sink; subscribes=[:news, :news])
+    plan = service_plan(ListenerPlan, [owner, listener]; resources=[:news => []])
+    source = service_manifest(plan, :source)
+    sink = service_manifest(plan, :sink)
+    @test sink.subscribes == [:news]
+    @test sink == service_manifest(ListenerPlan; name=:sink, routes=[], subscribes=[:news])
+    @test sink.contract != service_manifest(ListenerPlan; name=:sink, routes=[]).contract
+    mktempdir() do dir
+        path = write_service_manifest(joinpath(dir, "sink.json"), sink)
+        @test read_service_manifest(path) == sink
+        doc = JSON.parse(read(path, String))
+        doc["subscribes"] = ["other"]
+        write(path, JSON.json(doc))
+        @test_throws ArgumentError read_service_manifest(path)
+        doc["subscribes"] = "news"
+        write(path, JSON.json(doc))
+        @test_throws ArgumentError read_service_manifest(path)
+        # A v1 manifest with no subscriptions keeps its old contract.
+        write_service_manifest(path, source)
+        old = JSON.parse(read(path, String))
+        delete!(old, "subscribes")
+        write(path, JSON.json(old))
+        @test read_service_manifest(path) == source
+    end
+    for p in (plan, service_plan([sink, source]))
+        @test only(p.resources).listeners == [:sink]
+        t = service_topology(p)
+        @test only(t.resources).listeners == [only(s.id for s in t.services if s.name == :sink)]
+        @test occursin("Listens to news from source", sprint(show, MIME"text/html"(), service_topology_view(t)))
+        @test isempty(t.connections)  # subscriptions do not create an HTTP forward
+        @test_throws ArgumentError ServiceRuntime(p, :source, ListenerPlan(); token="t", contract="c")
+    end
+    # A missing owner must fail at planning, before a runtime can subscribe.
+    @test_throws ArgumentError service_plan(ListenerPlan, [listener])
+    @test_throws ArgumentError service_plan([sink])
+end
