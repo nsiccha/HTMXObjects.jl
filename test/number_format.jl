@@ -89,7 +89,16 @@ end
     end
     @test f(617.8968493209208, missing) == "618" && f(12.5, missing) == "12.5" && f(2.0, missing) == "2" && f(0.0, missing) == "0"
     @test f(1_234_567, missing) == "1,234,567" && f(1234567.8, missing; texts=de) == "1.234.568"
-    @test f(9.9996e-5, missing) == "0.0001" && f(2.23456e16, missing) == "2.23·10¹⁶" && f(big"1.23456e400", missing) == "1.23·10⁴⁰⁰"
+    # A rounded number keeps its zeros, so it never reads as an exact one
+    # (snag format-number-un-35433759); one that three digits state exactly
+    # stays short, rounding error in its last digits aside.
+    for (y, text) in ((1.0004123, "1.00"), (-1.0004123, "-1.00"), (12.04, "12.0"), (0.2004, "0.200"), (0.99996, "1.00"),
+                      (9.996, "10.0"), (999.96, "1,000"), (1.0004e-5, "1.00·10⁻⁵"), (2.0004e16, "2.00·10¹⁶"),
+                      (1.0, "1"), (0.075, "0.075"), (0.2, "0.2"), (0.1 + 0.2, "0.3"), (1e-5, "1·10⁻⁵"))
+        @test f(y, missing) == text
+    end
+    @test f(1.0004123, missing; texts=de) == "1,00" && f(0.45001, missing; percent=true) == "45.0%" && f(0.45, missing; percent=true) == "45%"
+    @test f(9.9996e-5, missing) == "0.000100" && f(2.23456e16, missing) == "2.23·10¹⁶" && f(big"1.23456e400", missing) == "1.23·10⁴⁰⁰"
     @test f(0.4517123, missing; percent=true) == "45.2%" && f(22_430.123, missing; compact=true) == "22k" && f(65.89553, NaN; compact=true) == "65.9"
     # No value and no finite number are written as without an uncertainty.
     @test f(missing, 1.2) == f(nothing, missing) == "–" && f(Inf, 1.2) == "∞" && f(NaN, 1.2) == "NaN"
