@@ -46254,10 +46254,16 @@ semantic_follow_script() = h.script(Raw(raw"""
       c.setAttribute('data-htmxo-invalid', name);
       c.setAttribute('aria-describedby', (note.id + ' ' + (c.getAttribute('aria-describedby') || '')).trim());
     });
-    // Right after a field (where Pico colours it), or at the end of a group of
-    // choices.
-    var first = controls[0], group = first.closest('fieldset');
-    if (group && (first.type === 'radio' || first.type === 'checkbox')) group.appendChild(note);
+    // Right after a field (where Pico colours it), at the end of a group of
+    // choices (whose first control is the hidden marker of an empty one), or,
+    // for a box of its own (a `Bool`), after the label text that follows the
+    // box and before the help text. Such a box may stand in a section's or a
+    // list's `fieldset`, which is no group of choices.
+    var first = controls.find(function(c) { return c.type !== 'hidden'; }) || controls[0];
+    var group = first.closest('fieldset'), label = first.closest('label');
+    if (label && first.type === 'checkbox' && !first.closest('[data-htmxo-multiple]'))
+      label.insertBefore(note, label.querySelector(':scope > .htmxo-help'));
+    else if (group && (first.type === 'radio' || first.type === 'checkbox')) group.appendChild(note);
     else first.insertAdjacentElement('afterend', note);
     return true;
   }

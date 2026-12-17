@@ -762,7 +762,7 @@ end
                         field.getBoundingClientRect().bottom);
                 });
                 const fault = document.querySelector('#fault .htmxo-field-error');
-                all.fault = gap(fault, fault.previousElementSibling.getBoundingClientRect().bottom);
+                all.fault = gap(fault, bottom(fault.parentElement));
                 out.gaps = Object.keys(all).sort().map(k => k + '=' + all[k]).join(' ');
                 out.done = '1';
             });
@@ -771,8 +771,8 @@ end
             semantic_app(BoxHelpPage(); presentation=:tabs, url_state=false, reset=false,
                 select=entry -> entry.name in (:trend, :table)),
             # A fault's message as the page's script puts it at a box.
-            h.label(h.input(; type="checkbox", name="faulty"),
-                    h.small("must be off here"; class="htmxo-field-error"), "Faulty"; id="fault"),
+            h.label(h.input(; type="checkbox", name="faulty"), "Faulty",
+                    h.small("must be off here"; class="htmxo-field-error"); id="fault"),
             driver)
         for pico in (HTMXObjects._PICO_VERSION, nothing)
             dom = mktempdir() do directory
@@ -793,5 +793,97 @@ end
                 @test 0 <= gap <= 8
             end
         end
+    end
+end
+
+@testitem "a fault about a Bool input shows its message under the box and its label in a browser" setup=[FieldHelpFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        using HTMXObjects.DynamicObjects: option_domain
+
+        # A switch with help text, a checkbox in an input section, a checkbox
+        # in a record's card, and a group of checkboxes to compare them with.
+        @htmx struct BoolFaultPage
+            """
+            Apply a detection limit
+
+            Values below it count as censored.
+            """
+            @param has_limit::Bool = true
+            "Boxed"
+            @param boxed::Bool = false
+            @control(boxed) = :checkbox
+            "Note"
+            @param note::String = "n"
+            "Groups"
+            @param groups::Vector{String} = ["a"]
+            @options(groups) = option_domain(["a" => "A", "b" => "B"])
+            "Censored"
+            @param censored::Bool = false
+            "Samples"
+            @param samples::Records = Records(:censored; label="Sample")
+            checked = begin
+                has_limit || throw(CallerFault(400, "Keep the limit"; param=:has_limit))
+                boxed && throw(CallerFault(400, "No frame here"; param=:boxed))
+                "b" in groups && throw(CallerFault(400, "No group B"; param=:groups))
+                for (i, s) in enumerate(samples)
+                    s.censored && throw(CallerFault(400, "Not censored"; param=Symbol("samples.", i, ".censored")))
+                end
+                string(note, length(samples))
+            end
+            @get trend() = h.p("trend:", checked; class="result")
+            @get table() = h.p("table:", checked)
+            @get index() = semantic_app(__self__; presentation=:tabs, active=:trend,
+                sections=["Drawing" => [:boxed, :note]], select=e -> e.name !== :index)
+        end
+        route!(BoolFaultPage(); operation_policy=:blocking)
+        warm_page("has_limit=false")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function() {
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          async function until(check, label) {
+            const end = Date.now() + 10000;
+            while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
+          }
+          const note = () => document.querySelector('.htmxo-field-error');
+          const box = (name, value) => document.querySelector('input[type="checkbox"][name="' + name + '"]' +
+            (value ? '[value="' + value + '"]' : ''));
+          // What a label or a group holds, in order.
+          const parts = el => Array.from(el.childNodes).map(n => n.nodeType === 3 ? n.data.trim() :
+            n.matches('.htmxo-field-error') ? '!' + n.textContent :
+            n.matches('.htmxo-help') ? '?' : n.matches('input') ? (n.type === 'hidden' ? '' : '[]') :
+            n.textContent.trim()).filter(Boolean).join('|');
+          // The label's text stands beside its box, and the message below both.
+          function beside(input) {
+            const label = input.closest('label'), range = document.createRange();
+            range.selectNodeContents(Array.from(label.childNodes).find(n => n.nodeType === 3 && n.data.trim()));
+            const text = range.getBoundingClientRect(), b = input.getBoundingClientRect();
+            return text.top < b.bottom && text.bottom > b.top && note().getBoundingClientRect().top >= b.bottom - 1;
+          }
+          const out = {};
+          try {
+            await until(() => document.querySelector('.result'), 'first result');
+            for (const name of ['has_limit', 'boxed', 'samples.1.censored']) {
+              box(name).click();
+              await until(note, name + ' error');
+              out[name] = parts(box(name).closest('label')) + ' ' + beside(box(name)) + ' ' +
+                box(name).getAttribute('aria-describedby').split(' ').includes(note().id);
+              box(name).click();
+              await until(() => !note(), name + ' cleared');
+            }
+            box('groups', 'b').click();
+            await until(note, 'groups error');
+            out.groups = parts(box('groups', 'b').closest('fieldset'));
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(Object.entries(out).map(([k, v]) => [k, String(v)])));
+        });
+        """))
+        @test browser_outcome(driver) == Dict(
+            "has_limit" => "[]|Apply a detection limit|!Keep the limit|? true true",
+            "boxed" => "[]|Boxed|!No frame here true true",
+            "samples.1.censored" => "[]|Censored|!Not censored true true",
+            "groups" => "Groups|A|B|!No group B")
     end
 end

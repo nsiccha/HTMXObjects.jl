@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The message of a fault about a `Bool` input stands under the whole control:
+  the box with its label beside it, then the message, then the help text.
+  Before, the page put it between the box and its label, or, for a box in an
+  input section or a `Records` card, at the end of the section or the list. The
+  message of a fault about a group of checkboxes now stands after the choices,
+  as under radio pills, not above the first one (snag
+  `a-fault-about-a-ea7d89c8`).
+
 - The help text of a generated `Bool` control, switch or checkbox, stands below
   the control's label. Before, Pico's rule for the text under a field pulled it
   up by 12 px (`--pico-spacing` × 0.75), over the last line of the label. A
