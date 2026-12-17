@@ -181,7 +181,7 @@ end
         # As the snag's bundle: a page in a folder, the libraries beside it. The
         # async script holds the load event until the checks finish, as above.
         dir = mktempdir()
-        page = repr("text/html", static_transform(pico_page((pdf_overlay(pdf_panel("plan.pdf"; id="plan")), driver);
+        page = repr("text/html", static_transform(HTMXObjects.pico_page((pdf_overlay(pdf_panel("plan.pdf"; id="plan")), driver);
             extra_head=(h.script(src="/await-checks.js", async=true),),
             assets="../assets/vendor", runtime=:linked), StaticExport(; runtime=:linked)))
         mkpath(joinpath(dir, "pages"))
