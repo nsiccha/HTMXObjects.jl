@@ -144,6 +144,18 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.303
+
+- On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop
+  view) the pills of a choice are at least 44 px tall, as the other small
+  controls are since 0.1.239, with round ends and the same text: a
+  `radio_group`, a generated single choice up to `radio_max` options, a vector's
+  checkbox pills, the smaller ones in a `Records` card, and the pills in a
+  `card_deck`'s bar (`htmxo_utility_styles`). They were as with a mouse, 34 px,
+  26 px in a record's card and 28 px in a deck's bar (44 px on a phone since
+  0.1.238). A mouse keeps them as they were. Snag
+  `choice-pills-34p-187ea69a` (reporter Portfolio).
+
 ## 0.1.302
 
 - A `tabset` can stand in its title's row and look like small buttons.

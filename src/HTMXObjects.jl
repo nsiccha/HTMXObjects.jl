@@ -47465,10 +47465,11 @@ a horizontal menu.
 On a touch screen (`pointer: coarse`, a phone's desktop view included) the
 small controls are at least 44 px tall: a pinned term box's link to the
 glossary, a table's "Columns" button with its rows and Reset, the contents
-links. A column's ⓘ keeps its size and place in the heading, and a 44 × 44 px
-target is laid over it, so a heading is as high and as wide as with a mouse. A
-mouse leaves them as they are. [`caption_style`](@ref) does the same for a
-caption's buttons.
+links, and the pills of a choice, of one option or several, in a form, a
+record's card and a deck's bar. A column's ⓘ keeps its size and place in the
+heading, and a 44 × 44 px target is laid over it, so a heading is as high and
+as wide as with a mouse. A mouse leaves them as they are.
+[`caption_style`](@ref) does the same for a caption's buttons.
 
 Class prefixes:
 - `u-`            general utilities (display, layout, typography, spacing)
@@ -48684,16 +48685,19 @@ nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
 /* On a touch screen (a phone, a tablet, a phone's desktop view) the small
    controls are targets a finger can hit: at least 44 px tall, by padding, not
    larger text (Apple's guideline; WCAG 2.5.5). A pinned term box's link to the
-   glossary, a table's column menu button, its rows and Reset, and the contents
-   links. A column's ⓘ keeps its size and place, so a heading is as high and
-   as wide as with a mouse: a 44 px square centred on its glyph, which takes
-   no room, is the target. The glyph's own span carries it, because the mark
-   can break after its leading space and a split box would anchor it at the
-   space. The square is the glyph's `::before`, kept on the glyph's line by
-   `nowrap`: Chromium may break a line at an out-of-flow box, and at the
-   glyph's start that is just after the space, where a line may break anyway.
-   As an `::after` it let the mark's right padding wrap alone, so the glyph
-   stayed on a line a mouse wraps it from. A mouse leaves them as above.
+   glossary, a table's column menu button, its rows and Reset, the contents
+   links, and the pills of a choice (a record card's smaller ones and a deck
+   bar's too), their corners half that height, so they stay round; border-box,
+   as Pico sizes them, keeps them 44 px on a page without Pico. A column's ⓘ
+   keeps its size and place, so a heading is as high and as wide as with a
+   mouse: a 44 px square centred on its glyph, which takes no room, is the
+   target. The glyph's own span carries it, because the mark can break after
+   its leading space and a split box would anchor it at the space. The square
+   is the glyph's `::before`, kept on the glyph's line by `nowrap`: Chromium
+   may break a line at an out-of-flow box, and at the glyph's start that is
+   just after the space, where a line may break anyway. As an `::after` it let
+   the mark's right padding wrap alone, so the glyph stayed on a line a mouse
+   wraps it from. A mouse leaves them as above.
    UNLAYERED, beside the rules it enlarges. */
 @media (pointer: coarse) {
   .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
@@ -48701,6 +48705,8 @@ nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
   .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
   .htmxo-column-menu label { min-height: 44px; margin: 0; }
   nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
+  fieldset:not([role]) > label:has(> input[type="radio"]),
+  fieldset[data-htmxo-checkbox-group] > label { box-sizing: border-box; min-height: 44px; border-radius: 22px; }
   .htmxo-column-help-glyph { position: relative; white-space: nowrap; }
   .htmxo-column-help-glyph::before { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
 }
