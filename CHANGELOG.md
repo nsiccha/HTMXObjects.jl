@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- The message of a fault about a `Bool` input stands under the whole control:
+  the box with its label beside it, then the message, then the help text.
+  Before, the page put it between the box and its label, or, for a box in an
+  input section or a `Records` card, at the end of the section or the list. The
+  message of a fault about a group of checkboxes now stands after the choices,
+  as under radio pills, not above the first one (snag
+  `a-fault-about-a-ea7d89c8`).
+
 - Setting an input back to the value of the result a fault kept on screen
   clears the fault: the message under the field, the field's `aria-invalid`
   and `aria-describedby`, and the result's fade. The page asks nothing, since
