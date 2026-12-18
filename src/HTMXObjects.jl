@@ -24743,6 +24743,15 @@ flex layout for the caption header (title left, actions right) and the toggle
 of a long text. [`htmx`](@ref) (so `pico_page` too) carries it unless
 `tables=false`; otherwise include it once per page.
 
+A caption sits on what it heads: it has no padding above or below it, and a
+`0.15rem` gap to the chart or table under it, so a figure's heading reads as
+belonging to its own figure, not to the one above. A captioned figure keeps
+`1rem` below it. Both rules are **outside any `@layer`**, since Pico's
+`figure figcaption { padding: … }` and `figure { margin: 0 }` are unlayered
+and would otherwise win. A page's own figure rule placed after them still
+wins, and a compact table's caption keeps its own `0.25rem`
+([`sortable_table_styles`](@ref)).
+
 The toggle is a small control in the look of the caption's buttons, at the end
 of the header's row, so a closed long text takes no row of its own. Opened, the
 text takes the whole width below the header, in a thin frame, and the toggle
@@ -24766,9 +24775,8 @@ A mouse keeps them compact.
 """
 caption_style() = h.style(Raw("""
 @layer htmxo {
-figure.captioned { margin: 0 0 1rem 0; }
 /* The header takes what the toggle of a long text leaves of the row. */
-figcaption.caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; margin-bottom: 0.5rem; }
+figcaption.caption { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.5rem; }
 figcaption.caption > .caption-header { flex: 1 1 16rem; min-width: 0; }
 .caption-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.25rem 1rem; }
 /* The title keeps 16rem beside the actions, else they wrap below it. An empty
@@ -24777,6 +24785,15 @@ figcaption.caption > .caption-header { flex: 1 1 16rem; min-width: 0; }
 .caption-header > :first-child:not(:empty) { flex: 1 1 16rem; min-width: 0; }
 .caption-actions { display: inline-flex; flex-wrap: wrap; gap: 0.25rem; }
 }
+/* A caption sits on what it heads: no padding above or below it (Pico's
+   `figure figcaption` gives 0.5rem of each) and 0.15rem to the chart or table,
+   and a captioned figure keeps 1rem below it (Pico's `figure { margin: 0 }`
+   took it). INTENTIONALLY UNLAYERED: Pico's rules are, and an unlayered rule
+   beats every `@layer`-ed one regardless of specificity. At (0,1,1) a page's
+   own rule placed after them still wins (`.article figure { margin: 1.5rem 0 }`),
+   as does a compact table's caption rule (`sortable_table_styles`). */
+figure.captioned { margin: 0 0 1rem 0; }
+figcaption.caption { padding-block: 0; margin-bottom: 0.15rem; }
 /* Caption buttons — INTENTIONALLY UNLAYERED, at (0,2,0) so they beat Pico's
    unlayered button and [type=button] rules (0,0,1)/(0,1,0) in any order. */
 .caption-actions > .caption-action { padding: 0.1rem 0.5rem; font-size: 0.85em; margin: 0; }
@@ -50299,7 +50316,8 @@ set it on `.tabset` (or `:root`) to change it.
 in the text color, and the open one, or the one under the pointer, filled with
 it (Pico's contrast colors, never its blue). On a touch screen a button is at
 least 44 px in both directions. `tabset(…; title)` puts the title and the tabs in one
-row, and the tabs below the title where the two do not fit.
+row, and the tabs below the title where the two do not fit; its sidebar and
+panels start `0.4rem` under that row.
 
 Scoped to `.tabset` on the outer `<div>`, so plain `<nav><ul>` menus elsewhere
 are untouched, and complete without Pico. Intentionally unlayered: Pico
@@ -50414,6 +50432,13 @@ tabset_styles() = h.style(Raw("""
     min-width: 0;
     border-right: 0;
 }
+/* The sidebar and the panel start 0.4rem under the title row, not the 1rem a
+   tab bar's panel and an app layout's sidebar take. At (0,3,0) or more it beats
+   `.tabset > .tab-panel` here in any order, and the layout's layered `aside`
+   padding; a narrow sidebar that is a panel (`data-htmxo-sidebar-panel`)
+   keeps its own. */
+.tabset.htmxo-tabset-titled > .tab-panel,
+.tabset.htmxo-tabset-titled:not([data-htmxo-sidebar-panel]) > aside { padding-top: 0.4rem; }
 @media (min-width: 768px) {
     .htmxo-tabset-titled.htmxo-app-layout { column-gap: 2rem; }
     .tabset.htmxo-tabset-titled > aside { flex-basis: var(--htmxo-sidebar-width, 12rem); }
@@ -51010,7 +51035,9 @@ Mixed (eager + lazy):
 
 `title=h.h4("Decay")` puts a heading and the tabs in one row, the heading at
 its left end and the tabs at its right. Where the tabs do not fit beside the
-heading they stand below it. `bar=:buttons` draws the tabs as small buttons,
+heading they stand below it. The sidebar and the panels start `0.4rem` under
+that row, closer than the `1rem` a tabset without a title leaves under its
+bar. `bar=:buttons` draws the tabs as small buttons,
 the open one filled in the text color, instead of the underlined bar
 (`bar=:underline`). `sidebar=controls` puts content beside the panels, under
 the title row or the bar, as [`app_layout`](@ref) does: as wide as
