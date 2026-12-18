@@ -160,6 +160,21 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.308
+
+- In an open `Records` card, where the editable name sits depends on the
+  card's width alone, never on the name's text. The name starts 12rem wide: in
+  a card with less than 12rem left beside Include, every sidebar card among
+  them, it always has the row under Include to itself; in a wider card it
+  always sits beside Include and fills the rest of that row. A name longer than
+  its box still wraps inside it. Before (0.1.196), a short name sat beside
+  Include and a longer one took the row under it, so editing a field that an
+  automatic name follows (`label_from`) moved that field and every card below
+  it by a row whenever the name crossed that width: in a sidebar, `50% q 12 ×
+  27` gave a head 38 px shorter than `100% q 24 × 11`. A folded card is as
+  before: a short name stays beside Include. Snag `record-label-rew-dc082989`
+  (reporter Bruno), decision `0aez6r6`.
+
 ## 0.1.307
 
 - `prewarm_routes!(…; operations=true)`, and so `prewarm_workload!`, warm the
