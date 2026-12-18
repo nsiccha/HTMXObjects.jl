@@ -840,7 +840,8 @@ end
         end
         route!(BoolFaultPage(); operation_policy=:blocking)
         warm_page("has_limit=false")
-        driver = h.script(Raw(raw"""
+        # Each case opens the page afresh and sets one input (`probe`) at fault.
+        driver = raw"""
         window.addEventListener('load', async function() {
           const sleep = ms => new Promise(r => setTimeout(r, ms));
           async function until(check, label) {
@@ -865,25 +866,24 @@ end
           const out = {};
           try {
             await until(() => document.querySelector('.result'), 'first result');
-            for (const name of ['has_limit', 'boxed', 'samples.1.censored']) {
-              box(name).click();
-              await until(note, name + ' error');
-              out[name] = parts(box(name).closest('label')) + ' ' + beside(box(name)) + ' ' +
-                box(name).getAttribute('aria-describedby').split(' ').includes(note().id);
-              box(name).click();
-              await until(() => !note(), name + ' cleared');
+            if (probe === 'groups') {
+              box('groups', 'b').click();
+              await until(note, 'groups error');
+              out.groups = parts(box('groups', 'b').closest('fieldset'));
+            } else {
+              box(probe).click();
+              await until(note, probe + ' error');
+              out[probe] = parts(box(probe).closest('label')) + ' ' + beside(box(probe)) + ' ' +
+                box(probe).getAttribute('aria-describedby').split(' ').includes(note().id);
             }
-            box('groups', 'b').click();
-            await until(note, 'groups error');
-            out.groups = parts(box('groups', 'b').closest('fieldset'));
           } catch (e) { out.error = String(e); }
           fetch('/complete?' + new URLSearchParams(Object.entries(out).map(([k, v]) => [k, String(v)])));
         });
-        """))
-        @test browser_outcome(driver) == Dict(
-            "has_limit" => "[]|Apply a detection limit|!Keep the limit|? true true",
-            "boxed" => "[]|Boxed|!No frame here true true",
-            "samples.1.censored" => "[]|Censored|!Not censored true true",
-            "groups" => "Groups|A|B|!No group B")
+        """
+        outcome(name) = browser_outcome(h.script(Raw("const probe = \"" * name * "\";\n" * driver)))
+        @test outcome("has_limit") == Dict("has_limit" => "[]|Apply a detection limit|!Keep the limit|? true true")
+        @test outcome("boxed") == Dict("boxed" => "[]|Boxed|!No frame here true true")
+        @test outcome("samples.1.censored") == Dict("samples.1.censored" => "[]|Censored|!Not censored true true")
+        @test outcome("groups") == Dict("groups" => "Groups|A|B|!No group B")
     end
 end
