@@ -104,7 +104,9 @@ end
         end
         base = "http://127.0.0.1:$port"
 
-        # Where the tabset's parts stand, as `name=value` facts.
+        # Where the tabset's parts stand, as `name=value` facts: `drop` is how
+        # far tabs below their title stand under it, in rem, and `body` how far
+        # the sidebar or the panel starts under the bar, in rem.
         PLACE = raw"""
         (id => {
             const ts = document.getElementById(id), box = e => e.getBoundingClientRect();
@@ -112,11 +114,16 @@ end
             const t = one('.htmxo-tabset-title'), n = one('nav'), a = one('aside'), p = one('.tab-panel:not(.u-hidden)');
             const T = t && box(t), N = box(n), A = a && box(a), P = box(p), W = box(ts);
             const near = (x, y) => Math.abs(x - y) <= 1.5;
-            const last = box(n.querySelector('li:last-child'));
+            const rem = px => (Math.round(px / parseFloat(getComputedStyle(document.documentElement).fontSize) * 100) / 100).toFixed(2);
+            const first = box(n.querySelector('li:first-child')), last = box(n.querySelector('li:last-child'));
+            const row = T ? (N.top < T.bottom && T.top < N.bottom) : 'none';
             return [
-                'row=' + (T ? (N.top < T.bottom && T.top < N.bottom) : 'none'),
+                'row=' + row,
                 'middle=' + (T ? near(T.top + T.bottom, N.top + N.bottom) : 'none'),
                 'right=' + near(last.right, W.right),
+                'left=' + near(first.left, W.left),
+                'drop=' + (row === false ? rem(N.top - T.bottom) : 'none'),
+                'body=' + rem(Math.min(P.top, A ? A.top : Infinity) - N.bottom),
                 'below=' + (P.top >= Math.max(N.bottom, T ? T.bottom : 0) - 0.5),
                 'aside=' + (!A ? 'none' : A.top < N.bottom - 0.5 ? 'over' : A.right <= P.left + 0.5 ? 'left' : A.bottom <= P.top + 0.5 ? 'above' : 'mixed'),
                 'fits=' + (ts.scrollWidth <= ts.clientWidth + 1),
@@ -162,8 +169,13 @@ end
                 target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
                 HTTP.WebSockets.open(target; suppress_close_error=true) do ws
                     b = Browser(ws, Ref(0))
-                    inrow = "row=true middle=true right=true below=true"
-                    under = "row=false middle=false right=true below=true"
+                    # In the title's row the tabs end at its right; below it they
+                    # start at its left, 0.4rem under the title, as a heading row
+                    # that wraps (`justify-content: space-between`, a 0.4rem row
+                    # gap) does. The sidebar and the panel start 0.2rem under the
+                    # bar either way (snag titled-tabset-ke-ece9191a).
+                    inrow = "row=true middle=true right=true left=false drop=none body=0.20 below=true"
+                    under = "row=false middle=false right=false left=true drop=0.40 body=0.20 below=true"
                     for path in ("/", "/dark", "/plain")
                         emulate(b; width=1400)
                         @test open_page(b, base * path; ready="window.htmxoTabset")
@@ -174,7 +186,7 @@ end
                             @test place(b, "short") == "$inrow aside=left fits=true"
                             @test place(b, "under") == "$inrow aside=none fits=true"
                             # Without a title the bar stands over the sidebar and the panel.
-                            @test startswith(place(b, "side"), "row=none middle=none right=false below=true aside=left")
+                            @test startswith(place(b, "side"), "row=none middle=none right=false left=true drop=none body=0.00 below=true aside=left")
                             @test look(b, "card") == "filled=true legible=true outlined=true height=true rule=none"
                             @test look(b, "bare") == "filled=true legible=true outlined=true height=true rule=none"
                             # A tabset is one part of a page: not as tall as the window.
