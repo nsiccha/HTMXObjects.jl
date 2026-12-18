@@ -5512,7 +5512,7 @@ end
     toml = joinpath(pkgdir(HTMXObjects), "Artifacts.toml")
     meta = TOML.parsefile(toml)
     names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs",
-             "workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching")
+             "pdfjs-dist", "workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching")
     # Every table carries the flag: one unflagged entry downloads at install.
     @test Set(keys(meta)) == Set(names)
     for n in names
