@@ -1211,8 +1211,11 @@ end
           for (const state of ['open', 'folded']) {
             if (state === 'folded') fold.click();
             type(regimen, 'Daily');
+            // An open sidebar card gives every name the row under Include; a
+            // folded one keeps a short name beside it.
+            const beside = name.getBoundingClientRect().top < include.getBoundingClientRect().bottom;
             checks[state + '-short'] = name.placeholder === 'Daily' && visible() &&
-              name.getBoundingClientRect().top < include.getBoundingClientRect().bottom;
+              beside === (state === 'folded');
             type(regimen, long);
             const oneLineHeight = name.clientHeight;
             checks[state + '-long'] = name.placeholder === long && visible() &&
@@ -1240,6 +1243,67 @@ end
             key = "$state-$check"
             @test (key => get(outcome, key, "missing")) == (key => "true")
         end
+    end
+end
+
+# Snag `record-label-rew-dc082989`, decision `0aez6r6`: a card's automatic name
+# follows its regimen, so the name's place must not depend on its text, or
+# editing the regimen moves that field and every card below it.
+@testitem "an open Records card's fields stay put while its automatic name follows a field" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    using HTMXObjects
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        @htmx struct FollowingNames
+            @param regimen::String = "Daily"
+            @param scenarios::Records = Records(:regimen; label_from=:regimen)
+            @get count_series() = length(scenarios)
+            @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
+        end
+        route!(FollowingNames(); operation_policy=:blocking)
+        outcome = browser_outcome(raw"""
+        window.addEventListener('load', function() {
+          const card = document.querySelector('.htmxo-record'), form = card.closest('form');
+          form.style.cssText = 'box-sizing:border-box;width:350px;padding-inline:2rem';
+          const head = card.querySelector('.htmxo-record-head'), name = card.querySelector('.htmxo-record-label');
+          const include = card.querySelector('.htmxo-record-on'), regimen = form.elements['scenarios.1.regimen'];
+          function type(el, text) {
+            el.value = text;
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+          }
+          // The reported pair (`50% q 12 × 27` gave a head a row shorter than
+          // `100% q 24 × 11` in a sidebar) and a short one; each fits a 12rem box.
+          const regimens = ['50% q 12 \u00d7 27', '100% q 24 \u00d7 11', 'Daily'];
+          // The head's height, the regimen field's offset in the card and
+          // where the name sits.
+          function layout() {
+            const top = card.getBoundingClientRect().top;
+            return Math.round(head.getBoundingClientRect().height) + '/' +
+              Math.round(regimen.getBoundingClientRect().top - top) + '/' +
+              (name.getBoundingClientRect().top < include.getBoundingClientRect().bottom ? 'beside' : 'below');
+          }
+          const checks = {sidebar: form.offsetWidth === 350, followed: true}, moved = [], places = {};
+          for (let width = 304; width <= 640; width += 16) {
+            form.style.width = width + 'px';
+            const seen = regimens.map(text => {
+              type(regimen, text);
+              checks.followed &&= name.placeholder === text && name.value === '';
+              return layout();
+            });
+            if (new Set(seen).size !== 1) moved.push(width + ':' + seen.join(','));
+            places[width] = seen[0].split('/')[2];
+          }
+          // Which widths moved, and how, so a failure names them.
+          checks.moved = moved.join(' ');
+          checks.sidebarBelow = places[352] === 'below';
+          checks.wideBeside = places[640] === 'beside';
+          fetch('/complete?' + new URLSearchParams(checks));
+        });
+        """; pico=true)
+        for key in ("sidebar", "followed", "sidebarBelow", "wideBeside")
+            @test (key => get(outcome, key, "missing")) == (key => "true")
+        end
+        @test get(outcome, "moved", "missing") == ""
     end
 end
 

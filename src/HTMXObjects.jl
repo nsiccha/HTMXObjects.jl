@@ -47781,14 +47781,21 @@ htmxo_utility_styles() = h.style(Raw("""
     --pico-form-element-spacing-vertical: 0.25rem;
     --pico-form-element-spacing-horizontal: 0.5rem;
 }
-/* A hidden copy sizes the editor to its name or automatic placeholder.
-   Flex can move the whole editor down before the text wraps inside it. */
+/* A hidden copy sizes the editor's height to its name or automatic
+   placeholder. In an open card the editor starts 12rem wide whatever its
+   text: beside Include where the row has that room, on the row under it
+   where it has not, and filling the rest of its row either way. So its place
+   depends on the card's width alone, and an automatic name that follows a
+   field never moves the fields when the reader edits that field; a name
+   longer than its box wraps inside it. A folded card shows no fields, so its
+   editor starts as wide as its text and keeps a short name beside Include. */
 .htmxo-record-name {
     position: relative;
-    flex: 1 1 max-content;
+    flex: 1 1 12rem;
     min-width: min(6rem, 100%);
     max-width: 100%;
 }
+.htmxo-record[data-htmxo-folded] > .htmxo-record-head > .htmxo-record-name { flex-basis: max-content; }
 .htmxo-record-name::before {
     content: attr(data-name) "\\200b";
     display: block;
