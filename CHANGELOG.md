@@ -144,6 +144,18 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.304
+
+- The Reset of a `semantic_app(…; presentation=:tabs)` page and the Add of a
+  list of records are small secondary buttons: 15 px text, about 32 px tall,
+  with the light border of a pill that is not chosen. Before, they were
+  50 px tall with a dark border, because Pico's button rules overrode the small
+  size the package gave them. A caption's button (`class="caption-action"`,
+  such as AlgebraOfVega's `caption_share_button`) placed outside a caption has
+  the same look, so `h.div(parts.reset, " ", caption_share_button(""))` in a
+  `layout` function is a row of small actions. On a touch screen they are 44 px
+  tall. A caption's own buttons are unchanged (snag `semantic-reset-s-334baac0`).
+
 ## 0.1.303
 
 - On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop

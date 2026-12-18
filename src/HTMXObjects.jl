@@ -24757,6 +24757,8 @@ beside them, they move below it, wrapping only if the row itself is wider than
 the column. The `.caption-action` button sizing is deliberately **outside any
 `@layer`**: Pico styles buttons unlayered, and an unlayered rule beats any
 `@layer`-ed rule regardless of specificity, so a layered size never applied.
+A `.caption-action` placed outside a caption, such as beside a page's Reset,
+has that Reset's size and look ([`htmxo_utility_styles`](@ref)).
 
 On a touch screen (`pointer: coarse`, a phone's desktop view included) the
 caption's buttons (a table's CSV button, AlgebraOfVega's downloads and
@@ -47428,11 +47430,18 @@ vitepress_proxy_config(; prefix::AbstractString="/live-htmxo",
 `<style>` block with HTMXO's small utility-class set. Replaces inline
 `style="..."` on common patterns: visibility, cursor, flex/grid layout,
 spacing, typography, and theme-aware text colors. All classes are scoped
-under `@layer htmxo` so host stylesheets always win on conflict. Two rules
+under `@layer htmxo` so host stylesheets always win on conflict. Three rules
 are intentionally unlayered so they beat Pico's unlayered `button` rule: the
-generic in-flight `.htmx-request` rule (`cursor: progress`), and the reset
+generic in-flight `.htmx-request` rule (`cursor: progress`), the reset
 that renders a [`sortable_table`](@ref) header's sort `<button>` as plain
-heading text with a focus ring.
+heading text with a focus ring, and the size of the small secondary buttons.
+
+Those are the Reset of a [`semantic_app`](@ref) page, the Add of a list of
+records, and a caption's button (`class="caption-action"`, such as
+AlgebraOfVega's `caption_share_button`) placed outside a caption: 15 px text,
+about 32 px tall, in the light border of a pill that is not chosen, and 44 px
+tall on a touch screen. So a row of actions under the inputs needs no style of
+its own: `h.div(parts.reset, " ", caption_share_button(""))`.
 
 It also gives every definition list (`dl`) its look, with no class: bold
 terms in a column beside their values, `div`-wrapped pairs sharing the
@@ -47625,8 +47634,6 @@ htmxo_utility_styles() = h.style(Raw("""
 .htmxo-record:has(> .htmxo-record-head input[type="checkbox"]:not(:checked)) > .htmxo-record-head > .htmxo-record-summary {
     opacity: 0.5;
 }
-.htmxo-record-add { width: auto; font-size: 0.85em; }
-.htmxo-semantic-reset { width: auto; font-size: 0.85em; }
 .htmxo-record-help { margin-bottom: 0.25rem; }
 /* A card's fold control, first in its head, is a button showing the chevron
    the disclosures draw (`pico_bridge`): down while the card is open, right
@@ -48702,13 +48709,30 @@ nav.htmxo-contents ol ol ol .htmxo-section-number { flex-basis: 3.5em; }
 @media (pointer: coarse) {
   .htmxo-term[data-htmxo-term-pinned] .htmxo-term-more { display: flex; align-items: center; min-height: 44px; margin-top: 0; }
   .htmxo-column-menu-holder > .htmxo-column-menu-toggle,
-  .htmxo-column-menu > .htmxo-column-reset { min-height: 44px; }
+  .htmxo-column-menu > .htmxo-column-reset,
+  :is(.htmxo-semantic-reset, .htmxo-record-add, :not(.caption-actions) > .caption-action) { min-height: 44px; }
+  :not(.caption-actions) > a.caption-action { display: inline-flex; align-items: center; }
   .htmxo-column-menu label { min-height: 44px; margin: 0; }
   nav.htmxo-contents li > a { min-height: 44px; padding: .625rem 0; }
   fieldset:not([role]) > label:has(> input[type="radio"]),
   fieldset[data-htmxo-checkbox-group] > label { box-sizing: border-box; min-height: 44px; border-radius: 22px; }
   .htmxo-column-help-glyph { position: relative; white-space: nowrap; }
   .htmxo-column-help-glyph::before { content: ""; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+}
+
+/* The secondary buttons beside generated inputs: a page's Reset, a record
+   list's Add, and a caption's button (`.caption-action`) an app places outside
+   a caption, such as AlgebraOfVega's share button beside the Reset. Small, and
+   bordered like a pill that is not chosen, so they weigh less than the inputs
+   above them; under the pointer or in focus the border takes Pico's color. A
+   caption's own buttons keep `caption_style`'s size; the touch block above
+   makes them 44 px tall. UNLAYERED, at (0,2,0): Pico sizes every button
+   unlayered, so a layered size never applied. */
+:is(.htmxo-semantic-reset, .htmxo-record-add, :not(.caption-actions) > .caption-action) {
+  width: auto; padding: 0.22rem 0.7rem; border-radius: 6px; font-size: 0.94em;
+}
+:is(.htmxo-semantic-reset, .htmxo-record-add, :not(.caption-actions) > .caption-action):not(:hover, :active, :focus) {
+  border-color: var(--pico-muted-border-color, currentColor); color: var(--pico-secondary, inherit);
 }
 """))
 
