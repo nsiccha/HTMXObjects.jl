@@ -495,6 +495,75 @@ end
     end
 end
 
+@testitem "a warm-up whose answers are ready at once still opens the operation stream" setup=[HTMXOTestImports, StandaloneWarmFixture] tags=[:integration, :server] begin
+    # Snag prewarm-operatio-b4a4d21d: a warm-up that never saw a running
+    # poller never opened the operation stream, so the first slow answer of a
+    # process built from it compiled the stream's head, sends and timers.
+    using Treebars
+    streams = NamedTuple[]
+    function observe(handler)
+        function (req)
+            tokens = HTMXObjects._operation_stream_tokens(req)
+            tokens === nothing || push!(streams, (; target=String(req.target),
+                token=only(tokens), warm=haskey(req.context, :htmxo_warm_page)))
+            handler(req)
+        end
+    end
+    route!(WarmForm())
+    vendorfiles()
+    view = "/first_view?heading=edited"
+    path = "/landing?heading=edited"
+    # On one thread — a precompile worker — the prewarm token defers every
+    # eligible answer. With several, an answer can finish before its poller
+    # is drawn and then answers at once whatever the warm-up asks.
+    deferred = Threads.nthreads(:default) + Threads.nthreads(:interactive) == 1
+    ok(rows) = all(r -> r.error === nothing && r.status in (200, 286), rows)
+    gate[] = Base.Event()
+    notify(gate[])
+    for prestart in (true, false)
+        server = serve(; port=0, listenany=true, async=true, prestart,
+                       operation_stream=true, middleware=[observe], access_log=nothing)
+        base = "http://127.0.0.1:$(HTTP.port(server))"
+        try
+            # The HTMX probe's finished pass reads its operation's stream
+            # before the poll, in the same row; the other transports poll.
+            empty!(streams)
+            rows = prewarm_routes!(base, [view]; operations=true, browser=false)
+            @test ok(rows)
+            @test all(s -> !s.warm && startswith(s.target, "/first_view?__htmxo_operations=") &&
+                           endswith(s.target, "&__htmxo_push=1"), streams)
+            @test all(r -> r.transport !== :stream, rows)
+            if deferred
+                probe = only(streams)
+                # The poll took the answer the stream pushed for it.
+                @test !haskey(HTMXObjects._pushed_answers, probe.token)
+                @test !haskey(HTMXObjects._operation_poll_snapshot(), probe.token)
+            end
+
+            # A navigation whose fragments answer at once asks each once more,
+            # deferred, and follows it through the stream: once per address,
+            # although the prestarted fragment and the open tab share one.
+            empty!(streams)
+            rows = prewarm_routes!(base, [path]; operations=true)
+            @test ok(rows)
+            @test all(s -> s.warm, streams)
+            @test [r.url for r in rows if r.transport === :stream] == [base * s.target for s in streams]
+            deferred && @test length(streams) == 1
+            @test isempty(HTMXObjects._warm_pages)
+            @test all(e -> !haskey(e.request.context, :htmxo_warm_page),
+                      values(HTMXObjects._operation_poll_snapshot()))
+
+            # Without `operations`, a navigation asks no fragment twice.
+            empty!(streams)
+            plain = prewarm_routes!(base, [path]; browser=true)
+            @test ok(plain) && isempty(streams)
+            @test all(r -> get(r, :transport, :plain) !== :stream, plain)
+        finally
+            close(server)
+        end
+    end
+end
+
 @testitem "a timed-out standalone stream leaves an ordinary pending view intact" setup=[HTMXOTestImports, StandaloneWarmFixture] tags=[:integration, :server] begin
     using Treebars
     route!(WarmForm())
