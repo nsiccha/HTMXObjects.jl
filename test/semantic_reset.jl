@@ -166,6 +166,78 @@ end
     @test reset_button(german).text == "Zurücksetzen"
 end
 
+# Snag semantic-reset-s-334baac0 (reporter Portfolio:brr-caesium): the size of
+# these buttons sat in `@layer htmxo`, under Pico's unlayered button rules, so
+# Reset and the share button beside it were 50 px tall, the heaviest items under
+# a page's inputs. The `.full` button is the control: Pico's own size.
+@testitem "Reset, a list's Add and a caption button beside them are small buttons with a light border" setup=[RecordsFixtures, ChromeDump] tags=[:unit, :browser, :semantic] begin
+    using HTMXObjects
+    css = replace(repr("text/html", htmxo_utility_styles()), r"/\*.*?\*/"s => "")
+    small = findfirst(":is(.htmxo-semantic-reset, .htmxo-record-add, :not(.caption-actions) > .caption-action) {\n  width: auto; padding: 0.22rem 0.7rem; border-radius: 6px; font-size: 0.94em;\n}", css)
+    @test small !== nothing
+    # Outside every layer, as Pico's own button rules are.
+    before = css[1:prevind(css, first(small))]
+    @test count('{', before) == count('}', before)
+    # A finger's 44 px on a touch screen, in the touch block of the other
+    # small controls: by padding, not larger text.
+    touch = match(r"@media \(pointer: coarse\) \{(.*?)\n\}"s, css)
+    @test touch !== nothing
+    @test occursin(":is(.htmxo-semantic-reset, .htmxo-record-add, :not(.caption-actions) > .caption-action) { min-height: 44px; }",
+                   touch[1])
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        # Each button's height, text size and corner in px, and whether its
+        # border is the page's light one, as an unchosen pill's is.
+        driver = h.script(Raw(raw"""
+            window.addEventListener('load', function() {
+                const light = getComputedStyle(document.querySelector('#light')).borderTopColor;
+                const look = e => { const c = getComputedStyle(e), px = v => Math.round(parseFloat(v) * 10) / 10;
+                    return [px(e.getBoundingClientRect().height), px(c.fontSize), px(c.borderTopLeftRadius), c.borderTopColor === light].join('/'); };
+                const at = {reset: '.htmxo-semantic-reset', add: '.htmxo-record-add', share: '#row > button.caption-action',
+                    link: '#row > a.caption-action', caption: '.caption-actions > .caption-action', full: '#row > .full'};
+                for (const name in at) document.body.dataset[name] = look(document.querySelector(at[name]));
+                document.body.dataset.done = '1';
+            });
+            """))
+        share(tag=h.button; kwargs...) = tag("Copy link"; class="outline caption-action", kwargs...)
+        content = h.main(; class="container")(
+            semantic_app(ResetCardsApp(); presentation=:tabs, url_state=false, select=e -> e.name !== :index),
+            h.div(share(; type="button"), " ", share(h.a; href="#", role="button"), " ",
+                  h.button("Full"; type="button", class="outline secondary full"); id="row"),
+            with_caption(CaptionSpec(; title="Response"), h.p("chart"); actions=(share(; type="button"),)),
+            h.div(; id="light", style="border: 1px solid var(--pico-muted-border-color)"), driver)
+        page = repr("text/html", htmx(content; assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+            htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing))
+        looks(page) = mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            fixture = joinpath(directory, "page.html")
+            write(fixture, page)
+            profile = joinpath(directory, "profile")
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1600 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
+            @test contains(dom, "data-done=\"1\"")
+            Dict(name => match(Regex("data-$name=\"([^\"]*)\""), dom).captures[1]
+                 for name in ("reset", "add", "share", "link", "caption", "full"))
+        end
+        mouse = looks(page)
+        for name in ("reset", "add", "share", "link")
+            @test mouse[name] == "31.6/15/6/true"
+        end
+        # A caption's own button keeps the caption's size and border.
+        @test mouse["caption"] == "25.6/13.6/4/false"
+        @test mouse["full"] == "50/16/4/false"
+        # The touch rules, applied as on a touch screen: 44 px, the same text.
+        touch = looks(replace(page, "@media (pointer: coarse)" => "@media all"))
+        for name in ("reset", "add", "share", "link")
+            @test touch[name] == "44/15/6/true"
+        end
+        @test touch["caption"] == "44/13.6/4/false"
+        @test touch["full"] == mouse["full"]
+    end
+end
+
 @testitem "a static page's Reset returns every input to its default offline in a browser" setup=[BrowserFixtures] tags=[:browser, :semantic] begin
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
         @test_skip true

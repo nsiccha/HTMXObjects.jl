@@ -224,7 +224,10 @@ inputs is drawn by the server, as when one of those inputs changes.
 The button ends the sidebar; a page without one draws it under each tab's
 inputs, as here. A custom `layout(parts)` places `parts.reset`, a custom
 `render_operation(entry)` places `entry.reset` (`nothing` where the default
-draws none), and `semantic_app(…; reset=false)` draws none. Its label is the
+draws none), and `semantic_app(…; reset=false)` draws none. It is a small
+secondary button, and a caption's button placed beside it, such as
+AlgebraOfVega's `caption_share_button`, takes the same size:
+`h.div(parts.reset, " ", caption_share_button(""))`. Its label is the
 `reset_inputs` text of `__error_texts__`. Files and fixed fields shown as
 inputs keep their values, as the page address does not keep them either.
 
