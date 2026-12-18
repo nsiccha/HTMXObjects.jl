@@ -160,6 +160,16 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.308
+
+- The tabs of a titled tabset (`tabset(…; title)`) that do not fit beside its
+  title stand at the start of the next line, 0.4rem (6.4 px) under the title,
+  as a heading row with `justify-content: space-between` and a 0.4rem row gap
+  wraps (`tabset_styles`). Before, they stayed at the right edge, 0.2rem
+  (3.2 px) under the title. Tabs that fit beside the title stay at the end of
+  its line, and the sidebar and panels stand where they stood, whether the
+  tabs wrap or not. Snag `titled-tabset-ke-ece9191a` (reporter Portfolio).
+
 ## 0.1.307
 
 - `prewarm_routes!(…; operations=true)`, and so `prewarm_workload!`, warm the

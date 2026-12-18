@@ -50505,8 +50505,8 @@ set it on `.tabset` (or `:root`) to change it.
 in the text color, and the open one, or the one under the pointer, filled with
 it (Pico's contrast colors, never its blue). On a touch screen a button is at
 least 44 px in both directions. `tabset(…; title)` puts the title and the tabs in one
-row, and the tabs below the title where the two do not fit; its sidebar and
-panels start `0.4rem` under that row.
+row, and the tabs below the title where the two do not fit, at its left edge
+and `0.4rem` under it; its sidebar and panels start `0.4rem` under that row.
 
 Scoped to `.tabset` on the outer `<div>`, so plain `<nav><ul>` menus elsewhere
 are untouched, and complete without Pico. Intentionally unlayered: Pico
@@ -50602,25 +50602,35 @@ tabset_styles() = h.style(Raw("""
 /* `title`: the title and the tabs share the first line, the sidebar and the
    panel follow on the next. The empty `::before` is as wide as the tabset and
    ordered between the two, so a line always ends there, and the tabs wrap
-   below a title that leaves them too little room. */
+   below a title that leaves them too little room. They stand at the end of the
+   title's line, and where they wrap at the start of the next, 0.4rem under the
+   title (the row gap and the bar's own 0.2rem), as a header with
+   `justify-content: space-between` and a 0.4rem row gap wraps. */
 .tabset.htmxo-tabset-titled {
     display: flex;
     flex-wrap: wrap;
     align-content: flex-start;
-    gap: 0 1rem;
+    justify-content: space-between;
+    gap: 0.2rem 1rem;
     min-height: 0;
 }
 .htmxo-tabset-titled::before { content: ""; order: 1; flex: 0 0 100%; }
 .htmxo-tabset-titled > .htmxo-tabset-title { align-self: center; min-width: 0; }
 .htmxo-tabset-title > * { margin: 0; }
-.htmxo-tabset-titled > nav { align-self: center; min-width: 0; margin: 0.2rem 0 0.2rem auto; }
+.htmxo-tabset-titled > nav { align-self: center; min-width: 0; margin: 0.2rem 0; }
+/* The row gap stands between the title and wrapped tabs only. The first line
+   of the sidebar and the panel takes back the two gaps around the `::before`
+   line, and a panel below its sidebar (narrower than 768 px) the gap between
+   them, so neither moves when the tabs wrap or not. */
 .htmxo-tabset-titled > :is(aside, .tab-panel) {
     box-sizing: border-box;
     order: 2;
     flex: 0 0 100%;
     min-width: 0;
+    margin-top: -0.4rem;
     border-right: 0;
 }
+.htmxo-tabset-titled > aside ~ .tab-panel { margin-top: -0.2rem; }
 /* The sidebar and the panel start 0.4rem under the title row, not the 1rem a
    tab bar's panel and an app layout's sidebar take. At (0,3,0) or more it beats
    `.tabset > .tab-panel` here in any order, and the layout's layered `aside`
@@ -50631,7 +50641,7 @@ tabset_styles() = h.style(Raw("""
 @media (min-width: 768px) {
     .htmxo-tabset-titled.htmxo-app-layout { column-gap: 2rem; }
     .tabset.htmxo-tabset-titled > aside { flex-basis: var(--htmxo-sidebar-width, 12rem); }
-    .htmxo-tabset-titled > aside ~ .tab-panel { flex: 1 1 0; }
+    .htmxo-tabset-titled > aside ~ .tab-panel { flex: 1 1 0; margin-top: -0.4rem; }
 }
 @media $(_SWIPE_ROW_MEDIA) {
     .tabset > nav > ul {
@@ -51224,7 +51234,8 @@ Mixed (eager + lazy):
 
 `title=h.h4("Decay")` puts a heading and the tabs in one row, the heading at
 its left end and the tabs at its right. Where the tabs do not fit beside the
-heading they stand below it. The sidebar and the panels start `0.4rem` under
+heading they stand below it, at its left edge and `0.4rem` under it, as a
+heading row that wraps does. The sidebar and the panels start `0.4rem` under
 that row, closer than the `1rem` a tabset without a title leaves under its
 bar. `bar=:buttons` draws the tabs as small buttons,
 the open one filled in the text color, instead of the underlined bar
