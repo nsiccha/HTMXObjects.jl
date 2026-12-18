@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Setting an input back to the value of the result a fault kept on screen
+  clears the fault: the message under the field, the field's `aria-invalid`
+  and `aria-describedby`, and the result's fade. The page asks nothing, since
+  the result already answers those values. Before, no request went out (the
+  result's key matched) and the message stayed until another value was
+  answered, so switching a `Bool` back left its fault for good (snag
+  `fault-message-st-3662cf85`).
+
 - The help text of a generated `Bool` control, switch or checkbox, stands below
   the control's label. Before, Pico's rule for the text under a field pulled it
   up by 12 px (`--pico-spacing` × 0.75), over the last line of the label. A

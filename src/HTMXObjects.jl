@@ -45652,8 +45652,18 @@ semantic_follow_script() = h.script(Raw(raw"""
   function readers(form) {
     return regions().filter(function(r) { return formsOf(r).indexOf(form) >= 0; });
   }
+  // Inputs set back to those of the result a fault kept on screen (stale):
+  // that result answers them, so the fault goes, with no request. A request
+  // already on its way (`data-htmxo-shown` names other inputs) answers itself.
+  function answered(region) {
+    var shown = region.__htmxoKey;
+    if (shown === undefined || !region.hasAttribute(STALE)) return;
+    if (region.getAttribute('data-htmxo-shown') !== shown) return;
+    if (keyOf(region, pairsOf(region)) === shown) clearFault(region);
+  }
   function followChanges(form) {
     readers(form).forEach(function(region) {
+      answered(region);
       if (revisiting.has(region)) revisit(region);
       if (visible(region)) later(region, true);
     });
@@ -46144,7 +46154,9 @@ semantic_follow_script() = h.script(Raw(raw"""
   // input's field: marked invalid, with the message under it. A result the
   // region already shows stays, marked stale, instead of being replaced by the
   // fault; a region with nothing to keep shows it. The next answer to the
-  // region that is not such a fault clears the marks of the inputs it reads.
+  // region that is not such a fault clears the marks of the inputs it reads,
+  // and so does setting those inputs back to the values of the result it kept
+  // (`answered`), which asks nothing: the region already shows their answer.
   var STALE = 'data-htmxo-stale', ERROR_FOR = 'data-htmxo-error-for', serial = 0;
   function regionOf(el) { return el && el.closest ? el.closest('[data-htmxo-follow]') : null; }
   function parsed(html) {
@@ -47556,7 +47568,8 @@ htmxo_utility_styles() = h.style(Raw("""
 .htmxo-error-cause { white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A control's help text (`@help`, a docstring's later paragraphs) and the
    message of a fault about its input, under it; a result whose inputs are at
-   fault stays, faded, until an answer for corrected inputs replaces it
+   fault stays, faded, until an answer for corrected inputs replaces it or
+   the inputs are set back to those it was drawn with
    (`semantic_follow_script`). Pico styles a `<small>` right after a field. */
 .htmxo-help, .htmxo-field-error { display: block; }
 .htmxo-help { color: var(--pico-muted-color, inherit); }

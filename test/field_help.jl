@@ -416,6 +416,90 @@ end
     end
 end
 
+@testitem "an input set back to the value of the result a fault kept clears the fault, asking nothing, in a browser" setup=[FieldHelpFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+
+        # Snag `fault-message-st-3662cf85`: a fault kept the result drawn with
+        # the earlier values, so setting them back matched that result's key,
+        # no request went out, and the message and the fade stayed for good.
+        # A `Bool` has only two values, so this is how a switch's fault ends.
+        @htmx struct RevertFaultPage
+            "Keep"
+            @param keep::Bool = true
+            "Boxed"
+            @param boxed::Bool = false
+            @control(boxed) = :checkbox
+            "Note"
+            @param note::String = "n"
+            checked = begin
+                keep || throw(CallerFault(400, "Keep it"; param=:keep))
+                boxed && throw(CallerFault(400, "No frame here"; param=:boxed))
+                note == "bad" && throw(CallerFault(400, "Not that note"; param=:note))
+                string(keep, ":", boxed, ":", note)
+            end
+            @get trend() = h.p("trend:", checked; class="result")
+            @get table() = h.p("table:", checked)
+            @get index() = semantic_app(__self__; presentation=:tabs, active=:trend,
+                select=e -> e.name !== :index)
+        end
+        route!(RevertFaultPage(); operation_policy=:blocking)
+        warm_page("keep=false")
+        warm_page("note=bad")
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function() {
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          async function until(check, label) {
+            const end = Date.now() + 10000;
+            while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
+          }
+          const region = () => document.querySelector('[data-htmxo-follow="/trend"]');
+          const control = name => document.querySelector('input[name="' + name + '"]:not([type="hidden"])');
+          const note = () => document.querySelector('.htmxo-field-error');
+          let asked = 0;
+          document.addEventListener('htmx:beforeRequest', e => {
+            if (((e.detail.requestConfig || {}).path || '').startsWith('/trend')) asked++;
+          });
+          // The message, the field's marks and the result's fade.
+          function marks(name) {
+            const c = control(name);
+            return [!!note(), c.getAttribute('aria-invalid') || '-', c.getAttribute('data-htmxo-invalid') || '-',
+              (c.getAttribute('aria-describedby') || '').includes('field-error'),
+              region().hasAttribute('data-htmxo-stale')].join(',');
+          }
+          function set(name, value) {
+            const c = control(name);
+            if (c.type === 'checkbox') c.click();
+            else { c.value = value; c.dispatchEvent(new Event('change', {bubbles: true})); }
+          }
+          const out = {};
+          try {
+            await until(() => document.querySelector('.result'), 'first result');
+            const shown = region().textContent;
+            for (const [name, bad, good] of [['keep'], ['boxed'], ['note', 'bad', 'n']]) {
+              set(name, bad);
+              await until(() => note() && region().hasAttribute('data-htmxo-stale'), name + ' fault');
+              const marked = marks(name), before = asked;
+              set(name, good);
+              await until(() => !note() && !region().hasAttribute('data-htmxo-stale'), name + ' cleared');
+              await sleep(300);
+              out[name] = marked + ' ' + marks(name) + ' asked=' + (asked - before) +
+                ' kept=' + (region().textContent === shown);
+            }
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(Object.entries(out).map(([k, v]) => [k, String(v)])));
+        });
+        """))
+        outcome = something(browser_outcome(driver), Dict{String,String}())
+        @test outcome == Dict(
+            "keep" => "true,true,keep,true,true false,-,-,false,false asked=0 kept=true",
+            "boxed" => "true,true,boxed,true,true false,-,-,false,false asked=0 kept=true",
+            "note" => "true,true,note,true,true false,-,-,false,false asked=0 kept=true")
+    end
+end
+
 @testitem "a fault's message under a glossary links its terms" setup=[FieldHelpFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects, HTTP
     import HTMXObjects: _clear_operation_polls!
