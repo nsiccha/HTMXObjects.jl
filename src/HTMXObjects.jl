@@ -22103,20 +22103,61 @@ function _prewarm_pass(verb::Symbol, url::AbstractString, transport::Symbol,
                          headers=_prewarm_headers(Val(transport), Val(verb), token))
     requests = 1
     pause = 0.05
-    while _prewarm_ok(r)
-        next = _prewarm_next(String(r.body))
-        next === nothing && break
-        spent = _prewarm_elapsed(clock)
-        spent.busy < timeout || return (; status=r.status, requests,
-            error=_prewarm_overrun("no final answer after $requests requests",
-                                   timeout, spent))
-        sleep(pause)
-        pause = min(1.0, 2pause)
-        r = _prewarm_request(:GET, _prewarm_resolve(url, next), timeout;
-                             headers=_prewarm_headers(Val(:htmx), Val(:GET), follow_token))
-        requests += 1
+    # The finished pass of an HTMX probe follows a poller marked for the
+    # page's operation stream through that stream, as the page does, before
+    # its poll (which the stream's pushed answer then answers).
+    streamed = transport === :htmx && follow_token === nothing ? nothing : ""
+    try
+        while _prewarm_ok(r)
+            body = String(r.body)
+            next = _prewarm_next(body)
+            next === nothing && break
+            spent = _prewarm_elapsed(clock)
+            spent.busy < timeout || return (; status=r.status, requests,
+                error=_prewarm_overrun("no final answer after $requests requests",
+                                       timeout, spent))
+            stream = streamed === nothing ? _prewarm_stream_token(body, next) : ""
+            streamed === nothing && (streamed = stream)
+            if isempty(stream)
+                sleep(pause)
+                pause = min(1.0, 2pause)
+            else
+                s = _prewarm_stream(url, stream, timeout - spent.busy)
+                requests += 1
+                _prewarm_ok(s) || return (; s.status, requests, s.error)
+            end
+            r = _prewarm_request(:GET, _prewarm_resolve(url, next), timeout;
+                                 headers=_prewarm_headers(Val(:htmx), Val(:GET), follow_token))
+            requests += 1
+        end
+    finally
+        # The poll has taken the answer the stream kept for it.
+        streamed === nothing || isempty(streamed) ||
+            lock(() -> delete!(_pushed_answers, streamed), _operation_poll_lock)
     end
     (; status=r.status, requests, error=r.error)
+end
+
+# The operation of a poller marked for the page's stream (`serve(;
+# operation_stream=true)`), named by its poll address `next`; "" for any other
+# answer.
+function _prewarm_stream_token(body::AbstractString, next::AbstractString)
+    occursin("data-htmxo-operation-stream", body) || return ""
+    get(HTTP.queryparams(HTTP.URI(next)), "__htmxo_operation", "")
+end
+
+# Open the operation stream for `token` the way the page's runtime does, on
+# the address of the request that answered with its poller, and read it to the
+# operation's final answer (`_warm_stream_terminal`).
+function _prewarm_stream(url::AbstractString, token::AbstractString, timeout::Real)
+    events = _prewarm_resolve(url, _url_path_only(url)) *
+             "?__htmxo_operations=" * token * "&__htmxo_push=1"
+    r = _prewarm_request(:GET, events, max(timeout, 0.0);
+        headers=["Accept" => "text/event-stream", "Accept-Encoding" => "gzip",
+                 "Referer" => url])
+    _prewarm_ok(r) || return r
+    _warm_stream_terminal(String(r.body), token) === nothing ?
+        (; r.status, error="operation stream ended without its terminal event") : r
 end
 
 # A prewarm result row, plus — with `operations=true` — one row per transport
@@ -22199,21 +22240,29 @@ instead of after the grace period; no other request is affected. On one thread
 followed whatever its speed, and what it compiles also serves a server that
 answers requests on an `:interactive` threadpool. With several threads, an
 operation that finishes while its first HTMX response is being assembled still
-answers at once. Rows then gain `transport` (`:plain`, `:htmx`, `:page`) and
-`requests`, the round trips of both runs: `2` means the route answered at once
-(a `@direct` or `:blocking` route, a declared final response, a server in
-another process, which does not know the token, or that race), `1` a plain
-request, and `0` a skipped route.
+answers at once. Under `serve(; operation_stream=true)` (the default) the
+HTMX request's second run also opens the operation stream for the poller it
+gets, as the page does, and reads it to the final answer before its poll, so
+the stream's code is compiled whether or not anything is still running when
+the warm-up asks. Rows then gain `transport` (`:plain`, `:htmx`, `:page`) and
+`requests`, the round trips of both runs, the stream request included: `2`
+means the route answered at once (a `@direct` or `:blocking` route, a
+declared final response, a server in another process, which does not know the
+token, or that race), `1` a plain request, and `0` a skipped route.
 
 On a loopback URL served by this process, `browser=true` (the default with
 `operations=true`) also navigates each successful selected GET once. It
 attaches to the fragments the page starts and requests the initially open
 semantic tab with its rendered inputs. A pending answer uses the built-in
-push stream when enabled and polls otherwise. It then sends each control
-refresh the page draws, as the page does after an edit: each refreshable
-shared context control of [`semantic_app`](@ref), its `@help` note, and a
-tab form's controls, with the values their `hx-include` sends (a form body
-for a mutation carrying the control). A refresh never runs its operation.
+push stream when enabled and polls otherwise. With `operations=true` and the
+stream enabled, a fragment that answers at once is asked once more with the
+token, so that it defers, and its answer is followed through the stream: each
+such address once per navigation, which runs its route once more. It then
+sends each control refresh the page draws, as the page does after an edit:
+each refreshable shared context control of [`semantic_app`](@ref), its `@help`
+note, and a tab form's controls, with the values their `hx-include` sends (a
+form body for a mutation carrying the control). A refresh never runs its
+operation.
 Each extra request adds a row with its concrete URL and transport
 `:browser`, `:stream` or `:form`. Use `browser=false` to run just the
 original transport probes.
@@ -22238,7 +22287,7 @@ function prewarm_routes!(base_url::AbstractString, coll;
     _with_compile_clock() do
         base = _prewarm_base(base_url)
         rows = _prewarm_urls!(base, coll, include_post, limit, operations)
-        browser && append!(rows, _warm_linked_pages(base, rows, nothing, limit))
+        browser && append!(rows, _warm_linked_pages(base, rows, nothing, limit; force=operations))
         rows
     end
 end
@@ -22285,7 +22334,7 @@ function prewarm_routes!(::Type{T}, base_url::AbstractString, coll=nothing;
                 _prewarm_descriptor(base, route, include_post, limit),
                 operations, limit))
         end
-        browser && append!(out, _warm_linked_pages(base, out, nothing, limit))
+        browser && append!(out, _warm_linked_pages(base, out, nothing, limit; force=operations))
         out
     end
 end
@@ -22350,7 +22399,7 @@ function _prewarm_workload!(root, streams; routes=nothing, urls=(),
                 chop(r.url; head=length(base), tail=0) for r in Iterators.flatten((route_rows, url_rows))
                 if r.verb === :GET && startswith(r.url, base * "/"))
             _with_compile_clock() do
-                _warm_linked_pages(base, route_rows, allowed, Float64(timeout); workload=true)
+                _warm_linked_pages(base, route_rows, allowed, Float64(timeout); workload=true, force=true)
             end
         end
         streams === nothing || streams(base)

@@ -144,6 +144,25 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.304
+
+- `prewarm_routes!(…; operations=true)`, and so `prewarm_workload!`, warm the
+  operation stream (`serve(; operation_stream=true)`, the default) even when
+  every answer is ready at once, as in a recorder that has already asked for
+  each page. The `:htmx` probe's finished run opens the stream for the poller
+  it gets and reads it to the final answer before its poll, which the stream's
+  pushed answer then answers; its `requests` count includes the stream. A
+  browser navigation asks a fragment that answered at once once more with the
+  prewarm token, so that it defers, and follows it through the stream: one more
+  `:browser` and `:stream` row, and one more run of that route, per address
+  and navigation. Before, the stream was opened only for a fragment still
+  running when the navigation asked for it, so a fast warm-up left the
+  stream's response head, sends and timers to the first slow answer of a
+  process built from it. On one thread, as in every precompile worker, the
+  token defers every eligible answer; with several, a route that finishes
+  before its poller is drawn still answers at once. Snag
+  `prewarm-operatio-b4a4d21d` (reporter Bruno).
+
 ## 0.1.303
 
 - On a touch screen (`pointer: coarse`: a phone, a tablet, a phone's desktop

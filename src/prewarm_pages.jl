@@ -124,7 +124,7 @@ function _local_warm_base(base)
         string(HTTP.port(server)) == (isempty(uri.port) ? "80" : uri.port)
 end
 
-function _warm_linked_pages(base, routes, selected, timeout; workload=false)
+function _warm_linked_pages(base, routes, selected, timeout; workload=false, force=false)
     rows = NamedTuple[]
     _local_warm_base(base) || return rows
     seen = Set{String}()
@@ -135,7 +135,7 @@ function _warm_linked_pages(base, routes, selected, timeout; workload=false)
         push!(seen, row.url)
         pages = _open_warm_page(selected, !workload)
         try
-            _warm_navigation!(rows, pages, row, timeout)
+            _warm_navigation!(rows, pages, row, timeout; force)
             if workload
                 # Strict plain checks already followed redirects. This pass
                 # stops at the redirect to stay on the workload listener.
@@ -229,7 +229,16 @@ function _warm_stream_terminal(frames, token)
     nothing
 end
 
-function _warm_navigation!(rows, pages, row, timeout)
+_warm_poll_address(followup) = haskey(HTTP.queryparams(HTTP.URI(first(followup))), "__htmxo_poll")
+
+# With `force` (`operations=true`), a fragment that answers at once is asked once
+# more with the prewarm token, so that it defers (`_operation_grace_period`) and
+# its answer comes through the operation stream: otherwise the stream's code
+# runs only for a fragment still running when the navigation asks for it, and
+# a warm-up whose answers are already computed never compiles it. `forced`
+# holds the addresses asked so; `again` the operations they started, whose
+# final answers repeat the follow-ups of the first answer.
+function _warm_navigation!(rows, pages, row, timeout; force::Bool=false)
     url = row.url
     clock = _prewarm_clock()
     marker = "HTMXO-Warm-Page" => pages.key
@@ -239,10 +248,14 @@ function _warm_navigation!(rows, pages, row, timeout)
     pending = _warm_followups(pages, body)
     headers = [marker, "HX-Request" => "true", "HX-Current-URL" => url, "Referer" => url]
     streamed = Set{String}()
+    force = force && _OPERATION_STREAM[]
+    forced = Set{String}()
+    again = Set{String}()
     while !isempty(pending)
         next, id = popfirst!(pending)
         query = HTTP.queryparams(HTTP.URI(next))
-        if haskey(query, "__htmxo_poll")
+        poll = haskey(query, "__htmxo_poll")
+        if poll
             token = query["__htmxo_operation"]
             if _OPERATION_STREAM[] && !(token in streamed)
                 push!(streamed, token)
@@ -258,7 +271,7 @@ function _warm_navigation!(rows, pages, row, timeout)
                     rows[end] = merge(last(rows), (; error="operation stream ended without its terminal event"))
                     return
                 elseif terminal.result
-                    append!(pending, _warm_followups(pages, terminal.html))
+                    token in again || append!(pending, _warm_followups(pages, terminal.html))
                     continue
                 end
             else
@@ -269,7 +282,22 @@ function _warm_navigation!(rows, pages, row, timeout)
         answer = _warm_page_get!(rows, row, _prewarm_resolve(url, next), :browser,
                                  context, pages, timeout, clock; fragment=true)
         answer === nothing && return
-        append!(pending, _warm_followups(pages, answer))
+        poll && query["__htmxo_operation"] in again && continue
+        found = _warm_followups(pages, answer)
+        append!(pending, found)
+        force && !poll && !any(_warm_poll_address, found) || continue
+        address = _operation_unmarked_url(next)
+        address in forced && continue
+        push!(forced, address)
+        deferred = _warm_page_get!(rows, row, _prewarm_resolve(url, address), :browser,
+            [context; "HTMXO-Prewarm" => _operation_prewarm_token()], pages, timeout,
+            clock; fragment=true)
+        deferred === nothing && return
+        for followup in _warm_followups(pages, deferred)
+            _warm_poll_address(followup) || continue
+            push!(again, HTTP.queryparams(HTTP.URI(first(followup)))["__htmxo_operation"])
+            push!(pending, followup)
+        end
     end
     _warm_form_refreshes!(rows, pages, row, url, headers, timeout, clock)
     nothing
