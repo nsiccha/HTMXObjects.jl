@@ -5474,12 +5474,13 @@ end
         # Copies are writable, so a re-copy overwrites in place; the runtime
         # is skipped on request.
         @test copy_vendorfiles(out; packages=["htmx"], runtime=false) == [joinpath(out, "htmx.min.js")]
-        # The default copies all eight pins: six library files and Pico's 19
-        # colour builds, KaTeX's stylesheet, script and 60 fonts, and
-        # PrismJS's core, autoloader and 297 language grammars, KaTeX and
-        # PrismJS each in its own directory.
+        # The default copies all nine pins: six library files and Pico's 19
+        # colour builds, KaTeX's stylesheet, script and 60 fonts, PrismJS's
+        # core, autoloader and 297 language grammars, and PDF.js's module,
+        # worker, 169 character-map files and 16 font files, KaTeX, PrismJS
+        # and PDF.js each in its own directory.
         copied = copy_vendorfiles(joinpath(dir, "all"); runtime=false)
-        @test length(filter(isfile, copied)) == 6 + 19 + 2 + 60 + 2 + 297
+        @test length(filter(isfile, copied)) == 6 + 19 + 2 + 60 + 2 + 297 + 2 + 169 + 16
         @test count(f -> dirname(f) == joinpath(dir, "all"), copied) == 6 + 19
         @test_throws ArgumentError copy_vendorfiles(dir; packages=(:jquery,))
     end

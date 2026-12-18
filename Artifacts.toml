@@ -62,6 +62,16 @@ git-tree-sha1 = "92695bc7735ebec34d41bceba195174098f989c0"
 url = "https://registry.npmjs.org/prismjs/-/prismjs-1.30.0.tgz"
 sha256 = "ac16a9106a28c53b6a6313993c816a3a02525fdfefd7614fc1703df915a9fc11"
 
+# PDF.js draws a `pdf_panel`'s pages. Served from `build/`, `cmaps/` and
+# `standard_fonts/` (`_vendor_files`); the 187 served files compared with
+# jsdelivr 2026-12-17.
+[pdfjs-dist]
+lazy = true
+git-tree-sha1 = "5dd1cc3f84a19f5a593e5f30427da71cf65e1bea"
+[[pdfjs-dist.download]]
+url = "https://registry.npmjs.org/pdfjs-dist/-/pdfjs-dist-4.10.38.tgz"
+sha256 = "1011b38553532d7078c59f26b15a471f8dae00f101b60e2add9b8511737a1ce0"
+
 # Workbox's browser builds, for the service worker `offline_site` writes
 # (`export_site(...; offline)`): each `build/workbox-<module>.prod.js` attaches
 # its module to `self.workbox` when the worker `importScripts` it.

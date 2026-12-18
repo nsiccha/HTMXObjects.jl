@@ -138,7 +138,9 @@ end
     @test occursin("value=\"/code/raw?path=docs/a%20b/plan.pdf\">plan.pdf</label>", s)               # named by its file
     @test occursin("href=\"/files/k.pdf\"", s)                                                       # "open file", the first
     @test occursin("aria-label=\"Document\"", s) && occursin("data-text-page=\"page {page} of {pages}\"", s)
-    @test occursin("data-htmxo-pdfjs=\"https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/\"", s)
+    @test occursin("data-htmxo-pdfjs=\"\"", s)                                                       # PDF.js from where the page's libraries come
+    # an app that rewrites the attribute to its own build still finds it
+    @test haskey(HTMXObjects.HTMX.attrs(pdf_panel(; id="x", assets=false).content), Symbol("data-htmxo-pdfjs"))
     @test !occursin("window.htmxoPdf", s)                                                            # assets=false
     @test occursin("window.htmxoPdf", html(pdf_panel(; id="x")))                                     # carried by default
     @test occursin("data-htmxo-pdf-link=\"crosswalk\"", html(pdf_panel(; id="x", link="crosswalk", pdfjs="/vendor/pdfjs")))
@@ -169,6 +171,45 @@ end
     @test_throws ArgumentError pdf_panel(["/a.pdf", "A" => "/a.pdf#page=2"]; id="x")                # listed twice
     @test_throws ArgumentError pdf_panel([42]; id="x")
     @test_throws ArgumentError pdf_panel(; id="")
+end
+
+@testitem "pdf_panel: PDF.js comes from where the page's other libraries do" setup=[PdfFixtures] tags=[:unit] begin
+    # Snag vendor-pdfjs-for-bd3f7bb3: a page with vendored libraries still
+    # loaded PDF.js from jsDelivr. A panel can arrive in a fragment, which does
+    # not know the page's `assets`, so the shell names the copy for it.
+    using HTMXObjects, HTTP
+    import HTMXObjects: h, _PDFJS_VERSION
+    shell(; kw...) = html(htmx(h.p("x"); kw...))
+    template(module_url) = "<template id=\"htmxo-pdfjs\" data-htmxo-pdfjs-module=\"$module_url\"></template>"
+    @test occursin(template("/vendor/pdfjs/build/pdf.min.js"), shell(; assets=:vendor))
+    # a linked runtime's addresses carry the version, for a year-long cache
+    @test occursin(template("../assets/vendor/pdfjs/build/pdf.min.js?v=$_PDFJS_VERSION"),
+                   shell(; assets="../assets/vendor", runtime=:linked))
+    @test occursin(template("vendor/pdfjs/build/pdf.min.js"),
+                   html(h.head(vendor_head("vendor"; packages=(:htmx, :pdfjs))...)))
+    # no template from the CDN: the panel's script knows that address
+    @test !occursin("id=\"htmxo-pdfjs\"", shell())
+    script = html(pdf_panel_script())
+    @test occursin("'https://cdn.jsdelivr.net/npm/pdfjs-dist@$_PDFJS_VERSION/build/pdf.min.mjs'", script)
+    @test !occursin("{{", script)
+    # a record_base goes before the template's address, as before a link's
+    moved = html(static_transform(htmx(h.p("x"); assets=:vendor), StaticExport(; record_base="/demo")))
+    @test occursin("data-htmxo-pdfjs-module=\"/demo/vendor/pdfjs/build/pdf.min.js\"", moved)
+
+    # The mount serves npm's files in npm's layout, its modules as `.js`.
+    vendorfiles()
+    package = HTMXObjects._vendor_file(:pdfjs)
+    get(path) = dispatch(:GET, "/vendor/pdfjs/$path")
+    for name in ("pdf", "pdf.worker")
+        r = get("build/$name.min.js")
+        @test r.status == 200 && HTTP.header(r, "Content-Type") == "text/javascript; charset=utf-8"
+        @test r.body == read(joinpath(package, "build", "$name.min.mjs"))
+    end
+    for f in ("cmaps/UniJIS-UCS2-H.bcmap", "standard_fonts/FoxitSymbol.pfb", "standard_fonts/LiberationSans-Regular.ttf")
+        @test get(f).body == read(joinpath(package, split(f, '/')...))
+    end
+    # The licences go with the maps and fonts they cover.
+    @test get("cmaps/LICENSE.txt").status == 200 && get("standard_fonts/LICENSE_FOXIT.txt").status == 200
 end
 
 @testitem "pdf_panel: the document chooser is never a native select box" setup=[PdfFixtures] tags=[:unit] begin
@@ -323,6 +364,11 @@ end
     end
     @test read(joinpath(dir, "pdfx_datei-lb.pdf")) == PDF3
     index = read(joinpath(dir, "index.html"), String)
+    # PDF.js goes with the panel, whole, and the page names it.
+    @test occursin("data-htmxo-pdfjs-module=\"vendor/pdfjs/build/pdf.min.js?v=$(HTMXObjects._PDFJS_VERSION)\"", index)
+    for (file, source) in HTMXObjects._vendor_files(:pdfjs)
+        @test read(joinpath(dir, "vendor", split(file, '/')...)) == read(source)
+    end
     tag(s, id) = match(Regex("<a [^>]*id=\"$id\"[^>]*>"), s).match
     # a reference: its link and its file name the written file
     r3 = tag(index, "r3")
@@ -472,6 +518,7 @@ end
             @test isempty(outside)
             isempty(outside) || println("pdf_panel export browser: requests outside the bundle: ", outside)
             @test "/demo/pdfx_datei-lb.pdf" in requested && "/demo/pdfx_datei-anlage.pdf" in requested
+            @test "/demo/vendor/pdfjs/build/pdf.min.js" in requested && "/demo/vendor/pdfjs/build/pdf.worker.min.js" in requested
         finally
             close(server)
         end

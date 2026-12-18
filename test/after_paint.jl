@@ -154,8 +154,11 @@ end
     for (name, (ext, _)) in pairs(blocks)
         ext === :js && @test haskey(_SCRIPT_USES, name)
     end
+    # Pico is a stylesheet. KaTeX, PrismJS and PDF.js are never classic head
+    # scripts: the head names them in an inert template, from which their block
+    # (`math_script`, `syntax_script`, `pdf_panel_script`) loads them.
     for pkg in keys(_VENDOR_ASSETS)
-        pkg in (:pico, :katex, :prism) || @test haskey(_SCRIPT_USES, pkg)
+        pkg in (:pico, :katex, :prism, :pdfjs) || @test haskey(_SCRIPT_USES, pkg)
     end
     for (name, use) in pairs(_SCRIPT_USES)
         @test haskey(blocks, name) || haskey(_VENDOR_ASSETS, name)

@@ -139,6 +139,16 @@ end
     @test length(readdir(joinpath(dir, "vendor", "prism", "components"))) > 200
     @test !any(u -> contains(u, "katex/") || contains(u, "prism/"), r.precache)
     @test any(startswith("vendor/htmx.min.js"), r.precache)
+    # PDF.js likewise: cached once a page or fragment holds a `pdf_panel`.
+    for panel in (false, true)
+        site, _ = hand_bundle(; math=false, code=(), fragment_code=())
+        copy_vendorfiles(joinpath(site, "vendor"); packages=(:pdfjs,), runtime=false)
+        panel && write(joinpath(site, "hx", "plan.html"),
+                       repr("text/html", pdf_panel("plan.pdf"; id="plan", assets=false)))
+        cached = filter(contains("pdfjs/"), offline_site(site; name="Plan").precache)
+        files = "vendor/" .* first.(HTMXObjects._vendor_files(:pdfjs))
+        @test Set(first.(split.(cached, '?'))) == Set(panel ? files : [])
+    end
     # Without an icon or colours, the manifest names none.
     m = read(joinpath(dir, "manifest.webmanifest"), String)
     @test !occursin("icons", m) && !occursin("theme_color", m)

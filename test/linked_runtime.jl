@@ -336,6 +336,18 @@ end
             Set(["prism/components/prism-core.min.js"])
     end
 
+    # Every page names PDF.js, and only a page or fragment with a `pdf_panel`
+    # brings it, whole (snag vendor-pdfjs-for-bd3f7bb3).
+    @test contains(page, "data-htmxo-pdfjs-module=\"../assets/vendor/pdfjs/build/pdf.min.js")
+    panel = repr("text/html", pdf_panel("/plan.pdf"; id="plan", assets=false))
+    for (pages, files) in ((page, []), ((p for p in (page, panel)), _vendor_files(:pdfjs)),
+                           (replace(page, "<p>x</p>" => panel), _vendor_files(:pdfjs)))
+        mktempdir() do dir
+            written = files_below(dir, copy_vendorfiles(dir; packages=(:pdfjs,), runtime=false, pages))
+            @test written == Set(first.(files))
+        end
+    end
+
     # Not a reference: another site's address, an `#id`, the text of a script,
     # a style or a comment.
     elsewhere = """<script src="https://cdn.example/npm/htmx.min.js"></script>

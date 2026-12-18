@@ -3836,13 +3836,22 @@ const _KATEX_VERSION = "0.19.0"
 const _PRISM_VERSION = "1.30.0"
 const _PRISM_CORE = "components/prism-core.min.js"
 const _PRISM_AUTOLOADER = "plugins/autoloader/prism-autoloader.min.js"
+# PDF.js draws the PDFs of a `pdf_panel`. Under vendor assets the shell names
+# its module and the panel's script loads it when a panel first shows a PDF.
+const _PDFJS_VERSION = "4.10.38"
+const _PDFJS_MODULE = "build/pdf.min.mjs"
+# The module as a vendor mount or bundle names it. A browser runs a module only
+# when the server calls it JavaScript, and nginx's own type list has no `.mjs`.
+const _PDFJS_SERVED = "build/pdf.min.js"
+const _PDFJS_MODULE_ATTR = Symbol("data-htmxo-pdfjs-module")
 
 # pkg => (path inside its artifact, served filename, pinned version).
 # KaTeX is a directory: its stylesheet finds its fonts relative to itself, so
 # it is served as `katex/…` with the `fonts/` beside it (`_vendor_files`).
 # PrismJS is one too: its autoloader fetches each language's grammar from the
 # `components/` directory beside its own `plugins/`, so it is served as
-# `prism/…` in the npm package's layout.
+# `prism/…` in the npm package's layout. So is PDF.js (`pdfjs/…`), whose
+# character maps and fonts the panel finds beside its `build/`.
 # The artifact itself resolves through `_vendor_artifact` below — the
 # `artifact"..."` macro needs a literal, so one method per asset.
 const _VENDOR_ASSETS = (
@@ -3861,6 +3870,7 @@ const _VENDOR_ASSETS = (
     katex=(relpath=joinpath("package", "dist"),
         file="katex", version=_KATEX_VERSION),
     prism=(relpath="package", file="prism", version=_PRISM_VERSION),
+    pdfjs=(relpath="package", file="pdfjs", version=_PDFJS_VERSION),
 )
 
 _vendor_artifact(::Val{:htmx}) = artifact"htmx"
@@ -3871,6 +3881,7 @@ _vendor_artifact(::Val{:hyperscript}) = artifact"hyperscript"
 _vendor_artifact(::Val{:pico}) = artifact"pico"
 _vendor_artifact(::Val{:katex}) = artifact"katex"
 _vendor_artifact(::Val{:prism}) = artifact"prismjs"
+_vendor_artifact(::Val{:pdfjs}) = artifact"pdfjs-dist"
 
 # Single validation point for the `assets` mode, so an unknown mode fails
 # even when every version kwarg is `nothing` and no URL is built.
@@ -3940,6 +3951,14 @@ function _head_asset_node(::Val{:prism}, src)
     h.template(h.script(src=dir * "/" * _PRISM_CORE * query),
         h.script(src=dir * "/" * _PRISM_AUTOLOADER * query); id="htmxo-prism")
 end
+# PDF.js: the template names its module in an attribute of its own rather than
+# a `src`, so a bundle without a panel, which leaves PDF.js out, holds no
+# `src` of a missing file. LOCKSTEP: `source` in `pdf_panel_script`,
+# `_PDFJS_TEMPLATE`.
+function _head_asset_node(::Val{:pdfjs}, src)
+    dir, query = _split_query(src)
+    h.template(; id="htmxo-pdfjs", (_PDFJS_MODULE_ATTR => dir * "/" * _PDFJS_SERVED * query,)...)
+end
 
 # htmx extensions register themselves against a loaded htmx, so they need
 # htmx loaded before them.
@@ -3978,11 +3997,15 @@ as a directory, `/<mountdir>/katex/katex.min.css`, `…/katex.min.js` and the
 ([`syntax_script`](@ref)), is a directory too, in its npm layout:
 `/<mountdir>/prism/components/prism-core.min.js`,
 `…/prism/plugins/autoloader/prism-autoloader.min.js` and every language's
-grammar, `…/prism/components/prism-<language>.min.js`.
+grammar, `…/prism/components/prism-<language>.min.js`. PDF.js, which draws a
+[`pdf_panel`](@ref)'s PDFs, is a directory too: `/<mountdir>/pdfjs/build/pdf.min.js`
+and `…/pdf.worker.min.js`, with the `cmaps/` and `standard_fonts/` beside
+`build/`. The two modules are npm's `.mjs` files under a `.js` name, which
+every web server sends as JavaScript.
 
 The first call downloads the pinned npm tarballs from Artifacts.toml (about
-5.2 MB, cached in the depot); further calls re-read from disk. Files
-are served with [`staticfiles`](@ref)-style content types. A custom
+15.5 MB, 10.3 MB of it PDF.js, cached in the depot); further calls re-read
+from disk. Files are served with [`staticfiles`](@ref)-style content types. A custom
 `mountdir` (or a second mount elsewhere) pairs with the matching
 `assets="/<mountdir>"` prefix on [`htmx`](@ref)/`pico_page`.
 
@@ -4065,8 +4088,9 @@ _etag_matches(if_none_match, etag) =
 _vendor_file(pkg::Symbol) = joinpath(_vendor_artifact(Val(pkg)), _VENDOR_ASSETS[pkg].relpath)
 
 # Every file a package serves, as `served path => file`, in a stable order:
-# one for a library, KaTeX's stylesheet, script and fonts for `:katex`, and
-# PrismJS's core, autoloader and every language grammar for `:prism`.
+# one for a library, KaTeX's stylesheet, script and fonts for `:katex`,
+# PrismJS's core, autoloader and every language grammar for `:prism`, and
+# PDF.js's module, worker, character maps and fonts for `:pdfjs`.
 _vendor_files(pkg::Symbol) = _vendor_files(Val(pkg))
 _vendor_files(::Val{P}) where {P} = [_VENDOR_ASSETS[P].file => _vendor_file(P)]
 # Pico: its default build, then every colour build (`pico_color`) from the
@@ -4087,6 +4111,19 @@ function _vendor_files(::Val{:prism})
     [[served * "/" * f => joinpath(dir, split(f, '/')...) for f in (_PRISM_CORE, _PRISM_AUTOLOADER)];
      [served * "/components/" * f => joinpath(dir, "components", f) for f in _prism_languages(dir)]]
 end
+# What a `pdf_panel` loads of PDF.js, with the licences of its maps and fonts
+# (as `.txt`: a static host needs an extension to name their type). PDF.js
+# 4.10.38 carries its image decoders in the worker; later versions have files
+# of them in `wasm/`, which a bump adds here. LOCKSTEP: `source` in
+# `pdf_panel_script` derives the worker's name from the module's.
+function _vendor_files(::Val{:pdfjs})
+    dir, served = _vendor_file(:pdfjs), _VENDOR_ASSETS[:pdfjs].file
+    name(f) = isempty(last(splitext(f))) ? f * ".txt" : f
+    [served * "/" * _PDFJS_SERVED => joinpath(dir, split(_PDFJS_MODULE, '/')...);
+     served * "/build/pdf.worker.min.js" => joinpath(dir, "build", "pdf.worker.min.mjs");
+     [served * "/" * d * "/" * name(f) => joinpath(dir, d, f)
+      for d in ("cmaps", "standard_fonts") for f in sort!(readdir(joinpath(dir, d)))]]
+end
 # The language grammars the autoloader can fetch: every minified component
 # but the core, which the template loads itself.
 _prism_languages(dir=_vendor_file(:prism)) = sort!(filter(
@@ -4094,7 +4131,7 @@ _prism_languages(dir=_vendor_file(:prism)) = sort!(filter(
     readdir(joinpath(dir, "components"))))
 
 """
-    copy_vendorfiles(dir; packages=(:htmx, :sse, :ws, :preload, :hyperscript, :pico, :katex, :prism), runtime=true, pages=nothing) -> Vector{String}
+    copy_vendorfiles(dir; packages=(:htmx, :sse, :ws, :preload, :hyperscript, :pico, :katex, :prism, :pdfjs), runtime=true, pages=nothing) -> Vector{String}
 
 Copy the vendored head assets — the same files [`vendorfiles`](@ref)
 serves — into `dir` (created if missing), for a static bundle that has no
@@ -4104,7 +4141,9 @@ routes to serve them from. `packages` selects which pinned libraries to copy;
 `:katex` is the directory `dir/katex/` (stylesheet, script and fonts) that
 typesets Markdown math on pages whose `assets` prefix names `dir`, and
 `:prism` the directory `dir/prism/` (core, autoloader and every language's
-grammar) that highlights their code.
+grammar) that highlights their code, and `:pdfjs` the directory `dir/pdfjs/`
+(module, worker, character maps and fonts, 3.7 MB) that draws the PDFs of
+their [`pdf_panel`](@ref)s.
 With `runtime=true` (the default) HTMXObjects' own page runtime is copied
 too, to `dir/htmxo/<name>.css|js` — the files a `runtime=:linked` page links
 (see [`htmx`](@ref)), including the Treebars poll assets while that
@@ -4129,7 +4168,8 @@ its `?query` and `#id`, is the file's path below `dir` or ends in `/` and
 that path (`pico.jade.min.css`, `htmxo/theme.css`, `katex/katex.min.css`), so
 pages of any folder and any `assets` prefix count. A named file brings what
 it loads in turn: KaTeX's stylesheet its fonts, PrismJS's autoloader every
-language's grammar. A file outside `packages` (or the runtime, with
+language's grammar. PDF.js is written, whole, when one of `pages` holds a
+[`pdf_panel`](@ref). A file outside `packages` (or the runtime, with
 `runtime=false`) stays unwritten, named or not.
 
 Pair it with [`vendor_head`](@ref) (or `htmx(...; assets=<same relative
@@ -4181,15 +4221,25 @@ end
 # So a page in any folder that links `../assets/vendor/htmxo/theme.css?v=…`
 # names `htmxo/theme.css`, as a page of the root that links
 # `assets/vendor/htmxo/theme.css` does.
+#
+# Every page under vendor assets names PDF.js, so that a panel in a fragment
+# swapped into it finds it; a page or fragment that holds a panel is what
+# needs it. `pages` may be a generator, so both are read in one pass.
 function _vendor_named(pages)
     named = Set{String}()
-    for page in _vendor_pages(pages), address in _site_references(_vendor_page_text(page))
-        _site_internal(address) || continue
-        path = _static_unescape(first(split(address, r"[?#]"; limit=2)))
-        push!(named, path)
-        foreach(i -> push!(named, path[nextind(path, i):end]), findall('/', path))
+    pdfjs = _VENDOR_ASSETS[:pdfjs].file * "/" * _PDFJS_SERVED
+    panel = false
+    for page in _vendor_pages(pages)
+        html = _vendor_page_text(page)
+        panel |= occursin(_PDF_PANEL_MARK, html)
+        for address in _site_references(html)
+            _site_internal(address) || continue
+            path = _static_unescape(first(split(address, r"[?#]"; limit=2)))
+            push!(named, path)
+            foreach(i -> push!(named, path[nextind(path, i):end]), findall('/', path))
+        end
     end
-    named
+    panel ? push!(named, pdfjs) : delete!(named, pdfjs)
 end
 
 # One rendered page (a string, or a body's bytes), or a collection of them.
@@ -4211,8 +4261,9 @@ _vendor_page_text(page) = throw(ArgumentError(
 
 # The library files (`served path => file`) that `named` names, with what each
 # loads in turn, the way `export_site`'s crawl follows them: the files a
-# stylesheet loads through `url(...)` (KaTeX's fonts), and every grammar the
-# PrismJS autoloader can fetch from the `components/` beside its `plugins/`.
+# stylesheet loads through `url(...)` (KaTeX's fonts), every grammar the
+# PrismJS autoloader can fetch from the `components/` beside its `plugins/`,
+# and PDF.js's worker, character maps and fonts.
 function _vendor_selected(files, named)
     kept = Set{String}(file for (file, _) in files if file in named)
     for (file, path) in files
@@ -4227,6 +4278,9 @@ function _vendor_selected(files, named)
             root = chopsuffix(file, _PRISM_AUTOLOADER)
             union!(kept, (f for (f, _) in files
                           if startswith(f, root * "components/") && f != root * _PRISM_CORE))
+        elseif endswith(file, "/" * _PDFJS_SERVED)
+            root = chopsuffix(file, _PDFJS_SERVED)
+            union!(kept, (f for (f, _) in files if startswith(f, root)))
         end
     end
     filter(p -> first(p) in kept, files)
@@ -4252,7 +4306,9 @@ head that wants typeset math adds `math_script()` and `math_styles()` too.
 `:prism` is likewise the inert `<template id="htmxo-prism">` naming
 `<base>/prism/`, from which [`syntax_script`](@ref) loads PrismJS once the
 page shows code; a hand-built head adds `syntax_script()` and
-`syntax_styles()` with it.
+`syntax_styles()` with it. `:pdfjs` is the inert `<template id="htmxo-pdfjs">`
+naming `<base>/pdfjs/`, from which a [`pdf_panel`](@ref) loads PDF.js when it
+first shows a PDF; without it the panel loads PDF.js from jsDelivr.
 """
 function vendor_head(base::AbstractString="vendor"; packages=(:htmx,))
     pkgs = _vendor_packages(packages)
@@ -4388,6 +4444,11 @@ For a light-only Pico design, pass `html_attrs=(; data_theme="light")`.
 These attributes travel with saved pages and static exports. As on other
 HTML nodes, underscores become hyphens and attribute values are escaped.
 If an attribute is also set by the shell, both values must agree.
+
+A [`pdf_panel`](@ref) loads PDF.js from the same place as the page's other
+libraries: jsDelivr, or under vendor `assets` the mount, whose PDF.js an inert
+template in the shell names (`pdfjs/`, $(_PDFJS_VERSION)). A page that shows no PDF
+fetches nothing of it.
 
 `assets=:vendor` serves the same files same-origin from `/vendor/...`
 (byte-identical to the CDN files at the pinned versions) instead of the CDN,
@@ -4541,6 +4602,9 @@ function htmx(args...;
     # one byte short, which browsers reject as invalid font data.
     isnothing(katex_version)       || push!(cdn, _head_asset_node(Val(:katex), _head_asset_src(:katex, katex_version, "https://cdn.jsdelivr.net/npm/katex@$(katex_version)/dist", assets; versioned)))
     isnothing(prism_version)       || push!(cdn, _head_asset_node(Val(:prism), _head_asset_src(:prism, prism_version, "https://cdn.jsdelivr.net/npm/prismjs@$(prism_version)", assets; versioned)))
+    # No version keyword and no template for the CDN: `pdf_panel_script` knows
+    # that address, and `pdf_panel(...; pdfjs)` names another build.
+    assets === :cdn               || push!(cdn, _head_asset_node(Val(:pdfjs), _head_asset_src(:pdfjs, _PDFJS_VERSION, "", assets; versioned)))
     # `hx-ext` on `<html>` rather than `<body>`: htmx collects extensions from
     # every ancestor, and a caller-supplied `body` keeps its own `hx-ext`.
     shell_attrs = (; _lang_attrs(lang)..., (preload ? (; hx_ext="preload") : (;))...,
@@ -8370,13 +8434,14 @@ _StaticRules(spec, unservable, variants) =
     _StaticRules(spec, unservable, variants, _STATIC_SENT_NOTHING, false)
 
 # The attributes besides `hx-get` whose value is an address a static site
-# loads as a full answer: links and sources, and the file a `pdf_ref` and a
-# `pdf_panel`'s lone document name, which the panel's script loads. The walk
+# loads as a full answer: links and sources, the file a `pdf_ref` and a
+# `pdf_panel`'s lone document name, which the panel's script loads, and the
+# PDF.js module the shell names for it (`_head_asset_node`). The walk
 # maps each of them, the private check reads them, and `export_site`'s
 # reference check reads them in the written HTML. LOCKSTEP: `pdf_ref`,
 # `_pdf_chooser` in `src/pdf_panel.jl`.
 const _PDF_URL_ATTR = Symbol("data-htmxo-pdf-url")
-const _STATIC_LINK_ATTRS = (:href, :src, _PDF_URL_ATTR)
+const _STATIC_LINK_ATTRS = (:href, :src, _PDF_URL_ATTR, _PDFJS_MODULE_ATTR)
 # An element with one of these attributes holds a list of documents, each a
 # radio whose value is the document's address: a `pdf_panel`'s chooser (pills
 # or a searchable list). Inside it, a radio's `value` is mapped like an `href`.
@@ -9694,7 +9759,8 @@ can run inside a serving app (it renders in process with
   libraries and the linked HTMXObjects runtime come from the app's own
   [`vendorfiles`](@ref) or `staticfiles` routes, with every file a stylesheet
   loads through `url(...)` (KaTeX's fonts) and every language grammar the
-  PrismJS autoloader can fetch. A relative address resolves
+  PrismJS autoloader can fetch. PDF.js (3.7 MB) is written when a page or
+  fragment of the site holds a [`pdf_panel`](@ref). A relative address resolves
   against the address being rendered. Addresses on other sites, `#id`s and
   `?query` links of the page itself stay as they are.
 - **Mounted folders.** A file a [`staticfiles`](@ref)/`dynamicfiles` mount
@@ -9898,6 +9964,9 @@ function _export_site(dir, pages, file_name, controls, aliases, parent, audience
                    Dict{Int,Task}(), Task[])
     i = 0
     scanned = 0  # the entries up to here render ahead, or wait
+    # The shell names PDF.js on every page under vendor assets. Its module
+    # waits here until a written page or fragment holds a panel.
+    pdfjs = Int[]
     # Page addresses with a query wait until nothing else is left, so the page
     # whose file they may share is written by then (`_site_shares_page!`).
     waiting = _SiteWaiting()
@@ -9907,14 +9976,18 @@ function _export_site(dir, pages, file_name, controls, aliases, parent, audience
                 if i < length(crawl.entries)
                     i += 1
                     n = _site_query_page(crawl, i)
-                    if isnothing(n)
+                    if _site_pdfjs(crawl.entries[i])
+                        push!(pdfjs, i)
+                    elseif isnothing(n)
                         scanned = _site_ahead_pages!(run, crawl, max(scanned, i - 1))
                         _site_write!(crawl, written, i, run)
                     else
                         push!(get!(Vector{Int}, waiting.fresh, n), i)
                     end
-                else
-                    _site_decide!(crawl, written, waiting, run) || break
+                elseif !_site_decide!(crawl, written, waiting, run)
+                    (isempty(pdfjs) || isempty(written.panels)) && break
+                    foreach(k -> _site_write!(crawl, written, k, run), pdfjs)
+                    empty!(pdfjs)
                 end
             end
             # A file rendered before a page it refers to answered as private still
@@ -9958,7 +10031,10 @@ function _export_site(dir, pages, file_name, controls, aliases, parent, audience
         file = written.paths[k]
         html = endswith(file, ".html")
         from = html ? _static_link(_slash_relpath(_site_page_folder(root, dirname(file)), root)) : "."
-        write(file, _site_unmark(read(file, String), marker, m -> unmarked(from, m), html))
+        text = read(file, String)
+        # No page shows a PDF: PDF.js was left out, and so is its name.
+        html && !isempty(pdfjs) && (text = replace(text, _PDFJS_TEMPLATE => ""))
+        write(file, _site_unmark(text, marker, m -> unmarked(from, m), html))
     end
     touch(joinpath(root, ".nojekyll"))
     unresolved, misplaced = _site_unresolved(root, failed, outside)
@@ -9976,19 +10052,20 @@ end
 
 # What the crawl has written, by entry: its file, the address pages link it
 # by, how many private pages were known when it was rendered, and whether its
-# answer carries markers.
+# answer carries markers or a `pdf_panel`.
 struct _SiteWritten
     root::String
     paths::Dict{Int,String}
     links::Dict{Int,String}
     rendered::Dict{Int,Int}
     marked::Set{Int}
+    panels::Set{Int}
     owners::Dict{String,Int}  # file → entry
     declared::Dict{Int,Vector{Any}}  # page → the parameters its url_params elements declare
     applied::Dict{String,Set{String}}  # path → the names its pages declare with values
 end
 _SiteWritten(root) = _SiteWritten(root, Dict{Int,String}(), Dict{Int,String}(), Dict{Int,Int}(),
-                                  Set{Int}(), Dict{String,Int}(), Dict{Int,Vector{Any}}(),
+                                  Set{Int}(), Set{Int}(), Dict{String,Int}(), Dict{Int,Vector{Any}}(),
                                   Dict{String,Set{String}}())
 
 # The page addresses with a query the crawl holds back, by the number of
@@ -10135,7 +10212,8 @@ end
 function _site_ahead_pages!(run::_SiteRun, crawl::_SiteCrawl, scanned::Int)
     while length(run.ahead) < run.window && scanned < length(crawl.entries)
         scanned += 1
-        isnothing(_site_query_page(crawl, scanned)) && _site_ahead!(run, crawl, (scanned,))
+        isnothing(_site_query_page(crawl, scanned)) && !_site_pdfjs(crawl.entries[scanned]) &&
+            _site_ahead!(run, crawl, (scanned,))
     end
     scanned
 end
@@ -10192,8 +10270,11 @@ function _site_write!(crawl::_SiteCrawl, written::_SiteWritten, i::Int, run::_Si
         delete!(written.declared, i)
     end
     _body_contains(body, crawl.marker) ? push!(written.marked, i) : delete!(written.marked, i)
+    endswith(name, ".html") && _body_contains(body, _PDF_PANEL_MARK) ? push!(written.panels, i) :
+        delete!(written.panels, i)
     ext == ".css" && _site_follow_stylesheet!(crawl, e.address, body)
     endswith(path, "/" * _PRISM_AUTOLOADER) && _site_follow_autoloader!(crawl, e.address)
+    _site_pdfjs(e) && _site_follow_pdfjs!(crawl, e.address)
     _site_follow_bundle!(crawl, path)
 end
 
@@ -10253,6 +10334,22 @@ function _site_follow_autoloader!(crawl::_SiteCrawl, address::AbstractString)
         _site_target!(crawl, address, "../../components/" * f, :full)
     end
 end
+
+# Whether an entry is the PDF.js module of a vendor mount, which the shell
+# names for the page's panels (`_head_asset_node`).
+_site_pdfjs(e::_SiteEntry) =
+    endswith(first(_split_once(e.address, '?')), "/" * _VENDOR_ASSETS[:pdfjs].file * "/" * _PDFJS_SERVED)
+
+# The module loads its worker, and the worker a document's character maps and
+# fonts, by addresses no answer names, so they are all queued beside it.
+function _site_follow_pdfjs!(crawl::_SiteCrawl, address::AbstractString)
+    for (file, _) in _vendor_files(:pdfjs)
+        _site_target!(crawl, address, "../../" * file, :full)
+    end
+end
+
+# The shell's template that names PDF.js, as a written page holds it.
+const _PDFJS_TEMPLATE = r"<template\b[^>]*\bid=\"htmxo-pdfjs\"[^>]*></template>"
 
 _body_contains(body::AbstractString, s::AbstractString) = occursin(s, body)
 _body_contains(body::AbstractVector{UInt8}, s::AbstractString) = !isnothing(findfirst(codeunits(s), body))
