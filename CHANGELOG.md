@@ -160,6 +160,24 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.306
+
+- A caption sits on the chart or table it heads (`caption_style`): no padding
+  above or below it, and 0.15rem (2.4 px) to its content, so a figure's heading
+  no longer reads as belonging to the figure above. Before, Pico's unlayered
+  `figure figcaption { padding: .5rem 0 }` added 8 px above and below every
+  caption, and the caption kept 0.5rem to its content: 16 px from a heading to
+  its own chart, 9 px to the chart above. A captioned figure now also has the
+  1rem below it that its rule always stated; Pico's `figure { margin: 0 }`
+  overrode it, because that rule sat in `@layer htmxo`. Both rules are now
+  unlayered, as the caption's buttons are. A page's own figure rule placed
+  after them still wins, and a compact table's caption keeps its 0.25rem.
+- A titled tabset (`tabset(…; title)`) starts its sidebar and panels 0.4rem
+  under its title row, not 1rem (`tabset_styles`). Tabsets without a title,
+  and a sidebar folded into a panel (`data-htmxo-sidebar-panel`), are
+  unchanged. Snag `i-measured-the-v-4a847598` (reporter Portfolio), design
+  decision `0ee60qb`.
+
 ## 0.1.305
 
 - PDF.js, which draws the PDFs of a `pdf_panel`, is vendored like the other
