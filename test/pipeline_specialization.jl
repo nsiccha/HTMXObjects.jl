@@ -2,10 +2,11 @@ using TestItemRunner
 
 # The operation pipeline between a route's handler and its body is generic, so
 # it is inferred and compiled once for every route, not once per route type and
-# keyword set. Up to 0.1.309 `@nospecialize` alone kept one machine-code copy
-# but still inferred the pipeline once per caller type, and the KnowledgeBase's
-# compile trace held a copy per route property (365 of `_execute_operation_fresh`
-# alone) that every promotion replayed (snag operation-pipeli-43942fef).
+# keyword set. Up to 0.1.309 `@nospecialize` alone kept one machine-code copy of
+# each pipeline function but still inferred it once per route, and the closures
+# over a route's values (the runtime-job block, the fresh computation, the
+# materialization block) were compiled once per route. Every promotion of the
+# KnowledgeBase replayed both (snag operation-pipeli-43942fef).
 @testmodule PipelineSpecializationFixtures begin
     using HTMXObjects
     import HTMXObjects: h
