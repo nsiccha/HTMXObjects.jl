@@ -618,67 +618,13 @@ function _service_manifest_descriptor(slices, resources)
             (; verb=route.verb, path=route.path, name=route.name, kind=route.kind,
                parameters=route.params)))
     end
-    extra_route_ids = Set{String}()
-    service_ids = Dict{Symbol,String}()
-    for slice in slices
-        id = "htmx:service:" * _architecture_component(slice.name)
-        service_ids[slice.name] = id
-        push!(nodes, _service_fragment(_architecture_node(id, :service, string(slice.name),
-            (; name=slice.name, root=slice.root))))
-        public = _service_keys(slice.public)
-        for route in slice.local_routes
-            key = _service_route_key(route)
-            push!(edges, _service_fragment(_architecture_edge(:depends_on, id, _service_route_node_id(key);
-                metadata=(; role=:local, exposure=key in public ? :public : :internal))))
-        end
-        for (key, destination) in sort!(collect(slice.forwards); by=first)
-            push!(edges, _service_fragment(_architecture_edge(:depends_on, id, _service_route_node_id(key);
-                metadata=(; role=:forward, destination,
-                           exposure=key in public ? :public : :internal))))
-        end
-        for prefix in slice.mounts
-            mpath = _service_mount_metric_path(prefix)
-            rid = _service_route_node_id((:GET, mpath))
-            if !(rid in extra_route_ids)
-                push!(extra_route_ids, rid)
-                push!(nodes, _architecture_node(rid, :route, "GET " * mpath,
-                    (; verb=:GET, path=mpath, name=Symbol(prefix), kind=:mount, parameters=NamedTuple[])))
-            end
-            push!(edges, _service_fragment(_architecture_edge(:depends_on, id, rid;
-                metadata=(; role=:local, exposure=:public))))
-        end
-        for h in slice.handlers
-            rid = _service_route_node_id((h.verb, h.path))
-            if !(rid in extra_route_ids)
-                push!(extra_route_ids, rid)
-                push!(nodes, _architecture_node(rid, :route, string(h.verb, " ", h.path),
-                    (; verb=h.verb, path=h.path, name=Symbol(h.path), kind=:raw, parameters=NamedTuple[])))
-            end
-            push!(edges, _service_fragment(_architecture_edge(:depends_on, id, rid;
-                metadata=(; role=:local, exposure=:public))))
-        end
-    end
-    for resource in resources
-        id = "htmx:resource:" * _architecture_component(resource.name)
-        push!(nodes, _service_fragment(_architecture_node(id, :resource, string(resource.name),
-            (; name=resource.name))))
-        push!(edges, _service_fragment(_architecture_edge(:owns, service_ids[resource.owner], id)))
-        for listener in resource.listeners
-            push!(edges, _service_fragment(_architecture_edge(:subscribes, service_ids[listener], id)))
-        end
-        for route in resource.routes
-            push!(edges, _service_fragment(_architecture_edge(:guards, id,
-                _service_route_node_id(_service_route_key(route)))))
-        end
-        for h in resource.handlers
-            push!(edges, _service_fragment(_architecture_edge(:guards, id,
-                _service_route_node_id((h.verb, h.path)))))
-        end
-    end
+    (; extra_routes) = _service_records!(nodes, edges, slices, resources;
+        targets=key -> (_service_route_node_id(key),),
+        service_metadata=slice -> (; name=slice.name, root=slice.root), fragment=_service_fragment)
     (; schema=_APPLICATION_DESCRIPTOR_SCHEMA, declaration_schema=nothing,
        root="htmx:services", nodes, edges,
        metadata=(; root_type=nothing, declarations=(;),
-                  statistics=(; mounts=0, routes=length(routes) + length(extra_route_ids), artifacts=0),
+                  statistics=(; mounts=0, routes=length(routes) + extra_routes, artifacts=0),
                   contribution_namespaces=["htmxobjects.services"]))
 end
 
