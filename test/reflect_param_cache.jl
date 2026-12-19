@@ -58,6 +58,37 @@ end
     @test _dependency_closure(DependencyPage, :result) == expected
 end
 
+@testitem "browser dependency walks distinguish bound values from view reads" tags=[:unit, :semantic] begin
+    using HTMXObjects
+    import HTMXObjects: _browser_own_closure, _dependency_closure
+
+    @htmx struct BrowserReads
+        source::Int
+        precision::Int
+        caption::Int
+        shared::Int
+        other::Int
+        computed = source + 1
+        label = h.p(bound(shared), bound(caption; digits=precision))
+        @get result() = h.div(label, string(computed))
+        @get paired() = h.p(bound(shared))
+        @post paired() = h.p(string(shared, other))
+    end
+
+    function check_reads()
+        own = _browser_own_closure(BrowserReads, :result, Set([:computed]))
+        @test own == [:precision, :computed, :label, :result]
+        @test _dependency_closure(BrowserReads, :result) ==
+            [:source, :precision, :caption, :shared, :computed, :label, :result]
+        @test _browser_own_closure(BrowserReads, :paired, ()) == [:shared, :paired]
+        @test _browser_own_closure(BrowserReads, :result, ()) == [:source; own]
+        @test _browser_own_closure(BrowserReads, :absent, ()) == Symbol[]
+        @test _browser_own_closure(Int, :absent, ()) === nothing
+    end
+
+    check_reads()
+end
+
 @testitem "reflect - cached inherited params keep each route's own answer" setup=[ReflectCacheFixtures] tags=[:unit] begin
     using HTMXObjects
     routes = HTMXObjects.reflect(RCRoot)

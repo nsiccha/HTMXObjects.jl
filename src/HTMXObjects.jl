@@ -39156,36 +39156,25 @@ end
 
 # --- What an operation reads ---
 
-# DynamicObjects' dependency closure of `name` on `T` (the property and every
-# property it reads, transitively), in declaration order; `nothing` on a
-# DynamicObjects without the per-property `dependson` metadata. DynamicObjects
-# 0.5.21 (`878dd48`) removed its private `_semantic_dependency_closure`, which
-# this used to call, so the closure is walked here from that metadata, as it was
-# there; an older DynamicObjects keeps answering through its own helper.
+# The properties read transitively, in declaration order. As in `_walk_route_meta`,
+# a reloaded declaration's `meta` method may be newer than the caller.
 _dependency_closure(T::Type, name::Symbol) = _dependency_closure(T, (name,))
 
-# The same closure of several properties together. A property in `stop` is
-# in the closure, but what it reads is not followed (on an older
-# DynamicObjects, whose helper follows everything, it is).
-function _dependency_closure(T::Type, names; stop=())
-    isdefined(DynamicObjects, :_semantic_dependency_closure) && return Base.invokelatest(
-        getproperty(DynamicObjects, :_semantic_dependency_closure), T, Tuple(names))
+# A property in `stop` is in the closure, but its reads are not followed.
+function _dependency_closure(T::Type, names; stop=(), skip_bound=false)
     Base.invokelatest(applicable, DynamicObjects.meta, T) || return nothing
-    # The property index already holds DO's direct edges in declaration order.
-    # Re-reading meta(T) for each visited name rebuilds the whole table per edge.
     index = _shared_property_index(T)
+    edges = skip_bound ? _non_bound_dependencies(T) : index.dependencies
     closure = Set{Symbol}()
     pending = collect(Symbol, names)
     while !isempty(pending)
         current = pop!(pending)
         current in closure && continue
-        dependencies = get(index.dependencies, current, nothing)
+        dependencies = get(edges, current, nothing)
         dependencies === nothing && continue
         push!(closure, current)
         current in stop && continue
-        for dependency in dependencies
-            dependency isa Symbol && push!(pending, dependency)
-        end
+        append!(pending, dependencies)
     end
     unique!(Symbol[d.name for d in index.descriptors if d.name in closure])
 end

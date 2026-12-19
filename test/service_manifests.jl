@@ -565,12 +565,15 @@ end
         @test service_topology(composed).services ==
             [(; id=s.id, name=s.name, operations=s.operations, resources=s.resources)
              for s in service_topology(composed).services]
-        comp_ops(name) = [(op.verb, op.path) for op in only(filter(s -> s.name === name,
-            service_topology(composed).services)).operations]
-        whole_ops(name) = [(op.verb, op.path) for op in only(filter(s -> s.name === name,
-            service_topology(whole).services)).operations]
-        @test comp_ops(:readfront) == whole_ops(:readfront)
-        @test comp_ops(:control) == whole_ops(:control)
+        operations(plan, name) = [(op.verb, op.path) for op in only(service for service in
+            service_topology(plan).services if service.name === name).operations]
+        for name in (:readfront, :control)
+            @test operations(composed, name) == operations(whole, name)
+        end
+        @test composed.descriptor.metadata.statistics.routes == 6
+        for plan in (composed, whole)
+            @test count(edge -> edge.kind === :guards, plan.descriptor.edges) == 3
+        end
         @test length(only(composed.resources).handlers) == 2
 
         docs_dir = mktempdir()

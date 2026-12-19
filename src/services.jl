@@ -112,6 +112,67 @@ _service_routes(T::Type, selection) =
     selection isa AbstractVector && isempty(selection) ? NamedTuple[] :
     _service_routes(_route_inventory(T), selection)
 
+function _service_records!(nodes, edges, plans, resources; targets, service_metadata, fragment=identity)
+    service_ids = Dict{Symbol,String}()
+    extra_route_ids = Set{String}()
+    function extra_route!(service, verb, path, name, kind)
+        route_id = _service_route_node_id((verb, path))
+        if !(route_id in extra_route_ids)
+            push!(extra_route_ids, route_id)
+            push!(nodes, _architecture_node(route_id, :route, string(verb, " ", path),
+                (; verb, path, name=Symbol(name), kind, parameters=NamedTuple[])))
+        end
+        push!(edges, fragment(_architecture_edge(:depends_on, service, route_id;
+            metadata=(; role=:local, exposure=:public))))
+    end
+    for plan in plans
+        id = "htmx:service:" * _architecture_component(plan.name)
+        service_ids[plan.name] = id
+        push!(nodes, fragment(_architecture_node(id, :service, string(plan.name), service_metadata(plan))))
+        public = _service_keys(plan.public)
+        for route in plan.local_routes
+            key = _service_route_key(route)
+            exposure = key in public ? :public : :internal
+            for target in targets(key)
+                push!(edges, fragment(_architecture_edge(:depends_on, id, target;
+                    metadata=(; role=:local, exposure))))
+            end
+        end
+        if !isempty(plan.forwards)
+            for (key, destination) in sort!(collect(plan.forwards); by=first)
+                exposure = key in public ? :public : :internal
+                for target in targets(key)
+                    push!(edges, fragment(_architecture_edge(:depends_on, id, target;
+                        metadata=(; role=:forward, destination, exposure))))
+                end
+            end
+        end
+        for prefix in plan.mounts
+            extra_route!(id, :GET, _service_mount_metric_path(prefix), prefix, :mount)
+        end
+        for handler in plan.handlers
+            extra_route!(id, handler.verb, handler.path, handler.path, :raw)
+        end
+    end
+    for resource in resources
+        id = "htmx:resource:" * _architecture_component(resource.name)
+        push!(nodes, fragment(_architecture_node(id, :resource, string(resource.name),
+            (; name=resource.name))))
+        push!(edges, fragment(_architecture_edge(:owns, service_ids[resource.owner], id)))
+        for listener in resource.listeners
+            push!(edges, fragment(_architecture_edge(:subscribes, service_ids[listener], id)))
+        end
+        for route in resource.routes, target in targets(_service_route_key(route))
+            push!(edges, fragment(_architecture_edge(:guards, id, target)))
+        end
+        for handler in resource.handlers
+            target = _service_route_node_id((handler.verb, handler.path))
+            push!(edges, fragment(_architecture_edge(:guards, id, target)))
+        end
+    end
+    (; service_ids, extra_routes=length(extra_route_ids))
+end
+
 # Only HTTP/mount wiring is inferred here. DynamicObjects owns requirement
 # traversal, containment context, boundary stopping and uncertainty diagnostics.
 function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources::Vector{NamedTuple})
@@ -142,67 +203,8 @@ function _service_declarations(root::Type, plans::Vector{NamedTuple}, resources:
         end
     end
     nodes = NamedTuple[]
-    service_ids = Dict{Symbol,String}()
-    extra_route_ids = Set{String}()
-    for plan in plans
-        id = "htmx:service:" * _architecture_component(plan.name)
-        service_ids[plan.name] = id
-        push!(nodes, _architecture_node(id, :service, string(plan.name), (; name=plan.name)))
-        public = _service_keys(plan.public)
-        for route in plan.local_routes
-            key = _service_route_key(route)
-            exposure = key in public ? :public : :internal
-            for target in route_nodes[key]
-                push!(edges, _architecture_edge(:depends_on, id, target;
-                    metadata=(; role=:local, exposure)))
-            end
-        end
-        if !isempty(plan.forwards)
-            for (key, destination) in sort!(collect(plan.forwards); by=first)
-                exposure = key in public ? :public : :internal
-                for target in route_nodes[key]
-                    push!(edges, _architecture_edge(:depends_on, id, target;
-                        metadata=(; role=:forward, destination, exposure)))
-                end
-            end
-        end
-        for prefix in plan.mounts
-            mpath = _service_mount_metric_path(prefix)
-            rid = _service_route_node_id((:GET, mpath))
-            if !(rid in extra_route_ids)
-                push!(extra_route_ids, rid)
-                push!(nodes, _architecture_node(rid, :route, "GET " * mpath,
-                    (; verb=:GET, path=mpath, name=Symbol(prefix), kind=:mount, parameters=NamedTuple[])))
-            end
-            push!(edges, _architecture_edge(:depends_on, id, rid;
-                metadata=(; role=:local, exposure=:public)))
-        end
-        for h in plan.handlers
-            rid = _service_route_node_id((h.verb, h.path))
-            if !(rid in extra_route_ids)
-                push!(extra_route_ids, rid)
-                push!(nodes, _architecture_node(rid, :route, string(h.verb, " ", h.path),
-                    (; verb=h.verb, path=h.path, name=Symbol(h.path), kind=:raw, parameters=NamedTuple[])))
-            end
-            push!(edges, _architecture_edge(:depends_on, id, rid;
-                metadata=(; role=:local, exposure=:public)))
-        end
-    end
-    for resource in resources
-        id = "htmx:resource:" * _architecture_component(resource.name)
-        push!(nodes, _architecture_node(id, :resource, string(resource.name),
-            (; name=resource.name)))
-        push!(edges, _architecture_edge(:owns, service_ids[resource.owner], id))
-        for listener in resource.listeners
-            push!(edges, _architecture_edge(:subscribes, service_ids[listener], id))
-        end
-        for route in resource.routes, target in route_nodes[_service_route_key(route)]
-            push!(edges, _architecture_edge(:guards, id, target))
-        end
-        for h in resource.handlers
-            push!(edges, _architecture_edge(:guards, id, _service_route_node_id((h.verb, h.path))))
-        end
-    end
+    (; service_ids) = _service_records!(nodes, edges, plans, resources;
+        targets=key -> route_nodes[key], service_metadata=plan -> (; name=plan.name))
     services_fragment = (; namespace="htmxobjects.services", nodes, edges)
     descriptor = _finalize_application_descriptor(root, htmx_fragment, statistics, (services_fragment,))
     graph = _declaration_graph_from_application(descriptor)

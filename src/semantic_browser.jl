@@ -539,44 +539,29 @@ function _collect_non_bound_symbols!(used::Set{Symbol}, ex::Expr)
     nothing
 end
 
-function _non_bound_dependencies(T::Type, prop::Symbol, deps::Vector{Symbol})
-    isempty(deps) && return deps
-    isdefined(DynamicObjects, :meta) && Base.invokelatest(applicable, DynamicObjects.meta, T) || return deps
-    infos = Any[info for (n, info) in Base.invokelatest(DynamicObjects.meta, T) if n === prop]
-    isempty(infos) && return deps
-    any(info -> _expr_has_bound(info.rhs), infos) || return deps
-    used = Set{Symbol}()
-    for info in infos
-        info.rhs === nothing && continue
-        _collect_non_bound_symbols!(used, info.rhs)
+const _non_bound_memo = _WorldMemo{Dict{Symbol,Vector{Symbol}}}()
+
+_non_bound_dependencies(T::Type) = _world_memo!(_non_bound_memo, T) do
+    edges = _shared_property_index(T).dependencies
+    declarations = Base.invokelatest(DynamicObjects.meta, T)
+    used = Dict(name => Set{Symbol}() for (name, info) in declarations if _expr_has_bound(info.rhs))
+    isempty(used) && return edges
+    for (name, info) in declarations
+        haskey(used, name) && _collect_non_bound_symbols!(used[name], info.rhs)
     end
-    Symbol[d for d in deps if d in used]
+    filtered = copy(edges)
+    for (name, reads) in used
+        filtered[name] = filter(in(reads), edges[name])
+    end
+    filtered
 end
 
 # Dependency closure of `operation` stopping at `@browser` properties and at
 # reads that appear only as the value argument of `bound(...)`: a `@param` read
 # only via `bound(p)` (and any `@relevant` chain behind `p`) stays in `all` so
 # `_browser_finite_change` probes it instead of multiplying variants blindly.
-function _browser_own_closure(T::Type, operation::Symbol, browser)
-    isdefined(DynamicObjects, :_semantic_dependency_closure) &&
-        return _dependency_closure(T, (operation,); stop=browser)
-    Base.invokelatest(applicable, DynamicObjects.meta, T) || return nothing
-    index = _shared_property_index(T)
-    closure = Set{Symbol}()
-    pending = Symbol[operation]
-    while !isempty(pending)
-        current = pop!(pending)
-        current in closure && continue
-        dependencies = get(index.dependencies, current, nothing)
-        dependencies === nothing && continue
-        push!(closure, current)
-        current in browser && continue
-        for dependency in _non_bound_dependencies(T, current, dependencies)
-            push!(pending, dependency)
-        end
-    end
-    unique!(Symbol[d.name for d in index.descriptors if d.name in closure])
-end
+_browser_own_closure(T::Type, operation::Symbol, browser) =
+    _dependency_closure(T, (operation,); stop=browser, skip_bound=true)
 
 # What the view of `operation` on `T` reads: `own`, the properties it reads
 # outside its `@browser` properties `browser` and outside `bound(...)` value
