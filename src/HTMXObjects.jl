@@ -12467,7 +12467,8 @@ route answers it as it would without a declaration (its own reply, or the
 and a semantic form refresh never get here (`_run_operation` answers them
 first).
 """
-function _check_undeclared_params(target, LeafT, name::Symbol, verb::Verb, req::HTTP.Request)
+Base.@nospecializeinfer function _check_undeclared_params(@nospecialize(target),
+        @nospecialize(LeafT), name::Symbol, @nospecialize(verb::Verb), req::HTTP.Request)
     objects = get(target, :objects, Any[target.leaf])
     policy = _undeclared_params_policy(objects)
     policy.action === :ignore && return nothing
@@ -17379,7 +17380,8 @@ function _remake_operation_source(source, overrides, parent, target)
         __route__=route, __prefix__=prefix, __parent__=parent)
 end
 
-function _bind_operation_context(@nospecialize(target), @nospecialize(descriptor), req::HTTP.Request)
+Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
+        @nospecialize(descriptor), req::HTTP.Request)
     inputs = _operation_context_inputs(descriptor)
     isempty(inputs) && return (target, Dict{Symbol,Any}())
     objects = Any[get(target, :objects, target.root === target.leaf ?
@@ -18601,7 +18603,8 @@ end
 # `Inf`): short waits (and the first second of a long wait) poll at 2 ms so a
 # finished operation answers promptly even with a raised `grace_period`, then
 # long waits drop to 50 ms.
-function _operation_grace_fetch(render_result, started, grace_period::Real)
+Base.@nospecializeinfer function _operation_grace_fetch(@nospecialize(render_result),
+        @nospecialize(started), grace_period::Real)
     rv = started
     grace_started = time_ns()
     while rv isa _OperationHandle
@@ -18996,8 +18999,8 @@ function _watch_operation_finish!(entry::_OperationPollEntry)
     nothing
 end
 
-function _operation_poll_signature(target, LeafT, name, verb_inst, idx_vals,
-        kw_pairs)
+Base.@nospecializeinfer function _operation_poll_signature(@nospecialize(target),
+        @nospecialize(LeafT), name, @nospecialize(verb_inst), idx_vals, kw_pairs)
     context = get(target, :context, nothing)
     route = context isa OperationContext ? context.route : ""
     scope = context isa OperationContext ? context.scope : :request
@@ -19212,7 +19215,8 @@ function _preload_ready(entry::_OperationPollEntry, grace::Real)
     end
 end
 
-function _execute_preload(descriptor, target, name, verb_inst, idx_vals,
+Base.@nospecializeinfer function _execute_preload(@nospecialize(descriptor),
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals,
         kw_pairs, req::HTTP.Request; queued::Bool=false)
     _preloadable_request(req, verb_inst) || return _PRELOAD_SKIPPED
     signature = _operation_poll_signature(
@@ -19401,38 +19405,50 @@ _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 # `_execute_operation`. A computation started in the background gets the list
 # its body sends parts ahead to (`send_ahead`, `_with_sent_ahead`); one run
 # here, on the request's task, has no poller to show them.
-function _execute_materialization(@nospecialize(target), name, @nospecialize(verb_inst),
-        idx_vals, kw_pairs; fetch=Base.fetch, kwargs...)
+Base.@nospecializeinfer function _execute_materialization(@nospecialize(target), name,
+        @nospecialize(verb_inst), idx_vals, kw_pairs; fetch=Base.fetch,
+        start::_OperationStart=_OperationStart(), parent_progress=nothing,
+        declared_fresh::Bool=false)
     # The live stream of this request's Markdown read, if it has one: the
     # route's computation claims it (`_keeping_parts`); a route that
     # computation computes in turn keeps its parts in its own value.
     kept = _kept_stream_of(target)
+    materialize = _UntypedCall(_materialize_route, (target, name, verb_inst,
+        idx_vals, kw_pairs, fetch, start, parent_progress, declared_fresh))
     if fetch === Base.fetch
-        return ScopedValues.@with _PREVIEW_READER => nothing _KEPT_STREAM => kept begin
-            _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
-                               fetch, kwargs...)
-        end
+        return ScopedValues.with(materialize, _PREVIEW_READER => nothing,
+                                 _KEPT_STREAM => kept)
     end
     _with_sent_ahead() do
-        ScopedValues.@with _KEPT_STREAM => kept begin
-            _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
-                               fetch, kwargs...)
-        end
+        ScopedValues.with(materialize, _KEPT_STREAM => kept)
     end
 end
 
-function _materialize_route(@nospecialize(target), name, @nospecialize(verb_inst),
-        idx_vals, kw_pairs; fetch=Base.fetch, start::_OperationStart=_OperationStart(),
-        parent_progress=nothing, declared_fresh::Bool=false)
+# A call whose callee and arguments are stored untyped; calling it with `extra`
+# calls `f(args..., extra...)`. The operation pipeline hands work on as one of
+# these instead of a closure: a closure's type records the types of what it
+# captures, so a closure over a route's target or property is a new type, and
+# compiles a new method, for every route (snag operation-pipeli-43942fef). The
+# callee is dispatched dynamically with the concrete arguments. A `Function`,
+# so it goes wherever a do-block went (`task_local_storage(body::Function, …)`).
+struct _UntypedCall <: Function
+    f::Any
+    args::Tuple
+end
+(call::_UntypedCall)(extra...) = call.f(call.args..., extra...)
+
+Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
+        @nospecialize(verb_inst), idx_vals, kw_pairs, @nospecialize(fetch),
+        start::_OperationStart, @nospecialize(parent_progress), declared_fresh::Bool)
     # A `@queued` route's computation is enqueued from here: mark it as the
     # route's, so the ledger records it as this operation's job (and the reaper
     # may abandon it once nobody polls it — never one a request waits on inline).
     if _operation_start_queued(start) &&
             !haskey(task_local_storage(), _ROUTE_QUEUE_SCOPE)
-        return _route_queue_scope(start.tracker, nothing, fetch !== Base.fetch) do
-            _materialize_route(target, name, verb_inst, idx_vals, kw_pairs;
-                fetch, start, parent_progress, declared_fresh)
-        end
+        return _route_queue_scope(
+            _UntypedCall(_materialize_route, (target, name, verb_inst, idx_vals,
+                kw_pairs, fetch, start, parent_progress, declared_fresh)),
+            start.tracker, nothing, fetch !== Base.fetch)
     end
     context = get(target, :context, nothing)
     governed = get(target, :governed, false) && context isa OperationContext &&
@@ -19460,12 +19476,8 @@ function _materialize_route(@nospecialize(target), name, @nospecialize(verb_inst
     # `_FreshOperation` the polling transport retains by token. Either way the
     # body runs exactly once per call — nothing caches or replays it.
     if declared_fresh
-        compute_fresh = progress -> progress === nothing ?
-            DynamicObjects.fresh(
-                prop, verb_inst, idx_vals...; NamedTuple(kw_pairs)...) :
-            DynamicObjects.maybeprogress!(
-                progress, prop, verb_inst, idx_vals...;
-                NamedTuple(kw_pairs)...)
+        compute_fresh = _UntypedCall(_compute_fresh_route,
+                                     (prop, verb_inst, idx_vals, kw_pairs))
         compute = if governed
             applicable(executor, () -> nothing, framework_context, target.root) ||
                 error("DynamicObjects' governed callback executor is required " *
@@ -19503,6 +19515,17 @@ function _materialize_route(@nospecialize(target), name, @nospecialize(verb_inst
                                  verb_inst, idx_vals, kw_pairs)
     end
     started
+end
+
+# A fresh route's computation, under `progress` when one is given. The route's
+# own `DynamicObjects` call is dispatched with its concrete types; this
+# function is compiled once for every route.
+Base.@nospecializeinfer function _compute_fresh_route(@nospecialize(prop),
+        @nospecialize(verb_inst), idx_vals, kw_pairs, @nospecialize(progress))
+    progress === nothing ?
+        DynamicObjects.fresh(prop, verb_inst, idx_vals...; NamedTuple(kw_pairs)...) :
+        DynamicObjects.maybeprogress!(progress, prop, verb_inst, idx_vals...;
+                                      NamedTuple(kw_pairs)...)
 end
 
 # Best-effort post-hoc attach for executions that cannot thread the caller
@@ -19691,8 +19714,9 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
     )
 end
 
-function _execute_operation_resume(policy::OperationPolicy, descriptor, target,
-        name, verb_inst, idx_vals, kw_pairs, req, prefix, token, entry)
+Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req, prefix, token, entry)
     _runtime_job_polled!(req, entry.started)
     age = _operation_poll_now() - entry.created_at
     req.context[:htmxo_operation_age] = age
@@ -19783,9 +19807,12 @@ function _execute_mutation_resume(policy::OperationPolicy, target, LeafT,
     _cache_mutation_terminal!(entry, value)
 end
 
-function _execute_operation_heal(policy::OperationPolicy, descriptor, target,
-        name, verb_inst, idx_vals, kw_pairs, req, prefix, prop, keys,
-        call_kwargs; parent_progress=nothing, job=nothing, queued::Bool=false)
+# The job (`_with_runtime_job`) comes last: `_UntypedCall` appends it.
+Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req, prefix, @nospecialize(prop), @nospecialize(keys),
+        @nospecialize(call_kwargs), @nospecialize(parent_progress), queued::Bool,
+        @nospecialize(job))
     start = _operation_start(req, queued)
     started = _execute_materialization(target, name, verb_inst, idx_vals,
                                        kw_pairs;
@@ -19823,10 +19850,10 @@ function _execute_operation_heal(policy::OperationPolicy, descriptor, target,
         started, prop, keys, call_kwargs, transport))
 end
 
-function _execute_operation(policy::OperationPolicy, @nospecialize(descriptor),
-        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req;
-        page_shell::Bool=false, parent_progress=nothing, preload::Bool=false,
-        direct::Bool=false, queued::Bool=false)
+Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req; page_shell::Bool=false, parent_progress=nothing,
+        preload::Bool=false, direct::Bool=false, queued::Bool=false)
     if preload && _preload_request(req)
         _runtime_note_mode!(req, :preload)
         return _execute_preload(descriptor, target, name, verb_inst, idx_vals,
@@ -19890,33 +19917,31 @@ function _execute_operation(policy::OperationPolicy, @nospecialize(descriptor),
         # needs no heal: the direct execution below computes the same answer
         # without a poller.
         if mode === :polling
-            return _with_runtime_job(req, descriptor, name, context, prop,
-                                     keys, call_kwargs; leaf=target.leaf,
-                                     track=queued) do job
-                _execute_operation_heal(policy, descriptor, target, name,
-                    verb_inst, idx_vals, kw_pairs, req, prefix, prop, keys,
-                    call_kwargs; parent_progress=parent_progress, job, queued)
-            end
+            heal = _UntypedCall(_execute_operation_heal, (policy, descriptor,
+                target, name, verb_inst, idx_vals, kw_pairs, req, prefix, prop,
+                keys, call_kwargs, parent_progress, queued))
+            return _with_runtime_job(heal, req, descriptor, name, context, prop,
+                                     keys, call_kwargs, target.leaf, queued)
         end
     end
 
     # Every `@queued` execution — blocking ones included — is a runtime job
     # from its start; the ledger shows it once it outlives the grace period.
     # Ordinary operations are not jobs: the ledger records them as requests.
-    _with_runtime_job(req, descriptor, name, context, prop, keys,
-                      call_kwargs; leaf=target.leaf, track=queued) do job
-        _execute_operation_fresh(policy, descriptor, target, name, verb_inst,
-            idx_vals, kw_pairs, req, mode, prefix, prop, keys, call_kwargs, job;
-            parent_progress, preloaded, error_obj, queued)
-    end
+    fresh = _UntypedCall(_execute_operation_fresh, (policy, descriptor, target,
+        name, verb_inst, idx_vals, kw_pairs, req, mode, prefix, prop, keys,
+        call_kwargs, parent_progress, preloaded, error_obj, queued))
+    _with_runtime_job(fresh, req, descriptor, name, context, prop, keys,
+                      call_kwargs, target.leaf, queued)
 end
 
-function _execute_operation_fresh(policy::OperationPolicy, @nospecialize(descriptor),
-        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req,
-        mode::Symbol, prefix, @nospecialize(prop), @nospecialize(keys),
-        @nospecialize(call_kwargs), job; parent_progress=nothing, preloaded=nothing,
-        error_obj=target.leaf, queued::Bool=false)
-    @nospecialize parent_progress preloaded error_obj
+# The job (`_with_runtime_job`) comes last: `_UntypedCall` appends it.
+Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req, mode::Symbol, prefix, @nospecialize(prop),
+        @nospecialize(keys), @nospecialize(call_kwargs), @nospecialize(parent_progress),
+        @nospecialize(preloaded), @nospecialize(error_obj), queued::Bool,
+        @nospecialize(job))
     start = _operation_start(req, queued)
     if mode === :page_load
         # A direct rich-page visit spends the same grace budget an HTMX request
@@ -20023,8 +20048,9 @@ end
 # starts only what that request would run in the background: a read the
 # root's policy answers by polling. Anything else is left to the browser's own
 # request, and the slot stays empty. The answer itself is discarded.
-function _execute_prestart(policy::OperationPolicy, descriptor, target, name,
-        verb_inst, idx_vals, kw_pairs, req, slot::Base.RefValue;
+Base.@nospecializeinfer function _execute_prestart(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req, slot::Base.RefValue;
         page_shell::Bool=false, direct::Bool=false, queued::Bool=false)
     mode = _operation_execution_mode(
         policy, descriptor, req, verb_inst; page_shell, direct)
@@ -20036,34 +20062,61 @@ function _execute_prestart(policy::OperationPolicy, descriptor, target, name,
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
     call_kwargs = NamedTuple(kw_pairs)
-    _with_runtime_job(req, descriptor, name, context, prop, keys, call_kwargs;
-                      leaf=target.leaf, track=queued) do job
-        start = _operation_start(req, queued)
-        started = _execute_materialization(target, name, verb_inst, idx_vals,
-            kw_pairs; fetch=_operation_background_fetch(start), start,
-            declared_fresh=_operation_declared_fresh(descriptor))
-        prop, keys, call_kwargs =
-            _operation_poll_source(started, prop, keys, call_kwargs)
-        token = _new_operation_poll_token()
-        now = _operation_poll_now()
-        signature = _operation_poll_signature(
-            target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-        entry = _OperationPollEntry(
-            token, signature, prop, keys, call_kwargs, started,
-            target.leaf, req, now, now, job)
-        entry.stall_after = _operation_stall_after(policy, queued)
-        entry.prestarted = true
-        _retain_operation!(entry, descriptor, name; track=queued)
-        slot[] = token
-    end
+    run = _UntypedCall(_prestart_execution, (policy, descriptor, target, name,
+        verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued))
+    _with_runtime_job(run, req, descriptor, name, context, prop, keys,
+                      call_kwargs, target.leaf, queued)
     _PRESTARTED
+end
+
+# Start a prestarted operation and retain it under the token put in `slot`.
+# The job (`_with_runtime_job`) comes last: `_UntypedCall` appends it.
+Base.@nospecializeinfer function _prestart_execution(policy::OperationPolicy,
+        @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
+        idx_vals, kw_pairs, req, slot::Base.RefValue, @nospecialize(prop),
+        @nospecialize(keys), @nospecialize(call_kwargs), queued::Bool,
+        @nospecialize(job))
+    start = _operation_start(req, queued)
+    started = _execute_materialization(target, name, verb_inst, idx_vals,
+        kw_pairs; fetch=_operation_background_fetch(start), start,
+        declared_fresh=_operation_declared_fresh(descriptor))
+    prop, keys, call_kwargs =
+        _operation_poll_source(started, prop, keys, call_kwargs)
+    token = _new_operation_poll_token()
+    now = _operation_poll_now()
+    signature = _operation_poll_signature(
+        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
+    entry = _OperationPollEntry(
+        token, signature, prop, keys, call_kwargs, started,
+        target.leaf, req, now, now, job)
+    entry.stall_after = _operation_stall_after(policy, queued)
+    entry.prestarted = true
+    _retain_operation!(entry, descriptor, name; track=queued)
+    slot[] = token
+    nothing
 end
 
 # The common typed pass-through runner. Route code never manually reads query,
 # form, multipart, or WebSocket upgrade parameters: the emitted `_extract_args`
 # method validates/coerces them, then the verb-keyed DO property is invoked.
-function _run_operation(target, LeafT, name::Symbol, verb_inst::Verb,
-        req::HTTP.Request, base::Int, n_params::Int;
+#
+# The operation pipeline below it is generic: it is inferred and compiled once
+# for every route, not once per route type and keyword set. Every function on
+# the path that receives a route's types (`target`, `LeafT`, the property, its
+# keys and keywords, the descriptor, the verb) takes them under `@nospecialize`
+# and is `Base.@nospecializeinfer`, and a route-typed value is passed
+# positionally, never as a keyword: a keyword `NamedTuple` carries its values'
+# types into the `Core.kwcall` method, and `@nospecializeinfer` does not reach
+# that method. `@nospecialize` alone keeps one machine-code instance but still
+# infers once per caller type, and the KnowledgeBase's compile trace replayed
+# that inference for every route at each promotion (snag
+# operation-pipeli-43942fef; `_child_struct_type` is the same fix, snag
+# htmxobjects-chil-c0ea405d). What a route itself declares stays specialized:
+# `_extract_args`, the route body and the DynamicObjects call that runs it are
+# reached by dynamic dispatch with the concrete types.
+Base.@nospecializeinfer function _run_operation(@nospecialize(target), @nospecialize(LeafT),
+        name::Symbol, @nospecialize(verb_inst::Verb), req::HTTP.Request, base::Int,
+        n_params::Int;
         operation_policy::OperationPolicy=OperationPolicy(),
         parent_progress=nothing, preload::Bool=false, direct::Bool=false,
         queued::Bool=false)
