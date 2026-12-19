@@ -526,7 +526,7 @@ const _RUNTIME_JOB_GRACE = 0.1
 # in-flight DynamicObjects compute (a retained root, or a second poll-heal of a
 # still-running key) receive distinct `Pending` values over the same
 # `(cache, key, slot)`, and must count as one job.
-function _runtime_handle_key(handle)
+Base.@nospecializeinfer function _runtime_handle_key(@nospecialize(handle))
     try
         cache = getfield(handle, :cache)
         slot = getfield(handle, :slot)
@@ -574,7 +574,7 @@ function _runtime_new_job!(tracker::RuntimeTracker, label, record, req;
 end
 
 """
-    _runtime_operation_started!(req, descriptor, name, context, prop, keys, call_kwargs)
+    _runtime_operation_started!(req, descriptor, name, context, prop, keys, call_kwargs, leaf)
 
 Register one `@queued` operation execution as a job at its start — every
 transport (`:blocking`, `:polling`, `:page_load`), so inline work is visible too. The job
@@ -585,8 +585,10 @@ dashboard read an inline execution's progress node lazily while it runs.
 WebSocket and SSE routes are skipped: their body runs after the operation, for
 the life of the connection.
 """
-function _runtime_operation_started!(req, descriptor, name::Symbol, context,
-        prop, keys, call_kwargs; leaf=nothing)
+Base.@nospecializeinfer function _runtime_operation_started!(@nospecialize(req),
+        @nospecialize(descriptor), name::Symbol, @nospecialize(context),
+        @nospecialize(prop), @nospecialize(keys), @nospecialize(call_kwargs),
+        @nospecialize(leaf))
     req isa HTTP.Request || return nothing
     context isa OperationContext && context.transport !== :http && return nothing
     _runtime_untracked(leaf) && return nothing
@@ -648,16 +650,20 @@ _runtime_untracked(_) = false
 
 # Run `f` as an operation execution: registered at start, ended on return or
 # throw. Tracking is guarded: a ledger failure never affects the operation.
-function _with_runtime_job(@nospecialize(f), req, @nospecialize(descriptor), name,
-        @nospecialize(context), @nospecialize(prop), @nospecialize(keys),
-        @nospecialize(call_kwargs); leaf=nothing, track::Bool=true)
-    @nospecialize leaf
+#
+# Compiled and inferred once for every route: the route-typed values arrive
+# positionally under `@nospecialize`, so neither a keyword `NamedTuple` nor
+# inference carries a route's types into this function (snag
+# operation-pipeli-43942fef; `_run_operation` explains the whole chain).
+Base.@nospecializeinfer function _with_runtime_job(@nospecialize(f), @nospecialize(req),
+        @nospecialize(descriptor), name, @nospecialize(context), @nospecialize(prop),
+        @nospecialize(keys), @nospecialize(call_kwargs), @nospecialize(leaf), track::Bool)
     # Only `@queued` (heavy) computations are jobs; an ordinary operation is
     # recorded as the request it is.
     track || return f(nothing)
     job = _runtime_guarded("job start") do
         _runtime_operation_started!(req, descriptor, name, context, prop, keys,
-                                    call_kwargs; leaf)
+                                    call_kwargs, leaf)
     end
     value = try
         f(job)
