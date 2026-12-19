@@ -59,6 +59,11 @@ end
         end
     end
 
+    # A method instance counts only if it holds code (a cached CodeInstance,
+    # inferred or compiled). From Julia 1.14 an instance can also be an empty
+    # record of a call signature that was then widened; it costs nothing.
+    has_code(mi) = mi isa Core.MethodInstance && isdefined(mi, :cache)
+
     # Every method instance of `f`: its own methods and, for a function with
     # keywords, the keyword body. A keyword function's `Core.kwcall` method is
     # left out: `Base.@nospecializeinfer` does not reach it, which is why the
@@ -70,7 +75,7 @@ end
             append!(ms, methods(Base.bodyfunction(m)))
         end
         [mi.specTypes for m in unique(ms) for mi in Base.specializations(m)
-         if mi isa Core.MethodInstance]
+         if has_code(mi)]
     end
     routed(sig) = any(T -> occursin(string(nameof(T)), string(sig)), PIPELINE_ROUTES)
 
@@ -90,7 +95,7 @@ end
     # The pipeline hands work on as an `_UntypedCall`, whose call compiles once
     # per appended job type, never per route.
     calls = [mi.specTypes for m in methods(HTMXObjects._UntypedCall(identity, ()))
-             for mi in Base.specializations(m) if mi isa Core.MethodInstance]
+             for mi in Base.specializations(m) if has_code(mi)]
     @test !isempty(calls)
     @test !any(routed, calls)
 end
