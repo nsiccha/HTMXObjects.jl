@@ -64,6 +64,48 @@ end
     @test HTMXObjects.to_markdown_string(prose) == "## My heading\n\n[section](#my-heading)"
 end
 
+@testitem "SemanticProse scopes generated HTML headings and only their local links" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
+    html(x) = repr("text/html", x)
+    text = """
+    [First](#usage "Go") [Next](#usage-1) [Elsewhere](#other)
+
+    # Usage
+
+    <span id="compat"></span>[Old](#compat) [Page](/manual#usage)
+    [External](https://example.test/#usage) [Malformed](#usage%) ![Image](#usage)
+
+    > # Usage
+
+    | Section |
+    | --- |
+    | [Jump](#usage) |
+    """
+    scoped = SemanticProse(text; heading_scope="doc_a")
+    plain = SemanticProse(text)
+    expected = replace(html(plain), "id=\"usage" => "id=\"doc_a_usage",
+        "href=\"#usage\"" => "href=\"#doc_a_usage\"", "href=\"#usage-1\"" => "href=\"#doc_a_usage-1\"")
+    @test html(scoped) == expected
+    @test contains(expected, "<h2 id=\"doc_a_usage-1\">Usage</h2>")
+    @test contains(expected, "href=\"#doc_a_usage-1\"")
+    @test contains(expected, "<a href=\"#doc_a_usage\">Jump</a>")
+    @test contains(expected, "<span id=\"compat\"></span>")
+    @test html(SemanticProse("[Away](#usage)"; heading_scope="a")) == html(SemanticProse("[Away](#usage)"))
+    for mime in ("text/markdown", "text/plain", "application/vnd.hyperview+xml")
+        @test repr(mime, scoped) == repr(mime, plain)
+    end
+
+    # A Unicode slug may be written literally or percent-encoded. Encode the
+    # fragment once, independently of HTML attribute escaping.
+    unicode = SemanticProse("# Café\n\n[one](#café) [two](#caf%C3%A9)"; heading_scope="λ\"<&%#")
+    out = html(unicode)
+    @test contains(out, "id=\"λ&quot;&lt;&amp;%#_café\"")
+    @test count("href=\"#%CE%BB%22%3C%26%25%23_caf%C3%A9\"", out) == 2
+    # A scope must give a nonempty prefix that survives HTML ID parsing.
+    for scope in ("", "two words", "a\tb", "a\0b", 123)
+        @test_throws ArgumentError SemanticProse(text; heading_scope=scope)
+    end
+end
+
 @testitem "Markdown rendering preserves parser heading IDs without changing the AST" setup=[HTMXOTestImports] tags=[:unit, :semantic] begin
     using CommonMark
     html(x; kwargs...) = repr("text/html", render_markdown(x; kwargs...))
@@ -99,7 +141,7 @@ end
 end
 
 @testitem "Markdown section links navigate to each heading in Chrome" setup=[ChromeDump, MarkdownHeadingCases] tags=[:browser, :markdown] begin
-    using HTMXObjects
+    using HTMXObjects, Markdown
     if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
         @test_skip false
     else
@@ -110,7 +152,7 @@ end
         driver = raw"""
         <script>
         window.addEventListener('load', async () => {
-          const headings = [...document.querySelectorAll('h1')];
+          const headings = [...document.querySelectorAll('h1,h2')];
           const reached = [];
           for (const link of document.querySelectorAll('a')) {
             link.click();
@@ -121,20 +163,29 @@ end
         });
         </script>
         """
-        # Three ordinary repeats are the positive control on every version.
-        for source in (MarkdownHeadingCases.sources..., "# Row\n\n# Row\n\n# Row")
-            targets = MarkdownHeadingCases.targets(source)
-            links = join(("[$i](#$id)" for (i, id) in enumerate(targets)), " ")
-            body = repr("text/html", render_markdown(links * "\n\n" * source))
+        function navigate(body)
             dom = mktempdir() do dir
                 file = joinpath(dir, "headings.html")
                 write(file, "<!doctype html><meta charset=utf-8>", body, driver)
                 dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=3000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$file`)
             end
-            reached = only(eachmatch(r"data-reached=\"([0-9,]+)\"", dom))[1]
+            only(eachmatch(r"data-reached=\"([0-9,]+)\"", dom))[1]
+        end
+        # Three ordinary repeats are the positive control on every version.
+        for source in (MarkdownHeadingCases.sources..., "# Row\n\n# Row\n\n# Row")
+            targets = MarkdownHeadingCases.targets(source)
+            links = join(("[$i](#$id)" for (i, id) in enumerate(targets)), " ")
+            reached = navigate(repr("text/html", render_markdown(links * "\n\n" * source)))
             known = source in MarkdownHeadingCases.sources && MarkdownHeadingCases.collision(targets)
             known && @test reached == "1,2,2"
             @test reached == "1,2,3" broken=known
+        end
+
+        doc = Markdown.parse("# Usage\n\n[Jump](#usage) [Elsewhere](#other)")
+        page = HTMXObjects.h.div(SemanticProse(doc; heading_scope="first"),
+            SemanticProse(doc; heading_scope="second_λ%#"), HTMXObjects.h.h2("Other"; id="other"))
+        for value in (page, static_transform(page))
+            @test navigate(repr("text/html", value)) == "1,3,2,3"
         end
     end
 end

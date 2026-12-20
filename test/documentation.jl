@@ -113,6 +113,27 @@ end
     end
 end
 
+@testitem "Docstring heading scopes apply after resolving references" tags=[:unit, :semantic] begin
+    using HTMXObjects, Markdown
+    text = "[Forward](@ref Usage) [Elsewhere](#other)\n\n# Usage\n\n[Back](#usage)"
+    doc = Markdown.parse(text)
+    original = string(doc)
+    stored = Base.Docs.docstr(text, Dict{Symbol,Any}(:module => @__MODULE__, :path => "doc.jl", :linenumber => 1))
+    references = Dict("Usage" => "#usage")
+    block(x, scope) = SemanticProse(x; references, heading_scope=scope)
+    page = HTMXObjects.h.div(block(doc, "first"), block(doc, "second"), block(stored, "third"))
+    for html in (repr("text/html", page), repr("text/html", static_transform(page)))
+        for key in ("first", "second", "third")
+            @test count("<h2 id=\"$(key)_usage\">Usage</h2>", html) == 1
+            @test count("href=\"#$(key)_usage\"", html) == 2
+        end
+        @test count("href=\"#other\"", html) == 3
+    end
+    @test repr("text/markdown", block(doc, "first")) == repr("text/markdown", SemanticProse(doc; references))
+    @test string(doc) == original
+    @test isnothing(stored.object)
+end
+
 @testitem "@doc gives a binding's whole documentation in a process without a REPL session" tags=[:unit] begin
     # On Julia 1.11 or later, `@doc` needs REPL loaded for this. A fresh process,
     # since anything that ran in this one (`using Pkg`) may have loaded it already.
@@ -178,10 +199,13 @@ end
 @testmodule DocumentationSiteFixture begin
     using HTMXObjects, Markdown
     export DocumentationSiteApp
+    const usage = Markdown.parse("# Usage\n\n[Jump](#usage)")
     @htmx struct DocumentationSiteApp
         __page__(content) = htmx(h.main(content); assets=:vendor, runtime=:linked)
         @get documentation() = SemanticSection("Julia documentation",
-            SemanticProse(@doc(sum); references=Dict("reduce" => "/documentation_target")))
+            SemanticProse(@doc(sum); references=Dict("reduce" => "/documentation_target")),
+            SemanticProse(usage; heading_scope="first"),
+            SemanticProse(usage; heading_scope="second"))
         @get documentation_target() = h.p("Reference destination")
     end
 end
@@ -195,6 +219,10 @@ end
         html = read(joinpath(dir, "documentation.html"), String)
         @test !occursin("href=\"@ref", html)
         @test occursin("href=\"documentation_target.html\"", html)
+        for key in ("first", "second")
+            @test occursin("<h3 id=\"$(key)_usage\">Usage</h3>", html)
+            @test occursin("href=\"#$(key)_usage\">Jump</a>", html)
+        end
         @test isfile(joinpath(dir, "documentation_target.html"))
         @test occursin("language-julia", html)
         @test !occursin("language-jldoctest", html)

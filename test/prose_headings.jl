@@ -182,6 +182,33 @@ end
     @test occursin("\n# Usage\n", repr("text/plain", linked))
 end
 
+@testitem "Glossary links and unit layers preserve a prose's HTML heading scope" setup=[ProseHeadingsFixture] tags=[:unit, :semantic] begin
+    using HTMXObjects
+    (; html, md) = ProseHeadingsFixture
+    source = "## Term model\n\nModel [Section](#term-model)"
+    prose = SemanticProse(source; heading_scope="notes")
+    glossary = Glossary(["Model" => "A definition"])
+    linked = link_terms(prose, glossary)
+    section = SemanticSection("Chapter", linked)
+    for body in (html(section), html(static_transform(section)))
+        @test contains(body, "<h3 id=\"notes_term-model\">Term model</h3>")
+        @test contains(body, "href=\"#notes_term-model\">Section</a>")
+        @test contains(body, "href=\"#term-model\"")
+    end
+    @test contains(html(linked), "<h2 id=\"notes_term-model\">")
+    @test contains(md(linked), "[Section](#term-model)")
+    for mime in ("text/plain", "text/markdown", "application/vnd.hyperview+xml")
+        @test !contains(repr(mime, linked), "notes_")
+    end
+
+    doc = SemanticUnits([SemanticUnit("intro"; layers=(; notes=prose))];
+        layers=[SemanticUnitLayer(:notes, "Notes"; public=true)])
+    tree = unit_tree(doc; layer=:notes)
+    @test contains(html(tree), "id=\"notes_term-model\"")
+    @test contains(html(tree), "href=\"#notes_term-model\"")
+    @test contains(md(tree), "[Section](#term-model)")
+end
+
 @testitem "pdf_report of a docstring's headings inside nested sections passes PDF/UA-1" setup=[ProseHeadingsFixture] tags=[:quarto] begin
     if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
         @test_skip true
