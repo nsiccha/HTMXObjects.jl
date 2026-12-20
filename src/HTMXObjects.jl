@@ -21829,53 +21829,14 @@ end
 
 _route_package(T) = Base.moduleroot(parentmodule(T))
 
-# DynamicObjects supplies a progress keyword to generated bodies. A fresh
-# call inherits its owner's status. A memoized call gets a child node, as
-# does an included object. Infer the types without constructing either.
-function _route_status_type(root, owner, fresh)
+# The progress node type of a route's owner: the root's own, or for an included
+# object a child of it. Inferred without constructing either.
+function _route_owner_status_type(root, owner)
     status = Base.promote_op(DynamicObjects.compute_property, root, Val{:__status__})
-    if status <: DynamicObjects.Treebars.ProgressNode && (!fresh || owner !== root)
+    if owner !== root && status <: DynamicObjects.Treebars.ProgressNode
         status = Base.promote_op(DynamicObjects.Treebars.initialize_progress!, status)
     end
     isconcretetype(status) ? status : Nothing
-end
-
-# Infer the concrete runtime type of a DynamicObjects property keyword on
-# `owner` without constructing an instance, so `Base.bodyfunction(m)` compiles
-# with the exact `IndexableProperty` and sibling property types runtime passes.
-function _route_property_type(owner::Type, k::Symbol)
-    meta = Base.invokelatest(DynamicObjects.metafirst, owner, k)
-    if meta !== nothing && get(meta, :indexed, false) === true
-        return DynamicObjects.IndexableProperty{k,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
-    end
-    T = Base.promote_op(DynamicObjects.compute_property, owner, Val{k})
-    isconcretetype(T) ? T : Any
-end
-
-# `Core.kwcall` on a route's `compute_property` fills sibling property defaults
-# via `getproperty(owner, sym)` (inferred as `Any`), leaving the actual keyword
-# body (`Base.bodyfunction`) uncompiled for the concrete `IndexableProperty`
-# and property types passed at runtime. Request that specialization directly.
-function _precompile_route_body(owner::Type, nm::Symbol, V::Type, path::Vector{Type},
-        keywords::Type, status::Type)
-    m = try
-        which(DynamicObjects.compute_property, Tuple{owner, Val{nm}, V, path...})
-    catch
-        return false
-    end
-    bf = Base.bodyfunction(m)
-    bf === nothing && return false
-    kwmap = Dict{Symbol,Type}(zip(fieldnames(keywords), fieldtypes(keywords)))
-    kwmap[:__status__] = status
-    kwtypes = Type[]
-    for k in Base.kwarg_decl(m)
-        endswith(String(k), "...") && return false
-        T = get(kwmap, k, nothing)
-        T === nothing && (T = _route_property_type(owner, k))
-        push!(kwtypes, T)
-    end
-    Base.precompile(Tuple{typeof(bf), kwtypes..., typeof(DynamicObjects.compute_property),
-                          owner, Val{nm}, V, path...})
 end
 
 # Every HTTP-verb route body returns `Union{T, _KeptAnswer}` via `_keeping_parts`.
@@ -21909,8 +21870,8 @@ function _precompile_route_render(root, owner, request, result)
     end
 end
 
-# Compile both sides of the dynamic dispatch in _materialize_route. The
-# property call does not statically resolve the name inside compute_property.
+# DynamicObjects compiles the property call that _materialize_route makes; the
+# rest is what the route pipeline dispatches to around it.
 function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     nm = route.name::Symbol
     V = Verb{route.verb::Symbol}
@@ -21918,69 +21879,15 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     keywords = _route_keyword_type(owner, route)
     descriptor = _property_descriptor(owner, nm, route.verb)
     fresh = _operation_declared_fresh(descriptor)
-    property = DynamicObjects.IndexableProperty{nm,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
-    status = _route_status_type(root, owner, fresh)
-    memo_key = nothing
-    if fresh
-        args = (typeof(DynamicObjects.fresh), property, V, path...)
-        ok = fieldcount(keywords) == 0 ? Base.precompile(Tuple{args...}) :
-            Base.precompile(Tuple{typeof(Core.kwcall), keywords, args...})
-        if isdefined(DynamicObjects, :_computeproperty)
-            fkw = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{Nothing, fieldtypes(keywords)...}}
-            ok |= Base.precompile(Tuple{typeof(Core.kwcall), fkw,
-                typeof(DynamicObjects._computeproperty), owner, Symbol, V, path...})
-        end
-    else
-        call = NamedTuple{(:fetch, fieldnames(keywords)...),Tuple{typeof(Base.fetch), fieldtypes(keywords)...}}
-        ok = Base.precompile(Tuple{typeof(Core.kwcall), call, property, V, path...})
-        ok |= Base.precompile(Tuple{typeof(Core.kwcall), call, typeof(DynamicObjects.memoize!), property, V, path...})
-        if isdefined(DynamicObjects, :_memoize_linked!)
-            lcall = NamedTuple{(:fetch, :retry_failed, fieldnames(keywords)...),
-                Tuple{typeof(Base.fetch), Bool, fieldtypes(keywords)...}}
-            ok |= Base.precompile(Tuple{typeof(Core.kwcall), lcall,
-                typeof(DynamicObjects._memoize_linked!), Nothing, property, V, path...})
-        end
-        owner_status = _route_status_type(root, owner, true)
-        skw = NamedTuple{(:__status__, :__pending__, fieldnames(keywords)...),
-            Tuple{owner_status, Bool, fieldtypes(keywords)...}}
-        ok |= Base.precompile(Tuple{typeof(Core.kwcall), skw,
-            typeof(DynamicObjects.compute_property), owner, Val{:__substatus__}, Symbol, V, path...})
-        if isdefined(DynamicObjects, :_default_substatus)
-            ok |= Base.precompile(Tuple{typeof(Core.kwcall), skw,
-                typeof(DynamicObjects._default_substatus), owner_status, owner, Symbol, V, path...})
-        end
-        if isdefined(DynamicObjects, :_computeproperty_body)
-            bkw = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{status, fieldtypes(keywords)...}}
-            ok |= Base.precompile(Tuple{typeof(Core.kwcall), bkw,
-                typeof(DynamicObjects._computeproperty_body), owner, Symbol, V, path...})
-        end
-        if isdefined(DynamicObjects, :_MemoKey)
-            memo_key = DynamicObjects._MemoKey{Tuple{V, path...}, keywords}
-            isdefined(DynamicObjects, :_memo_key) &&
-                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._memo_key), Tuple{V, path...}, keywords}))
-            isdefined(DynamicObjects, :_peek_hit) &&
-                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._peek_hit),
-                    DynamicObjects.ThreadsafeDict{Any,Any}, memo_key}))
-            isdefined(DynamicObjects, :_get_or_start!) &&
-                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._get_or_start!),
-                    Function, DynamicObjects.ThreadsafeDict{Any,Any}, memo_key,
-                    typeof(Base.fetch), Function, Bool, UInt64, Nothing}))
-        end
-    end
+    kwargs = fresh ? keywords :
+        NamedTuple{(:fetch, fieldnames(keywords)...),Tuple{typeof(Base.fetch), fieldtypes(keywords)...}}
+    call = DynamicObjects.precompile_indexed_property!(owner, nm, Tuple{V, path...};
+        kwargs, fresh, owner_status=_route_owner_status_type(root, owner))
+    ok = !isempty(call.accepted)
     ok |= Base.precompile(Tuple{typeof(_route_keyword_fills), Type{owner}, Val{nm}, V})
     ok |= Base.precompile(Tuple{typeof(_route_keywords), Type{owner}, Val{nm}, V})
-    # The cache policy is dispatched on the same verb and property name,
-    # before the generated body receives its extra progress keyword.
-    cache = (typeof(DynamicObjects.iscached), owner, Val{nm}, V, path...)
-    ok |= fieldcount(keywords) == 0 ? Base.precompile(Tuple{cache...}) :
-        Base.precompile(Tuple{typeof(Core.kwcall), keywords, cache...})
-    body = NamedTuple{(:__status__, fieldnames(keywords)...),Tuple{status, fieldtypes(keywords)...}}
-    args = (body, typeof(DynamicObjects.compute_property), owner, Val{nm}, V, path...)
-    ok |= Base.precompile(Tuple{typeof(Core.kwcall), args...})
-    ok |= _precompile_route_body(owner, nm, V, path, keywords, status)
-    result = Base.promote_op(Core.kwcall, args...)
     declared = _declared_output_type(descriptor)
-    render_types = _precompile_route_render_types(result, declared)
+    render_types = _precompile_route_render_types(call.result_type, declared)
     requests = @static if isdefined(HTTP, :EmptyBody)
         empty = HTTP.Request{HTTP.EmptyBody}
         route.verb in (:POST, :PUT, :PATCH) ?
@@ -21992,15 +21899,6 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     for R in render_types
         ok |= Base.precompile(Tuple{typeof(_resolve_operation_value), R})
         ok |= Base.precompile(Tuple{typeof(_as_declared), declared_arg, R})
-        if !fresh && memo_key !== nothing
-            isdefined(DynamicObjects, :_adopt_source_child) &&
-                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._adopt_source_child),
-                    DynamicObjects.PropertyCache{DynamicObjects.ThreadsafeDict{Symbol,Any}},
-                    owner, Symbol, memo_key, R}))
-            isdefined(DynamicObjects, :_publication_native_bytes) &&
-                (ok |= Base.precompile(Tuple{typeof(DynamicObjects._publication_native_bytes),
-                    DynamicObjects.ThreadsafeDict{Any,Any}, memo_key, Function, R}))
-        end
     end
     for request in requests
         ok |= Base.precompile(Tuple{typeof(_extract_args), Type{owner}, Val{nm}, V, request, Int, Int})

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `precompile_routes!` now asks `DynamicObjects.precompile_indexed_property!`
+  to compile each route's property call. Renaming a private DynamicObjects
+  method used to silently drop the corresponding request. **Breaking change**
+  for projects using DynamicObjects before 0.5.75 or Treebars before 0.1.8.
+  Update both dependencies so a route that always throws can precompile
+  alongside the other routes.
+
 - The message of a fault about a `Bool` input stands under the whole control:
   the box with its label beside it, then the message, then the help text.
   Before, the page put it between the box and its label, or, for a box in an

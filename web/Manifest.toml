@@ -98,12 +98,12 @@ uuid = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 version = "1.6.0"
 
 [[deps.DynamicObjects]]
-deps = ["Malt", "Mmap", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
-git-tree-sha1 = "681796373cfa7a0882e587504fd78f9c65f99592"
-repo-rev = "b86825ea84737375cf4e3b5724dcc014dbef5b7b"
+deps = ["FileWatching", "Malt", "MappedArrays", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
+git-tree-sha1 = "7f2af50c694488ad1c4727ee12ca33762299516c"
+repo-rev = "af327ce9e68cca59a7c82b0cc5c4f674006b8330"
 repo-url = "https://github.com/nsiccha/DynamicObjects.jl.git"
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
-version = "0.5.26"
+version = "0.5.75"
 
     [deps.DynamicObjects.extensions]
     DataFramesArrowExt = ["Arrow", "DataFrames"]
@@ -136,7 +136,7 @@ version = "1.4.1"
 deps = ["Base64", "CodecZlib", "CodecZstd", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
 path = ".."
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.299"
+version = "0.1.309"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]
@@ -267,9 +267,16 @@ version = "1.1.0"
 
 [[deps.Malt]]
 deps = ["Distributed", "Logging", "RelocatableFolders", "Serialization", "Sockets"]
-git-tree-sha1 = "3b0e05e491f2b32da90009fc6669ab8281d64533"
+git-tree-sha1 = "7ec84d85a91b2adb63381898bc543b64deb66fa0"
+repo-rev = "ca7ef5b85aba45fd4bae96fefb79195159dff9a3"
+repo-url = "https://github.com/nsiccha/Malt.jl.git"
 uuid = "36869731-bdee-424d-aa32-cab38c994e3b"
 version = "1.5.0"
+
+[[deps.MappedArrays]]
+git-tree-sha1 = "0ee4497a4e80dbd29c058fcee6493f5219556f40"
+uuid = "dbb5928d-eab1-5f90-85c2-b9b0edb7c900"
+version = "0.4.3"
 
 [[deps.Markdown]]
 deps = ["Base64"]
@@ -500,12 +507,12 @@ uuid = "3bb67fe8-82b1-5028-8e26-92a6c54297fa"
 version = "0.11.3"
 
 [[deps.Treebars]]
-deps = ["Dates", "JSON", "OrderedCollections"]
-git-tree-sha1 = "53eaab4033894d52d910c3cae6f08d6d21dbaa88"
-repo-rev = "e03f2c7be5579fafce38d8759b531a6e22996ba5"
+deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
+git-tree-sha1 = "e59e54fc4ff6f8547b0c066e0f3a34e8ba026356"
+repo-rev = "120058163d25121aceab322424f2981ea3842ea9"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.6"
+version = "0.1.16"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]
