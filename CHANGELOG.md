@@ -2,13 +2,12 @@
 
 ## Unreleased
 
-- `[compat] DynamicObjects = "0.5.72"`. `precompile_routes!` compiles a route's
-  property call through `DynamicObjects.precompile_indexed_property!`, new in
-  that version, instead of naming DynamicObjects' internal methods itself. Each
-  of those names was checked with `isdefined`, so renaming one upstream would
-  have dropped its request without a trace. **Breaking:** DynamicObjects before
-  0.5.72, and with it Treebars before 0.1.8, no longer resolve (snag
-  `reviewed-how-htm-eeb55299`).
+- `precompile_routes!` now asks `DynamicObjects.precompile_indexed_property!`
+  to compile each route's property call. Renaming a private DynamicObjects
+  method used to silently drop the corresponding request. **Breaking change**
+  for projects using DynamicObjects before 0.5.75 or Treebars before 0.1.8.
+  Update both dependencies so a route that always throws can precompile
+  alongside the other routes.
 
 - The message of a fault about a `Bool` input stands under the whole control:
   the box with its label beside it, then the message, then the help text.
