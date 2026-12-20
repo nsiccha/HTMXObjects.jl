@@ -1,8 +1,8 @@
 # Julia documentation is parsed data, not a CommonMark string. Normalize only
 # this explicit input form, then use the same prose projections as authored text.
 function SemanticProse(doc::Markdown.MD; references::AbstractDict=Dict{String,String}(),
-                       math::Bool=true)
-    SemanticProse(string(_documentation_node(doc, references)); math)
+                       math::Bool=true, heading_scope=nothing)
+    SemanticProse(string(_documentation_node(doc, references)); math, heading_scope)
 end
 
 # One stored docstring, parsed here unless it already is. `Base.Docs.parsedoc`

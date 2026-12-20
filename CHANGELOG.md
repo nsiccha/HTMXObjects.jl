@@ -167,6 +167,14 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.311
+
+- `SemanticProse(doc; heading_scope="first")` gives a `# Usage` heading
+  the HTML ID `first_usage` and sends `[Jump](#usage)` to `#first_usage`.
+  Give each block a distinct scope when several documents share a page.
+  This works in the initial response and static exports. Other links, authored
+  anchors, non-HTML output and calls without a scope keep their old behavior.
+
 ## 0.1.310
 
 - `number_cell(x, content; attrs...)` shows custom text or nodes while sorting

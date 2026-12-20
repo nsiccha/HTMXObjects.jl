@@ -5304,9 +5304,9 @@ struct SemanticUnavailable <: SemanticNode
 end
 
 """
-    SemanticProse(markdown; math=true)
-    SemanticProse(doc::Markdown.MD; references=Dict(), math=true)
-    SemanticProse(doc::Base.Docs.DocStr; references=Dict(), math=true)
+    SemanticProse(markdown; math=true, heading_scope=nothing)
+    SemanticProse(doc::Markdown.MD; references=Dict(), math=true, heading_scope=nothing)
+    SemanticProse(doc::Base.Docs.DocStr; references=Dict(), math=true, heading_scope=nothing)
 
 A run of prose, authored as Markdown. The Markdown and plain-text projections
 are the source itself, apart from heading levels (below); the HTML projection
@@ -5327,6 +5327,14 @@ inside a section headed `###` is `####`, its outline never skips a level, and a
 heading lines (a `Title` over `=====` becomes one `#` line), and prose whose
 headings already sit there is unchanged. The plain-text and Hyperview
 projections keep the headings as written.
+
+When several documents share a page, give each block a distinct `heading_scope`.
+Use a nonempty string without whitespace or NUL. With `heading_scope="first"`,
+two `# Usage` headings get HTML IDs `first_usage` and `first_usage-1`.
+Even before the heading, `[Jump](#usage)` links to `#first_usage`. Only
+fragment links to headings in this block change. Keep authored anchors
+distinct from these IDs. The scope applies to HTML only, including static
+exports. Omit it to keep CommonMark's IDs.
 
 Pass a Julia doc object directly (`SemanticProse(@doc sum)`) to display
 documentation outside Documenter. Its `@ref` links use `references`, a map
@@ -5349,7 +5357,15 @@ or later when it is expanded before anything has loaded REPL.
 struct SemanticProse <: SemanticNode
     markdown::String
     math::Bool
-    SemanticProse(markdown; math::Bool=true) = new(String(markdown), math)
+    heading_scope::Union{Nothing,String}
+    function SemanticProse(markdown; math::Bool=true, heading_scope=nothing)
+        if !isnothing(heading_scope)
+            heading_scope isa AbstractString && !isempty(heading_scope) &&
+                !any(isspace, heading_scope) && !occursin('\0', heading_scope) ||
+                throw(ArgumentError("heading_scope must be a nonempty string without whitespace or NUL"))
+        end
+        new(String(markdown), math, isnothing(heading_scope) ? nothing : String(heading_scope))
+    end
 end
 
 include("documentation.jl")
@@ -6516,6 +6532,9 @@ end
 # Its headings take the levels the nesting gives them here (`_placed_levels`).
 function _semantic_prose_node(prose::SemanticProse)
     ast = _prose_ast(prose.markdown, prose.math)
+    # Scoped and glossary-linked prose share the HTML placement pass. Without
+    # either, place levels on the fresh parse to avoid copying the HTML tree.
+    isnothing(prose.heading_scope) || return _placed_heading_node(_prose_node(ast), prose.heading_scope)
     headings = _prose_headings(ast)
     for (heading, level) in zip(headings, _placed_levels(_heading_levels(headings)))
         heading.t.level = level
@@ -6696,26 +6715,48 @@ const _SETEXT_CONTINUATION = r"^[ \t]*(?:>[ \t]?)*"
 # here: glossary-linked prose (`_LinkedProse`) is rendered once, with its
 # headings as written, and placed wherever it is shown. Every `h1`…`h6` in it
 # is one of the prose's headings, since raw HTML in prose stays text.
-function _placed_heading_node(node::Node)
+function _placed_heading_node(node::Node, scope=nothing)
     written = Int[]
-    _collect_heading_levels!(written, node)
+    # Collect targets before rewriting links so a forward reference works too.
+    # CommonMark slugs contain no underscores, even when the scope does.
+    targets = isnothing(scope) ? nothing : Dict{String,String}()
+    _collect_headings!(written, targets, scope, node)
     isempty(written) && return node
     placed = _placed_levels(written)
-    placed == written ? node : _relevel_headings(node, Iterators.Stateful(placed))
+    isnothing(targets) && placed == written && return node
+    _place_headings(node, Iterators.Stateful(placed), targets)
 end
 _heading_tag_level(tag::Symbol) = tag in (:h1, :h2, :h3, :h4, :h5, :h6) ? parse(Int, String(tag)[2:2]) : nothing
-_collect_heading_levels!(levels, x) = levels
-function _collect_heading_levels!(levels, node::Node)
+_collect_headings!(levels, targets, scope, x) = nothing
+function _collect_headings!(levels, targets, scope, node::Node)
     level = _heading_tag_level(HTMX.tag(node))
-    isnothing(level) || push!(levels, level)
-    foreach(c -> _collect_heading_levels!(levels, c), HTMX.children(node))
-    levels
+    if !isnothing(level)
+        push!(levels, level)
+        if !isnothing(targets)
+            id = HTMX.attrs(node)[:id]
+            targets[id] = string(scope, "_", id)
+        end
+    end
+    foreach(c -> _collect_headings!(levels, targets, scope, c), HTMX.children(node))
 end
-_relevel_headings(x, placed) = x
-function _relevel_headings(node::Node, placed)
+_place_headings(x, placed, targets) = x
+function _place_headings(node::Node, placed, targets)
     tag = HTMX.tag(node)
-    tag = isnothing(_heading_tag_level(tag)) ? tag : _semantic_heading_tag(popfirst!(placed))
-    Node(tag, copy(HTMX.attrs(node)), Any[_relevel_headings(c, placed) for c in HTMX.children(node)])
+    attrs = copy(HTMX.attrs(node))
+    if !isnothing(_heading_tag_level(tag))
+        tag = _semantic_heading_tag(popfirst!(placed))
+        isnothing(targets) || (attrs[:id] = targets[attrs[:id]])
+    elseif !isnothing(targets) && tag === :a
+        href = get(attrs, :href, "")
+        if startswith(href, "#")
+            target = get(targets, _percent_decode_lenient(chopprefix(href, "#")), nothing)
+            isnothing(target) || (attrs[:href] = "#" * HTTP.escapeuri(target))
+        end
+    elseif !isnothing(targets) && _is_term_link(attrs)
+        # A glossary entry can have the same name as a local heading.
+        return node
+    end
+    Node(tag, attrs, Any[_place_headings(c, placed, targets) for c in HTMX.children(node)])
 end
 
 _semantic_html_node(card::SemanticCard) = h.article(

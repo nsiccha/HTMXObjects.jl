@@ -392,7 +392,8 @@ end
 
 _unit_content(v::_UnitView, x) = x
 _unit_content(v::_UnitView, x::AbstractString) = SemanticProse(_unit_prose_links(v, x))
-_unit_content(v::_UnitView, x::SemanticProse) = SemanticProse(_unit_prose_links(v, x.markdown); math=x.math)
+_unit_content(v::_UnitView, x::SemanticProse) =
+    SemanticProse(_unit_prose_links(v, x.markdown); math=x.math, heading_scope=x.heading_scope)
 _unit_content(v::_UnitView, x::AbstractVector) = Any[_unit_content(v, c) for c in x]
 
 _unit_as_children(x::AbstractVector) = x

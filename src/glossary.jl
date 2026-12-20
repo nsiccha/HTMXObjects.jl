@@ -812,10 +812,12 @@ struct _LinkedProse <: SemanticNode
     node::Node
     markdown::String
     math::Bool
+    heading_scope::Union{Nothing,String}
 end
-_semantic_html_node(prose::_LinkedProse) = _placed_heading_node(prose.node)
+_semantic_html_node(prose::_LinkedProse) = _placed_heading_node(prose.node, prose.heading_scope)
+_semantic_hxml_node(prose::_LinkedProse) = _placed_heading_node(prose.node)
 Base.show(io::IO, mime::MIME"text/html", prose::_LinkedProse) = show(io, mime, _semantic_html_node(prose))
-Base.show(io::IO, mime::MIME"application/vnd.hyperview+xml", prose::_LinkedProse) = show(io, mime, _semantic_html_node(prose))
+Base.show(io::IO, mime::MIME"application/vnd.hyperview+xml", prose::_LinkedProse) = show(io, mime, _semantic_hxml_node(prose))
 Base.show(io::IO, ::MIME"text/markdown", prose::_LinkedProse) = print(io, _placed_prose_markdown(prose.markdown, prose.math))
 Base.show(io::IO, ::MIME"text/plain", prose::_LinkedProse) = print(io, prose.markdown)
 
@@ -836,7 +838,8 @@ function _link_terms(prose::SemanticProse, w::_TermWalk)
     end
     before = w.count
     node = _link_terms(_prose_node(_prose_ast(prose.markdown, prose.math)), w)
-    w.count == before ? prose : _LinkedProse(node, strip(to_markdown_string(_md_escaped(node))), prose.math)
+    w.count == before ? prose : _LinkedProse(node, strip(to_markdown_string(_md_escaped(node))),
+                                            prose.math, prose.heading_scope)
 end
 
 """
