@@ -29822,9 +29822,8 @@ individual reports`. A cell with a
 `data-htmxo-number` attribute exports that number instead of the text it shows:
 a [`number_cell`](@ref) (`3.81e-5` for a cell that shows `3,81·10⁻⁵`, an empty
 field for one that shows `–`) and a group summary of [`ColumnSummary`](@ref)
-(its decimals, with a `.` and no thousands separator). A cell you build
-yourself, such as a number with a unit (`6,28 €/m²`), can carry it too:
-`h.td(text; data_sort_value=string(x), data_htmxo_number=string(x))`.
+(its decimals, with a `.` and no thousands separator). For custom content,
+`number_cell(6.28, "6,28 €/m²")` exports `6.28` and sorts by the same value.
 A column of [`interval_cell`](@ref)s (an [`IntervalEstimate`](@ref)) exports
 three columns of exact numbers, `Median`, `Median / Lower bound` and
 `Median / Upper bound` (the `sort_lower` and `sort_upper` texts), so a cell
@@ -34851,12 +34850,18 @@ struct _NotGiven end
 """
     number_cell(x; texts=table_texts(), digits=nothing, sigdigits=nothing, percent=false, compact=false, attrs...)
     number_cell(x; uncertainty, texts=table_texts(), percent=false, compact=false, attrs...)
+    number_cell(x, content; attrs...)
 
-Render a numeric table cell with localized display text and its unformatted value for sorting and export.
+Render a numeric table cell with formatted or custom content and the unformatted value for sorting and export.
 
-A table cell, `<td>`, that shows `format_number(x; texts, digits, sigdigits, uncertainty, percent, compact)`
-(see [`format_number`](@ref)) and keeps the exact value of `x` twice (the
-share itself under `percent=true`, `0.45` for `45%`):
+By default the cell shows [`format_number`](@ref) applied to `x` with the
+given formatting options. Pass `content` as a second argument to supply
+the display directly. It can be text, a node or a tuple of children.
+For example, `number_cell(0.123, (h.strong("12,3"), " %"))` shows **12,3** %
+and exports `0.123`.
+
+Both forms keep the exact value of `x` twice (the share itself under
+`percent=true`, `0.45` for `45%`):
 
 - as `data-sort-value`, so sorting compares the numbers and not the rounded or
   localised text (German `0,156` would otherwise sort as 0);
@@ -34871,19 +34876,25 @@ uncertainty supports (`65.9` beside `1.2`):
 h.tr(h.td(p.name), number_cell(p.mean; uncertainty=p.sd), number_cell(p.sd; uncertainty=p.sd))
 ```
 
-`missing` and `nothing` show `–`, with no sort value and an empty CSV field.
-`attrs` are further attributes of the `<td>`. [`render_table`](@ref) and the
-master cells of [`master_detail_table`](@ref) make a float this cell by
-themselves, and `missing` (in `render_table` also `nothing`) the empty one;
-pass the table's `texts` to cells you build for
-[`sortable_table`](@ref).
+`missing` and `nothing` show `–` or the supplied content, with no sort value
+and an empty CSV field. Pass `missing` for nonfinite values you want to
+treat as absent, or `Int(flag)` for a boolean that represents 0 or 1.
+`attrs` are further attributes of the `<td>`. An explicit `data_sort_value`
+overrides the sort key independently of the CSV value.
+
+[`render_table`](@ref) and the master cells of [`master_detail_table`](@ref)
+automatically use numeric cells for floats and empty cells for `missing`.
+[`render_table`](@ref) also treats `nothing` as empty. Pass the table's
+`texts` to cells you format for [`sortable_table`](@ref).
 """
 number_cell(x; texts::TableTexts=_EN_TABLE_TEXTS, digits::Union{Nothing,Integer}=nothing,
             sigdigits::Union{Nothing,Integer}=nothing, uncertainty=_NotGiven(), percent::Bool=false, compact::Bool=false, attrs...) =
-    _number_cell(_number_value(x), format_number(x; texts, digits, sigdigits, uncertainty, percent, compact), attrs)
-_number_cell(::Nothing, text, attrs) = h.td(; data_htmxo_number="", attrs...)(text)
-_number_cell(x, text, attrs) = let key = _number_key(x)
-    h.td(; data_sort_value=key, data_htmxo_number=key, attrs...)(text)
+    number_cell(x, format_number(x; texts, digits, sigdigits, uncertainty, percent, compact); attrs...)
+number_cell(x, content; attrs...) =
+    h.td(_as_children(content)...; _number_cell_attrs(_number_value(x))..., attrs...)
+_number_cell_attrs(::Nothing) = (; data_htmxo_number="")
+_number_cell_attrs(x) = let key = _number_key(x)
+    (; data_sort_value=key, data_htmxo_number=key)
 end
 
 # The number a cell writes: integers and floats as they are, other reals as

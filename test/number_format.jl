@@ -148,6 +148,27 @@ end
     @test_throws ArgumentError number_cell(1.0; digits=2, sigdigits=2)
 end
 
+@testitem "number_cell shows custom children with the formatted cell's numeric attributes" tags=[:unit] begin
+    using HTMXObjects
+    html(x) = repr("text/html", x)
+    content = (h.strong("12,3"), " %")
+    @test html(number_cell(0.123, content; class="share")) ==
+        html(h.td(content...; data_sort_value="0.123", data_htmxo_number="0.123", class="share"))
+    @test html(number_cell(0.3f0, "<30%")) ==
+        """<td data-sort-value="0.3" data-htmxo-number="0.3">&lt;30%</td>"""
+    @test html(number_cell(Int(true), h.em("Yes"); data_sort_value="first")) ==
+        """<td data-sort-value="first" data-htmxo-number="1"><em>Yes</em></td>"""
+    for x in (missing, nothing)
+        @test html(number_cell(x, "Unknown")) == """<td data-htmxo-number="">Unknown</td>"""
+    end
+    for (x, key) in ((9007199254740993, "9007199254740993"), (1//3, "0.3333333333333333"),
+                     (Inf, "Infinity"), (-Inf, "-Infinity"), (NaN, "NaN"))
+        @test html(number_cell(x, "Label")) ==
+            html(h.td("Label"; data_sort_value=key, data_htmxo_number=key))
+    end
+    @test_throws ArgumentError number_cell(true, "Yes")
+end
+
 @testitem "render_table writes floats in the table's language" tags=[:unit] begin
     using HTMXObjects
     import HTMXObjects: h, to_markdown_string
@@ -324,8 +345,10 @@ end
         de = table_texts(:de)
         xs = [0.156, 3.81e-5, 1234567.25, missing, 12.0]
         names = ["a", "b", "c", "d", "e"]
-        cells = sortable_table(["Name", "x"], [h.tr(h.td(n), number_cell(x; texts=de)) for (n, x) in zip(names, xs)];
-            id="cells", download=false, texts=de)
+        rows = [h.tr(h.td(n), number_cell(x; texts=de)) for (n, x) in zip(names, xs)]
+        # The displayed 12,3 % sorts before 0,156 because its value is 0.123.
+        push!(rows, h.tr(h.td("f"), number_cell(0.123, (h.strong("12,3"), " %"))))
+        cells = sortable_table(["Name", "x"], rows; id="cells", download=false, texts=de)
         # Control: the same German text without the cell's sort key.
         texts_only = sortable_table(["Name", "x"], [h.tr(h.td(n), h.td(format_number(x; texts=de))) for (n, x) in zip(names, xs)];
             id="texts", download=false, texts=de)
@@ -360,14 +383,15 @@ end
         end
         @test contains(dom, "data-done=\"1\"")
         attr(name) = let m = match(Regex("data-$name=\"([^\"]*)\""), dom); isnothing(m) ? nothing : m[1] end
-        # By value: 3,81·10⁻⁵ < 0,156 < 12 < 1.234.567,25. The text alone sorts
+        # By value: 3,81·10⁻⁵ < 12,3 % < 0,156 < 12 < 1.234.567,25. The text alone sorts
         # 0,156 as 0, 1.234.567,25 as 1.234 and 3,81·10⁻⁵ as 3.
-        @test attr("cells") == "b,a,e,c"
+        @test attr("cells") == "b,f,a,e,c"
         @test attr("texts") == "a,c,b,e"
         unescape(s) = replace(s, "&quot;" => "\"", "&#10;" => "\n", "&amp;" => "&", "&lt;" => "<", "&gt;" => ">")
         # The CSV holds the numbers, in the sorted order, and an empty field for no value.
-        csv = unescape(something(attr("csv"), ""))
-        @test split(csv, '\n')[1] == "Name,x"
-        @test Set(split(csv, '\n')[2:end]) == Set(["b,3.81e-5", "a,0.156", "e,12.0", "c,1.23456725e6", "d,"])
+        lines = split(unescape(something(attr("csv"), "")), '\n')
+        @test count(==("d,"), lines) == 1
+        @test filter(!=("d,"), lines) ==
+            ["Name,x", "b,3.81e-5", "f,0.123", "a,0.156", "e,12.0", "c,1.23456725e6"]
     end
 end
