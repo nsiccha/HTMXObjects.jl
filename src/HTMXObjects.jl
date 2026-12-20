@@ -43,6 +43,7 @@ export hx_link, htmx_or, modifier_click_script
 export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
 export comparison_view, comparison_js, comparison_styles
 export html_only, markdown_only, HtmlOnly, MarkdownOnly, HTMLSnapshot, report_view
+export locale_texts, fill_text
 export CaptionTexts, caption_texts
 export numbered, contents, ref, numbering_texts, NumberingTexts
 export fmt_time, fmt_bytes, fmt_number, query_url, route_url, hidden_inputs, post_form, get_form, @query_url
@@ -16005,25 +16006,70 @@ end
 
 # --- Locale texts ---
 
-# A texts struct `T` for `locale` from `locales` (one NamedTuple of texts per
-# locale), with any texts replaced by keyword. `fname` names the public
-# constructor in errors; `placeholders` lists the `{names}` each text may hold.
-function _locale_texts(::Type{T}, fname, locales, placeholders, locale::Symbol; texts...) where {T}
+const _TEXT_PLACEHOLDER = r"\{([A-Za-z_]+)\}"
+_text_placeholders(text) = (m[1] for m in eachmatch(_TEXT_PLACEHOLDER, text))
+
+function _locale_defaults(fname, locales, locale, texts)
     haskey(locales, locale) || throw(ArgumentError(string(fname, ": unknown locale ",
         repr(locale), "; available: ", join(repr.(keys(locales)), ", "))))
-    names = fieldnames(T)
-    for name in keys(texts)
-        name in names || throw(ArgumentError(string(fname, ": unknown text ", repr(name),
-            "; texts are ", join(names, ", "))))
-    end
     table = getfield(locales, locale)
+    table isa NamedTuple || throw(ArgumentError("$fname: expected a named tuple of texts for $(repr(locale))"))
+    for name in keys(texts)
+        haskey(table, name) || throw(ArgumentError(string(fname, ": unknown text ", repr(name),
+            "; texts are ", join(keys(table), ", "))))
+    end
+    table
+end
+
+"""
+    locale_texts(locales::NamedTuple, locale::Symbol; overrides...)
+
+Return the app's labels for `locale` as a named tuple of strings in the order
+of the selected defaults. An override of a template must keep exactly its
+placeholder names, which may be reordered or repeated.
+
+Each field of `locales` holds a named tuple of string defaults. A placeholder
+is a name of one or more ASCII letters or underscores in braces, such as
+`{item_count}`. If the default has none, the label is plain text and braces
+in its override are literal. Unknown locales or fields, non-string labels
+and missing or extra placeholder names raise an `ArgumentError`.
+
+```julia
+labels = (en=(title="Inbox", count="{new} of {total}"),
+          de=(title="Postfach", count="{new} von {total}"))
+words = locale_texts(labels, :de; count="Von {total} sind {new} neu")
+fill_text(words.count; new=2, total=5)
+```
+"""
+function locale_texts(locales::NamedTuple, locale::Symbol; overrides...)
+    defaults = _locale_defaults(:locale_texts, locales, locale, overrides)
+    for (name, default) in pairs(defaults)
+        default isa AbstractString || throw(ArgumentError("locale_texts: default for $name must be a string"))
+        haskey(overrides, name) || continue
+        text = overrides[name]
+        text isa AbstractString || throw(ArgumentError("locale_texts: override for $name must be a string"))
+        required = Set(_text_placeholders(default))
+        isempty(required) && continue
+        actual = Set(_text_placeholders(text))
+        actual == required || throw(ArgumentError(string("locale_texts: ", name,
+            " must use exactly ", join(("{$k}" for k in sort!(collect(required))), ", "),
+            "; got ", repr(text))))
+    end
+    map(String, merge(defaults, NamedTuple(overrides)))
+end
+
+# Framework texts can have non-string fields and explicitly allowed, optional
+# placeholders. Keep those rules separate from app templates.
+function _locale_texts(::Type{T}, fname, locales, placeholders, locale::Symbol; texts...) where {T}
+    table = _locale_defaults(fname, locales, locale, texts)
+    names = fieldnames(T)
     merged = merge(table, (; (k => _locale_text_value(table[k], v, fname, k) for (k, v) in pairs(texts))...))
     for name in names
         merged[name] isa AbstractString || continue
         allowed = get(placeholders, name, ())
-        for m in eachmatch(r"\{([A-Za-z_]+)\}", merged[name])
-            Symbol(m[1]) in allowed || throw(ArgumentError(string(fname, ": ", name, " has no placeholder {",
-                m[1], "}", isempty(allowed) ? "" : string("; it takes ", join(("{$p}" for p in allowed), ", ")))))
+        for key in _text_placeholders(merged[name])
+            Symbol(key) in allowed || throw(ArgumentError(string(fname, ": ", name, " has no placeholder {",
+                key, "}", isempty(allowed) ? "" : string("; it takes ", join(("{$p}" for p in allowed), ", ")))))
         end
     end
     T((merged[name] for name in names)...)
@@ -16055,9 +16101,23 @@ function _locale_text_value(::NTuple{12,String}, v, fname, name)
     NTuple{12,String}(string.(names))
 end
 
-# A text with its `{placeholders}` filled in from `values`.
+# Framework templates require a value for every placeholder.
+_fill_text(lookup, template::AbstractString) =
+    replace(template, _TEXT_PLACEHOLDER => m -> string(lookup(m[2:end-1], m)))
 _fill_text(template::AbstractString; values...) =
-    replace(template, r"\{([A-Za-z_]+)\}" => m -> string(values[Symbol(m[2:end-1])]))
+    _fill_text((key, _) -> values[Symbol(key)], template)
+
+"""
+    fill_text(template::AbstractString; values...)
+
+Replace each supplied `{name}` in a template with the string form of its value
+in one pass. Unsupplied names stay literal, and inserted values are never
+scanned for more placeholders. Names follow [`locale_texts`](@ref).
+"""
+function fill_text(template::AbstractString; values...)
+    by_name = Dict(String(k) => v for (k, v) in values)
+    _fill_text((key, token) -> get(by_name, key, token), template)
+end
 
 """
     ErrorTexts

@@ -56,6 +56,35 @@
     without_texts_attr(html) = replace(html, r" data-htmxo-texts=\"[^\"]*\"" => "")
 end
 
+@testitem "app labels keep the selected locale's template names" tags=[:unit] begin
+    using HTMXObjects
+    labels = (en=(title="Inbox", count="{new} of {total}"),
+              de=(title="Postfach", count="{new} von {total}"),
+              fr=(title="Messages", count="{total} messages"))
+    @test locale_texts(labels, :en) == labels.en
+    words = locale_texts(labels, :de; count="Von {total} sind {new} neu ({new})",
+                         title=SubString(" {new}", 2))
+    @test words == (title="{new}", count="Von {total} sind {new} neu ({new})")
+    @test words.title isa String
+    @test locale_texts(labels, :fr; count="Total {total}").count == "Total {total}"
+    @test fill_text(words.count; new=2, total=5) == "Von 5 sind 2 neu (2)"
+    @test fill_text(words.count; new="{total}", total=5) == "Von 5 sind {total} neu ({total})"
+    @test fill_text("{item_id}: {name} {name} { }"; name="Zoë", extra=3) == "{item_id}: Zoë Zoë { }"
+    @test fill_text("{item_id} {id2}"; item_id=7, id2=8) == "7 {id2}"
+    @test fill_text("{new}") == "{new}"
+
+    # App labels are strings. A translation may repeat a name, but cannot
+    # drop or add one, even when it still mentions all the required names.
+    @test_throws ArgumentError locale_texts(labels, :es)
+    @test_throws ArgumentError locale_texts(labels, :en; titel="Inbox")
+    @test_throws ArgumentError locale_texts(labels, :de; title=1)
+    @test_throws ArgumentError locale_texts((en=(title=1,),), :en; title="Inbox")
+    @test_throws ArgumentError locale_texts(labels, :de; count="{new} {new}")
+    @test_throws ArgumentError locale_texts(labels, :de; count="{new} {total} {totla}")
+    @test_throws ArgumentError locale_texts(labels, :fr; count=labels.en.count)
+    @test locale_texts(labels, :de) == labels.de
+end
+
 @testitem "table_texts: locale sets, overrides and refusals" setup=[TableTextFixtures] tags=[:unit] begin
     using HTMXObjects
     en = table_texts()
@@ -71,6 +100,10 @@ end
     @test de_default.search_partial == "Einige Details nicht verfügbar — nur sichtbare Zellen"
     @test de_default.search_retry == "Erneut versuchen"
     @test table_texts(:en; search_retry="Try again").search_retry == "Try again"
+    # Framework text constructors still convert values and allow a subset
+    # of the declared placeholders. The framework must bind every one it uses.
+    @test table_texts(; search=7, count="{shown}").search == "7"
+    @test_throws "total" HTMXObjects._table_text(en, :count; shown=3)
     de = table_texts(:de; search="Einrichtungen filtern", count="{shown} von {total} Einrichtungen")
     @test de.search == "Einrichtungen filtern" && de.empty == "Keine passenden Zeilen"
     @test HTMXObjects._table_text(de, :count; shown=3, total=42) == "3 von 42 Einrichtungen"

@@ -167,6 +167,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.310
+
+- `locale_texts` selects an app's translated labels and checks that template
+  overrides keep the same placeholder names. Translations can reorder or
+  repeat names. `fill_text` substitutes supplied values once, leaving unknown
+  names and braces in inserted text intact.
+
 ## 0.1.309
 
 - In an open `Records` card, where the editable name sits depends on the
