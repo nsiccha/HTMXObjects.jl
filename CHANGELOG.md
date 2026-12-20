@@ -167,6 +167,13 @@
 - Runtime job tracking indexes active computations directly by their job,
   removing an intermediate ID lookup while preserving job and poll lifecycles.
 
+## 0.1.310
+
+- `number_cell(x, content; attrs...)` shows custom text or nodes while sorting
+  and exporting by the same value as `number_cell(x)`. For example,
+  `number_cell(0.123, (h.strong("12,3"), " %"))` shows **12,3** % and writes
+  `0.123` to the CSV download.
+
 ## 0.1.309
 
 - In an open `Records` card, where the editable name sits depends on the
