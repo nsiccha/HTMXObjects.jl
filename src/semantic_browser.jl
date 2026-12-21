@@ -1544,7 +1544,8 @@ end
 """
     semantic_browser_script()
 
-The runtime of the results a `semantic_app` page computes in the browser
+Mounts the bodies of [`SemanticDisclosure`](@ref) elements with
+`mount=:on_open` on first open. Also runs the results a `semantic_app` page computes in the browser
 (`@browser`): it loads each property's module once, calls it with the page's
 inputs, shows the view (or changed child slots) of the finite inputs' values
 and writes the bound values into it, numbers as `format_number` writes them
@@ -1862,11 +1863,18 @@ semantic_browser_script() = h.script(Raw(raw"""
     return key;
   }
   function swapTemplate(target, template, outer) {
+    // A disclosure supplies unparsed HTML. A variant reuses a parsed template.
+    var text = typeof template === 'string';
     if (window.htmx && typeof window.htmx.swap === 'function') {
-      window.htmx.swap(target, template.innerHTML, {swapStyle: outer ? 'outerHTML' : 'innerHTML'});
+      window.htmx.swap(target, text ? template : template.innerHTML, {swapStyle: outer ? 'outerHTML' : 'innerHTML'});
       return;
     }
-    var frag = document.importNode(template.content, true);
+    var frag;
+    if (text) {
+      var source = document.createElement('template');
+      source.innerHTML = template;
+      frag = source.content;
+    } else frag = document.importNode(template.content, true);
     var inserted = Array.prototype.filter.call(frag.childNodes, function(n) { return n.nodeType === 1; });
     Array.prototype.slice.call(frag.querySelectorAll('script')).forEach(function(old) {
       var s = document.createElement('script');
@@ -1882,6 +1890,18 @@ semantic_browser_script() = h.script(Raw(raw"""
     });
     if (host && host.isConnected) host.dispatchEvent(new CustomEvent('htmx:afterSettle', {bubbles: true, detail: {elt: host}}));
   }
+  // Replacing only the payload keeps the summary and focus. A second open
+  // finds no payload, and a nested disclosure waits for its own toggle.
+  function mountDisclosure(details) {
+    if (!details.open || details.tagName !== 'DETAILS') return;
+    var body = details.querySelector(':scope > template[data-htmxo-disclosure]');
+    if (body) swapTemplate(body, body.content.textContent, true);
+  }
+  document.addEventListener('toggle', function(e) { mountDisclosure(e.target); }, true);
+  // The reader may already have opened one before scripts=:after_paint ran.
+  document.querySelectorAll('details[open] > template[data-htmxo-disclosure]').forEach(function(body) {
+    mountDisclosure(body.parentElement);
+  });
   // The view rendered for the finite inputs' current values: when decomposed
   // into per-child slots (`data-htmxo-slot`), only slots whose own inputs
   // changed are replaced; otherwise the whole view is replaced by its template.

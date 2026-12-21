@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.313
+
+- `SemanticDisclosure("Model", tabs; mount=:on_open)` lets a reader open a
+  large section in an offline HTML report without building its elements at
+  page load. The first open needs JavaScript. Reopening keeps the same body
+  and selected tab. Existing disclosures stay eager (snag
+  `open-a-static-re-4063fbf9`).
 
 - `precompile_routes!` now asks `DynamicObjects.precompile_indexed_property!`
   to compile each route's property call. Renaming a private DynamicObjects

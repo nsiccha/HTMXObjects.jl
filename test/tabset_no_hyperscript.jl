@@ -99,6 +99,22 @@ end
         vendorfiles()
         lazy_loads = Threads.Atomic{Int}(0)
         pages = Dict("/" => nohs, "/export" => exported, "/bare" => bare, "/scriptless" => scriptless)
+        # A declaration with tabs, another one below it and one nested inside.
+        # The offline export needs neither htmx nor a request to mount them.
+        declaration = h.div([h.span(string(i)) for i in 1:1000]; class="declaration")
+        model = SemanticDisclosure("Model",
+            tabset("Code" => declaration, "Notes" => h.p("Notes"); id="model", url_param=nothing),
+            h.script(Raw("window.mounts = (window.mounts || 0) + 1;")),
+            h.p("</template><b id=unexpected> &"; id="literal"),
+            SemanticDisclosure("Nested", h.p("Inner"; id="nested"); mount=:on_open);
+            mount=:on_open)
+        other = SemanticDisclosure("Other", declaration; mount=:on_open)
+        pages["/deferred"] = repr("text/html", static_transform(
+            shell(model, other; htmx_version=nothing), StaticExport()))
+        pages["/linked"] = repr("text/html", shell(model, other; runtime=:linked))
+        early = h.script(Raw("document.querySelector('details').open = true;"))
+        pages["/early"] = repr("text/html", static_transform(
+            shell(model, other, early; htmx_version=nothing, scripts=:after_paint), StaticExport()))
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2])
         close(socket)
@@ -197,6 +213,42 @@ end
                         press(b, " ")
                         @test selected(b, "lz") == "lz-tablink-1"
                         @test consistent(b, "lz") == "ok"
+
+                        for path in ("/deferred", "/linked", "/early")
+                            @test open_page(b, base * path; ready="window.__htmxoSemanticBrowser")
+                            @test evaluate(b, "typeof window.htmx") == (path == "/linked" ? "object" : "undefined")
+                            if path != "/early"
+                                @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "0"
+                                @test evaluate(b, "Array.from(document.querySelectorAll('details > template'),
+                                    t => t.content.childElementCount).join(',')") == "0,0"
+                                @test evaluate(b, "typeof window.mounts") == "undefined"
+                                evaluate(b, "document.querySelector('summary').focus()")
+                                press(b, "Enter")
+                            end
+                            @test wait_for(b, "window.mounts && window.htmxoTabset")
+                            @test evaluate(b, "String(document.querySelectorAll('.declaration > span').length)") == "1000"
+                            @test evaluate(b, "document.getElementById('literal').textContent") == "</template><b id=unexpected> &"
+                            @test evaluate(b, "String(!document.querySelector('#unexpected, #nested'))") == "true"
+                            evaluate(b, "window.original = document.getElementById('model'); document.querySelector('summary').focus()")
+                            press(b, "Tab")
+                            @test focused(b) == "model-tablink-1"
+                            press(b, "ArrowRight")
+                            @test focused(b) == "model-tablink-2"
+                            press(b, "Enter")
+                            @test selected(b, "model") == "model-tablink-2"
+                            evaluate(b, "document.querySelector('summary').focus()")
+                            press(b, "Enter")
+                            @test wait_for(b, "!document.querySelector('details').open")
+                            press(b, "Enter")
+                            @test wait_for(b, "document.querySelector('details').open")
+                            press(b, "Tab")
+                            @test focused(b) == selected(b, "model") == "model-tablink-2"
+                            @test consistent(b, "model") == "ok"
+                            @test evaluate(b, "String(window.original === document.getElementById('model') && window.mounts === 1)") == "true"
+                            evaluate(b, "document.querySelector('details details').open = true")
+                            @test wait_for(b, "document.getElementById('nested')")
+                            @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "1"
+                        end
                     end
                 finally
                     kill(process)
