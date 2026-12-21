@@ -1,15 +1,10 @@
 # Browser results
 
-Compute a `presentation=:tabs` page's results in the browser from an emitted module, so the
-page follows its inputs with no server, also as a static export.
-
-A `presentation=:tabs` page asks the server again for a result when an input it
-reads changes. A property can instead have a browser twin: an ES module that
-computes the same value from the inputs, such as the one
-`ReactiveKernels.js_source` emits from the kernel the property calls. A result
-that shows that property only through `bound(...)` is then computed and redrawn
-in the browser, with no request, so the page keeps following its inputs as a
-static export (`export_site`) and offline:
+A `presentation=:tabs` page normally requests a new result whenever an input
+it reads changes. To keep it working offline, give the Julia property an equivalent
+ES module, such as one emitted by `ReactiveKernels.js_source`. Use `bound` for
+each value the view displays. The browser then computes and redraws results
+locally, including on pages saved by `export_site`.
 
 ```@example browser
 using HTMXObjects
@@ -96,20 +91,14 @@ println(String(response.body))
   `bound(fit; columns=(:half,))` with `half::Float64`, for a mark at that
   value such as a rule. One table holds vectors of one length or single
   values, not both, so a plot of both takes two: one per kind.
-- **Finite inputs** (a `Bool`, an enum, `@options`) that a result's view reads
-  outside `bound` are views of their own: the page carries the result rendered
-  for each value (at most 64) and shows the one the inputs select. A finite
-  input the view reads only through `bound(...)` (whether a `@browser` property
-  or a `@param`, together with any `@relevant` input behind it) is computed in
-  the browser like a continuous one, however many such pills a page has: the
-  page renders the view at each of its values once and keeps one view when they
-  differ only in bound values. Where the view changes with it otherwise, for
-  instance by reading the value outside `bound`, it is a view of its own too.
-  When several variants share a common wrapper and child sequence and at least
-  one child depends on fewer inputs than the whole region, each invariant child
-  is emitted once (with no templates and never swapped), and each varying child
-  gets its own `data-htmxo-slot` templates keyed only by the finite inputs that
-  change it; structurally different variants swap the whole view.
+- **Finite inputs** (`Bool`, enums and `@options`) can change the view itself.
+  The exporter probes each value once. Changes confined to `bound` values
+  need only one view, including when a `@relevant` condition depends on the
+  input. Otherwise the page carries up to 64 variants and displays the one
+  matching the controls. When variants share a wrapper and child sequence
+  and some children vary with fewer inputs, each constant child appears
+  once. Each changing child gets `data-htmxo-slot` templates keyed by the
+  inputs that affect it. Different structures swap the whole view.
 - **Bound tables and page weight:** `render_table(bound(…))` keeps its
   server-rendered rows in the initially open tab (and full Markdown/PDF output),
   but omits `<tbody>` rows inside inert variant `<template>` elements and inside
@@ -136,73 +125,89 @@ println(String(response.body))
 - **`@relevant`** conditions with arithmetic of inputs (`a * b > 10`) are
   evaluated in the browser, like comparisons with literals.
 
-`export_site` refuses a page with a browser result that would show something
-stale, naming each part: a view that shows an input outside `bound` (the export
-renders it with each continuous input changed and compares everything else), a
-result that reads inputs but computes nothing in the browser, and a control the
-server draws again (`@options` or `@help` that read other inputs, a default
-computed from other inputs, or a condition the browser cannot evaluate; the
-refusal names the inputs `@options` and a default read). A default that reads
-no input, such as a fixed field's value, is none of these, whatever
-`@relevant` condition or `@options` its input has, and neither are `@options`
-that read only fixed fields with a default and what is computed from them,
-such as ranges an application hands its view. A linked choice can also read
-one finite parent as described below. Otherwise bind it, compute it in the
-module, or leave that operation out of the page with `semantic_app(…;
-select=…)`.
+For pages with browser results, `export_site` refuses anything that could go
+stale. It checks for continuous inputs displayed outside `bound`, results
+that read inputs but compute nothing locally, and controls that require the
+server. These include dynamic `@help`, defaults or `@options` reading other
+inputs, and conditions the browser cannot evaluate. Defaults and options
+computed from fixed fields are fine, as are the linked choices below.
+Bind changing values, compute them in the module or omit the operation with
+`semantic_app(…; select=…)`.
 
-The refusal of a view quotes what changed with the input. What two renders of
-the same inputs differ in is not an input's doing and is left out of the
-comparison: the link of a glossary term (its definition's id is new in every
-answer), or an id or a time the view writes itself. A view that holds more or
-less markup each time it is rendered cannot be compared, and the export says
-so.
+To check a continuous input, the exporter changes it and compares the
+rendered views. It quotes the change in its error. It ignores differences
+between two renders of identical inputs, such as generated ids or timestamps,
+and reports when the amount of markup differs between those renders.
 
 ## One day across a plot, a table and a control
 
-A chart may have estimates for days 1 and 3 while the calendar also includes
-day 2. Declare the days on the model. In this example the first person has
-three days and the second has two, in the order shown.
+Person A has three days but only two estimates. Keep day 2 selectable by
+giving `@options(day)` the calendar. The page links the control to table
+rows by day, even after sorting.
 
-```julia
-# Inside the @htmx struct
-@param person::Int = 1
-@options(person) = [1 => "A", 2 => "B"]
-calendars::Any = [[1, 2, 3], [3, 1]]
-@param day::Int = 1
-@options(day) = calendars[person]
+```@example diary
+using HTMXObjects
 
-@get index() = semantic_app(__self__; presentation=:tabs,
-    select=e -> e.name === :days,
-    selections=(day=(; group="diary", on_invalid=:first),))
+const DAILY_JS = """
+export const INPUTS = [
+  {name: "person", type: "Int64"}, {name: "day", type: "Int64"},
+  {name: "days_a", type: "Vector{Int64}"}, {name: "days_b", type: "Vector{Int64}"}
+];
+export function daily(person, day, days_a, days_b) {
+  const days = person === 1 ? days_a : days_b;
+  const estimates = days.map(d => d === 2 ? NaN : 10 * d + person);
+  return {day: days, estimate: estimates, current: estimates[days.indexOf(day)]};
+}
+"""
+
+@htmx struct Diary
+    @param person::Int = 1
+    @options(person) = [1 => "A", 2 => "B"]
+    days_a = [1, 2, 3]
+    days_b = [3, 1]
+    @param day::Int = 1
+    @options(day) = person == 1 ? days_a : days_b
+
+    dates = person == 1 ? days_a : days_b
+    estimates = [d == 2 ? NaN : 10.0 * d + person for d in dates]
+    daily = (; day=dates, estimate=estimates, current=estimates[findfirst(==(day), dates)])
+    @browser(daily) = browser_module(; source=DAILY_JS, entry=:daily)
+
+    __page__(content) = HTMXObjects.htmx(content; title="Diary",
+        assets="diary-vendor", runtime=:linked)
+    @get days() = h.div(
+        h.p("Day ", bound(day), " — ", bound(daily.current)),
+        render_table(bound(daily; columns=(:day, :estimate)); link="diary", link_key=:day))
+    @get index() = semantic_app(__self__; presentation=:tabs,
+        select=e -> e.name === :days,
+        selections=(day=(; group="diary", on_invalid=:first),))
+end
+
+HTMXObjects.vendorfiles("diary-vendor");
+route!(Diary(); prefix="/diary", operation_policy=:blocking);
+site = mktempdir();
+export_site(site; pages=["/diary"]);
+page = read(joinpath(site, "diary.html"), String) # hide
+@assert occursin("data-htmxo-selection=", page) # hide
+response = dispatch(:GET, "/diary/days?day=2"; headers=["HX-Request" => "true"]) # hide
+@assert response.status == 200 # hide
+@assert occursin("–", String(response.body)) # hide
+nothing # hide
 ```
 
-Suppose an `@browser` property `daily` computes the selected estimate and the
-calendar rows from `person` and `day`. Use the same group on a bound table and
-an AlgebraOfVega plot (AlgebraOfVega ≥ 0.2.88). Include `vega_head` in the
-page shell. The plot can use a separate pair of columns for the available
-estimates. Each plotted key identifies a day in this person's calendar.
+Open the file at `joinpath(site, "diary.html")`. Click a row, press Enter or Space
+on a focused row, or change the day control. Day 2 shows “–”. Switch to B
+and the first enabled day, 3, replaces day 2. A valid day stays selected.
+An empty calendar disables the control and hides the result.
 
-```julia
-@get days() = h.div(
-    h.p("Day ", bound(day), " — ", bound(daily.estimate)),
-    render_table(bound(daily; columns=(:day, :count)); link="diary", link_key=:day),
-    to_node(data(bound(daily; columns=(:mark, :height))) *
-        mapping(:mark, :height) * visual(Scatter) *
-        config(link=(; group="diary", key=:mark, on=:click, address=false))))
-```
+To add a plot, load `using AlgebraOfVega` (≥ 0.2.88) and pass
+`extra_head=vega_head(; source=:inline)` to `HTMXObjects.htmx`.
+In `days()`, place the plot beside the table with
+`to_node(data(bound(daily; columns=(:day, :estimate))) * mapping(:day, :estimate) *
+visual(Scatter) * config(link=(; group="diary", key=:day, on=:click, address=false)))`.
+Clicking a mark selects its day. Hover highlights temporarily. The form owns
+the address. Give each independent selection its own group across the page.
 
-Click a mark or a row, press Enter or Space on a focused row, or use the
-generated day control. Each action sets the same parameter. Day 2 remains
-available when there is no mark. Return a missing estimate to display “–”.
-Hovering still highlights rows temporarily. The form keeps the page address,
-so use `address=false` on the plot. Give each independent selection its own
-group across the whole page, including other mounted apps.
-
-Use distinct text or integer keys and a finite single choice. Its options
-can be fixed or read one independent finite parameter directly. The export
-writes the ordinary controls for each parent choice into the page. Display
-changing values through `bound` and compute them in `@browser`. A person
-change keeps an enabled day. If it disappears, `on_invalid=:first` takes the
-first enabled day in declared order, day 3 for B in this example. An empty
-calendar disables the control and hides the result until a day is available.
+Use distinct text or integer keys for a finite single choice. Options can
+be fixed or read one independent finite parent directly. The export stores
+one control per parent choice. Use `bound` and `@browser` for changing values.
