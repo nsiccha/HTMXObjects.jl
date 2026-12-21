@@ -192,10 +192,11 @@ page = read(joinpath(site, "diary.html"), String) # hide
 response = dispatch(:GET, "/diary/days?day=2"; headers=["HX-Request" => "true"]) # hide
 @assert response.status == 200 # hide
 @assert occursin("–", String(response.body)) # hide
-nothing # hide
+readdir(site)
 ```
 
-Open the file at `joinpath(site, "diary.html")`. Click a row, press Enter or Space
+Keep `diary-vendor` beside `diary.html` when copying the export.
+Open `joinpath(site, "diary.html")`. Click a row, press Enter or Space
 on a focused row, or change the day control. Day 2 shows “–”. Switch to B
 and the first enabled day, 3, replaces day 2. A valid day stays selected.
 An empty calendar disables the control and hides the result.
