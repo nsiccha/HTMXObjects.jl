@@ -8,6 +8,8 @@
   and selected tab. Existing disclosures stay eager (snag
   `open-a-static-re-4063fbf9`).
 
+## Unreleased
+
 - `precompile_routes!` now asks `DynamicObjects.precompile_indexed_property!`
   to compile each route's property call. Renaming a private DynamicObjects
   method used to silently drop the corresponding request. **Breaking change**
