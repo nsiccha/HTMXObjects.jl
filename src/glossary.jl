@@ -765,7 +765,8 @@ _link_terms(section::SemanticSection, w::_TermWalk) =
                                      anchor=section.anchor, level=section.level), w, true)
 _link_terms(group::SemanticGroup, w::_TermWalk) = SemanticGroup(_link_children(group.children, w))
 _link_terms(disclosure::SemanticDisclosure, w::_TermWalk) =
-    _term_scope(() -> SemanticDisclosure(disclosure.summary, _link_children(disclosure.children, w)), w, true)
+    _term_scope(() -> SemanticDisclosure(disclosure.summary, _link_children(disclosure.children, w);
+                                        mount=disclosure.mount), w, true)
 _link_terms(alt::SemanticAlternatives, w::_TermWalk) = SemanticAlternatives(Any[
     _link_child(first(alt.views), w),
     (first(v) => _term_scope(() -> _link_child(last(v), w), w, true) for v in alt.views[2:end])...])

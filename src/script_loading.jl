@@ -57,7 +57,8 @@ const _SCRIPT_USES = (
     operation_stream = _SCRIPT_WITH_HTMX,
     sent_ahead = _SCRIPT_WITH_HTMX,
     semantic_refresh = _SCRIPT_WITH_HTMX,
-    semantic_browser = _script_shown("[data-htmxo-browser]"; needs=(:comparison, :semantic_refresh, :semantic_follow)),
+    semantic_browser = _script_shown("[data-htmxo-browser], template[data-htmxo-disclosure]";
+                                     needs=(:comparison, :semantic_refresh, :semantic_follow)),
     semantic_follow = _SCRIPT_WITH_HTMX,
     show_when = _script_shown("[data-show-when], [data-show-when-field]"),
     choice_list = _script_shown(".htmxo-choice-list"),

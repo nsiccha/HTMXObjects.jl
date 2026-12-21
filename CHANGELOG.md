@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.314
+
+- `SemanticDisclosure("Model", tabs; mount=:on_open)` lets a reader open a
+  large section in an offline HTML report without building its elements at
+  page load. The first open needs JavaScript. Reopening keeps the same body
+  and selected tab. Existing disclosures stay eager (snag
+  `open-a-static-re-4063fbf9`).
+
 ## 0.1.313
 
 - `semantic_app(...; presentation=:tabs, selections=...)` links a parameter

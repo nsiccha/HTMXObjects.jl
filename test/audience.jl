@@ -444,6 +444,9 @@ end
     # The export decides for its own audience, whoever renders it.
     @test _with_audience(() -> static(d, :public), :private) == ""
     @test occursin("SECRET-SPEC", static(d, :private))
+    deferred = SemanticDisclosure(d.summary, d.children; mount=:on_open)
+    @test all(isempty, every(deferred, :public))
+    @test all(out -> occursin("SECRET-SPEC", out), every(deferred, :private))
 
     # Among its siblings it leaves no trace, in any format.
     section = SemanticSection("Modell", d, SemanticProse("Weiter."))

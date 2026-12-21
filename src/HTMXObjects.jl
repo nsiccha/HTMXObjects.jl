@@ -4649,8 +4649,7 @@ function htmx(args...;
         # Semantic shared context groups follow their live declared
         # domains; inert on pages without a refreshable group.
         :semantic_refresh,
-        # Results declared with `@browser` compute in the browser and update
-        # bound values, plots and tables; inert on pages without one.
+        # Results declared with `@browser` and disclosures mounted on first open.
         :semantic_browser,
         # A `presentation=:tabs` page's results follow their inputs;
         # inert on pages without one.
@@ -5588,7 +5587,7 @@ struct SemanticGroup <: SemanticNode
 end
 
 """
-    SemanticDisclosure(summary, children...)
+    SemanticDisclosure(summary, children...; mount=:eager)
 
 Content the reader OPENS — not content that is hidden. The distinction is per
 format and is exactly why this cannot be an `h.details` wrapper around semantic
@@ -5607,14 +5606,27 @@ and one whose [`private`](@ref Private) content has no stand-in for a public rea
 In Markdown it also covers a body that held only form controls. Groups and
 vectors of such children count as empty too. A static export also leaves out
 a disclosure whose controls it removed (`controls=:remove`).
+
+HTML normally includes the body as native, searchable content, even with
+JavaScript disabled. For a large optional body such as a model declaration,
+`SemanticDisclosure("Model", tabs; mount=:on_open)` keeps its HTML as text
+in the same file. The browser builds the elements on first open and keeps
+them on close, including any tab selection. This defers browser work only.
+The body still renders in Julia and takes space in the file. It requires the
+JavaScript in [`htmx`](@ref) (or [`semantic_browser_script`](@ref) in a custom
+head). Use `:eager` for text or link targets readers need before opening.
+Other formats always project the body as usual.
 """
 struct SemanticDisclosure <: SemanticNode
     summary::String
     children::Vector{Any}
-    SemanticDisclosure(summary::AbstractString, children::AbstractVector) =
-        new(String(summary), Any[children...])
-    SemanticDisclosure(summary::AbstractString, children...) =
-        new(String(summary), Any[children...])
+    mount::Symbol
+    function SemanticDisclosure(summary::AbstractString, children...; mount=:eager)
+        (mount === :eager || mount === :on_open) || throw(ArgumentError(
+            "SemanticDisclosure: expected mount=:eager or :on_open, got $(repr(mount))"))
+        body = length(children) == 1 && first(children) isa AbstractVector ? first(children) : children
+        new(String(summary), Any[body...], mount)
+    end
 end
 
 """
@@ -6772,10 +6784,39 @@ _semantic_html_node(group::SemanticGroup) = h.div(
     group.children...; class="htmxo-semantic-group")
 # A disclosure with nothing to open for its reader has no peer at all, rather
 # than a label over an empty body (`_shows_nothing`).
-_semantic_html_node(disclosure::SemanticDisclosure) =
-    _shows_nothing(disclosure, _ambient_audience()) ? nothing : h.details(
-        h.summary(disclosure.summary), disclosure.children...;
+_disclosure_details(disclosure, audience) =
+    _shows_nothing(disclosure, audience) ? nothing : h.details(
+        h.summary(disclosure.summary), disclosure.children;
         class="htmxo-semantic-disclosure")
+_semantic_html_node(d::SemanticDisclosure) =
+    _mount_disclosure(_disclosure_details(d, _ambient_audience()), d.mount)
+
+# A template of elements still builds the entire subtree while parsing the
+# page. Store its markup as one text node. Each body gets its own writer so
+# a page-once dependency inside a closed disclosure cannot starve another.
+struct _DisclosureBody
+    children::Vector{Any}
+end
+function Base.show(io::IO, m::MIME"text/html", body::_DisclosureBody)
+    writer = _HTMLWriter()
+    _show_html_content(writer, m, body.children)
+    html = _html_take!(writer)
+    # Keep the public-answer guard effective for pre-rendered private markup.
+    # The browser reads textContent, which excludes these comments.
+    marked = occursin(_PRIVATE_OPEN, html)
+    marked && print(io, _PRIVATE_OPEN)
+    replace(io, html, '&' => "&amp;", '<' => "&lt;")
+    marked && print(io, _PRIVATE_CLOSE)
+end
+function _mount_disclosure(peer, mount)
+    (mount === :eager || isnothing(peer)) && return peer
+    summary, body... = HTMX.children(peer)
+    # Like every node's hyperscript, this belongs to the parent element.
+    scripts = filter(x -> x isa HyperscriptString, body)
+    filter!(x -> !(x isa HyperscriptString), body)
+    payload = h.template(_DisclosureBody(body); data_htmxo_disclosure="")
+    Node(:details, HTMX.attrs(peer), Any[summary, payload, scripts...])
+end
 
 # The default view renders directly; every later view sits collapsed in a
 # native `<details>` under its label — switching with no client JavaScript.
@@ -9098,10 +9139,13 @@ _static_walk_child(value::SemanticNode, rules) = _static_walk(value, rules)
 # A disclosure with nothing to open has no peer. The walk can also leave its
 # summary alone, by removing every control in it (`controls=:remove`).
 function _static_walk(disclosure::SemanticDisclosure, rules::_StaticRules)
-    peer = _static_peer(disclosure, rules)
+    # Resolve private children, links and controls before encoding the body.
+    peer = _disclosure_details(disclosure, rules.spec.audience)
     isnothing(peer) && return _STATIC_REMOVED
     walked = _static_walk(peer, rules)
-    walked isa Node && length(HTMX.children(walked)) == 1 ? _STATIC_REMOVED : walked
+    walked isa Node || return walked
+    length(HTMX.children(walked)) == 1 && return _STATIC_REMOVED
+    _mount_disclosure(walked, disclosure.mount)
 end
 # The sections a section holds are built while its children are walked, so the
 # walk runs one heading level below it, as its `show` does.
@@ -23898,7 +23942,7 @@ _strip_md_chrome(group::SemanticGroup) =
 function _strip_md_chrome(disclosure::SemanticDisclosure)
     children = _strip_md_chrome_children(disclosure.children)
     _shows_nothing(children, _ambient_audience()) ? nothing :
-        SemanticDisclosure(disclosure.summary, children)
+        SemanticDisclosure(disclosure.summary, children; mount=disclosure.mount)
 end
 # Labels are metadata and survive; views strip like any children. An
 # alternative that strips to nothing is dropped; a default that strips to
