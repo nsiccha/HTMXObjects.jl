@@ -450,6 +450,119 @@ function _browser_reads(obj, name::Symbol)
     Symbol[p for p in declared if p in found.names]
 end
 
+# A scalar selection uses the same machine keys as the generated control.
+# Resolve one ordered domain per parent choice while Julia is available. The
+# browser receives ordinary controls, never an expression to evaluate.
+function _selection_domain(obj, param, values)
+    owner, T = _semantic_control_owner(obj, typeof(obj), param)
+    domain = _resolved_input_domain(owner, T, param, values)
+    _semantic_single_choice(param) && !isnothing(domain) &&
+        get(domain, :kind, :unrestricted) ∉ (:interval, :unrestricted) ||
+        throw(ArgumentError("semantic_app selections needs finite single choices for `$(param.name)`"))
+    wires = String[]
+    for option in domain.options
+        v = option.value
+        (v isa Union{AbstractString,Symbol} || (v isa Integer && !(v isa Bool))) ||
+            throw(ArgumentError("semantic_app selections needs text or integer keys for `$(param.name)`, got $(repr(v))"))
+        push!(wires, _option_wire_string(v))
+    end
+    allunique(wires) || throw(ArgumentError(
+        "semantic_app selections needs distinct keys for `$(param.name)`"))
+    domain
+end
+
+function _first_selection(domain)
+    i = findfirst(o -> !get(o, :disabled, false), domain.options)
+    isnothing(i) ? nothing : domain.options[i].value
+end
+
+function _selection_routes!(selections, specs, routes, currents, shared, inputs, follows)
+    selections isa NamedTuple || throw(ArgumentError(
+        "semantic_app selections must name its parameters, e.g. (day=(; group=\"diary\", on_invalid=:first),)"))
+    groups = Set{String}()
+    for (name, rule) in pairs(selections)
+        rule isa NamedTuple && keys(rule) ⊆ (:group, :on_invalid) &&
+            get(rule, :group, nothing) isa AbstractString && !isempty(strip(rule.group)) &&
+            get(rule, :on_invalid, nothing) === :first || throw(ArgumentError(
+            "semantic_app selections.$name needs a nonempty group and on_invalid=:first"))
+        rule.group in groups && throw(ArgumentError(
+            "semantic_app selections repeats group $(repr(rule.group))"))
+        push!(groups, rule.group)
+        found = false
+        for (i, route) in enumerate(routes)
+            j = findfirst(p -> p.name === name && get(p, :kind, nothing) === :context &&
+                                get(p, :context_scope, nothing) === :request, route.params)
+            isnothing(j) && continue
+            follows[i] && !isempty(_browser_reads(specs[i].mounted, specs[i].base_entry.name)) ||
+                throw(ArgumentError("semantic_app selections requires an @browser result for `$name`"))
+            found && !(name in shared) && throw(ArgumentError(
+                "semantic_app selections needs one control for `$name`; include it in shared"))
+            found = true
+            param = route.params[j]
+            obj, current = specs[i].mounted, currents[i]
+            deps = _semantic_domain_reads(param, inputs)
+            domains = Dict{String,Any}()
+            parent = nothing
+            if isempty(deps)
+                domains[""] = _selection_domain(obj, param, current)
+            else
+                length(deps) == 1 && only(deps) in _semantic_domain_dependencies(param) ||
+                    throw(ArgumentError("semantic_app selections needs one direct @options input for `$name`"))
+                parent = only(deps)
+                k = findfirst(p -> p.name === parent && get(p, :kind, nothing) === :context,
+                              route.params)
+                !isnothing(k) && isempty(_semantic_domain_reads(route.params[k], inputs)) &&
+                    !(name in shared && !(parent in shared)) || throw(ArgumentError(
+                    "semantic_app selections needs `$parent` as a finite independent input alongside `$name`"))
+                for option in _selection_domain(obj, route.params[k], current).options
+                    get(option, :disabled, false) && continue
+                    values = copy(current)
+                    values[parent] = option.value
+                    domains[_option_wire_string(option.value)] = _selection_domain(obj, param, values)
+                end
+            end
+            key = isnothing(parent) ? "" : _option_wire_string(current[parent])
+            haskey(domains, key) || throw(ArgumentError(
+                "semantic_app selections has no current parent choice for `$name`"))
+            if isnothing(get(current, name, nothing))
+                current[name] = _first_selection(domains[key])
+            end
+            _semantic_unfollow!(current, (name,))
+            selection = (; group=rule.group, parent, domains, key)
+            params = copy(route.params)
+            params[j] = merge(param, (; browser_selection=selection))
+            routes[i] = merge(route, (; params))
+        end
+        found || throw(ArgumentError("semantic_app selections names no visible @param `$name`"))
+    end
+    routes
+end
+
+# Keep the normal radio pills, searchable list, labels and help in each
+# calendar. Only one set of fields belongs to the form at a time.
+function _selection_control(render, selection, param, values)
+    name = param.name
+    function choice(key, domain)
+        fallback = _first_selection(domain)
+        current = copy(values)
+        current[_SEMANTIC_DOMAINS] = merge(values[_SEMANTIC_DOMAINS], Dict(name => domain))
+        current[name] = key == selection.key ? values[name] : fallback
+        control = if isnothing(fallback)
+            label = something(first(_doc_label_help(param.doc)), Long(name))
+            h.label(label, h.select(h.option("–"); name=string(name), disabled=true))
+        else
+            render(current)
+        end
+        h.div(control; data_htmxo_calendar=key,
+              (isnothing(fallback) ? (;) : (; data_htmxo_first=_option_wire_string(fallback)))...)
+    end
+    other = [h.template(choice(k, domain); data_htmxo_calendar=k)
+             for (k, domain) in selection.domains if k != selection.key]
+    h.div(choice(selection.key, selection.domains[selection.key]), other...;
+          data_htmxo_selection=selection.group, data_htmxo_parameter=string(name),
+          (isnothing(selection.parent) ? (;) : (; data_htmxo_parent=string(selection.parent)))...)
+end
+
 # The values a finite input takes, as the page's controls offer them; `nothing`
 # for a continuous or free input.
 function _browser_finite_values(obj, route, param, current)
@@ -582,12 +695,24 @@ end
 # other than the current one, its skeleton is compared with `skeleton`, the
 # view's at the current values (`_browser_compare!`, which leaves out what two
 # renders of those differ in).
-function _browser_finite_change(view_at, current, name, values, skeleton, control, again)
+function _browser_finite_change(view_at, current, name, values, skeleton, control, again, selections)
     for value in values
         isequal(get(current, name, nothing), value) && continue
         changed = copy(current)
         changed[name] = value
         _semantic_unfollow!(changed, (name,))
+        # Probe a parent with a valid child. A calendar with no enabled
+        # day has no result to render. Never ask for an invalid pair.
+        available = true
+        for param in selections
+            selection = param.browser_selection
+            selection.parent === name || continue
+            domain = selection.domains[_option_wire_string(value)]
+            chosen = _semantic_choice_value(domain, current[param.name], param)
+            changed[param.name] = chosen === _NO_DEFAULT ? _first_selection(domain) : chosen
+            isnothing(changed[param.name]) && (available = false)
+        end
+        available || continue
         changed_skeleton = _browser_skeleton(view_at(changed).body)
         changed_skeleton == skeleton && continue
         verdict = _browser_compare!(control, skeleton, changed_skeleton, again)
@@ -645,6 +770,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         "a property its view reads hands `__self__` to other code or reads through `__parent__`, so it may read any of them" :
         string("its view reads ", join((string("`", n, "`") for n in own), ", "), " itself"))
     viewed = Set{Symbol}(own)
+    selections = [p for p in route.params if haskey(p, :browser_selection)]
     # The view at the current values, rendered once a finite input is probed.
     first_view = nothing
     probed = [f for f in finite if !(first(f) in viewed) &&
@@ -655,10 +781,19 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         again = () -> (r = view_at(current); r.status == 200 && isempty(r.error) ? _browser_skeleton(r.body) : nothing)
         control = Ref{Union{Nothing,_BrowserControl}}(nothing)
         for (n, values) in probed
-            change = _browser_finite_change(view_at, current, n, values, skeleton, control, again)
+            change = _browser_finite_change(view_at, current, n, values, skeleton, control, again, selections)
             change === nothing && continue
             push!(viewed, n)
             push!(reasons, change)
+        end
+    end
+    for param in selections
+        parent = param.browser_selection.parent
+        isnothing(parent) && continue
+        if param.name in viewed || parent in viewed
+            throw(ArgumentError("semantic_app selections needs `$(param.name)` and `$parent` " *
+                "inside bound values or @browser calculations, not a separate view per pair: " *
+                join(reasons, "; ")))
         end
     end
     finite_names = Symbol[first(f) for f in finite]
@@ -1510,7 +1645,7 @@ function _browser_server_parts!(page::_BrowserPage, specs, routes, follows, brow
         get(param, :kind, nothing) === nothing && continue
         reasons = String[]
         domain = _semantic_domain_reads(param, inputs)
-        isempty(domain) || push!(reasons, string(
+        isempty(domain) || haskey(param, :browser_selection) || push!(reasons, string(
             "its `@options` read ", join((string("`", n, "`") for n in domain), ", ")))
         relevance = get(param, :relevance, nothing)
         isnothing(relevance) || isempty(relevance.dependencies) || push!(reasons,
@@ -1802,6 +1937,8 @@ semantic_browser_script() = h.script(Raw(raw"""
       rows.push(tr);
     }
     var body = table.tBodies[0];
+    var focused = document.activeElement;
+    var focusKey = focused && focused.parentElement === body ? focused.dataset.htmxoLinkKey : undefined;
     var wasEmpty = body.rows.length === 0;
     body.replaceChildren.apply(body, rows);
     // Written for the columns the reader hid (`column_menu`).
@@ -1813,6 +1950,13 @@ semantic_browser_script() = h.script(Raw(raw"""
     if (typeof htmxoResort === 'function') htmxoResort(table);
     if (typeof htmxoFilterTable === 'function' && table.closest('.htmxo-searchable-table')) htmxoFilterTable(table);
     if (typeof htmxoLinkApply === 'function' && table.dataset.htmxoLink) htmxoLinkApply(table, false);
+    if (focusKey !== undefined) {
+      var replacement = rows.find(function(row) { return row.dataset.htmxoLinkKey === focusKey; });
+      if (replacement && !replacement.hidden) {
+        replacement.tabIndex = 0;
+        replacement.focus({preventScroll: true});
+      }
+    }
   }
   // Writes every bound value and table it can; a value its labels do not
   // name keeps its old text (a table its old rows), and the first such error
@@ -1941,6 +2085,12 @@ semantic_browser_script() = h.script(Raw(raw"""
   window.__htmxoBrowserCompute = function(region, pairs) {
     var token = {};
     latest.set(region, token);
+    // No enabled key: cancel any in-flight result and conceal its old values.
+    if (pairs === null) {
+      clear(region);
+      region.querySelector(':scope > .htmxo-browser-view').hidden = true;
+      return;
+    }
     var values = {};
     pairs.forEach(function(p) {
       if (p[0] === '__htmxo_empty') { values[p[1]] = values[p[1]] || []; return; }
@@ -1960,6 +2110,7 @@ semantic_browser_script() = h.script(Raw(raw"""
       if (latest.get(region) !== token) return;
       var view = viewFor(region, values, inputs);
       if (!view) throw new Error('no view of this result was rendered for these values');
+      view.hidden = false;
       patch(view, results, values, inputs.defaults);
       region.removeAttribute('data-htmxo-browser-hydrate');
       clear(region);

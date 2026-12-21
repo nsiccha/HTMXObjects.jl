@@ -29890,6 +29890,9 @@ figure.captioned:has(> .table-wrap > table[data-htmxo-density="compact"]) > figc
    outlined; a shown row that holds it in a collapsed group gets a dashed
    outline, labelled on its top edge by the first cell's note. Neither moves
    the layout or covers the row's own text. */
+table[data-htmxo-bound-table] > tbody > tr[data-htmxo-link-key][tabindex] { cursor: pointer; }
+table[data-htmxo-bound-table] > tbody > tr[aria-current="true"] > :is(td, th) { background-color: var(--htmxo-selected-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 22%, transparent)); box-shadow: inset 0 -2px var(--htmxo-accent, Highlight); }
+$(_tinted_row_css("table[data-htmxo-bound-table] > tbody > tr[aria-current=\"true\"]"))
 table[data-htmxo-link] > tbody > tr[data-htmxo-linked] { outline: 2px solid var(--htmxo-accent, Highlight); outline-offset: -2px; }
 table[data-htmxo-link] > tbody > tr[data-htmxo-linked=""] > :is(td, th) { background-color: var(--htmxo-linked-row, color-mix(in srgb, var(--htmxo-accent, Highlight) 18%, transparent)); }
 $(_tinted_row_css("table[data-htmxo-link] > tbody > tr[data-htmxo-linked=\"\"]"))
@@ -38772,7 +38775,14 @@ end
 # sidebar and a following tab's inputs of a `presentation=:tabs` page.
 function _semantic_control(obj, owner, param, values;
         radio_max::Int=_RADIO_MAX, presentation::Symbol=:auto, help_id=nothing,
-        heading=nothing, live::Bool=false, help_attrs=(;))
+        heading=nothing, live::Bool=false, help_attrs=(;),
+        selection=get(param, :browser_selection, nothing))
+    if !isnothing(selection)
+        return _selection_control(selection, param, values) do current
+            _semantic_control(obj, owner, param, current; radio_max, presentation, help_id,
+                              heading, live, help_attrs, selection=nothing)
+        end
+    end
     value = get(values, param.name, nothing)
     doc_label, doc_help = _doc_label_help(param.doc)
     label = isnothing(doc_label) ? Long(param.name) : doc_label
@@ -39552,7 +39562,7 @@ end
 # the browser cannot evaluate that condition. `help=false` leaves out what
 # only its `@help` text reads.
 function _semantic_param_dependencies(param; help::Bool=true)
-    domain = _semantic_domain_closure(param)
+    domain = haskey(param, :browser_selection) ? nothing : _semantic_domain_closure(param)
     # A hidden input (no kind) renders no control to show, hide or explain.
     shown = get(param, :kind, nothing) !== nothing
     relevance = shown ? get(param, :relevance, nothing) : nothing
@@ -41306,7 +41316,7 @@ shows the values it names, and the script writes the inputs into it. With
 `progress_after` is the number of seconds after which a refresh that is still
 running shows its progress in place of the result on screen.
 """
-function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, active, query, sidebar_fold,
+function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, active, query, sidebar_fold, selections,
         render_operation, layout, radio_max::Int=_RADIO_MAX, url_state::Bool=true,
         reset::Bool=true, sections=InputSection[], place=nothing,
         report_states=_ReportState[], url_scope::AbstractString="", result_height=:window,
@@ -41377,6 +41387,7 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
         _semantic_address_current(spec.mounted, routes[i], spec.current,
                                   follows[i] ? nothing : sidebar)
     end
+    isnothing(selections) || _selection_routes!(selections, specs, routes, currents, sidebar, inputs, follows)
     defaults = url_state || reset ? _semantic_address_defaults(specs, routes) : nothing
     defaults_key = url_state ? :data_htmxo_address : :data_htmxo_defaults
     # The forms whose inputs the page's Reset returns to their defaults.
@@ -41610,7 +41621,7 @@ end
                  select=entry -> true, presentation=:stacked, radio_max=8,
                  shared=nothing, active=nothing, url_state=true, reset=true,
                  sections=nothing, place=nothing, report_states=nothing,
-                 result_height=:window, sidebar_fold=nothing, progress_after=3)
+                 result_height=:window, sidebar_fold=nothing, progress_after=3, selections=nothing)
 
 Compile the complete mounted semantic `@htmx` graph rooted at `obj` into an
 operation surface. Routes are discovered in declaration order from
@@ -41703,6 +41714,13 @@ groups its inputs under headings wherever they are placed, a list of
 draws a sidebar input's control in an operation's tab instead, still an
 input of the sidebar's form. The contract is the API reference's *An app
 page*.
+
+`selections=(day=(; group="diary", on_invalid=:first),)` links a finite
+`@param` to clicked AlgebraOfVega marks and keyed rows of a bound table in
+the same link group. The choices in `@options(day)` may depend directly on
+one other finite input. A change keeps an available key, otherwise takes
+the first enabled choice or hides the result when there are none. See the
+browser guide for the declarations on the plot and table.
 
 In the page's Markdown (`?plain`, `Accept: text/markdown`,
 `HTMXObjects.to_markdown_string`, and a report: `dispatch(…; report=true)`,
@@ -41864,7 +41882,7 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
         select=_select_every_operation, presentation::Symbol=:stacked,
         shared=nothing, active=nothing, radio_max::Int=_RADIO_MAX, url_state=nothing,
         reset=nothing, sections=nothing, place=nothing, report_states=nothing,
-        result_height=:window, sidebar_fold=nothing, progress_after=3)
+        result_height=:window, sidebar_fold=nothing, progress_after=3, selections=nothing)
     results in (:each, :shared) || throw(ArgumentError(
         "semantic_app results must be :each or :shared, got $(repr(results))"))
     presentation in (:stacked, :tabs) || throw(ArgumentError(
@@ -41876,6 +41894,8 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
             "semantic_app results=:shared is a :stacked option; :tabs gives each operation " *
             "its own result in its tab"))
     else
+        isnothing(selections) || throw(ArgumentError(
+            "semantic_app selections= links the controls of presentation=:tabs"))
         isnothing(shared) || throw(ArgumentError(
             "semantic_app shared= chooses the sidebar of presentation=:tabs"))
         isnothing(active) || throw(ArgumentError(
@@ -41970,7 +41990,7 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
     suffix = _semantic_selection_suffix(selected, length(descriptor.routes))
     context_id = _semantic_context_panel_id(obj) * suffix
     presentation === :tabs && return _semantic_tabs(obj, specs, root_prefix, context_id;
-        title, shared, active, radio_max, url_state=something(url_state, true),
+        title, shared, active, selections, radio_max, url_state=something(url_state, true),
         sidebar_fold=isnothing(sidebar_fold) ? nothing : _sidebar_fold(; sidebar_fold...),
         reset=something(reset, true), sections=input_sections, place, report_states=states,
         url_scope, result_height, progress_after, query=address, render_operation=render_operation === _default_semantic_operation ?
@@ -45809,6 +45829,10 @@ semantic_follow_script() = h.script(Raw(raw"""
     // A result computed in the browser (`@browser`) asks nothing of the server.
     if (browser) {
       if (!window.__htmxoBrowserCompute) return;
+      if (selectionGroups.size && emptySelection(region)) {
+        region.removeAttribute('data-htmxo-shown');
+        return window.__htmxoBrowserCompute(region, null);
+      }
       region.setAttribute('data-htmxo-shown', key);
       return window.__htmxoBrowserCompute(region, pairs);
     }
@@ -46236,6 +46260,153 @@ semantic_follow_script() = h.script(Raw(raw"""
       function(_, key) { return words[key]; });
     notice.hidden = false;
   }
+  // A persistent link has one owner: the generated scalar control. Never
+  // infer a domain from the rows or marks that happen to be visible.
+  var selectionSelector = '[data-htmxo-selection]';
+  var selectionGroups = new Map();
+  function selections() {
+    return Array.from(selectionGroups.values()).filter(function(s) { return s.isConnected; });
+  }
+  function selectionFor(group) {
+    var s = selectionGroups.get(group);
+    return s && s.isConnected ? s : null;
+  }
+  function selectionForm(s) { return s.querySelector('[name]').form; }
+  function emptySelection(region) {
+    var forms = formsOf(region), reads = region.getAttribute('data-htmxo-reads');
+    return selections().some(function(s) {
+      return forms.includes(selectionForm(s)) && selectionKey(s) === null &&
+        (reads === null || readsName(reads.split(' '), s.dataset.htmxoParameter));
+    });
+  }
+  function selectedInput(s) { return s.querySelector('input[type="radio"]:checked:not(:disabled)'); }
+  function selectionKey(s) {
+    var c = selectedInput(s);
+    return c ? c.value : null;
+  }
+  function selectionOptions(s) {
+    return Array.from(s.querySelectorAll('input[type="radio"]:not(:disabled)'));
+  }
+  function choose(s, key) {
+    var c = selectionOptions(s).find(function(o) { return o.value === key; });
+    if (!c || c.checked) return false;
+    c.checked = true;
+    c.removeAttribute(FOLLOWS);
+    c.dispatchEvent(new Event('input', {bubbles: true}));
+    c.dispatchEvent(new Event('change', {bubbles: true}));
+    return true;
+  }
+  // Exchange the current control with its template. The other calendars
+  // remain inert, so neither form submission nor validation sees them.
+  function calendar(s, changed) {
+    var parent = s.dataset.htmxoParent;
+    if (!parent) return;
+    var form = selectionForm(s);
+    var forms = [form].concat(readers(form).flatMap(formsOf));
+    var owner = forms.find(function(f) { return f.elements.namedItem(parent); });
+    var key = owner && (valuesOf(owner, parent, true) || [])[0];
+    var old = s.firstElementChild;
+    if (old.dataset.htmxoCalendar === key) return;
+    var next = Array.from(s.querySelectorAll(':scope > template')).find(function(t) {
+      return t.dataset.htmxoCalendar === key;
+    });
+    if (!next) throw new Error('No exported choices for ' + parent + '=' + key);
+    var previous = selectionKey(s);
+    next.dataset.htmxoCalendar = old.dataset.htmxoCalendar;
+    old.replaceWith(next.content);
+    next.content.appendChild(old);
+    var first = s.firstElementChild.dataset.htmxoFirst;
+    var notice = choiceNotice(form, s.dataset.htmxoParameter);
+    if (notice) {
+      notice.hidden = true;
+      notice.toggleAttribute('data-htmxo-empty-domain', first === undefined);
+    }
+    if (first === undefined) return;
+    var options = selectionOptions(s);
+    var c = options.find(function(o) { return o.value === previous; }) ||
+            options.find(function(o) { return o.value === first; });
+    if (notice) notice.dataset.shown = optionText(c);
+    if (!c.checked) {
+      c.checked = true;
+      if (changed) changed.push(c);
+      else c.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+  }
+  function reflectSelection(s) {
+    var group = s.dataset.htmxoSelection, key = selectionKey(s);
+    var valid = new Set(selectionOptions(s).map(function(c) { return c.value; }));
+    document.querySelectorAll('table[data-htmxo-bound-table][data-htmxo-link]').forEach(function(table) {
+      if (table.dataset.htmxoLink !== group) return;
+      Array.from(table.tBodies[0].rows).forEach(function(row) {
+        var value = row.dataset.htmxoLinkKey;
+        if (valid.has(value)) row.tabIndex = 0;
+        else row.removeAttribute('tabindex');
+        if (value === key) row.setAttribute('aria-current', 'true');
+        else row.removeAttribute('aria-current');
+      });
+    });
+    var aov = window.AoV;
+    if (!aov || typeof aov.selected !== 'function' || typeof aov.select !== 'function') return;
+    var keys = key === null ? [] : [key];
+    if (!same(aov.selected(group), keys, false)) aov.select(group, keys);
+  }
+  document.addEventListener('aov:select', function(e) {
+    var d = e.detail, s = d && selectionFor(d.group);
+    if (!s || !Array.isArray(d.keys) || (d.source && !d.source.isConnected)) return;
+    // A scalar never adopts an empty, ambiguous or unavailable selection.
+    // Shift-click on a second mark chooses that mark.
+    var keys = d.keys.map(String);
+    if (d.source && keys.length === 2) keys = keys.filter(function(k) { return k !== selectionKey(s); });
+    if (keys.length !== 1 || !choose(s, keys[0])) reflectSelection(s);
+  });
+  function activateRow(e) {
+    if (!selectionGroups.size || e.defaultPrevented ||
+        (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ')) return;
+    var row = e.target.closest && e.target.closest('tr[data-htmxo-link-key][tabindex]');
+    if (!row || (typeof htmxoRowControl === 'function' && htmxoRowControl(row, e.target))) return;
+    var table = row.closest('table[data-htmxo-bound-table][data-htmxo-link]');
+    var s = table && selectionFor(table.dataset.htmxoLink);
+    if (!s) return;
+    if (e.type === 'keydown') e.preventDefault();
+    choose(s, row.dataset.htmxoLinkKey);
+  }
+  document.addEventListener('click', activateRow);
+  document.addEventListener('keydown', activateRow);
+  document.addEventListener('htmxo:browser-computed', function(e) {
+    if (!selectionGroups.size) return;
+    var forms = formsOf(e.target);
+    selections().forEach(function(s) {
+      if (forms.includes(selectionForm(s))) reflectSelection(s);
+    });
+  });
+  // Address and Reset may supply both inputs in either order. Install the
+  // parent's calendar before matching the day against its available keys.
+  function orderedInputs(form, defaults, changed, apply) {
+    var linked = selections().filter(function(s) { return selectionForm(s) === form; });
+    var names = new Set(linked.map(function(s) { return s.dataset.htmxoParameter; }));
+    Object.keys(defaults).forEach(function(n) { if (!names.has(n)) apply(n); });
+    linked.forEach(function(s) {
+      calendar(s, changed);
+      var name = s.dataset.htmxoParameter;
+      if (Object.prototype.hasOwnProperty.call(defaults, name)) apply(name);
+    });
+  }
+  function loadInputs(root) {
+    selectionGroups.forEach(function(s, group) {
+      if (!s.isConnected) selectionGroups.delete(group);
+    });
+    function register(s) {
+      var group = s.dataset.htmxoSelection;
+      if (selectionFor(group) && selectionFor(group) !== s)
+        throw new Error('Use a distinct selection group for each parameter: ' + group);
+      selectionGroups.set(group, s);
+    }
+    if (root.matches && root.matches(selectionSelector)) register(root);
+    if (root.querySelectorAll) root.querySelectorAll(selectionSelector).forEach(register);
+    applyAddress(root);
+    // Plot registration may finish later in this same load event.
+    if (selectionGroups.size) frame(function() { selections().forEach(reflectSelection); });
+  }
   function applyAddress(root) {
     var forms = addressForms(root).filter(function(form) {
       if (appliedForms.has(form)) return false;
@@ -46247,7 +46418,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     forms.forEach(function(form) {
       var defaults = addressOf(form);
       if (!defaults) return;
-      Object.keys(defaults).forEach(function(name) {
+      orderedInputs(form, defaults, changed, function(name) {
         if (defaults[name] && defaults[name].records) {
           applyRecordAddress(form, name, defaults[name].records, params, changed);
           return;
@@ -46314,11 +46485,15 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   }
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function() { applyAddress(document); });
-  } else applyAddress(document);
+    document.addEventListener('DOMContentLoaded', function() { loadInputs(document); });
+  } else loadInputs(document);
   document.addEventListener('change', function(e) {
     var form = e.target && e.target.form;
     if (!form || e.htmxoHiddenAddress) return;
+    selections().forEach(function(s) {
+      if (s.dataset.htmxoParent === e.target.name) calendar(s);
+      if (!applying && (s.contains(e.target) || s.dataset.htmxoParent === e.target.name)) reflectSelection(s);
+    });
     if (!applying) {
       var notice = choiceNotice(form, e.target.name);
       if (notice) notice.hidden = true;
@@ -46336,7 +46511,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       if (r.hasAttribute('data-htmxo-browser') && visible(r)) soon(r);
     });
   });
-  document.addEventListener('htmx:load', function(e) { applyAddress(e.target); arm(e.target); });
+  document.addEventListener('htmx:load', function(e) { loadInputs(e.target); arm(e.target); });
   // A control re-rendered in place (a dependent domain, a `@relevant` input
   // the browser cannot evaluate) can change what the forms send.
   document.addEventListener('htmx:afterSettle', function(e) {
@@ -47059,7 +47234,7 @@ semantic_follow_script() = h.script(Raw(raw"""
       } catch (_) { return; }
       if (!defaults) return;
       var clearedNotice = false;
-      Object.keys(defaults).forEach(function(name) {
+      orderedInputs(form, defaults, changed, function(name) {
         var notice = choiceNotice(form, name);
         if (notice && !notice.hidden) {
           notice.hidden = true;
