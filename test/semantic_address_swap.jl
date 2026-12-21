@@ -274,10 +274,11 @@ end
 
 @testitem "semantic_follow_script hooks applyAddress on htmx:load and guards hidden address events" tags=[:unit, :semantic] begin
     using HTMXObjects
-    follow = string(HTMXObjects.semantic_follow_script())
+    follow = repr("text/html", HTMXObjects.semantic_follow_script())
     refresh = string(HTMXObjects.semantic_refresh_script())
-    @test occursin("htmx:load", follow)
-    @test occursin("applyAddress(e.target); arm(e.target);", follow)
+    # Register selections before restoring the address, then arm the results.
+    @test occursin("addEventListener('htmx:load', function(e) { loadInputs(e.target); arm(e.target);", follow)
+    @test occursin(r"querySelectorAll\(selectionSelector\)\.forEach\(register\);\s*applyAddress\(root\);", follow)
     @test occursin("htmxoHiddenAddress", follow)
     @test occursin("htmxoHiddenAddress", refresh)
     @test !occursin("hx-trigger=\"load\"", follow)
