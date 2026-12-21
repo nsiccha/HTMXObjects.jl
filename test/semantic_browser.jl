@@ -2938,6 +2938,14 @@ end
                 row(d)?.getAttribute('aria-current') === 'true' && AoV.selected('diary').join() === d);
               try {
                 await check('3','32');
+                // A swapped form starts on day 1. Restore day 3 from the URL
+                // and keep the new controls linked to the plot and rows.
+                const form = find('[name=day]:checked').form;
+                const fresh = form.cloneNode(true);
+                fresh.querySelector('[name=day][value="1"]').checked = true;
+                form.replaceWith(fresh);
+                fresh.dispatchEvent(new CustomEvent('htmx:load', {bubbles:true, detail:{elt:fresh}}));
+                await check('3','32');
                 person(1);
                 await check('3','31');
                 AoV.select('diary',['1']);
