@@ -1873,11 +1873,10 @@ const _STREAM_BODY_VARS = Dict(Symbol("@ws") => :__ws__, Symbol("@sse") => :__ss
 """
     _wrap_stream_bodies!(struct_expr)
 
-Pre-process the struct body: for any `@ws` / `@sse` property, wrap the RHS in
-`(__ws__) -> RHS` / `(__sse__) -> RHS`. This lets users write
-`@ws feed = begin ... __ws__ ... end` (or `@sse` with `__sse__`) and have the
-connection handle available as a variable, while DynamicObjects stores a
-callable `(handle) -> body`.
+Wrap each `@ws` or `@sse` route body in `(__ws__) -> body` or
+`(__sse__) -> body` so DynamicObjects stores a function that takes the
+connection handle. For example, `@ws feed() = HTTP.WebSockets.send(__ws__, "ready")`
+uses the handle directly in a route with no arguments.
 """
 function _wrap_stream_bodies!(struct_expr)
     body = struct_expr.args[3]
@@ -1890,7 +1889,7 @@ function _wrap_stream_bodies!(struct_expr)
         end
         Meta.isexpr(expr, :macrocall) || continue
         var = _STREAM_BODY_VARS[expr.args[1]]
-        # Found the marker — the inner expression is an assignment: name = rhs
+        # Wrap only the right-hand side of the route assignment.
         inner = expr.args[end]
         inner isa Expr || continue
         if inner.head == :(=)
@@ -20571,10 +20570,10 @@ function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, pre
         has_kwargs=has_kwargs, mount_prefix=mount_prefix, prefix=prefix,
         OwnerT=OwnerT, RouteT=RouteT
         if method == "WEBSOCKET"
-            # WS: `@ws feed() = body` is wrapped by `_wrap_ws_bodies!` to a
-            # function-returning IP. After Verb injection, the IP signature
-            # is `(::Verb{:WEBSOCKET}, url_args…)` so the registered handler
-            # threads `Verb{:WEBSOCKET}()` like any other route.
+            # `_wrap_stream_bodies!` makes `@ws feed() = body` return a function
+            # of the socket. After verb injection the route signature is
+            # `(::Verb{:WEBSOCKET}, url_args…)`, so the registered handler
+            # passes `Verb{:WEBSOCKET}()` like any other route.
             ws_base = _base_segments(path, n_params)
             ws_root_segs = isempty(mount_prefix) ? 0 :
                            count(==('/'), strip(mount_prefix, '/')) + 1
@@ -32444,20 +32443,19 @@ end
 
 # --- Master / detail tables ---
 
-# Sanitise `key` to a CSS-identifier-safe token for use in `id="row-<key>"`
-# / `id="detail-<key>"`. `sortable_table_js`'s companion-pair lookup uses
-# `querySelector('#detail-' + key)` — a CSS selector — so a `:`, `.`, `/`,
-# leading digit, or space in the raw key throws `SyntaxError` and breaks
-# the whole sort. Replacing every non-`[A-Za-z0-9_-]` char with `--`
-# normalises ids like `sample:plasma` to `sample--plasma`.
+# Use one suffix for the `row-` and `detail-` ids and the toggle's quoted
+# JavaScript argument. The restricted alphabet keeps the prefixed ids usable
+# in CSS selectors. Sorting and filtering pair rows by literal id, and the
+# toggle uses `getElementById`. Keys must stay unique after normalisation.
+# For example, `sample:plasma` and `sample/plasma` both become `sample--plasma`.
 _md_safe_key(key) = replace(string(key), r"[^A-Za-z0-9_\-]" => "--")
 
 """
     master_detail_safe_key(key) -> String
 
-Sanitise `key` to a CSS-identifier-safe token. `master_detail_pair` /
-`master_detail_table` call this internally; reach for it directly only
-when constructing row ids by hand outside the helpers.
+Return the id suffix that `master_detail_pair` and `master_detail_table`
+use for a row and its detail. When building ids by hand, use the same
+suffix for both rows and keep it unique across the page.
 """
 master_detail_safe_key(key) = _md_safe_key(key)
 
@@ -33359,8 +33357,7 @@ a `<form>` or `<details>` still toggles — toggles the
 `#detail-<safe_key>` row's `hidden` attribute, and mirrors the open state
 to the master row and to its detail control (`aria-expanded` on the control,
 and on the row where ARIA allows it: see [`master_detail_table`](@ref)).
-`safe_key` MUST already be CSS-safe
-(see `master_detail_safe_key`).
+Pass the suffix returned by `master_detail_safe_key` as `safe_key`.
 
 The snippet is a short call into the page's master/detail runtime
 ([`master_detail_js`](@ref), auto-included by [`htmx`](@ref) and carried by
@@ -33709,11 +33706,11 @@ _md_label_words!(io, x::Node) = HTMX.tag(x) === :br ? print(io, ' ') :
                         density=:normal, header_align=nothing,
                         kwargs...)
 
-Render a `sortable_table` whose primary rows expand into paired,
-hidden-by-default detail rows on click. The helper takes care of the
-five gotchas in `htmxo-master-detail`: CSS-safe key sanitisation,
-interactive-descendant click guard, state-reflecting `aria-expanded`, paired
-`row-…` / `detail-…` ids, and a `colspan`-spanning detail cell.
+Render a `sortable_table` with expandable detail rows, collapsed by default.
+Each pair shares a sanitised key in its `row-<key>` and `detail-<key>` ids,
+so the detail stays with its row when sorted. The detail cell spans all
+columns. The disclosure button reports its state through `aria-expanded`,
+and the default row click handler ignores clicks on controls inside the row.
 
 # Arguments
 - `headers`: as in [`sortable_table`](@ref). A [`ColumnSpec`](@ref) whose
@@ -33728,7 +33725,8 @@ interactive-descendant click guard, state-reflecting `aria-expanded`, paired
   [`render_table`](@ref), forwarded to [`sortable_table`](@ref). For compact
   plain rows with left headers use `density=:compact, header_align=:left,
   class=""`. Detail panels keep their usual spacing and type size.
-- `key(item)`: function returning the row key (sanitised internally).
+- `key(item)`: return a row key that stays unique across the page after
+  sanitisation. Each character outside `[A-Za-z0-9_-]` becomes `--`.
 - A row shows its detail's state as `data-htmxo-detail-open="true"|"false"`,
   a tree or grouped table's branch row its own as `data-htmxo-tree-open`, and
   a tree row its depth as `data-htmxo-level` (1 for a root); key CSS off
