@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.313
+
+- `semantic_app(...; presentation=:tabs, selections=...)` links a parameter
+  to AlgebraOfVega marks and bound table rows on a static page. A finite
+  `@options` list can depend on one other choice. Changing it keeps an
+  available key or selects the first enabled option. See the browser guide.
+  (Snag `use-an-htmxobjec-e6346461`.)
 
 - `precompile_routes!` now asks `DynamicObjects.precompile_indexed_property!`
   to compile each route's property call. Renaming a private DynamicObjects

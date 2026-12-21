@@ -2843,3 +2843,158 @@ end
         end
     end
 end
+
+@testmodule SelectionFixture begin
+    using HTMXObjects
+    export CalendarPage
+
+    # No plot dependency in the package tests. The browser test below uses
+    # AlgebraOfVega's public selected/select/event contract, including echoes.
+    const CALENDAR_JS = """
+    export const INPUTS = [{name: "person", type: "Int64"}, {name: "day", type: "Int64"}];
+    export function daily(person, day) {
+      const keys = [[1,2,3], [3,1], [], [4,5]][person - 1];
+      if (!keys.includes(day)) throw new Error('invalid person/day pair');
+      return {day: keys, count: keys.map(k => person + k), estimate: day === 2 ? NaN : 10 * day + person};
+    }
+    """
+    @htmx struct CalendarPage
+        @param person::Int = 1
+        @options(person) = [1 => "A", 2 => "B", 3 => "C", 4 => "D"]
+        calendars::Any = [[1,2,3], [3,1], Int[], [4,5]]
+        @param day::Int = 1
+        @options(day) = calendars[person]
+        daily = (; day=calendars[person], count=calendars[person] .+ person,
+                  estimate=day == 2 ? NaN : 10.0 * day + person)
+        @browser(daily) = browser_module(; source=CALENDAR_JS, entry=:daily)
+        __page__(content) = HTMXObjects.htmx(content; title="Calendar", assets="assets/vendor", runtime=:linked)
+        @get index() = h.main(semantic_app(__self__; presentation=:tabs, select=e -> e.name === :days,
+            selections=(day=(; group="diary", on_invalid=:first),)))
+        "Days"
+        @get days() = h.div(h.p(bound(day); id="current-day"),
+            h.p(bound(daily.estimate; digits=0); id="estimate"),
+            render_table(bound(daily; columns=(:day,:count)); searchable=true, link="diary", link_key=:day))
+    end
+end
+
+@testitem "semantic selections export calendar choices independently of estimate rows" setup=[SelectionFixture, ChromeDump] tags=[:unit, :semantic, :browser] begin
+    using HTMXObjects
+    HTMXObjects.vendorfiles("assets/vendor")
+    app = CalendarPage()
+    route!(app; operation_policy=:blocking)
+    # A page can only have one owner per scalar group, and must say
+    # what it does with a key that disappears.
+    study(rules) = semantic_app(app; presentation=:tabs, select=e -> e.name === :days,
+                                selections=rules)
+    rule = (; group="diary", on_invalid=:first)
+    @test_throws "presentation=:tabs" semantic_app(app; selections=(day=rule,))
+    @test_throws "no visible @param" study((typo=rule,))
+    @test_throws "on_invalid" study((day=(;group="diary"),))
+    @test_throws "repeats group" study((day=rule, person=rule))
+    mktempdir() do dir
+        site = joinpath(dir, "site")
+        out = export_site(site; pages=["/"])
+        @test out.files > 0
+        index = joinpath(site, "index.html")
+        page = read(index, String)
+        @test contains(page, "data-htmxo-selection=\"diary\"")
+        @test contains(page, "data-htmxo-parent=\"person\"")
+        @test count("<template data-htmxo-calendar=", page) == 3
+        @test !contains(page, "<template data-htmxo-variant=")
+        @test !contains(page, "__htmxo_form")
+        if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+            @test_skip true
+        else
+            chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+            driver = raw"""
+            <script>
+            const selected = new Map(), events = [];
+            window.AoV = {
+              selected(group) { return selected.get(group) || []; },
+              select(group, keys) {
+                if (events.length > 40) throw Error('selection loop');
+                selected.set(group, keys);
+                events.push(group);
+                document.dispatchEvent(new CustomEvent('aov:select', {detail:{group,keys,source:null}}));
+              }
+            };
+            let runs = 0;
+            document.addEventListener('htmxo:browser-computed', () => runs++);
+            window.addEventListener('load', async () => {
+              const find = s => document.querySelector(s);
+              const row = k => find('tr[data-htmxo-link-key="' + k + '"]');
+              const person = n => find('input[name=person][value="' + n + '"]').click();
+              const day = () => find('input[name=day]:checked')?.value;
+              const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+              const until = async (label, condition) => {
+                for (let i=0; i<100; i++) {
+                  if (condition()) return;
+                  await sleep(30);
+                }
+                throw Error(label + ' ' + (find('.htmxo-browser-fault')?.textContent || ''));
+              };
+              const check = (d, value) => until('day ' + d + ' value ' + value, () =>
+                day() === d && find('#current-day').textContent === d && find('#estimate').textContent === value &&
+                row(d)?.getAttribute('aria-current') === 'true' && AoV.selected('diary').join() === d);
+              try {
+                await check('3','32');
+                person(1);
+                await check('3','31');
+                AoV.select('diary',['1']);
+                await check('1','11');
+                const before = runs;
+                find('[name=day][value="2"]').click();
+                await check('2','–');
+                AoV.select('diary',['2']);
+                AoV.select('other',['1','3']);
+                AoV.select('diary',['99']);
+                document.dispatchEvent(new CustomEvent('aov:select', {
+                  detail:{group:'diary',keys:['1'],source:document.createElement('div')}}));
+                await sleep(400);
+                if (runs !== before + 1 || AoV.selected('other').length !== 2) throw Error('repeated computation');
+                await check('2','–');
+                person(2);
+                await check('3','32');
+                if (row('2') || find('[name=day][value="2"]')) throw Error('stale day');
+                const header = find('table[data-htmxo-bound-table] thead th');
+                header.click();
+                const search = find('.htmxo-searchable-table input[type="search"]');
+                const filter = value => {
+                  search.value = value;
+                  search.dispatchEvent(new Event('input',{bubbles:true}));
+                };
+                const filtered = () => row('3').hidden || row('3').style.display === 'none';
+                filter('1');
+                await until('filter', filtered);
+                row('1').focus();
+                row('1').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter', bubbles:true}));
+                await check('1','12');
+                if (document.activeElement !== row('1')) throw Error('lost row focus');
+                if (!filtered()) throw Error('lost filter');
+                filter('');
+                await until('clear filter', () => !filtered());
+                row('3').click();
+                await check('3','32');
+                person(3);
+                await until('empty', () => !day() && !AoV.selected('diary').length &&
+                  find('.htmxo-browser-view').hidden && find('select[name=day]').disabled);
+                person(4);
+                await check('4','44');
+                if (find('.htmxo-browser-view').hidden) throw Error('hidden');
+                find('button[data-htmxo-reset]').click();
+                await check('1','11');
+                document.body.dataset.selectionTest = 'pass';
+              } catch (e) { document.body.dataset.selectionTest = e.message; }
+            });
+            </script>
+            """
+            write(index, replace(page, "</head>" => driver * "</head>"; count=1))
+            url = "file://$index?day=3&person=2"
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage
+                --user-data-dir=$(joinpath(dir, "profile")) --virtual-time-budget=20000 --dump-dom $url`)
+            result = match(r"data-selection-test=\"([^\"]*)\"", dom)
+            @test !isnothing(result)
+            isnothing(result) || @test result[1] == "pass"
+        end
+    end
+end

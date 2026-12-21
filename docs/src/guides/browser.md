@@ -146,7 +146,8 @@ refusal names the inputs `@options` and a default read). A default that reads
 no input, such as a fixed field's value, is none of these, whatever
 `@relevant` condition or `@options` its input has, and neither are `@options`
 that read only fixed fields with a default and what is computed from them,
-such as ranges an application hands its view. Bind it, compute it in the
+such as ranges an application hands its view. A linked choice can also read
+one finite parent as described below. Otherwise bind it, compute it in the
 module, or leave that operation out of the page with `semantic_app(…;
 select=…)`.
 
@@ -156,3 +157,52 @@ comparison: the link of a glossary term (its definition's id is new in every
 answer), or an id or a time the view writes itself. A view that holds more or
 less markup each time it is rendered cannot be compared, and the export says
 so.
+
+## One day across a plot, a table and a control
+
+A chart may have estimates for days 1 and 3 while the calendar also includes
+day 2. Declare the days on the model. In this example the first person has
+three days and the second has two, in the order shown.
+
+```julia
+# Inside the @htmx struct
+@param person::Int = 1
+@options(person) = [1 => "A", 2 => "B"]
+calendars::Any = [[1, 2, 3], [3, 1]]
+@param day::Int = 1
+@options(day) = calendars[person]
+
+@get index() = semantic_app(__self__; presentation=:tabs,
+    select=e -> e.name === :days,
+    selections=(day=(; group="diary", on_invalid=:first),))
+```
+
+Suppose an `@browser` property `daily` computes the selected estimate and the
+calendar rows from `person` and `day`. Use the same group on a bound table and
+an AlgebraOfVega plot (AlgebraOfVega ≥ 0.2.88). Include `vega_head` in the
+page shell. The plot can use a separate pair of columns for the available
+estimates. Each plotted key identifies a day in this person's calendar.
+
+```julia
+@get days() = h.div(
+    h.p("Day ", bound(day), " — ", bound(daily.estimate)),
+    render_table(bound(daily; columns=(:day, :count)); link="diary", link_key=:day),
+    to_node(data(bound(daily; columns=(:mark, :height))) *
+        mapping(:mark, :height) * visual(Scatter) *
+        config(link=(; group="diary", key=:mark, on=:click, address=false))))
+```
+
+Click a mark or a row, press Enter or Space on a focused row, or use the
+generated day control. Each action sets the same parameter. Day 2 remains
+available when there is no mark. Return a missing estimate to display “–”.
+Hovering still highlights rows temporarily. The form keeps the page address,
+so use `address=false` on the plot. Give each independent selection its own
+group across the whole page, including other mounted apps.
+
+Use distinct text or integer keys and a finite single choice. Its options
+can be fixed or read one independent finite parameter directly. The export
+writes the ordinary controls for each parent choice into the page. Display
+changing values through `bound` and compute them in `@browser`. A person
+change keeps an enabled day. If it disappears, `on_invalid=:first` takes the
+first enabled day in declared order, day 3 for B in this example. An empty
+calendar disables the control and hides the result until a day is available.
