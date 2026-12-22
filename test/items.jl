@@ -14095,18 +14095,29 @@ end
     end
 end
 
-@testitem "standalone htmx shell omits the KB overlay bundle by default" tags=[:unit] begin
+@testitem "the htmx shell opts into the KB overlay and Ask scripts independently" tags=[:unit] begin
     using HTMXObjects
 
-    # The bar bundle is a KB-app-only route: a standalone page must not fetch
-    # it by default (snag load-a-standalon-9a910f0f).
+    # Standalone pages must not fetch KB-only scripts (snag load-a-standalon-9a910f0f).
     default_shell = repr("text/html", htmx(h.p("hello")))
     @test !contains(default_shell, "/overlay/bar.js")
+    @test !contains(default_shell, "/overlay/ask.js")
     @test contains(default_shell, "<!DOCTYPE html>")
 
-    # Explicit opt-in still emits the bootstrap (the KB app's shape).
-    opted_in = repr("text/html", htmx(h.p("hello"); overlay=true))
-    @test contains(opted_in, "/overlay/bar.js")
+    bar_only = repr("text/html", htmx(h.p("hello"); overlay=true))
+    @test contains(bar_only, "/overlay/bar.js")
+    @test !contains(bar_only, "/overlay/ask.js")
+
+    for overlay in (false, true), scripts in (:blocking, :after_paint)
+        body = h.main(h.div(; data_kb_ask="one"), h.div(; data_kb_ask="two"))
+        page = repr("text/html", htmx(body; kb_ask=true, overlay, scripts))
+        @test contains(page, "/overlay/bar.js") == overlay
+        @test count("data-kb-ask=", page) == 2
+        @test count("/overlay/ask.js", page) == 1
+        head = match(r"<head>(.*)</head>"s, page)[1]
+        tag = only(eachmatch(r"<script[^>]*src=\"/overlay/ask\.js\"[^>]*>", head))
+        @test contains(tag.match, "defer")
+    end
 
     # End to end: a dispatched standalone page carries no overlay fetch.
     @htmx struct OverlayDefaultApp
@@ -14116,5 +14127,7 @@ end
     route!(OverlayDefaultApp())
     page = dispatch(:GET, "/overlay_probe")
     @test page.status == 200
-    @test !contains(String(page.body), "/overlay/bar.js")
+    body = String(page.body)
+    @test !contains(body, "/overlay/bar.js")
+    @test !contains(body, "/overlay/ask.js")
 end
