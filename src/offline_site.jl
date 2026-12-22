@@ -376,7 +376,7 @@ function _offline_versioned(root, pages)
         resolved = lstrip(_site_resolve("/" * f, first(_split_once(address, '#'))), '/')
         path, query = _split_once(resolved, '?')
         !isnothing(query) && occursin(r"^v=[^&=]+$", query) || continue
-        push!(get!(Set{String}, versioned, _static_unescape(path)), path * "?" * query)
+        push!(get!(Set{String}, versioned, _percent_decode_lenient(path)), path * "?" * query)
     end
     versioned
 end

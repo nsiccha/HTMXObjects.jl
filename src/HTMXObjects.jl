@@ -1295,7 +1295,7 @@ function _service_raw_specs(handlers)::Vector{Tuple{Symbol,String}}
     out
 end
 
-_service_raw_mutating(verb::Symbol) = verb === :* || _verb_mutation(string(verb))
+_service_raw_mutating(verb::Symbol) = verb === :* || _verb_mutation(verb)
 
 # `path` relative to `base` with `/` between its parts on every platform: the
 # spelling of a URL path and of a file's place in an exported bundle.
@@ -1476,6 +1476,13 @@ function _percent_decode_lenient(s::AbstractString)
     String(take!(out))
 end
 
+# One name or value of form-encoded data, where '+' stands for a space.
+# Percent-decoding alone does not cover it, so translate '+' → ' ' first.
+# Without this, values produced by JS `URLSearchParams.toString()` (which
+# form-encodes spaces as '+') would keep literal '+' characters and break
+# downstream lookups.
+_form_unescape(s::AbstractString) = _percent_decode_lenient(replace(s, '+' => ' '))
+
 # Parse a form-encoded string ("a=1&b=2&b=3") into a multi-value-preserving
 # Dict. Shared by `queryparams` (URL query string) and `formparams` (request
 # body). Query and `application/x-www-form-urlencoded` bodies use the same
@@ -1488,12 +1495,6 @@ end
 function _parse_form_encoded(s::AbstractString)
     isempty(s) && return Dict{String, Union{String, Vector{String}}}()
     d = Dict{String, Union{String, Vector{String}}}()
-    # '+' represents a space in form-encoded data. Percent-decoding alone does
-    # not cover it, so translate '+' → ' ' before unescaping. Without this,
-    # values produced by JS `URLSearchParams.toString()` (which form-encodes
-    # spaces as '+') round-trip spaces as literal '+' characters and break
-    # downstream lookups.
-    _form_unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     for part in split(s, "&", keepempty=false)
         kv = split(part, "=", limit=2)
         k = _form_unescape(kv[1])
@@ -4181,7 +4182,7 @@ function _vendor_named(pages)
         panel |= occursin(_PDF_PANEL_MARK, html)
         for address in _site_references(html)
             _site_internal(address) || continue
-            path = _static_unescape(first(split(address, r"[?#]"; limit=2)))
+            path = _percent_decode_lenient(first(split(address, r"[?#]"; limit=2)))
             push!(named, path)
             foreach(i -> push!(named, path[nextind(path, i):end]), findall('/', path))
         end
@@ -9223,7 +9224,7 @@ it names the file with an extension of its choosing
 function static_file_name(address::AbstractString; fragment::Bool=false, ext::AbstractString=".html")
     path, query = _split_once(first(_split_once(address, '#')), '?')
     name = if !isnothing(_static_own_extension(path))
-        _static_unescape(lstrip(path, '/'))
+        _percent_decode_lenient(lstrip(path, '/'))
     else
         stem = strip(path, '/')
         params = sort!(split(something(query, ""), '&'; keepempty=false); by=p -> first(split(p, '='; limit=2)))
@@ -9240,13 +9241,9 @@ function _static_own_extension(path::AbstractString)
     isnothing(m) ? nothing : lowercase(m.captures[1])
 end
 
-# `%XX` escapes decoded as the bytes they stand for (a static server does the
-# same before it looks a file up); a malformed `%` stays as it is.
-_static_unescape(s::AbstractString) =
-    replace(s, r"%[0-9A-Fa-f]{2}" => m -> String([parse(UInt8, m[2:3]; base=16)]))
-
 _static_name_char(c::Char) = isvalid(c) && isascii(c) && (isletter(c) || isdigit(c) || c in "._,-")
-_static_name_part(s::AbstractString) = map(c -> _static_name_char(c) ? c : '_', _static_unescape(s))
+_static_name_part(s::AbstractString) =
+    map(c -> _static_name_char(c) ? c : '_', _percent_decode_lenient(s))
 
 # A file name as the address a page links it by: each character a URL path
 # cannot carry as it is, percent-escaped (the server decodes it back).
@@ -9331,9 +9328,8 @@ _site_alias_refusal(address, target) =
 # builds a `url_params` value's address in its own order and escaping.
 function _site_alias_key(address::AbstractString)
     path, query = _split_once(address, '?')
-    decode(s) = _static_unescape(replace(s, '+' => ' '))
     params = isnothing(query) ? Tuple{String,String}[] :
-        sort!([(decode(n), decode(something(v, ""))) for (n, v) in
+        sort!([(_form_unescape(n), _form_unescape(something(v, ""))) for (n, v) in
                (_split_once(p, '=') for p in split(query, '&'; keepempty=false))])
     (path, params)
 end
@@ -10164,7 +10160,7 @@ end
 
 # A query parameter's name, as the page's runtime reads it (`URLSearchParams`:
 # `+` is a space).
-_site_query_name(part::AbstractString) = _static_unescape(replace(first(_split_once(part, '=')), '+' => ' '))
+_site_query_name(part::AbstractString) = _form_unescape(first(_split_once(part, '=')))
 
 # Entry `i`, a page address with a query, shares the file of the page it
 # extends: the same address with some of its parameters left out (all of them:
@@ -10202,7 +10198,7 @@ end
 function _site_applies(declared, query::AbstractString)
     names = String[]
     for part in split(query, '&'; keepempty=false)
-        name, value = (_static_unescape(replace(something(s, ""), '+' => ' ')) for s in _split_once(part, '='))
+        name, value = (_form_unescape(something(s, "")) for s in _split_once(part, '='))
         name in names && return false
         push!(names, name)
         ps = filter(p -> p.name == name, declared)
@@ -10523,7 +10519,7 @@ function _site_unresolved(root::AbstractString, failed::Set{String}, outside::Se
             (_site_internal(address) && address != "true" && address != "false") || continue
             address in outside && continue
             path = first(split(address, r"[?#]"; limit=2))
-            target = normpath(joinpath(page, _static_unescape(path)))
+            target = normpath(joinpath(page, _percent_decode_lenient(path)))
             ok = startswith(path, '/') ? path in failed :
                  startswith(target, joinpath(root, "")) && isfile(target)
             if !ok
@@ -17677,7 +17673,10 @@ end
 # through GETs of its own URL. The four mutation verbs poll through GET resumes
 # of their token (`_execute_mutation_resume`), which never re-run the body.
 # WebSocket and SSE upgrades are protocol-direct: the stream IS the response.
-const _MutationVerb = Union{Verb{:POST},Verb{:PUT},Verb{:PATCH},Verb{:DELETE}}
+const _MUTATION_VERBS = ("POST", "PUT", "PATCH", "DELETE")
+const _MutationVerb = Union{(Verb{Symbol(verb)} for verb in _MUTATION_VERBS)...}
+_verb_mutation(verb::AbstractString) = verb in _MUTATION_VERBS
+_verb_mutation(verb::Symbol) = _verb_mutation(String(verb))
 
 _operation_verb_transport(::Verb) = :direct
 _operation_verb_transport(::Verb{:GET}) = :read
@@ -17861,8 +17860,7 @@ _operation_mark_poll_verb(target, verb_inst::_MutationVerb) =
     _operation_marker_url(target, "__htmxo_verb", String(_verb_symbol(verb_inst)))
 
 const _MUTATION_POLL_VERBS = Dict{String,Verb}(
-    "POST" => Verb{:POST}(), "PUT" => Verb{:PUT}(),
-    "PATCH" => Verb{:PATCH}(), "DELETE" => Verb{:DELETE}())
+    verb => Verb{Symbol(verb)}() for verb in _MUTATION_VERBS)
 
 # The mutation verb a GET poll resumes, or `nothing` for an ordinary GET. Any
 # other value is a malformed poll URL — a caller fault (400), never a GET.
@@ -18793,7 +18791,7 @@ end
 const _mutation_terminals = Dict{String,_MutationTerminal}()
 
 _mutation_poll_entry(entry::_OperationPollEntry) =
-    get(entry.signature, :verb, nothing) in (:POST, :PUT, :PATCH, :DELETE)
+    _verb_mutation(get(entry.signature, :verb, :none))
 
 # Never hand the same mutable HTTP response to two requests. The cache owns
 # copied bytes and headers; each replay gets its own response object.
@@ -20227,8 +20225,6 @@ Base.@nospecializeinfer function _run_operation(@nospecialize(target), @nospecia
     (; context=target.context, root=target.root, leaf=target.leaf,
        idx_vals, kw_pairs, value)
 end
-
-_verb_mutation(method::AbstractString) = method in ("POST", "PUT", "PATCH", "DELETE")
 
 # Queue the resume-only GET for a mutation path on the active registration
 # pass (see `_with_route_registration_pass`); `register(allow)` installs it
@@ -21937,8 +21933,8 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     render_types = _precompile_route_render_types(call.result_type, declared)
     requests = @static if isdefined(HTTP, :EmptyBody)
         empty = HTTP.Request{HTTP.EmptyBody}
-        route.verb in (:POST, :PUT, :PATCH) ?
-            (empty, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}) : (empty,)
+        _reads_query_only(route.verb) ? (empty,) :
+            (empty, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}})
     else
         (HTTP.Request,)
     end
@@ -39590,7 +39586,7 @@ _semantic_names_attr(names, separator=' ') = join(sort!(string.(collect(names)))
 # group re-resolves a control through an operation that carries it, and a
 # stream route (`@ws`, `@sse`) cannot answer a refresh.
 _semantic_refresh_carrier_rank(verb::Symbol) =
-    verb === :GET ? 0 : verb in (:POST, :PUT, :PATCH, :DELETE) ? 1 : nothing
+    verb === :GET ? 0 : _verb_mutation(verb) ? 1 : nothing
 
 """
     _semantic_context_control(obj, route, param, current, action, shared_names)
@@ -40935,12 +40931,11 @@ end
 function _semantic_scoped_target(target::AbstractString, scope::AbstractString)
     at = findfirst('?', target)
     at === nothing && return nothing
-    unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     prefix = scope * "."
     parts = split(target[nextind(target, at):end], '&'; keepempty=false)
     fields = [split(part, '='; limit=2) for part in parts]
-    markers = [unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
-    names = [unescape(marker && length(field) == 2 ? field[2] : first(field))
+    markers = [_form_unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
+    names = [_form_unescape(marker && length(field) == 2 ? field[2] : first(field))
              for (field, marker) in zip(fields, markers)]
     own = Set{String}(first(split(name[ncodeunits(prefix)+1:end], '.'; limit=2))
                       for name in names if startswith(name, prefix))
