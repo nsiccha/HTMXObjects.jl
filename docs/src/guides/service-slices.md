@@ -124,9 +124,10 @@ client (see [Service streams](service-streams.md) below). Cross-process
 `StaticExport` requests are unsupported. Automatic page prestart, the
 process-global operation stream and Revise are disabled. Progress tokens and
 cancellation handles do not migrate: a poll that reaches a replacement re-runs a
-read and answers a mutation `OperationResultUnavailable`, as after a restart. A peer request has a
-configurable `request_timeout` (60 seconds by default; overall deadline on HTTP
-2; read timeout rounded up to whole seconds on HTTP 1). A transport failure returns 502; mutations are never
+read and answers a mutation `OperationResultUnavailable`, as after a restart. `request_timeout`
+limits each peer request (default 60 seconds; an overall deadline on HTTP 2, a
+read timeout in whole seconds on HTTP 1), `dispatch(...; peer_timeout)` one
+call. A transport failure returns 502; mutations are never
 retried automatically because a lost response may follow a committed write.
 
 Before stopping a process, call `drain_service!(runtime; timeout=30)`. It refuses
