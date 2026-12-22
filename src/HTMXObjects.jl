@@ -24174,20 +24174,31 @@ end
 # override the front matter `pdf_report` writes above it.
 function _markdown_metadata_block(markdown)
     lines = split(markdown, '\n')
+    fenced = _fenced_lines(lines)
+    for (i, line) in enumerate(lines)
+        !fenced[i] && rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
+            i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
+            any(j -> rstrip(lines[j]) in ("---", "..."), i+2:length(lines)) &&
+            return i
+    end
+    nothing
+end
+
+# Which of a Markdown document's `lines` are fenced code, the fences included.
+function _fenced_lines(lines)
+    fenced = falses(length(lines))
     fence = nothing
     for (i, line) in enumerate(lines)
         m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if !isnothing(fence)
-            !isnothing(m) && startswith(m.captures[1], fence) && (fence = nothing)
-        elseif !isnothing(m)
+        fenced[i] = !isnothing(fence) || !isnothing(m)
+        isnothing(m) && continue
+        if isnothing(fence)
             fence = m.captures[1]
-        elseif rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
-               i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
-               any(j -> rstrip(lines[j]) in ("---", "..."), i+2:length(lines))
-            return i
+        elseif startswith(m.captures[1], fence)
+            fence = nothing
         end
     end
-    nothing
+    fenced
 end
 
 # An absolute URL with a scheme and a host: what a `/` path joins onto.
@@ -52399,6 +52410,17 @@ _rename_over!(src, dst) = Sys.iswindows() ?
           delays=ExponentialBackOff(; n=12, first_delay=0.005, max_delay=0.5, factor=2.0))() :
     Base.Filesystem.rename(src, dst)
 
+# Commit `relpath` as it stands in the working tree of the repository at `path`.
+function _commit_file(path, relpath, message, signature)
+    repo = LibGit2.GitRepo(path)
+    try
+        LibGit2.add!(repo, relpath)
+        string(LibGit2.commit(repo, message; author=signature, committer=signature))
+    finally
+        close(repo)
+    end
+end
+
 """
     GitRepo(path; author="HTMXObjects <noreply@localhost>")
 
@@ -52561,15 +52583,7 @@ content, never a partial one. No lock is needed to read.
                 current = current_version()
                 current == version || return (:conflict, current)
                 _replace_file!(abs_path, content)
-                repo = LibGit2.GitRepo(path)
-                try
-                    LibGit2.add!(repo, relpath)
-                    sig = _signature()
-                    oid = LibGit2.commit(repo, message; author=sig, committer=sig)
-                    (:ok, string(oid))
-                finally
-                    close(repo)
-                end
+                (:ok, _commit_file(path, relpath, message, _signature()))
             end
         end
 
@@ -52588,15 +52602,7 @@ content, never a partial one. No lock is needed to read.
                     return (:nochange, current_version())
                 end
                 _replace_file!(abs_path, new_content)
-                repo = LibGit2.GitRepo(path)
-                try
-                    LibGit2.add!(repo, relpath)
-                    sig = _signature()
-                    oid = LibGit2.commit(repo, message; author=sig, committer=sig)
-                    (:ok, string(oid))
-                finally
-                    close(repo)
-                end
+                (:ok, _commit_file(path, relpath, message, _signature()))
             end
         end
     end

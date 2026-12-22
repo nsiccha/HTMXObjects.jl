@@ -741,16 +741,8 @@ _markdown_numbered(markdown) = _markdown_has_line(markdown, _NUMBERED_MARKER)
 _markdown_contents(markdown) = _markdown_has_line(markdown, r"^::: \{\.htmxo-contents[ }]")
 
 function _markdown_has_line(markdown, pattern)
-    fence = nothing
-    for line in eachsplit(markdown, '\n')
-        m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if !isnothing(fence)
-            !isnothing(m) && startswith(m.captures[1], fence) && (fence = nothing)
-        elseif !isnothing(m)
-            fence = m.captures[1]
-        elseif pattern isa Regex ? occursin(pattern, line) : rstrip(line) == pattern
-            return true
-        end
+    lines = split(markdown, '\n')
+    any(zip(lines, _fenced_lines(lines))) do (line, fenced)
+        !fenced && (pattern isa Regex ? occursin(pattern, line) : rstrip(line) == pattern)
     end
-    false
 end

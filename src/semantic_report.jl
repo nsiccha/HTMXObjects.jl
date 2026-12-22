@@ -71,20 +71,10 @@ end
 # cites the result at the page's inputs, as on the page. Fenced code is left
 # as written.
 function _state_copy_ids(markdown::AbstractString, n::Integer)
-    fence = nothing
-    lines = String[]
-    for line in eachsplit(markdown, '\n')
-        m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if !isnothing(fence)
-            !isnothing(m) && startswith(m.captures[1], fence) && (fence = nothing)
-        elseif !isnothing(m)
-            fence = m.captures[1]
-        else
-            line = replace(line, r"\{#([^\s}]+)" => SubstitutionString("{#\\1-state-$n"))
-        end
-        push!(lines, line)
-    end
-    join(lines, '\n')
+    lines = split(markdown, '\n')
+    join(map(lines, _fenced_lines(lines)) do line, fenced
+        fenced ? line : replace(line, r"\{#([^\s}]+)" => SubstitutionString("{#\\1-state-$n"))
+    end, '\n')
 end
 
 # The Markdown of one rendering: the state's caption, the line stating its
