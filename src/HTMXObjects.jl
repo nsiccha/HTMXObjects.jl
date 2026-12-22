@@ -7342,7 +7342,7 @@ end
 to_response(m::MIMEResponse) =
     HTTP.Response(200, ["Content-Type" => m.content_type]; body=m.body)
 
-# Dispatch hook used by `_resolve_response` / `_resolve_response_nested`
+# Dispatch hook used by `_resolve_response`
 # to bypass the HTML-page pipeline for handler return values that are
 # already a final HTTP response shape. Methods return the finalized
 # `HTTP.Response` (or `nothing` for values that should still flow
@@ -17026,18 +17026,6 @@ function safely(f; obj=nothing, req=nothing)
     end
 end
 
-"""
-    _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing)
-
-Convert a route handler's return value to an HTTP response, automatically
-handling markdown, HTMX fragment, and full-page modes.
-
-Convention-based properties on `obj`:
-- `__page__(content)` — wraps fragment in full page (for direct browser requests). Legacy name `page` still works with a deprecation warning.
-- `to_markdown(val)` — custom markdown serializer
-
-If the route returns an `HTTP.Response` directly, it passes through unchanged.
-"""
 # A recording is public: it renders for the public audience, holds no private
 # page, and refuses private markup rendered before it.
 function _record_public(f, record_dir, save_path, val)
@@ -17051,89 +17039,6 @@ _save_recording(record_dir, path, resp; kwargs...) =
     save_response(record_dir, path, _check_public(resp, "the recording of $path"); kwargs...)
 _save_markdown_recording(record_dir, path, val) =
     _save_recording(record_dir, "/md" * path, markdown_response(to_markdown_string(val)); ext=".md")
-
-function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing, record_base::String="")
-    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
-    # Markdown as blocks, each part and then the value's own answer, which is
-    # what a streamed read gets; otherwise as the vector they are.
-    if val isa _KeptAnswer
-        _kept_markdown_read(req) &&
-            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
-                _resolve_response(obj, req, value; record_base)
-            end
-        val = Any[_checked_kept(val)...]
-    end
-    _private_page(req, val) && return _private_page_response()
-    val = _glossary_answer(_built_answer(req, val))
-    # Pre-finalized values (a route handler returning an `HTTP.Response`
-    # or a `MIMEResponse` escape hatch for non-HTML bodies) bypass the
-    # `__page__` wrap entirely — adding `<html>…</html>` around raw JS
-    # / JSON / CSS bytes would break the Content-Type contract. Dispatch
-    # on `_finalized_response`: the method on bare values returns
-    # `nothing` so we fall through to the regular pipeline.
-    let finalized = _finalized_response(val)
-        if !isnothing(finalized)
-            # A static export has no value to transform here; refuse rather
-            # than hand back live markup.
-            isnothing(static_export(req)) ||
-                throw(StaticExportRefused(req, finalized))
-            _record_public(record_dir, save_path, val) do
-                recorded = _finalized_response(val)
-                isnothing(recorded) ||
-                    _save_typed_response(record_dir, save_path, _check_public(recorded, "the recording of $save_path"))
-            end
-            return finalized
-        end
-    end
-
-    # Recording for the regular HTML pipeline. Mirrors the runtime branches
-    # below (markdown / HX-fragment / wrapped page) so the on-disk shape
-    # matches what a live request would produce.
-    _record_public(record_dir, save_path, val) do
-        wrapper = _page_wrapper(obj)
-        if wants_markdown(req)
-            _save_markdown_recording(record_dir, save_path, val)
-        elseif _hx_partial_swap(req)
-            _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
-        elseif !isnothing(wrapper)
-            _save_recording(record_dir, save_path, to_response(static_transform(_apply_page(obj, wrapper, _html_value(val)); record_base)))
-        else
-            _save_recording(record_dir, save_path, to_response(static_transform(val; record_base)))
-        end
-    end
-
-    # Error filter: keep only data-error nodes (applied before markdown/rich)
-    if wants_errors(req)
-        val = filter_errors(val)
-        isnothing(val) && return markdown_response("(no errors)")
-    end
-
-    # Markdown mode
-    if wants_markdown(req)
-        if hasproperty(obj, :to_markdown)
-            return to_response(getproperty(obj, :to_markdown)(val))
-        else
-            return markdown_response(to_markdown_string(_numbered_from(req, val)))
-        end
-    end
-
-    # HTMX fragment or no page wrapper defined → return as-is. A single-object
-    # chain is the root's own, so `_page_chain_skip` drops it for every swap
-    # made from inside this mount — the same answer `_hx_partial_swap(req)`
-    # gives — while still honouring an explicit `?__chrome__=` override in
-    # either direction.
-    wrapper = _page_wrapper(obj)
-    (isnothing(wrapper) || isempty(_page_chain_to_apply(Any[obj], req; root=obj))) &&
-        return to_response(_prepared_response_value(req, val))
-
-    # Full page wrap for direct browser navigation. Normalize first so
-    # `__page__` receives the same renderable the HX branch above sent —
-    # otherwise a plain value reaches the wrapper as a bare Node child and
-    # renders as `show(::MIME"text/plain")` text in full-page mode while
-    # rendering structurally over HX.
-    to_response(_prepared_response_value(req,
-        _apply_page(obj, wrapper, _html_value(val))))
-end
 
 # For URL paths whose only `{x}` placeholders are at the very end (the
 # common single-route case), this is equivalent to "count the fixed
@@ -20374,13 +20279,11 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # A result a numbered document fetched renders as it asked
             # (`_with_result_numbers`).
             page_chain = is_included ?
-                _collect_page_chain(root, chain, req, root_segs) : nothing
+                _collect_page_chain(root, chain, req, root_segs) : Any[leaf]
             answer(@nospecialize(value)) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
                     _with_result_numbers(req) do
-                        is_included ?
-                            _resolve_response_nested(page_chain, req, value;
-                                                     root, record_dir, save_path, record_base) :
-                            _resolve_response(leaf, req, value; record_dir, save_path, record_base)
+                        _resolve_response(page_chain, req, value;
+                                          root, record_dir, save_path, record_base)
                     end
                 end, running)
             # The parts already went out: the returned value's answer follows them.
@@ -21170,24 +21073,40 @@ end
 _page_chain_to_apply(page_chain, req::HTTP.Request; root=nothing) =
     page_chain[(_page_chain_skip(page_chain, req; root) + 1):end]
 
-"""Like `_resolve_response`, but applies nested page wrappers (innermost first, then outward)."""
-function _resolve_response_nested(page_chain, req, val; root=nothing,
+"""
+    _resolve_response(page_chain, req, val; root, record_dir=nothing, save_path=nothing)
+
+Convert a route handler's return value to an HTTP response, automatically
+handling markdown, HTMX fragment, and full-page modes.
+
+`page_chain` holds the objects that wrap the answer in a page, outermost first
+([`_collect_page_chain`](@ref)); for a route of the root itself, the root.
+Convention-based properties on them:
+- `__page__(content)` — wraps fragment in full page (for direct browser requests). Legacy name `page` still works with a deprecation warning.
+- `to_markdown(val)` — custom markdown serializer, read from the innermost.
+
+If the route returns an `HTTP.Response` directly, it passes through unchanged.
+"""
+function _resolve_response(page_chain, req, val; root=nothing,
         record_dir=nothing, save_path=nothing, record_base::String="")
-    # Kept parts, as in `_resolve_response`.
+    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
+    # Markdown as blocks, each part and then the value's own answer, which is
+    # what a streamed read gets; otherwise as the vector they are.
     if val isa _KeptAnswer
         _kept_markdown_read(req) &&
             return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
-                _resolve_response_nested(page_chain, req, value; root, record_base)
+                _resolve_response(page_chain, req, value; root, record_base)
             end
         val = Any[_checked_kept(val)...]
     end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
-    # Same finalized-value passthrough as `_resolve_response`. Routes
-    # inside `@include`d substructs (e.g. `PipelineRoutes.aov_runtime_js`
-    # returning `MIMEResponse("application/javascript", …)`) land here,
-    # not in the top-level resolver — without this dispatch the raw body
-    # would get wrapped in `__page__` and served with text/html.
+    # Pre-finalized values (a route handler returning an `HTTP.Response`
+    # or a `MIMEResponse` escape hatch for non-HTML bodies) bypass the
+    # `__page__` wrap entirely — adding `<html>…</html>` around raw JS
+    # / JSON / CSS bytes would break the Content-Type contract. Dispatch
+    # on `_finalized_response`: the method on bare values returns
+    # `nothing` so we fall through to the regular pipeline.
     let finalized = _finalized_response(val)
         if !isnothing(finalized)
             # A static export has no value to transform here; refuse rather
@@ -21202,49 +21121,49 @@ function _resolve_response_nested(page_chain, req, val; root=nothing,
             return finalized
         end
     end
-    if wants_errors(req)
-        val = filter_errors(val)
-        isnothing(val) && return markdown_response("(no errors)")
-    end
-    # Same recording policy as `_resolve_response`: markdown / HX-fragment /
-    # full-page-wrapped, picked by the request header alone.
+
+    # Recording for the regular HTML pipeline. Mirrors the runtime branches
+    # below (markdown / HX-fragment / wrapped page) so the on-disk shape
+    # matches what a live request would produce. It comes before the error
+    # filter: an `?error` read is saved under the page's own path.
     _record_public(record_dir, save_path, val) do
         if wants_markdown(req)
             _save_markdown_recording(record_dir, save_path, val)
         elseif _hx_partial_swap(req)
             _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
         else
-            wrapped = _html_value(val)
-            for obj in reverse(page_chain)
-                wrapper = _page_wrapper(obj)
-                isnothing(wrapper) || (wrapped = _apply_page(obj, wrapper, wrapped))
-            end
-            _save_recording(record_dir, save_path, to_response(static_transform(wrapped; record_base)))
+            _save_recording(record_dir, save_path, to_response(static_transform(_apply_pages(page_chain, val); record_base)))
         end
     end
+
+    # Error filter: keep only data-error nodes (applied before markdown/rich)
+    if wants_errors(req)
+        val = filter_errors(val)
+        isnothing(val) && return markdown_response("(no errors)")
+    end
+
     if wants_markdown(req)
-        # Use the innermost (last) struct for markdown, if any
         obj = isempty(page_chain) ? nothing : last(page_chain)
-        if !isnothing(obj) && hasproperty(obj, :to_markdown)
-            return to_response(getproperty(obj, :to_markdown)(val))
-        else
-            return markdown_response(to_markdown_string(_numbered_from(req, val)))
-        end
+        return hasproperty(obj, :to_markdown) ? to_response(getproperty(obj, :to_markdown)(val)) :
+            markdown_response(to_markdown_string(_numbered_from(req, val)))
     end
+
     # Which wrappers this response owes — the whole chain for a direct visit,
     # only the levels below the swap target for a partial swap, none when the
     # target's position cannot be established (`_page_chain_skip`).
     chain = _page_chain_to_apply(page_chain, req; root)
-    isempty(chain) && return to_response(_prepared_response_value(req, val))
-    # Apply page wrappers: innermost (last) wraps first, then each outer one.
-    # Normalized first, so a plain value renders the same structurally in
-    # full-page mode as the bare-fragment branch above already returns.
-    val = _html_value(val)
-    for obj in reverse(chain)
-        wrapper = _page_wrapper(obj)
-        isnothing(wrapper) || (val = _apply_page(obj, wrapper, val))
-    end
-    to_response(_prepared_response_value(req, val))
+    to_response(_prepared_response_value(req, _apply_pages(chain, val)))
+end
+
+# `val` in the page wrappers of `chain`, innermost (last) first; `val` itself
+# when none has one. Normalized before the first wrapper, so `__page__` gets the
+# renderable a bare fragment answers: a plain value would reach it as a Node
+# child and render as `show(::MIME"text/plain")` text.
+function _apply_pages(chain, val)
+    pages = [(obj, wrapper) for (obj, wrapper) in ((obj, _page_wrapper(obj)) for obj in reverse(chain))
+             if !isnothing(wrapper)]
+    isempty(pages) && return val
+    foldl((content, (obj, wrapper)) -> _apply_page(obj, wrapper, content), pages; init=_html_value(val))
 end
 
 # Register routes from a nested @include struct with chained property access through the parent.
@@ -21918,17 +21837,12 @@ function _precompile_route_render_types(result, declared)
     length(types) <= 4 ? types : Type[]
 end
 
-# These are the two branches of answer(value) in _register_route_handler.
-# The common case is a live request with recording disabled.
-function _precompile_route_render(root, owner, request, result)
+# answer(value) in _register_route_handler. The common case is a live request
+# with recording disabled.
+function _precompile_route_render(root, request, result)
     isconcretetype(result) || return false
-    if owner === root
-        K = @NamedTuple{record_dir::Nothing, save_path::Nothing, record_base::String}
-        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), owner, request, result})
-    else
-        K = @NamedTuple{root::root, record_dir::Nothing, save_path::Nothing, record_base::String}
-        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response_nested), Vector{Any}, request, result})
-    end
+    K = @NamedTuple{root::root, record_dir::Nothing, save_path::Nothing, record_base::String}
+    Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), Vector{Any}, request, result})
 end
 
 # DynamicObjects compiles the property call that _materialize_route makes; the
@@ -21964,7 +21878,7 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     for request in requests
         ok |= Base.precompile(Tuple{typeof(_extract_args), Type{owner}, Val{nm}, V, request, Int, Int})
         for R in render_types
-            ok |= _precompile_route_render(root, owner, request, R)
+            ok |= _precompile_route_render(root, request, R)
         end
     end
     ok
