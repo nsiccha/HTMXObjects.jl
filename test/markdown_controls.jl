@@ -15,19 +15,19 @@
         "hx-post=\"/toggle\" hx-target=\"closest tr\">ineligible</button>"
 
     # Every toggle state, on a button and on any other element.
-    @test md(h.p(h.button("Mute"; aria_pressed="mixed"))) == " Mute (mixed)\n\n"
-    @test md(h.p(h.button("Mute"; aria_pressed=true))) == " Mute (pressed)\n\n"
+    @test md(h.p(h.button("Mute"; aria_pressed="mixed"))) == "Mute (mixed)\n\n"
+    @test md(h.p(h.button("Mute"; aria_pressed=true))) == "Mute (pressed)\n\n"
     @test md(h.p(h.button("Autosave"; role="switch", aria_checked="true"))) ==
-        " Autosave (checked)\n\n"
+        "Autosave (checked)\n\n"
     @test md(h.ul(h.li("Bold"; role="menuitemcheckbox", aria_checked="false"))) ==
         "- Bold (not checked)\n"
     # The label keeps its markup, minus any chrome inside it.
     @test md(h.p(h.button(h.strong("Mute"), h.input(type="hidden", value="x"); aria_pressed="false"))) ==
-        " **Mute** (not pressed)\n\n"
+        "**Mute** (not pressed)\n\n"
     # A state attribute outside the ARIA values is no toggle: the button is dropped.
     @test md(h.p("keep", h.button("X"; aria_pressed="undefined"))) == "keep\n\n"
     # A toggle that is also a labelled control states its state.
-    @test md(h.p(h.button("On"; aria_pressed="true", data_htmxo_label=""))) == " On (pressed)\n\n"
+    @test md(h.p(h.button("On"; aria_pressed="true", data_htmxo_label=""))) == "On (pressed)\n\n"
 
     # A select shows its chosen option, not every option in a row.
     options = (h.option("Food"; value="f"), h.option("Travel"; value="t", selected=true),

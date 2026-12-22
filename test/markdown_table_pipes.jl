@@ -43,5 +43,5 @@
         @test html(md) == html(src)
     end
     @test to_markdown_string(render_markdown(cell("`a\\|b`"); rules=MarkdownRule[])) ==
-        "| a |\n| --- |\n| `a\\|b` |\n\n"
+        "| a |\n| :-- |\n| `a\\|b` |\n\n"
 end

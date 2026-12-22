@@ -4739,17 +4739,18 @@ reader who is not making a report.
 """
 page_report() = _REPORT[]
 
-_with_report(f, ::Nothing) = f()
+_with_report(f, ::Nothing) = _with_cell_align(f)
 # A report's Markdown leaves out the `---` line HTMX.jl writes before a plain
 # `<section>` or `<article>` for a Markdown reader: Pandoc reads it as a
 # horizontal rule, so a `pdf_report` PDF would draw a line the page does not
 # have. Every other Markdown keeps it, `report=false` inside a report included.
 # Reports also keep grouped headers and cell spans as Pandoc grid tables;
 # ordinary Markdown uses the flattened pipe tables that GFM understands.
+# Either kind marks its tables' columns as the page aligns them.
 _with_report(f, report::Bool) =
     HTMX.with_markdown_seams(!report) do
         HTMX.with_markdown_grid_tables(report) do
-            ScopedValues.with(f, _REPORT => report)
+            ScopedValues.with(() -> _with_cell_align(f), _REPORT => report)
         end
     end
 
@@ -6932,13 +6933,17 @@ _semantic_table_cell(value) =
     replace(replace(strip(string(value)), r"\s*\n\s*" => "<br>"), "|" => "\\|")
 _semantic_table_cell(value::AbstractFloat) = format_number(value)
 _semantic_table_cell(::Union{Nothing,Missing}) = format_number(nothing)
+# The separator marks a column of numbers right-aligned, as `render_table`
+# aligns it on the page.
+_semantic_table_rule(column) =
+    isempty(column) || any(_render_shows_text, column) ? " --- |" : " --: |"
 
 function Base.show(io::IO, mime::MIME"text/markdown", table::SemanticTable)
     cells = _semantic_table_columns(table.source)
     isnothing(cells) && return _semantic_show_leaf(io, mime, table.source)
     names, columns = cells
     print(io, "| ", join(map(_semantic_table_cell, names), " | "), " |\n")
-    print(io, "|", repeat(" --- |", length(names)), "\n")
+    println(io, "|", join(map(_semantic_table_rule, columns)))
     for row in eachindex(first(columns))
         print(io, "| ",
             join((_semantic_table_cell(column[row]) for column in columns), " | "), " |\n")
@@ -25124,7 +25129,14 @@ A hand-built cell that sets its own alignment (`data-htmxo-align`, an inline
 spanning columns is left as it is. Without `align`, a column of number cells
 ([`number_cell`](@ref), floats, [`IntervalEstimate`](@ref), group sums) is
 right-aligned, header included; `align = :left` keeps such a column at the
-left. Markdown, CSV and search are unchanged.
+left. CSV and search are unchanged.
+
+The table's Markdown marks its columns the same way (`--:` right, `:-:`
+centered, `:--` left), in `?plain` answers, [`to_markdown_string`](@ref) and
+[`pdf_report`](@ref), whose PDF aligns them as the page does. A Markdown column
+has one alignment: a column whose cells differ (a text `n/a` among numbers) has
+no mark and is left-aligned. A bare `repr("text/markdown", table)` marks only
+the alignment HTML itself states.
 
 # How its numbers are written: `digits`, `sigdigits`, `percent`
 
@@ -25409,13 +25421,39 @@ const _ALIGN_ATTR = Symbol("data-htmxo-align")
 _cell_span(cell::Node) = max(something(tryparse(Int, string(get(HTMX.attrs(cell), :colspan, "1"))), 1), 1)
 _is_cell(x) = x isa Node && HTMX.tag(x) in (:td, :th)
 
+const _ALIGN_CLASS = r"(?:^|\s)u-text-(left|center|right)(?:\s|$)"
+
 # A cell that already says how it is aligned keeps it.
 function _cell_aligned(cell::Node)
     a = HTMX.attrs(cell)
     (haskey(a, _ALIGN_ATTR) || haskey(a, :align)) && return true
     occursin("text-align", string(get(a, :style, ""))) && return true
-    occursin(r"(^|\s)u-text-(left|center|right)(\s|$)", string(get(a, :class, "")))
+    occursin(_ALIGN_CLASS, string(get(a, :class, "")))
 end
+
+# A cell's alignment on the page, for the marks of its table's Markdown
+# (`HTMX.with_markdown_cell_align`), in the order the page's rules win: an
+# inline `text-align`, which HTMX reads itself, then `data-htmxo-align`, a
+# number cell, a `u-text-*` class, and an `align` attribute, HTMX's again.
+# A column header states none: Markdown would align a column of plain text with
+# it, while on the page (`header_align`) those cells stay at the left. A row
+# header is a cell of its column.
+function _markdown_cell_align(cell::Node)
+    a = HTMX.attrs(cell)
+    isempty(a) && return nothing
+    HTMX.tag(cell) === :th && string(get(a, :scope, "")) != "row" && return nothing
+    occursin("text-align", string(get(a, :style, ""))) && return nothing
+    align = string(get(a, _ALIGN_ATTR, ""))
+    align in ("left", "center", "right") && return Symbol(align)
+    haskey(a, Symbol("data-htmxo-number")) && return :right
+    m = match(_ALIGN_CLASS, string(get(a, :class, "")))
+    isnothing(m) ? nothing : Symbol(m[1])
+end
+# Every Markdown HTMXObjects writes runs inside this: answers, reports and
+# `to_markdown_string` through `_with_report`, and a table whose Markdown is
+# written when it is built through `_table_markdown`.
+_with_cell_align(f) = HTMX.with_markdown_cell_align(f, _markdown_cell_align)
+_table_markdown(table) = _with_cell_align(() -> repr("text/markdown", table))
 
 _with_align(node::Node, align::Symbol) =
     Node(HTMX.tag(node), merge(copy(HTMX.attrs(node)), Dict{Symbol,Any}(_ALIGN_ATTR => String(align))),
@@ -31492,7 +31530,7 @@ function sortable_table(headers, rows;
         # Eager tables export the live leaves. Lazy tables also need the values
         # that have not been requested by the browser yet.
         stored = _column_groups.lazy && download ? (_group_export_store(_column_groups.rows),) : ()
-        h.div(; class="table-wrap")(html_only(table_node), stored..., markdown_only(repr("text/markdown", flat_table)))
+        h.div(; class="table-wrap")(html_only(table_node), stored..., markdown_only(_table_markdown(flat_table)))
     elseif isnothing(grouped) && isempty(hidden) && isempty(divided)
         h.div(; class="table-wrap")(table_node)
     else
@@ -31505,7 +31543,7 @@ function sortable_table(headers, rows;
         flat_rows = isempty(hidden) ? body_rows : Any[_row_columns_dropped(r, hidden) for r in body_rows]
         flat_table = h.table(h.thead(h.tr(flat_headers)), h.tbody(flat_rows))
         h.div(; class="table-wrap")(html_only(table_node),
-            markdown_only(repr("text/markdown", flat_table)))
+            markdown_only(_table_markdown(flat_table)))
     end
 
     fname = something(download_filename, isnothing(id) ? "table.csv" : id * ".csv")

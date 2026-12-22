@@ -991,6 +991,59 @@ end
     end
 end
 
+@testitem "pdf_report aligns a table's columns as the page does" tags=[:quarto] setup=[PDFTextGeometry] begin
+    if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
+        @test_skip true
+    elseif !PDFTextGeometry.has_bbox()
+        @test_skip "Poppler -bbox reads where each word is"
+    else
+        using HTMXObjects
+
+        # Text, a number column, a centered one and numbers kept at the left,
+        # each value a word of its own, with the lengths that show an edge.
+        # `t` prefixes the values so that the three tables stay apart.
+        texts(t) = ["$(t)a", "$(t)bbbbbbbb", "$(t)cccc"]
+        data(t) = (label=texts(t), amount=[1.5, 10250.25, 33.75], mid=["$(t)m", "$(t)mmmmmmm", "$(t)mmm"], left=[2.5, 20350.5, 44.25])
+        columns = ["label" => "Label", "amount" => "Amount", "mid" => ColumnSpec("Mid"; align=:center),
+                   "left" => ColumnSpec("Kept"; align=:left)]
+        # Wide enough to be sized: Pandoc gives a row over 72 characters equal shares.
+        wide = sortable_table(["Long", "Share"], [h.tr(h.td("w$i " * "word "^k), number_cell(v)) for (i, k, v) in
+            ((1, 40, 0.5), (2, 3, 1234.5), (3, 25, 77.25))])
+        spans = h.table(h.thead(h.tr(h.th("Model"; rowspan=2), h.th("Time"; colspan=2)), h.tr(h.th("Primal"), h.th("Gradient"))),
+            h.tbody(h.tr(h.td("ga"), number_cell(3.5), number_cell(4.5)), h.tr(h.td("gbbbbbbbbbb"), number_cell(30150.5), number_cell(40150.5))))
+        page = h.article(render_table(data("p"); columns),
+            render_table(data("c"); columns, caption=CaptionSpec(; title="Scores", short="Captioned."), id="scores"),
+            wide, spans)
+        mktempdir() do dir
+            out = joinpath(dir, "aligned.pdf")
+            @test pdf_report(page, out; title="Aligned", lang="en-GB") == out
+            words = [(; left=parse(Float64, m[1]), right=parse(Float64, m[2]), word=m[3]) for m in
+                     eachmatch(r"<word xMin=\"([\d.]+)\" yMin=\"[\d.]+\" xMax=\"([\d.]+)\"[^>]*>([^<]*)</word>",
+                               read(`pdftotext -enc UTF-8 -bbox $out -`, String))]
+            at(word, n=1) = filter(w -> w.word == word, words)[n]
+            same(xs) = maximum(xs) - minimum(xs) < 0.5
+            middle(w) = (w.left + w.right) / 2
+            number(x) = string(only(HTMXObjects.HTMX.children(number_cell(x))))
+            for (n, t) in enumerate(("p", "c"))
+                # Text starts at its column's left edge, numbers end at its
+                # right edge, headers with them.
+                @test same([w.left for w in (at("Label", n), at.(texts(t))...)])
+                @test same([w.right for w in (at("Amount", n), at.(number.((1.5, 10250.25, 33.75)), n)...)])
+                @test same(middle.((at("Mid", n), at.(("$(t)m", "$(t)mmmmmmm", "$(t)mmm"))...)))
+                @test same([w.left for w in (at("Kept", n), at.(number.((2.5, 20350.5, 44.25)), n)...)])
+            end
+            @test same([w.left for w in at.(("Long", "w1", "w2", "w3"))])
+            @test same([w.right for w in at.(("Share", number.((0.5, 1234.5, 77.25))...))])
+            # A grid table's columns, below a header over two of them.
+            @test same([w.left for w in at.(("Model", "ga", "gbbbbbbbbbb"))])
+            @test same([w.right for w in at.(("Primal", number.((3.5, 30150.5))...))])
+            @test same([w.right for w in at.(("Gradient", number.((4.5, 40150.5))...))])
+            # A captioned table stays centered on the page (A4, 595.28 pt wide).
+            @test isapprox((at("Label", 2).left + at(number(20350.5), 2).right) / 2, 595.28 / 2; atol=1)
+        end
+    end
+end
+
 @testitem "A report marks the caption of a figure Quarto does not float" tags=[:unit] begin
     using HTMXObjects
 

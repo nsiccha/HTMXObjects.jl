@@ -293,7 +293,7 @@ end
             key=x -> x.id, master=x -> h.tr(h.td(x.name), number_cell(x.amount)),
             detail=x -> h.p(x.name), id="precompile-table")
         repr(MIME"text/html"(), table)
-        repr(MIME"text/markdown"(), table)
+        _table_markdown(table)
         try
             surface = semantic_app(_PrecompileSurface())
             for runtime in (:inline, :linked)

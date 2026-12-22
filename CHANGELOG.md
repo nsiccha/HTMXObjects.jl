@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.316
+
+- A table's Markdown marks how its columns are aligned (`--:` right, `:-:`
+  centered, `:--` left), and a `pdf_report` PDF aligns them as the page does:
+  number columns and `ColumnSpec(align=:right)` at the right, text at the left.
+  Before, the PDF centered every cell of a captioned table and put the numbers
+  of any other table at the left. This changes the separator line of such tables
+  in `?plain` answers and `to_markdown_string`; a table without alignment is
+  written as before, except that `render_markdown` states one for every column
+  (`:--` where the source has none). Needs HTMX 1.4.13.
 
 - A docstring on one line of a `@param begin … end` or `@header begin … end`
   block documents that input. Before, the line was dropped and the input did not
