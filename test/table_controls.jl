@@ -145,6 +145,12 @@ end
             # A linked branch: a separate ▸ button precedes the link.
             (; key="b2", label=h.a("205"; href="#"), children=[leaf("l4", "206")])]
         tables(prefix) = (flat(prefix * "flat", short_flat), tree(prefix * "tree", short_tree))
+        # A branch whose label is a button that wraps, with a control beside it:
+        # ⓘ after it, or ▸ before it (`detail_toggle=:label`).
+        wrapping(id, detail_toggle) = master_detail_table(headers, [(; key="b1", label=long, children=[leaf("l1", "202")])];
+            key=x -> id * x.key, master=x -> (h.td(x.label), ntuple(_ -> wide, 7)...), children=x -> x.children,
+            detail=x -> h.p("d"), initially_open=true, id, detail_toggle)
+        wrapped(prefix) = (wrapping(prefix * "after", :button), wrapping(prefix * "before", :label))
         driver = h.script(Raw(raw"""
             window.addEventListener('load', function() {
                 const out = document.body.dataset;
@@ -171,6 +177,27 @@ end
                     }
                     return [rows, split, multiline];
                 };
+                // How far a branch row's controls reach past its first cell's
+                // content box, in hundredths of a pixel, and whether each is
+                // what a click on its middle hits.
+                const beside = id => {
+                    const cell = document.querySelector('#' + id + ' > tr[data-htmxo-level="1"]').cells[0];
+                    const style = getComputedStyle(cell), box = cell.getBoundingClientRect();
+                    const buttons = Array.from(cell.querySelectorAll('button'));
+                    cell.scrollIntoView({block: 'center'});
+                    return [buttons.length, Math.round(100 * Math.max(...buttons.map(b => b.getBoundingClientRect().right)) -
+                        100 * (box.right - parseFloat(style.paddingRight))), buttons.filter(b => {
+                            const r = b.getBoundingClientRect();
+                            return b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+                        }).length];
+                };
+                for (const id of ['after', 'before']) {
+                    [out[id + 'Controls'], out[id + 'Past'], out[id + 'Hit']] = beside(id);
+                    [, out[id + 'Split'], out[id + 'Multiline']] = measure(id);
+                    // Positive control: without the room kept free, the label
+                    // button takes the whole cell and pushes its neighbour out.
+                    out[id + 'ControlPast'] = beside('c-' + id)[1];
+                }
                 [out.flatRows, out.flatSplit] = measure('flat');
                 [out.treeRows, out.treeSplit] = measure('tree');
                 [, out.flatLongSplit, out.flatLongMultiline] = measure('flatlong');
@@ -189,7 +216,14 @@ end
             # automatic crowding relief otherwise gives its controls room.
             h.style(Raw(".container :is(td, th) { padding-inline: var(--pico-spacing); }")),
             h.style(Raw(".unglued :is(td, th), .unglued :is(td, th) * { text-wrap-mode: wrap !important; }")),
-            h.div(; class="unglued")(tables("c-")...), driver)
+            # Unglued and without the room a label button keeps free.
+            h.div(; class="unglued unreserved")(tables("c-")...),
+            wrapped("")...,
+            h.style(Raw(".unreserved :is(td, th) button { inline-size: auto !important; } " *
+                ".unreserved :is(td, th) > button[data-htmxo-detail-toggle] { margin: 0 0 0 .5em !important; } " *
+                ".unreserved :is(td, th) > button[data-htmxo-tree-toggle] { margin: 0 .35em 0 0 !important; } " *
+                ".unreserved [data-htmxo-label] { margin: 0 !important; }")),
+            h.div(; class="unreserved")(wrapped("c-")...), driver)
         dom = mktempdir() do directory
             copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
             fixture = joinpath(directory, "page.html")
@@ -200,8 +234,14 @@ end
             profile = joinpath(directory, "profile")
             dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1000 --virtual-time-budget=2000 --dump-dom --user-data-dir=$profile file://$fixture`)
         end
-        attr(name) = parse(Int, match(Regex("data-$name=\"(\\d+)\""), dom)[1])
+        attr(name) = parse(Int, match(Regex("data-$name=\"(-?\\d+)\""), dom)[1])
         @test contains(dom, "data-done=\"1\"")
+        for id in ("after", "before")
+            @test attr("$id-controls") == 2 && attr("$id-hit") == 2
+            @test attr("$id-split") == 0 && attr("$id-multiline") == 1
+            @test attr("$id-past") <= 5
+            @test attr("$id-control-past") > 500
+        end
         @test attr("flat-rows") == 12 && attr("tree-rows") == 5
         @test attr("flat-split") == 0
         @test attr("tree-split") == 0
