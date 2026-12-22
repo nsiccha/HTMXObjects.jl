@@ -105,10 +105,10 @@ end
     # Text among numbers: the page aligns each cell, a Markdown column has no mark.
     @test rule(sortable_table(["A"], [h.tr(number_cell(1.5)), h.tr(h.td("n/a"))])) == "| --- |"
     # `header_align` moves the headers only: the text below stays at the left.
-    @test rule(render_table(numbers; columns=["model" => "Model", "time" => "Time"], header_align=:center)) == "| --- | --: |"
+    @test rule(render_table(numbers; columns=["model" => "Model", "time" => "Time"], header_align=:center)) == "| --- | --: | --: |"
     # A row header is a cell of its column.
     @test rule(render_table(numbers; columns=["model" => ColumnSpec("Model"; align=:right), "time" => "Time"], row_header=true)) ==
-        "| --: | --: |"
+        "| --: | --: | --: |"
     # What a hand-built cell says, in the order the page's rules win.
     cell(; kw...) = rule(h.table(h.thead(h.tr(h.th("A"))), h.tbody(h.tr(h.td("1"; kw...)))))
     @test cell(; data_htmxo_align="left", data_htmxo_number="1") == "| :-- |"
