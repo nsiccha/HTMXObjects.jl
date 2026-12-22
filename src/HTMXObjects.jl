@@ -1977,6 +1977,37 @@ function _property_lhs_name(lhs::Expr)
     nothing
 end
 
+# The properties a struct body assigns, other than its routes, under any macros
+# (`@cached x = …`): `(; name, assignment, near)`, where `name` is `nothing` for
+# a left side that binds none and `near` is the ` (near file:line)` of a warning.
+function _property_assignments(struct_expr)
+    route_macros = _route_macros()
+    found = @NamedTuple{name::Union{Nothing,Symbol}, assignment::Expr, near::String}[]
+    near = ""
+    for arg in struct_expr.args[3].args
+        arg isa LineNumberNode && (near = " (near $(arg.file):$(arg.line))")
+        arg isa Expr || continue
+        Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros && continue
+        while Meta.isexpr(arg, :macrocall)
+            arg = arg.args[end]
+        end
+        Meta.isexpr(arg, :(=)) || continue
+        push!(found, (; name=_property_lhs_name(arg.args[1]), assignment=arg, near))
+    end
+    found
+end
+
+# The `mount = child` that a struct body's `@include` wraps, under any other
+# macros; `nothing` for any other statement.
+function _include_assignment(arg)
+    while Meta.isexpr(arg, :macrocall) && arg.args[1] != Symbol("@include")
+        arg = arg.args[end]
+    end
+    Meta.isexpr(arg, :macrocall) || return nothing
+    inner = arg.args[end]
+    Meta.isexpr(inner, :(=)) ? inner : nothing
+end
+
 # Return-annotated route definitions have an outer `::ReturnType` around the
 # call-form LHS. Keep that annotation intact for DynamicObjects descriptor
 # inference while route-specific transforms work on the inner call.
@@ -2021,28 +2052,9 @@ is not flagged). The warning includes `file:line` from the nearest
 `LineNumberNode` so the fix is mechanical.
 """
 function _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
-    body = struct_expr.args[3]
-    route_macros = _route_macros()
-    lnn = nothing
-    for arg in body.args
-        if arg isa LineNumberNode
-            lnn = arg
-            continue
-        end
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        name = _property_lhs_name(inner.args[1])
-        if name === legacy
-            loc = isnothing(lnn) ? "" : " (near $(lnn.file):$(lnn.line))"
-            @warn "Deprecated: `$legacy` is a legacy framework property name — rename to `$replacement`$loc. The legacy name still works but will be emitted as a warning on every macro expansion."
-        end
+    for (; name, near) in _property_assignments(struct_expr)
+        name === legacy &&
+            @warn "Deprecated: `$legacy` is a legacy framework property name — rename to `$replacement`$near. The legacy name still works but will be emitted as a warning on every macro expansion."
     end
     struct_expr
 end
@@ -2145,29 +2157,11 @@ adds this line automatically when no `__req__` is declared, so an explicit
 declaration is redundant noise.
 """
 function _warn_redundant_req_decl!(struct_expr)
-    body = struct_expr.args[3]
-    route_macros = _route_macros()
-    lnn = nothing
-    for arg in body.args
-        if arg isa LineNumberNode
-            lnn = arg
-            continue
-        end
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
+    for (; assignment, near) in _property_assignments(struct_expr)
+        lhs, rhs = assignment.args
         lhs === :__req__ || continue
-        rhs = inner.args[2]
         rhs === :nothing || (rhs isa QuoteNode && rhs.value === nothing) || continue
-        loc = isnothing(lnn) ? "" : " (near $(lnn.file):$(lnn.line))"
-        @warn "Redundant: `__req__ = nothing` is injected automatically by `@htmx` — remove this line$loc."
+        @warn "Redundant: `__req__ = nothing` is injected automatically by `@htmx` — remove this line$near."
     end
     struct_expr
 end
@@ -2273,57 +2267,26 @@ The legacy short names `req` / `appdata` are no longer recognised.
 """
 function _inject_dunder_props!(struct_expr)
     body = struct_expr.args[3]
-    route_macros = _route_macros()
-    has_req = false
-    has_param_request = false
-    has_appdata = false
-    has_parent = false
-    has_prefix = false
-    has_mount_step = false
-    has_route = false
-    has_on_error = false
-    has_error_texts = false
-    for arg in body.args
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        name = _property_lhs_name(inner.args[1])
-        name === :__req__      && (has_req = true)
-        name === :__param_request__ && (has_param_request = true)
-        name === :__appdata__  && (has_appdata = true)
-        name === :__parent__   && (has_parent = true)
-        name === :__prefix__   && (has_prefix = true)
-        name === :__mount_step__ && (has_mount_step = true)
-        name === :__route__    && (has_route = true)
-        name === :__on_error__ && (has_on_error = true)
-        name === :__error_texts__ && (has_error_texts = true)
-    end
-    prepend = Any[]
-    has_parent   || push!(prepend, :(__parent__ = nothing))
-    has_mount_step || push!(prepend, :(__mount_step__ = nothing))
-    # A root's prefix is where `route!` mounted its type (`_route_mount_prefix`).
-    has_prefix   || push!(prepend, :(__prefix__ =
-        $(GlobalRef(@__MODULE__, :_mounted_prefix))(__parent__, __mount_step__,
-            $(_struct_type_name(struct_expr)))))
-    has_req      || push!(prepend, :(__req__      = isnothing(__parent__) ? nothing : __parent__.__req__))
-    has_param_request || push!(prepend, :(__param_request__ = isnothing(__parent__) ?
-        nothing : __parent__.__param_request__))
-    # `_param_request_of`, reading `__req__` by name so that DynamicObjects sees it.
-    push!(prepend, :(__param_sources__ = $(GlobalRef(@__MODULE__, :_held_param_sources))(
-        __parent__, isnothing(__req__) ? __param_request__ : __req__)))
-    has_appdata  || push!(prepend, :(__appdata__  = isnothing(__parent__) ? nothing : __parent__.__appdata__))
-    has_route    || push!(prepend, :(__route__    = isnothing(__parent__) ? "" : __parent__.__route__))
-    has_on_error || push!(prepend, :(__on_error__ = isnothing(__parent__) ? nothing : __parent__.__on_error__))
-    has_error_texts || push!(prepend, :(__error_texts__ = isnothing(__parent__) ? nothing : __parent__.__error_texts__))
-    if !isempty(prepend)
-        body.args = vcat(prepend, body.args)
-    end
+    declared = Set(name for (; name) in _property_assignments(struct_expr))
+    inherited(name, root) = :(isnothing(__parent__) ? $root : __parent__.$name)
+    defaults = (
+        :__parent__ => :nothing,
+        :__mount_step__ => :nothing,
+        # A root's prefix is where `route!` mounted its type (`_route_mount_prefix`).
+        :__prefix__ => :($(GlobalRef(@__MODULE__, :_mounted_prefix))(__parent__, __mount_step__,
+            $(_struct_type_name(struct_expr)))),
+        :__req__ => inherited(:__req__, :nothing),
+        :__param_request__ => inherited(:__param_request__, :nothing),
+        # `_param_request_of`, reading `__req__` by name so that DynamicObjects sees it.
+        :__param_sources__ => :($(GlobalRef(@__MODULE__, :_held_param_sources))(
+            __parent__, isnothing(__req__) ? __param_request__ : __req__)),
+        :__appdata__ => inherited(:__appdata__, :nothing),
+        :__route__ => inherited(:__route__, ""),
+        :__on_error__ => inherited(:__on_error__, :nothing),
+        :__error_texts__ => inherited(:__error_texts__, :nothing),
+    )
+    prepend!(body.args, Any[:($name = $default) for (name, default) in defaults
+                            if !(name in declared)])
     struct_expr
 end
 
@@ -2395,16 +2358,9 @@ function _find_include_externals(struct_expr)
     body = struct_expr.args[3]
     result = Tuple{Symbol, Any, Vector{Symbol}}[]
     for arg in body.args
-        arg isa Expr || continue
-        expr = arg
-        while Meta.isexpr(expr, :macrocall) && expr.args[1] != Symbol("@include")
-            expr = expr.args[end]
-        end
-        Meta.isexpr(expr, :macrocall) && expr.args[1] == Symbol("@include") || continue
-        inner = expr.args[end]
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
-        rhs = inner.args[2]
+        inner = _include_assignment(arg)
+        inner === nothing && continue
+        lhs, rhs = inner.args
         # The INDEXED form `@include mount(key::T) = Child(key)` is a short-form
         # function definition, and the parser wraps a short form's body in a
         # `begin` block carrying its LineNumberNode. The value form
@@ -2498,17 +2454,9 @@ Pre-process `@include` lines:
 function _convert_include_to_struct!(struct_expr)
     body = struct_expr.args[3]
     for (i, arg) in enumerate(body.args)
-        arg isa Expr || continue
-        # Walk through nested macrocall layers to find @include
-        expr = arg
-        while Meta.isexpr(expr, :macrocall) && expr.args[1] != Symbol("@include")
-            expr = expr.args[end]
-        end
-        Meta.isexpr(expr, :macrocall) && expr.args[1] == Symbol("@include") || continue
-        inner = expr.args[end]
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
-        rhs = inner.args[2]
+        inner = _include_assignment(arg)
+        inner === nothing && continue
+        lhs, rhs = inner.args
         prop_name, index_params, lhs_idx_exprs = if lhs isa Symbol
             (lhs, Symbol[], Any[])
         elseif Meta.isexpr(lhs, :call) && lhs.args[1] isa Symbol
@@ -3365,7 +3313,7 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     block
 end
 
-_route_macros() = Set([Symbol("@get"), Symbol("@post"), Symbol("@put"), Symbol("@patch"), Symbol("@delete"), Symbol("@ws"), Symbol("@sse")])
+_route_macros() = keys(_http_verbs)
 
 # Extract route property info from the struct body AST at macro expansion time.
 # Returns [(prop_name::Symbol, verb::Symbol, positional_params, kwargs_params), ...]
