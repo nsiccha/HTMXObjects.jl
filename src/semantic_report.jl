@@ -167,7 +167,7 @@ end
 # An input's value as its control shows it, or `nothing` for none to show.
 function _shown_value_text(obj, route, param, values)
     value = get(values, param.name, nothing)
-    if param.type isa Type && param.type <: Records
+    if _is_records_type(param.type)
         value isa Records || (value = getproperty(
             something(_param_declaring_object(obj, param.name), obj), param.name))
         return _shown_records_text(obj, route, value, values)

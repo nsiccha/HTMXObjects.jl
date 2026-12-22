@@ -16650,7 +16650,7 @@ function _show_error_cause(obj)
                 "__show_error_cause__ must be true or false, got ", repr(shown))))
             return shown
         end
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     false
 end
@@ -22432,7 +22432,8 @@ _nav_path(prefix::AbstractString) = isempty(prefix) ? "/" : String(prefix)
 _nav_prefix_arg(path::AbstractString) = String(strip(path, '/'))
 
 _nav_prefix(obj) = hasproperty(obj, :__prefix__) ? string(getproperty(obj, :__prefix__)) : ""
-_nav_parent(obj) = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
+# The object `obj` is mounted on, `nothing` at the root.
+_mount_parent(obj) = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
 
 # `:prediction_grid` -> "Prediction Grid". A deterministic fallback label, not a
 # guess at intent: a node's real prose is its docstring, carried as `doc`.
@@ -22636,7 +22637,7 @@ end
 # does.
 function _nav_identity(obj)
     T = typeof(obj)
-    parent = _nav_parent(obj)
+    parent = _mount_parent(obj)
     parent === nothing && return (; name=nameof(T), selection=NamedTuple[])
     ParentT = typeof(parent)
     _has_property_table(ParentT) ||
@@ -22663,10 +22664,10 @@ end
 
 function _nav_ancestors(obj)
     out = NamedTuple[]
-    node = _nav_parent(obj)
+    node = _mount_parent(obj)
     while node !== nothing
         pushfirst!(out, _nav_self(node))
-        node = _nav_parent(node)
+        node = _mount_parent(node)
     end
     out
 end
@@ -36538,8 +36539,7 @@ function _route_link_parents(self)
     parents = Any[]
     node = self
     for _ in 1:32
-        hasproperty(node, :__parent__) || break
-        node = getproperty(node, :__parent__)
+        node = _mount_parent(node)
         node === nothing && break
         pushfirst!(parents, typeof(node))
     end
@@ -36740,7 +36740,7 @@ All extra `kwargs` (e.g. `hx_get`, `hx_target`) are passed to the `<input>`.
 matches (see [`show_when_script`](@ref)).
 """
 linput(nv, placeholder=Long(nv); label=Long(nv), show_when=nothing, kwargs...) = begin
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         ainput(nv; placeholder, kwargs...);
@@ -36772,7 +36772,7 @@ one among many as [`choice_list`](@ref)'s searchable list.
 """
 sinput(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         h.select(_option_nodes(_option_records(options), value)...;
@@ -36792,7 +36792,7 @@ for [`sinput`](@ref). Extra `kwargs` go on the `<select>`.
 """
 sinput_custom(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, placeholder="Add custom…", kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     uid = string(hash(name), base=16)
     sel_id = "sinput_custom_sel_$(uid)"
     inp_id = "sinput_custom_inp_$(uid)"
@@ -36909,7 +36909,7 @@ A float `value` shows as its shortest round-trip text, as in [`ninput`](@ref).
 Extra `kwargs` go on the `<input>`.
 """
 rinput(nv; label=Long(nv), value=_avalue(nv, 50), min=0, max=100, step=1, show_when=nothing, kwargs...) = begin
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     value = _number_control_value(value)
     h.label(
         label,
@@ -36953,7 +36953,7 @@ ninput(nv; label=Long(nv), value=_avalue(nv, 0), min=nothing, max=nothing, step=
             "ninput: the domain gives the bounds and step; set them in number_domain(…) instead of min, max or step beside domain="))
         return _number_control(_aname(nv), label, number, value; show_when, kwargs...)
     end
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     num_attrs = filter(((_, v),) -> !isnothing(v), pairs((; min, max, step)))
     h.label(
         label,
@@ -37188,7 +37188,7 @@ function _number_control(name, label, domain::NumberDomain, value;
     else
         ()
     end
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     entry = h.span(field, unit...; class="htmxo-number-entry")
     h.label(label, h.span(entry, slider...; class="htmxo-number");
             data_htmxo_number=JSON.json(record), show_attrs...)
@@ -37223,7 +37223,7 @@ sends, or as the input's `@control` line says ([`semantic_app`](@ref)). Extra
 """
 cinput(nv; label=Long(nv), checked=_avalue(nv, false), switch=false, show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     check_attrs = checked ? (; checked="true") : (;)
     role_attrs = switch ? (; role="switch") : (;)
     h.label(
@@ -37240,7 +37240,7 @@ A labeled `<textarea>`. Extra `kwargs` go on the `<textarea>`.
 """
 tinput(nv; label=Long(nv), value=_avalue(nv, ""), placeholder=Long(nv), rows=3, show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         h.textarea(value; name, placeholder, rows, kwargs...);
@@ -37265,7 +37265,7 @@ keyboard chooses with the arrow keys.
 """
 radio_group(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     chosen = _option_wire_string(value)
     h.fieldset(
         h.legend(label),
@@ -37351,7 +37351,7 @@ choice_list(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing,
     entries = _choice_entries(_option_records(options))
     selected = isnothing(value) ? nothing : multiple ? _option_wire_string.(value) : _option_wire_string(value)
     _choice_list(_aname(nv), label, entries, selected; required, multiple, texts,
-                 attrs=isnothing(show_when) ? (;) : _show_when_attrs(show_when))
+                 attrs=_show_when_attrs(show_when))
 end
 
 _choice_entries(records) = [merge(option, (; value=_option_wire_string(option.value))) for option in records]
@@ -37404,7 +37404,7 @@ choice_list(nv, url::AbstractString; label=Long(nv), value=_avalue(nv), show_whe
         required::Bool=false, multiple::Bool=false, texts::ErrorTexts=_EN_ERROR_TEXTS) = begin
     chosen = _choice_entries(_chosen_records(value, multiple))
     _choice_list(_aname(nv), label, chosen, [option.value for option in chosen]; required, multiple,
-                 texts, url, attrs=isnothing(show_when) ? (;) : _show_when_attrs(show_when))
+                 texts, url, attrs=_show_when_attrs(show_when))
 end
 
 # The options `value` chooses, spelled as options are: none for `nothing` or
@@ -37467,8 +37467,7 @@ function _semantic_object_value(obj, param)
     current = obj
     while current !== nothing
         hasproperty(current, param.name) && return getproperty(current, param.name)
-        current = hasproperty(current, :__parent__) ?
-                  getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     _NO_DEFAULT
 end
@@ -37482,8 +37481,7 @@ function _semantic_source_object(obj, source)
                 property_name isa Symbol && hasproperty(current, property_name)
             return current
         end
-        current = hasproperty(current, :__parent__) ?
-                  getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     throw(ArgumentError(string(
         "semantic context source $(repr(source)) is not the mounted operation node ",
@@ -37581,7 +37579,7 @@ end
 # A list of records is not a value of its own (`Records`).
 _computed_default(param) = !param.required && param.default isa Union{Expr,Symbol,GlobalRef} &&
     !get(param, :literal_default, false) &&
-    param.source !== :path && !(param.type isa Type && param.type <: Records)
+    param.source !== :path && !_is_records_type(param.type)
 
 # Whether the request names this input. An explicit empty collection counts as
 # supplied, while a scalar blank takes its default, as `_lookup_param` reads it.
@@ -38628,7 +38626,7 @@ end
 
 function _semantic_default_control(control_obj, ControlT, param, label, value, values;
         radio_max::Int=_RADIO_MAX, presentation::Symbol=:auto, live::Bool=false)
-    param.type isa Type && param.type <: Records &&
+    _is_records_type(param.type) &&
         return _records_control(control_obj, ControlT, param, label, value; radio_max, live)
     input = (name=param.name, domain=get(param, :domain, nothing))
     # Keep the resolved domain's actual option objects alongside its selected
@@ -38743,7 +38741,7 @@ function _relevance_source(obj, name::Symbol)
     while current !== nothing
         condition = get(Base.invokelatest(_param_relevance, typeof(current)), name, nothing)
         condition === nothing || return (; object=current, condition)
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     nothing
 end
@@ -38970,7 +38968,7 @@ function _param_declaring_object(obj, name::Symbol)
     current = obj
     while current !== nothing
         _reflect_local_param(typeof(current), name) === nothing || return current
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     nothing
 end
@@ -39059,6 +39057,9 @@ _typed_control(::Type{<:AbstractVector{Upload}}, name, label, value, required_at
 _is_upload_type(T) = false
 _is_upload_type(::Type{Upload}) = true
 _is_upload_type(::Type{<:AbstractVector{Upload}}) = true
+
+# Whether a declared type is a list of records (`@param name::Records`).
+_is_records_type(T) = T isa Type && T <: Records
 
 _upload_param_names(route) = Symbol[param.name for param in route.params
     if param.source !== :path && _is_upload_type(param.type)]
@@ -39155,7 +39156,7 @@ end
 function _semantic_runtime_route(obj, route, param_cache=nothing)
     params = Any[route.params...]
     resolved_sources = Set{Symbol}()
-    parent = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
+    parent = _mount_parent(obj)
     while parent !== nothing
         ParentT = typeof(parent)
         for name in Base.invokelatest(_param_names, ParentT)
@@ -39197,7 +39198,7 @@ function _semantic_runtime_route(obj, route, param_cache=nothing)
                 push!(resolved_sources, name)
             end
         end
-        parent = hasproperty(parent, :__parent__) ? getproperty(parent, :__parent__) : nothing
+        parent = _mount_parent(parent)
     end
     runtime = Vector{_SemanticParam}(undef, length(params))
     for i in eachindex(params)
@@ -39356,8 +39357,11 @@ function _semantic_domain_reads(param, inputs)
     sort!(Symbol[name for name in closure if name in inputs])
 end
 
+# The htmx attribute that sends a request with `verb` (`:hx_get`).
+_hx_verb_attr(verb) = Symbol("hx_", lowercase(string(verb)))
+
 function _semantic_refresh_attrs(route, action, settings=(;); context_selector=nothing)
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     refresh_url = _operation_marker_url(string(action), "__htmxo_form")
     refresh_url = query_url(refresh_url; settings...)
     method_attrs = NamedTuple{(method_key,)}((refresh_url,))
@@ -39403,7 +39407,7 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
     refresh_url = _semantic_context_refreshable(route, param) ?
         _semantic_context_refresh_url(route, param, current, action, shared_names; radio_max, placed, heading, live) :
         nothing
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     # The help text under the control is drawn again alone when only it reads
     # the input that changed: the field, and the reader's place in it, stay.
     # Only the note's contents change, so its description id stays too. The
@@ -39411,7 +39415,7 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
     help = _semantic_help_dependencies(param)
     # A Records editor already refreshes its cards together on a check.
     explains = isnothing(refresh_url) || isnothing(help) ||
-               (param.type isa Type && param.type <: Records) ? Set{Symbol}() : help
+               _is_records_type(param.type) ? Set{Symbol}() : help
     # The group deliberately skips the control containing the edit, so the
     # note listens there directly when its text reads its own input.
     own = param.name in explains
@@ -39906,7 +39910,7 @@ function operation_form(obj, route::NamedTuple; values=(;),
     form_attrs = if navigate
         merge((; class=form_class), (; kwargs...), (; method="get", action))
     else
-        method_key = Symbol("hx_" * lowercase(string(route.verb)))
+        method_key = _hx_verb_attr(route.verb)
         method_attrs = NamedTuple{(method_key,)}((action,))
         target_attrs = isnothing(target_id) ? (;) : (; hx_target=target_id)
         swap_attrs = isnothing(target_id) ? (;) : (; hx_swap=swap)
@@ -40065,7 +40069,7 @@ function _semantic_action(spec, content, wiring, own_result, result_attrs=(;))
     _check_mounted_include_child(spec.mounted, route)
     action = _operation_form_action(route, spec.current,
                                     _operation_form_target(spec.mounted, route))
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     attrs = merge(_operation_submit_attributes(spec.operation_submit_attrs),
                   (; type="button"), NamedTuple{(method_key,)}((action,)), wiring)
     entry = spec.base_entry
@@ -40344,27 +40348,20 @@ end
 
 function _semantic_context_identity(obj, param)
     source_obj = _semantic_source_object(obj, param.context_source)
-    prefix = hasproperty(source_obj, :__prefix__) ?
-             _normalize_semantic_prefix(getproperty(source_obj, :__prefix__)) : ""
+    prefix = _normalize_semantic_prefix(_nav_prefix(source_obj))
     (param.context_source.type, prefix, param.context_source.property)
 end
 
 function _semantic_context_panel_id(obj)
-    prefix = hasproperty(obj, :__prefix__) ?
-             _normalize_semantic_prefix(getproperty(obj, :__prefix__)) : ""
+    prefix = _normalize_semantic_prefix(_nav_prefix(obj))
     token = lowercase(string(nameof(typeof(obj))) * "-" * prefix)
     token = strip(replace(token, r"[^a-z0-9]+" => "-"), '-')
     "htmxo-semantic-context-" * (isempty(token) ? "root" : token)
 end
 
 function _semantic_root(obj)
-    root = obj
-    while hasproperty(root, :__parent__)
-        parent = getproperty(root, :__parent__)
-        parent === nothing && break
-        root = parent
-    end
-    root
+    parent = _mount_parent(obj)
+    parent === nothing ? obj : _semantic_root(parent)
 end
 
 function _seed_semantic_root!(provider::RootProvider, root)
@@ -40375,10 +40372,8 @@ function _seed_semantic_root!(provider::RootProvider, root)
         registration = get(_registered_types, RootT, nothing)
         registration_prefix = isnothing(registration) ? "" : registration.prefix
         _request_prefix(req, registration_prefix)
-    elseif hasproperty(root, :__prefix__)
-        _normalize_semantic_prefix(getproperty(root, :__prefix__))
     else
-        ""
+        _normalize_semantic_prefix(_nav_prefix(root))
     end
     now = Float64(provider.factory.clock())
     _with_managed_root_releases(provider.factory) do released
@@ -40670,7 +40665,7 @@ function _semantic_follow_query(obj, route, current, names)
     for param in route.params
         param.source === :path && continue
         param.name in names || continue
-        if param.type isa Type && param.type <: Records
+        if _is_records_type(param.type)
             records = get(current, param.name, nothing)
             records isa Records || (records = _editor_records(
                 something(_param_declaring_object(obj, param.name), obj), param.name))
@@ -40710,8 +40705,7 @@ _semantic_address_input(param) = param.source !== :path &&
 # inputs and open tab under it (`first.rate`, `first.tab`): the browser decides,
 # since only it sees the whole page (`semantic_follow_script`, `tabset_script`).
 function _semantic_url_scope(obj)
-    prefix = hasproperty(obj, :__prefix__) ? getproperty(obj, :__prefix__) : ""
-    join(filter(!isempty, split(string(prefix), '/')), '.')
+    join(filter(!isempty, split(_nav_prefix(obj), '/')), '.')
 end
 
 # The query `target` with each parameter named under `scope` (`first.rate`)
@@ -41033,7 +41027,7 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
     # a list of records are inputs of its cards, not of the page.
     record_fields = Set{Symbol}()
     for spec in specs, param in spec.runtime_route.params
-        param.type isa Type && param.type <: Records || continue
+        _is_records_type(param.type) || continue
         union!(record_fields, _records_declared_fields(spec.mounted, param.name))
     end
     placed = Symbol[]
@@ -41778,6 +41772,7 @@ const _SHOW_WHEN_OPS = Dict{Function,String}(
 # so a layered class could never hide a labeled widget on a Pico page. Pico's
 # own `[hidden] { display: none !important }` and, without Pico, the browser's
 # `[hidden]` rule hide it on every shell.
+_show_when_attrs(::Nothing) = (;)
 function _show_when_attrs((field, op, value))
     op_name = get(_SHOW_WHEN_OPS, op, nothing)
     isnothing(op_name) && error("show_when: unsupported predicate $op; use ==, !=, startswith, or endswith")
