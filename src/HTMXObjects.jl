@@ -1856,6 +1856,10 @@ function _param_request_of(obj, snapshot)
     req === nothing ? snapshot : req
 end
 
+# What a `@param` of `obj` reads: that request's parameters, parsed once for
+# all of them.
+_param_sources_of(obj, snapshot) = _held_param_sources(obj, _param_request_of(obj, snapshot))
+
 # The request input `obj` answers: its live request, or in DynamicObjects'
 # worker process the snapshot it carries (`__param_request__`); `nothing`
 # outside any request. A helper that reads what the request submitted
@@ -2220,7 +2224,7 @@ _mount_prefix(prefix::AbstractString) = isempty(prefix) ? "" : "/" * prefix
     _inject_dunder_props!(struct_expr)
 
 Ensure that `@htmx` struct bodies always declare `__parent__`, `__mount_step__`,
-`__prefix__`, `__req__`, `__param_request__`, `__appdata__`, `__route__`, `__on_error__`, and
+`__prefix__`, `__req__`, `__param_request__`, `__param_sources__`, `__appdata__`, `__route__`, `__on_error__`, and
 `__error_texts__` as properties so route bodies can reference them and so the
 `__parent__` chain threads request context, appdata, the mount prefix, the
 per-request route URL, the error hook, and the error answers' texts down through
@@ -2230,6 +2234,8 @@ Defaults:
 - `__param_request__ = nothing` at the root, inherited by mounted children —
   request providers bind a serializable query/body snapshot for worker execution.
   A live request remains authoritative when a caller explicitly remounts it.
+- `__param_sources__` — that request's parameters, parsed at the first read and
+  shared by every `@param` of the mount chain (`_held_param_sources`).
 - `__parent__ = nothing` — set by `@include` desugar to point at the enclosing struct.
 - `__mount_step__ = nothing` — the PARENT-RELATIVE URL step this object is
   mounted at (`"/childname"`, `""` for an `:index` mount, or a step carrying
@@ -2311,6 +2317,9 @@ function _inject_dunder_props!(struct_expr)
     has_req      || push!(prepend, :(__req__      = isnothing(__parent__) ? nothing : __parent__.__req__))
     has_param_request || push!(prepend, :(__param_request__ = isnothing(__parent__) ?
         nothing : __parent__.__param_request__))
+    # `_param_request_of`, reading `__req__` by name so that DynamicObjects sees it.
+    push!(prepend, :(__param_sources__ = $(GlobalRef(@__MODULE__, :_held_param_sources))(
+        __parent__, isnothing(__req__) ? __param_request__ : __req__)))
     has_appdata  || push!(prepend, :(__appdata__  = isnothing(__parent__) ? nothing : __parent__.__appdata__))
     has_route    || push!(prepend, :(__route__    = isnothing(__parent__) ? "" : __parent__.__route__))
     has_on_error || push!(prepend, :(__on_error__ = isnothing(__parent__) ? nothing : __parent__.__on_error__))
@@ -2697,7 +2706,7 @@ _param_names(::Type) = ()
 
 Find `@param name::T = default` lines in a `@htmx` struct body and rewrite them
 to plain derived-property assignments that call
-`_extract_param(_param_request_of(__self__, __param_request__), ...)` at
+`_extract_param(_param_sources_of(__self__, __param_request__), ...)` at
 property-access time. The request-bound snapshot supplies the same input in
 a worker, where the live request is absent. A parameter
 with a matching `@options` declaration instead calls `_extract_option_param`
@@ -3087,7 +3096,7 @@ function _rewrite_param_line(expr, option_names=Set{Symbol}(), relevant_names=Se
     name_sym, type_expr = _split_param_lhs(lhs)
     name_sym === nothing && return nothing
     t = type_expr === nothing ? :nothing : type_expr
-    req_expr = :($(_param_request_of)(__self__, __param_request__))
+    req_expr = :($(_param_sources_of)(__self__, __param_request__))
     relevant = name_sym in relevant_names
     relevant && default_expr === nothing && throw(ArgumentError(string(
         "@htmx: `@param $name_sym` has a `@relevant` condition and no default; give it ",
@@ -12281,17 +12290,29 @@ _body_param_sources(req) = (_binding_params(bodyparams(req)), _binding_querypara
 _param_sources(req) =
     _reads_query_only(req.method) ? _query_param_sources(req) : _body_param_sources(req)
 
-# The same for a caller that may read no name at all: parsed at the first read,
-# so a body nothing reads cannot fail the request. `nothing` without a request.
+_param_sources(::Nothing) = nothing
+
+# The same, parsed at the first read and kept: a request is parsed once however
+# many names are read, and a body nothing reads cannot fail it. Its readers
+# share the parsed values, so none may change them: `_submitted_raw`
+# hands out copies, and a JSON value is decoded for each `@param`.
 mutable struct _LazyParamSources
-    const request::Union{Nothing,HTTP.Request}
-    parsed::Any
+    const request::Union{Nothing,HTTP.Request,_ParamRequest}
+    @atomic parsed::Any
 end
 _LazyParamSources(request) = _LazyParamSources(request, nothing)
 function _param_sources(lazy::_LazyParamSources)
-    lazy.request === nothing && return nothing
-    lazy.parsed === nothing && (lazy.parsed = _param_sources(lazy.request))
-    lazy.parsed
+    parsed = @atomic lazy.parsed
+    parsed === nothing || return parsed
+    @atomic lazy.parsed = _param_sources(lazy.request)
+end
+
+# The parameters of `request` as `obj` holds them (`__param_sources__`, which
+# the objects of one mount chain share), or unparsed ones when it holds another
+# request's: an object remounted on a new request never reads the old one's.
+function _held_param_sources(obj, request)
+    held = hasproperty(obj, :__param_sources__) ? getproperty(obj, :__param_sources__) : nothing
+    held isa _LazyParamSources && held.request === request ? held : _LazyParamSources(request)
 end
 
 # Sentinel for "no default provided" / "key was absent". Distinguishes required
@@ -12334,10 +12355,11 @@ function _submitted_raw(src, fallback, name; keep_empty=false)
     if (v === nothing || (!keep_empty && v == "")) && fallback !== nothing
         v = get(fallback, key, nothing)
     end
-    (v === nothing || (!keep_empty && v == "")) ? _NO_DEFAULT : v
+    (v === nothing || (!keep_empty && v == "")) ? _NO_DEFAULT :
+        v isa AbstractVector ? copy(v) : v
 end
 _submitted_raw(src::_JSONParams, fallback, name; keep_empty=false) = haskey(src, String(name)) ?
-    src[String(name)] : fallback === nothing ? _NO_DEFAULT :
+    deepcopy(src[String(name)]) : fallback === nothing ? _NO_DEFAULT :
     _submitted_raw(fallback, nothing, name; keep_empty)
 
 _blank_submitted(src, value) = value == ""
@@ -12677,22 +12699,17 @@ Throws `MissingRequiredParam(name)` if no default was supplied.
 `T` may be `nothing` for untyped params, retaining the parsed value.
 """
 function _extract_param(req, name, T, default=_NO_DEFAULT)
-    src, fallback = _param_sources(req)
-    v = _lookup_param(src, fallback, name, T)
+    sources = _param_sources(req)
+    # Outside a request (a form rendered from a bare instance) a `@param` is its
+    # default, with `@options` or without.
+    v = sources === nothing ? _NO_DEFAULT : _lookup_param(sources..., name, T)
     _resolve_extracted(v, default, name)
 end
-function _extract_option_param(options, req::Union{HTTP.Request,_ParamRequest}, name, T,
-        default=_NO_DEFAULT)
-    src, fallback = _param_sources(req)
-    v = _lookup_option_param(options, src, fallback, name, T)
+function _extract_option_param(options, req, name, T, default=_NO_DEFAULT)
+    sources = _param_sources(req)
+    v = sources === nothing ? _NO_DEFAULT : _lookup_option_param(options, sources..., name, T)
     _resolve_extracted(v, default, name)
 end
-_extract_option_param(_options, ::Nothing, name, _T, default=_NO_DEFAULT) =
-    _resolve_extracted(_NO_DEFAULT, default, name)
-# Outside a request (a form rendered from a bare instance) a `@param` is its
-# default, as one with `@options` is.
-_extract_param(::Nothing, name, _T, default=_NO_DEFAULT) =
-    _resolve_extracted(_NO_DEFAULT, default, name)
 # A `@param` with a `@relevant` condition: its submitted value while the
 # condition holds, its default otherwise, so a value that does not apply never
 # reaches what reads it (and two requests differing only there compute alike).
@@ -12867,7 +12884,8 @@ function _submitted_records(src, fallback, name::Symbol, vector_fields)
                     "an empty-collection marker requires a Vector declaration"))
             raw = repeated && !(field in vector_fields) ? (isempty(value) ? "" : last(value)) : value
             (raw isa AbstractString || (raw isa AbstractVector && all(v -> v isa AbstractString, raw))) || continue
-            get!(found, parse(Int, m[1]), Dict{String,Any}())[field] = raw
+            get!(found, parse(Int, m[1]), Dict{String,Any}())[field] =
+                raw isa AbstractVector ? copy(raw) : raw
         end
     end
     [found[i] for i in sort!(collect(keys(found)))]
@@ -12876,14 +12894,14 @@ end
 # The `@param name::Records` extractor: the submitted records, typed by `obj`
 # as it answers each, or the declaration's defaults.
 function _extract_records_param(obj, req, name::Symbol, _T, declared::Records)
-    req === nothing && return _default_records(obj, name, declared)
-    src, fallback = _param_sources(req)
+    sources = _param_sources(req)
+    sources === nothing && return _default_records(obj, name, declared)
     vector_fields = Set{String}()
     for field in declared.fields
         info = _reflect_local_param(typeof(obj), field)
         info !== nothing && _vector_param(info.type) && push!(vector_fields, string(field))
     end
-    raw = _submitted_records(src, fallback, name, vector_fields)
+    raw = _submitted_records(sources..., name, vector_fields)
     isempty(raw) ? _default_records(obj, name, declared) : _resolve_records(obj, name, declared, raw)
 end
 _extract_records_param(_obj, _req, name::Symbol, _T, declared) = throw(ArgumentError(string(
@@ -13012,10 +13030,11 @@ end
 # The request parameters `obj` answers, as name => raw value pairs: its query,
 # and a urlencoded body's fields. In DynamicObjects' worker process an object
 # carries only its request's snapshot (`__param_request__`).
-_request_param_pairs(::Nothing) = Pair{String,String}[]
-function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
+function _request_param_pairs(obj)
     pairs = Pair{String,String}[]
-    src, fallback = _param_sources(req)
+    sources = _param_sources(_held_param_sources(obj, _request_input_of(obj)))
+    sources === nothing && return pairs
+    src, fallback = sources
     source = fallback === nothing ? src : merge!(Dict{String,Any}(fallback), src)
     for (key, value) in source
         if value isa AbstractString ||
@@ -13033,9 +13052,8 @@ _without_request(obj) =
 # `obj` as it answers a request that carries `values` for its `@param`s (raw
 # wire strings or typed values) in place of its request's own.
 function _record_view(obj, values::AbstractDict)
-    req = _request_input_of(obj)
     names = Set{String}(string(key) for key in keys(values))
-    pairs = Pair{String,String}[p for p in _request_param_pairs(req)
+    pairs = Pair{String,String}[p for p in _request_param_pairs(obj)
         if !((first(p) == _EMPTY_VECTOR_PARAM ? last(p) : first(p)) in names)]
     for (field, value) in values
         value === _NO_DEFAULT && continue
@@ -17481,7 +17499,7 @@ Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
     overrides = Dict{Int,Vector{Pair{Symbol,Any}}}()
     values = Dict{Symbol,Any}()
     sources = Dict{Symbol,Tuple{Int,Any,Any}}()
-    submitted = _LazyParamSources(req)
+    submitted = _held_param_sources(target.leaf, req)
     for input in inputs
         source = get(input, :source, nothing)
         source isa NamedTuple || throw(ArgumentError(
@@ -38038,7 +38056,7 @@ function _semantic_form_values(obj, route, provided)
     values = _semantic_values(provided)
     follows = Set{Symbol}()
     values[_SEMANTIC_FOLLOWS] = follows
-    submitted = _LazyParamSources(_req_of(obj))
+    submitted = _held_param_sources(obj, _req_of(obj))
     for param in route.params
         haskey(values, param.name) && continue
         if _semantic_follows_default(obj, param, submitted)
@@ -38263,7 +38281,7 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
     # differ between cards. On the default page the browser snapshots the
     # cards already present. A page opened from a link carries an inert copy.
     templates = ()
-    params = _request_param_pairs(_request_input_of(obj))
+    params = _request_param_pairs(obj)
     submitted = any(p -> startswith(first(p), name * "."), params)
     preset_attrs = (;)
     if _has_record_presets(records)
@@ -39752,7 +39770,7 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         req::HTTP.Request, base::Int, n_params::Int)
     route = _operation_route(LeafT, name, _verb_symbol(verb_inst))
     route = _semantic_runtime_route(target.leaf, route)
-    sources = _param_sources(req)
+    sources = _param_sources(_held_param_sources(target.leaf, req))
     setting(name, default=nothing) = _operation_form_setting(sources, name, default)
     query = something(last(sources), first(sources))
     marked(name) = _operation_poll_marker(get(query, name, nothing))
@@ -41041,7 +41059,7 @@ function _semantic_address_current(obj, route, current, names)
     params = req isa HTTP.Request ? [param for param in route.params
         if _semantic_address_input(param) && (isnothing(names) || param.name in names)] : ()
     if !isempty(params)
-        query, submitted = _binding_queryparams(req), _LazyParamSources(req)
+        query, submitted = _binding_queryparams(req), _held_param_sources(obj, req)
         for param in params
             value = _semantic_address_value(obj, param, query, submitted)
             value === _NO_DEFAULT || (current[param.name] = value)
