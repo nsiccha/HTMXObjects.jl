@@ -789,16 +789,21 @@ end
 const _COMPRESSIBLE_TYPES = ("application/json", "application/javascript",
     "application/xml", "image/svg+xml")
 
-# The bytes of a body held in memory, in a form `transcode` takes, or `nothing`
-# for a streamed one. HTTP.jl 2 keeps them in a `BytesBody`; converting it
+# A message's body as HTTP.jl 1 holds it: its bytes, text or stream. HTTP.jl 2
+# wraps bytes in a `BytesBody`, or an `EmptyBody` for none; converting one
 # copies the unread bytes without consuming them.
+_unwrapped_body(body) = body
+
+# The bytes of a body held in memory, in a form `transcode` takes, or `nothing`
+# for a streamed one and for HTTP.jl 2's `EmptyBody`.
 _buffered_bytes(body::Union{Vector{UInt8},Base.CodeUnits{UInt8}}) = body
 _buffered_bytes(body::AbstractVector{UInt8}) = Vector{UInt8}(body)
 _buffered_bytes(body::AbstractString) = codeunits(String(body))
-function _buffered_bytes(body)
-    isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody)) &&
-        return Vector{UInt8}(body)
-    return nothing
+_buffered_bytes(body) = nothing
+
+@static if isdefined(HTTP, :BytesBody)
+    _unwrapped_body(body::Union{HTTP.BytesBody,HTTP.EmptyBody}) = Vector{UInt8}(body)
+    _buffered_bytes(body::HTTP.BytesBody) = _unwrapped_body(body)
 end
 
 # The codings an `Accept-Encoding` value admits (RFC 9110 §12.5.3), as
@@ -1527,23 +1532,15 @@ queryparams(req::HTTP.Request) = _parse_form_encoded(HTTP.URI(req.target).query)
 _request_body_bytes(req::HTTP.Request) = _message_body_bytes(req)
 
 function _message_body_bytes(message::Union{HTTP.Request,HTTP.Response})
-    # HTTP 1.x exposes `payload(message)` and stores ordinary request bodies as
-    # byte vectors. HTTP 2.x replaced it with explicit body objects; BytesBody
-    # conversion copies only the unread bytes and therefore keeps argument
-    # extraction non-destructive in both worlds.
+    # A copy in both HTTP majors, so reading arguments leaves the body intact.
+    # HTTP 1.x's `payload(message)` also undoes a transfer encoding.
     if isdefined(HTTP, :payload)
         return copy(getproperty(HTTP, :payload)(message))
     end
-    body = message.body
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        return Vector{UInt8}(body)
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        return UInt8[]
-    elseif body isa AbstractVector{UInt8}
-        return copy(body)
-    elseif body isa AbstractString
-        return Vector{UInt8}(codeunits(body))
-    end
+    body = _unwrapped_body(message.body)
+    body === message.body || return body
+    body isa AbstractVector{UInt8} && return copy(body)
+    body isa AbstractString && return Vector{UInt8}(codeunits(body))
     # A streaming body cannot be copied without consuming it. Server-side form
     # requests arrive buffered in both supported HTTP worlds; for a custom
     # programmatic request, preserve the non-destructive contract and expose no
@@ -8117,16 +8114,7 @@ end
 
 # A response body as what a file holds (bytes, or the `String` a route
 # answered), whichever body type HTTP.jl gave it.
-function _response_bytes(response::HTTP.Response)
-    body = response.body
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        Vector{UInt8}(body)
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        UInt8[]
-    else
-        body
-    end
-end
+_response_bytes(response::HTTP.Response) = _unwrapped_body(response.body)
 
 # A record! call is synchronous, but multiple calls may run on independent
 # Tasks. Keep collision state task-local so a second requested URL cannot
@@ -13580,13 +13568,10 @@ end
 _sse_text(body::AbstractString) = String(body)
 _sse_text(body::AbstractVector{UInt8}) = String(copy(body))
 function _sse_text(body)
-    # HTTP 2.x wraps response bodies in explicit body objects.
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        return String(Vector{UInt8}(body))
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        return ""
-    end
-    throw(ArgumentError("cannot send a $(typeof(body)) response body as SSE data"))
+    bytes = _unwrapped_body(body)
+    bytes === body &&
+        throw(ArgumentError("cannot send a $(typeof(body)) response body as SSE data"))
+    String(bytes)
 end
 
 # Event data is rendered exactly like a route return value.
@@ -23215,14 +23200,14 @@ _dispatch_body(::Nothing) = UInt8[]
 _dispatch_body(b::Vector{UInt8}) = b
 _dispatch_body(b::AbstractVector{UInt8}) = Vector{UInt8}(b)
 _dispatch_body(b::AbstractString) = Vector{UInt8}(codeunits(b))
-@static if isdefined(HTTP, :BytesBody)
-    # HTTP 2 serve! handlers receive buffered body objects. Conversion copies
-    # their unread bytes without advancing the caller's cursor.
-    _dispatch_body(b::Union{HTTP.EmptyBody,HTTP.BytesBody}) = Vector{UInt8}(b)
+# HTTP 2 serve! handlers receive buffered body objects.
+function _dispatch_body(b)
+    bytes = _unwrapped_body(b)
+    bytes === b && throw(ArgumentError(
+        "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
+        "got $(repr(typeof(b)))"))
+    bytes
 end
-_dispatch_body(other) = throw(ArgumentError(
-    "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
-    "got $(repr(typeof(other)))"))
 
 # The request `dispatch` runs, of the type `serve` hands the router for the
 # same request. HTTP.jl 2 reads a request without a body as
