@@ -53,7 +53,7 @@ REPL = "1"
 Revise = "3"
 SHA = "0.7, 1"
 ScopedValues = "1.6"
-SelectiveTests = "0.1.1"
+SelectiveTests = "0.1.2"
 Sockets = "1"
 julia = "1"
 TestItemRunner = "1"
@@ -82,7 +82,7 @@ rev = "1e52b7845eb8033697e6a3884210ceba47ddc5c2"
 
 [sources.SelectiveTests]
 url = "https://github.com/nsiccha/SelectiveTests.jl.git"
-rev = "0ab7f733778dc2f0158d4208c1b72581c1eb6ec5"
+rev = "aee4dfba34623188dc7bb35d0e5fbac83edeaabc"
 
 [targets]
 test = ["Artifacts", "Logging", "Revise", "SelectiveTests", "TOML", "Test", "TestItemRunner", "Treebars"]
