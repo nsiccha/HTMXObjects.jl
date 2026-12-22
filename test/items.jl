@@ -5872,15 +5872,11 @@ end
         @test lenient(s) == String(HTTP.URIs.unescapeuri(s))
     end
     # A `%` that is not a valid escape is the literal character, not a throw.
-    # `unescapeuri` raises on every one of these — `ArgumentError` on a non-hex
-    # digit, `EOFError` on a truncated escape at the end of the string.
-    for s in ("%zz", "%2z", "50%off", "x = y % I + 1")
+    # `unescapeuri` raises on every one of these; for a truncated escape at the
+    # end of the string, `EOFError` in older URIs releases, `ArgumentError` since.
+    for s in ("%zz", "%2z", "50%off", "x = y % I + 1", "100%", "%", "%2", "%%", "a%")
         @test lenient(s) == s
-        @test_throws ArgumentError HTTP.URIs.unescapeuri(s)
-    end
-    for s in ("100%", "%", "%2", "%%", "a%")
-        @test lenient(s) == s
-        @test_throws EOFError HTTP.URIs.unescapeuri(s)
+        @test_throws Union{ArgumentError,EOFError} HTTP.URIs.unescapeuri(s)
     end
     # …and that reaches the parameter sources, so a bare `%` is a value.
     @test queryparams(HTTP.Request("GET", "/s?q=50%&n=1"))["q"] == "50%"
