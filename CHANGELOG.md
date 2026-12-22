@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.317
+
+- `service_settings(; prefix, contract)` reads what one process of a split app
+  needs from environment variables: its slice, the token, its peers' addresses,
+  the contract version and where to write its manifest. Without a token it
+  returns `nothing`, and the app runs unsplit. `ServiceRuntime(plan, settings,
+  app; ...)` builds the runtime from the result and writes the manifest. An
+  incomplete setting is an `ArgumentError`.
+
+- `dispatch(...; peer_timeout=1)` sets how long one call waits for another
+  service, in place of the runtime's `request_timeout`. After it the call
+  answers 502. A route the process answers itself is not limited.
+
 ## 0.1.316
 
 - A table's Markdown marks how its columns are aligned (`--:` right, `:-:`

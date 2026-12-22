@@ -71,6 +71,40 @@ move that slice into its own package later, keeping the manifest and its
 contract. Composing the manifests of a single-root plan gives a plan with the
 same routes, forwards and owners.
 
+## Settings from the environment
+
+One start script can serve any slice, or the whole application, when each
+process takes its role from environment variables (0.1.317):
+
+| variable | value |
+| --- | --- |
+| `HTMXO_SERVICE` | the slice this process serves |
+| `HTMXO_SERVICE_TOKEN` | the deployment secret every service shares |
+| `HTMXO_SERVICE_ENDPOINTS` | the peers it calls, `name=origin`, separated by commas |
+| `HTMXO_SERVICE_CONTRACT` | the contract version, else the `contract` keyword |
+| `HTMXO_SERVICE_MANIFEST_DIR` | optional: where to write `<slice>.json` |
+
+[`service_settings`](@ref) reads and checks them. Without a token it returns
+`nothing`, and the application runs unsplit:
+
+```@example service-packages
+function start(; port, env=ENV)
+    settings = service_settings(env; contract="stream/v1")
+    settings === nothing && return serve(; port)
+    serve(ServiceRuntime(plan, settings, Reader()); port)
+end
+env = Dict("HTMXO_SERVICE" => "reader", "HTMXO_SERVICE_TOKEN" => "example-only",
+    "HTMXO_SERVICE_ENDPOINTS" => "writer=http://127.0.0.1:9181")
+settings = service_settings(env; contract="stream/v1")
+```
+
+The runtime writes its manifest when the directory is set, so a
+[service front](service-front.md) can compose its plan from the files. An
+incomplete setting is an `ArgumentError`, and the token never appears in an
+error or when the settings are printed. `prefix="SHOP"` reads `SHOP`,
+`SHOP_TOKEN` and so on. A [`ServiceLaunch`](@ref) passes the variables to a new
+process as `env`.
+
 ## Manifests at run time
 
 A running service answers authenticated peers at a reserved internal route with

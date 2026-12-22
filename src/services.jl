@@ -927,7 +927,10 @@ answer in the background once it outlasts the `:auto` grace, so a caller of
 `runtime(req)` that needs finished answers, such as an in-process comparator,
 passes `operation_policy=:blocking`.
 `request_timeout` bounds each peer call (overall deadline on HTTP 2; read timeout
-rounded up to whole seconds on HTTP 1). Arbitrary application context and
+rounded up to whole seconds on HTTP 1); `dispatch(...; peer_timeout)` sets it for
+one call. A process that gets its slice, peers, token and contract from
+environment variables reads them with [`service_settings`](@ref) and passes the
+result in place of `service`: `ServiceRuntime(plan, settings, app; ...)`. Arbitrary application context and
 `StaticExport` do not cross peers.
 
 Use `serve(service; ...)` to listen, [`switch_service_peer!`](@ref) and
@@ -1591,7 +1594,11 @@ function _service_forward(service, peer, req; request_timeout=service.request_ti
         return HTTP.Response(502, ["Content-Type" => "text/plain; charset=utf-8"],
             "Service $peer is unconfigured; the operation outcome may be unknown.\n")
     end
-    effective_timeout = override_timeout === nothing ? request_timeout : override_timeout
+    # `dispatch(...; peer_timeout)` replaces the runtime's limit for this call; a
+    # candidate check keeps its own as the upper bound.
+    asked = get(req.context, :htmxo_peer_timeout, nothing)
+    effective_timeout = override_timeout === nothing ? something(asked, request_timeout) :
+        asked === nothing ? override_timeout : min(asked, override_timeout)
     try
         _service_forward_origin(service, peer, target.origin, target.generation, req;
             request_timeout=effective_timeout)
@@ -1774,6 +1781,10 @@ _service_end_stream(end_early) = errormonitor(@async try
 catch err
     @debug "Ending a draining service stream failed" exception=(err, catch_backtrace())
 end)
+
+_check_peer_timeout(::Nothing) = nothing
+_check_peer_timeout(t) = t isa Real && !(t isa Bool) && isfinite(t) && t > 0 ? Float64(t) :
+    throw(ArgumentError("dispatch: peer_timeout must be a finite, positive number of seconds; got $(repr(t))"))
 
 function _service_dispatch(req)
     scope = _SERVICE_SCOPE[]

@@ -68,6 +68,7 @@ export poll_trigger, process_rss_bytes, system_load_panel,
     collect_and_measure!, last_memory_collection, memory_collect_panel
 export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent, route_handler!
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
+export ServiceSettings, service_settings
 export service_peer, switch_service_peer!, drain_service_peer!
 export ServiceFront, ReadBound, front_target, switch_front_target!, drain_front_target!,
     drain_front!, front_observations, front_activity, mount_front_route!, mount_front_monitor!,
@@ -23150,7 +23151,8 @@ dispatch_parent(req::HTTP.Request) = get(req.context, :htmxo_parent_progress, no
 
 """
     dispatch(method, url; headers=[], body=UInt8[], parent=nothing, static=nothing,
-             operation_policy=nothing, audience=nothing, lang=nothing, report=nothing) -> HTTP.Response
+             operation_policy=nothing, audience=nothing, lang=nothing, report=nothing,
+             peer_timeout=nothing) -> HTTP.Response
 
 Run one request against the registered route tree in-process and return the
 handler's `HTTP.Response` — no listener, no socket, no serialization
@@ -23245,6 +23247,13 @@ for a loopback request.
   answer inside a report. A follow-up poll is a request of its own: dispatch
   it with the same `report`. A `report` other than `true`, `false` and
   `nothing` is an `ArgumentError`.
+- `peer_timeout` — how many seconds to wait for the answer when another service
+  gives it (a [`ServiceRuntime`](@ref) forward), in place of that runtime's
+  `request_timeout`, shorter or longer. After it the call answers 502 like any
+  lost connection, and the peer may still finish the work. HTTP.jl 1 rounds it
+  up to whole seconds. A route this process answers itself runs to its end, as
+  every route of an unsplit application does. Anything but a finite, positive
+  number is an `ArgumentError`.
 
 Unmatched targets return the router's own 404/405 responses rather than
 throwing. Buffered responses can be read with `String(resp.body)`.
@@ -23277,12 +23286,13 @@ markdown = String(resp.body)
 """
 function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
         parent=nothing, static=nothing, operation_policy=nothing, audience=nothing, lang=nothing,
-        report=nothing)
+        report=nothing, peer_timeout=nothing)
     spec = _dispatch_static(static)
     audience = _dispatch_audience(audience, spec)
     policy = _dispatch_operation_policy(operation_policy)
     lang = _check_lang(lang, "dispatch")
     report = something(_check_report(report, "dispatch"), page_report())
+    peer_timeout = _check_peer_timeout(peer_timeout)
     req = _dispatch_request(_dispatch_method(method), _dispatch_target(url),
                             _dispatch_headers(headers), _dispatch_body(body))
     parent !== nothing && (req.context[:htmxo_parent_progress] = parent)
@@ -23291,6 +23301,7 @@ function dispatch(method, url::AbstractString; headers=[], body=UInt8[],
     lang !== nothing && (req.context[:htmxo_lang] = lang)
     req.context[:htmxo_audience] = audience
     report && (req.context[:htmxo_report] = true)
+    peer_timeout !== nothing && (req.context[:htmxo_peer_timeout] = peer_timeout)
     # A numbered document's ask of the result it fetches (`_RESULT_NUMBERS`).
     resp = _dispatch_result_numbers(req) do
         _with_dispatch_parent(() -> _service_dispatch(req), parent)
@@ -52646,6 +52657,7 @@ end
 include("routes/editor_routes.jl")
 include("services.jl")
 include("service_manifests.jl")
+include("service_settings.jl")
 include("service_tasks.jl")
 include("service_events.jl")
 include("routes/service_topology_view.jl")
