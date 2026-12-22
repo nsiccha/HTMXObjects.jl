@@ -2320,27 +2320,6 @@ function _inject_dunder_props!(struct_expr)
     struct_expr
 end
 
-# Find inline struct properties: prop = struct Name ... end
-# Returns list of (prop_name, child_struct_name) pairs.
-function _find_inline_structs(struct_expr)
-    parent_name = _struct_type_name(struct_expr)
-    body = struct_expr.args[3]
-    result = Tuple{Symbol, Symbol}[]
-    for arg in body.args
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :(=)) && Meta.isexpr(arg.args[2], :struct)
-            lhs = arg.args[1]
-            Meta.isexpr(lhs, (:call, :ref)) && (lhs = lhs.args[1])
-            Meta.isexpr(lhs, :(::)) && (lhs = lhs.args[1])
-            child_name = arg.args[2].args[2]  # struct Name from `prop = struct Name ... end`
-            # DO renames child to Parent_ChildName
-            gen_name = Symbol(parent_name, "_", child_name)
-            let n = _as_symbol(lhs); isnothing(n) || push!(result, (n, gen_name)) end
-        end
-    end
-    result
-end
-
 # Find @include external struct properties:
 #   @include prop = ExternalStruct(; ...)              # classic, non-indexed
 #   @include prop(args…) = ExternalStruct(args…; …)    # indexed include
@@ -2464,9 +2443,6 @@ function _struct_type_name(struct_expr)
     Meta.isexpr(type_name, :(curly)) && (type_name = type_name.args[1])
     type_name
 end
-
-# Default: no inline struct properties.
-_inline_struct_props(::Type) = ()
 
 """
     _child_struct_type(T, name::Symbol) -> Type or nothing
@@ -3278,7 +3254,6 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     for n in own_headers
         n in header_names || push!(header_names, n)
     end
-    inline_props = _find_inline_structs(struct_expr)
 
     block = DynamicObjects.dynamicstruct(struct_expr;
         child_handler=s -> _htmx_transform(s; reroute=false, parent_params=param_names, parent_headers=header_names, is_child=true),
@@ -3350,14 +3325,6 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
         push!(block.args[1].args, Expr(:(=),
             Expr(:call, GlobalRef(@__MODULE__, :_browser_properties), :(::Type{$type_name})),
             Tuple(own_browser)))
-    end
-    # Emit _inline_struct_props for backward compat
-    all_nested = Symbol[p for (p, _) in inline_props]
-    if !isempty(all_nested)
-        _fname = Expr(:., @__MODULE__, QuoteNode(:_inline_struct_props))
-        push!(block.args[1].args, Expr(:(=),
-            Expr(:call, _fname, :(::Type{$type_name})),
-            Tuple(all_nested)))
     end
     # Emit `Base.:/(::T, ::AbstractString)` so route bodies can write
     # `__self__/"plots"` and get the fully-qualified URL relative to this
@@ -17490,18 +17457,11 @@ function _operation_source_index(objects, source)
         "semantic context source $(repr(source)) is not mounted in the routed object chain")))
 end
 
-function _operation_chain_cursor(chain, root_segs::Int)
-    cursor = root_segs
-    for step in chain
-        name = step isa Symbol ? step : step.name
-        types = step isa Symbol ? Any[] : step.types
-        url_name = step isa Symbol ? name :
-                   (hasproperty(step, :url_name) ? step.url_name : name)
-        url_name === :index || (cursor += 1)
-        cursor += length(types)
-    end
-    cursor
-end
+# The URL segments one mount step takes: its name, which `:index` leaves out
+# (`_nested_prefix_and_step`), and one per index parameter.
+_step_name_segments(step) = step.name === :index ? 0 : 1
+_operation_chain_cursor(chain, root_segs::Int) =
+    root_segs + sum(step -> _step_name_segments(step) + length(step.types), chain; init=0)
 
 function _remake_operation_source(source, overrides, parent, target)
     remade = Base.invokelatest(DynamicObjects.remake, source; (; overrides...)...)
@@ -20450,7 +20410,7 @@ function _route_path(prefix::AbstractString, name::Symbol, param_strs::AbstractV
     isempty(segs) ? "/" : "/" * join(segs, "/")
 end
 
-# Compute the URL prefix and the chain step (`(name, types)`) for a nested
+# Compute the URL prefix and the chain step (`(name, types, param_names)`) for a nested
 # include. For non-indexed includes the prefix gains one segment (`/<name>`)
 # and the step has empty `types`. For indexed includes (`@include sub(x::T) = …`)
 # the prefix also gains a `{x}` placeholder per index_param, and `types` lists
@@ -20491,13 +20451,10 @@ function _nested_prefix_and_step(OwnerT, name::Symbol, info, prefix::AbstractStr
         nested_prefix = isempty(nested_prefix) ? "{" * nm * "}" :
                                                  nested_prefix * "/{" * nm * "}"
     end
-    # `url_name` is kept on the step for backwards compatibility with
-    # `_chain_steps` consumers that read it — always equal to `name`.
     # `param_names` carries the INDEX PARAMETER names, which is what an
     # `@options` declaration is keyed by: `@include compilation(stage::Stage)`
     # declares its domain as `@options(stage)`, not `@options(compilation)`.
-    step = (name=name, types=types, url_name=name,
-            param_names=Symbol.(pos_idx_names))
+    step = (name=name, types=types, param_names=Symbol.(pos_idx_names))
     (nested_prefix, step)
 end
 
@@ -20919,23 +20876,6 @@ Look up the framework-managed request on `obj`. `@htmx` always injects
 _req_of(obj) = hasproperty(obj, :__req__) ? getproperty(obj, :__req__) : nothing
 
 """
-    _collect_page_chain(root, chain) -> Vector
-
-Walk the property chain from `root` and collect objects that define a
-`__page__` (or legacy `page`) property. Deduplicates inherited pages: if a
-nested struct's page property is inherited from its parent (inline struct),
-it is skipped.
-
-Never use `DynamicObjects.meta` to inspect properties — use `hasproperty` and type checks.
-"""
-# Walk `chain` from `root`, yielding each intermediate object so callers can
-# both construct the leaf and inspect intermediate page-bearing structs in a
-# single pass. Each step is either a `Symbol` (legacy non-indexed shape) or a
-# `NamedTuple{(:name, :types), …}` (indexed-aware shape: `types` lists the
-# URL-segment Type per index_param, with `nothing` for untyped). For indexed
-# steps the corresponding URL segments after the name segment are extracted
-# and converted via `_convert_param`, then threaded into the property call.
-"""
     _index_candidates(parent, param, T) -> collection or nothing
 
 The admissible values for one index parameter of a mount, or `nothing` when
@@ -21016,30 +20956,26 @@ function _resolve_index_arg(parent, param, raw, T)
     throw(InvalidDomainValue(name, target, map(_option_wire_string, collect(candidates))))
 end
 
+# Walk `chain` from `root`, yielding each intermediate object so callers can
+# both construct the leaf and inspect intermediate page-bearing structs in a
+# single pass. Each step is what `_nested_prefix_and_step` returns: `types`
+# lists the URL-segment Type per index parameter (`nothing` for untyped, empty
+# for a plain mount) and `param_names` those parameters' names. For indexed
+# steps the corresponding URL segments after the name segment are extracted
+# and converted via `_convert_param`, then threaded into the property call.
 function _chain_steps(root, chain::AbstractVector, req::HTTP.Request, root_segs::Int)
     parts = split(split(req.target, "?")[1], "/", keepempty=false)
     cursor = root_segs
     objs = Any[root]
     obj = root
     for step in chain
-        name     = step isa Symbol ? step : step.name
-        types    = step isa Symbol ? Any[] : step.types
-        # `url_name` defaults to `name` for legacy step shapes; new steps
-        # (built by `_nested_prefix_and_step`) carry it explicitly. When
-        # `url_name === :index`, the URL has no name segment for this step
-        # (`_route_path` / `_nested_prefix_and_step` collapse it), so we
-        # don't advance the cursor.
-        url_name = step isa Symbol ? name :
-                   (hasproperty(step, :url_name) ? step.url_name : name)
-        url_name === :index || (cursor += 1)
-        param_names = step isa Symbol ? Symbol[] :
-                      (hasproperty(step, :param_names) ? step.param_names : Symbol[])
+        (; name, types, param_names) = step
+        cursor += _step_name_segments(step)
         obj = if isempty(types)
             getproperty(obj, name)
         else
-            args = Any[_resolve_index_arg(obj, get(param_names, j, nothing),
-                                          parts[cursor + j], types[j])
-                       for j in 1:length(types)]
+            args = Any[_resolve_index_arg(obj, param_names[j], parts[cursor + j], types[j])
+                       for j in eachindex(types)]
             cursor += length(types)
             getproperty(obj, name)(args...)
         end
@@ -21050,6 +20986,16 @@ end
 
 _walk_chain(root, chain, req, root_segs) = last(_chain_steps(root, chain, req, root_segs))
 
+"""
+    _collect_page_chain(root, chain, req, root_segs) -> Vector
+
+Walk the property chain from `root` and collect objects that define a
+`__page__` (or legacy `page`) property. Deduplicates inherited pages: if a
+nested struct's page property is inherited from its parent (inline struct),
+it is skipped.
+
+Never use `DynamicObjects.meta` to inspect properties — use `hasproperty` and type checks.
+"""
 function _collect_page_chain(root, chain, req::HTTP.Request, root_segs::Int)
     pages = Any[]
     objs = _chain_steps(root, chain, req, root_segs)
