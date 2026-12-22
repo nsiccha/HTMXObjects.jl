@@ -25,15 +25,15 @@ const _TEXT_DEMO_URL = "https://example.com/paste-here"
     view(id, text, kind) = h.div(; id)(
         h.pre(text),
         h.button("Edit";
-            hx_get=query_url(__self__/"edit"/id; kind),
+            hx_get=query_url(__self__/"edit/$id"; kind),
             hx_target="#$id",
             hx_swap="outerHTML"),
     )
 
     @get edit(id; kind::Symbol=:textarea) = editor_form(;
         id,
-        post_url    = __self__/"save"/id,
-        cancel_url  = query_url(__self__/"cancel"/id; kind),
+        post_url    = __self__/"save/$id",
+        cancel_url  = query_url(__self__/"cancel/$id"; kind),
         content     = default_content(kind),
         version     = "v0",
         input       = kind,
