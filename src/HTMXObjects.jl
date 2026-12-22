@@ -1550,6 +1550,18 @@ function _message_body_bytes(message::Union{HTTP.Request,HTTP.Response})
     return UInt8[]
 end
 
+# How a body carries parameters, by its Content-Type: `:json`, `:multipart`,
+# `:urlencoded`, `:unlabelled` (no Content-Type, which reads as urlencoded), or
+# `:raw`, which carries none.
+function _body_encoding(content_type::AbstractString)
+    ct = lowercase(content_type)
+    isempty(ct) && return :unlabelled
+    strip(first(eachsplit(ct, ';'))) == "application/json" && return :json
+    occursin("multipart/form-data", ct) && return :multipart
+    occursin("application/x-www-form-urlencoded", ct) ? :urlencoded : :raw
+end
+_body_encoding(req::HTTP.Request) = _body_encoding(HTTP.header(req, "Content-Type", ""))
+
 """
     formparams(req::HTTP.Request) -> Dict{String, Union{String, Vector{String}}}
 
@@ -1581,9 +1593,9 @@ function formparams(req::HTTP.Request)
     # for one) walks straight through it. That case must therefore be
     # survivable in the parser itself, which is why `_parse_form_encoded` is
     # non-throwing (snag `bodyparams-form-525c2ab8`).
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    occursin("multipart/form-data", ct) && return _multipart_text_fields(req)
-    isempty(ct) || occursin("application/x-www-form-urlencoded", ct) ||
+    encoding = _body_encoding(req)
+    encoding === :multipart && return _multipart_text_fields(req)
+    encoding in (:urlencoded, :unlabelled) ||
         return Dict{String, Union{String, Vector{String}}}()
     # `String(::Vector{UInt8})` takes ownership and empties the vector, so the
     # compatibility helper above always hands it a detached copy.
@@ -1618,15 +1630,13 @@ function _form_encoded_shape(bytes::AbstractVector{UInt8})
     !started || named
 end
 
-_urlencoded_label(ct) = isempty(ct) || occursin("application/x-www-form-urlencoded", ct)
-
 # Whether `req`'s body submits named fields: a JSON or multipart body, or a
 # urlencoded (or unlabelled) one shaped like a form (`_form_encoded_shape`).
 # Any other body is raw content: an upload, an image, text.
 function _submits_named_fields(req::HTTP.Request)
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    (_json_content_type(ct) || occursin("multipart/form-data", ct)) && return true
-    _urlencoded_label(ct) && _form_encoded_shape(_request_body_bytes(req))
+    encoding = _body_encoding(req)
+    encoding in (:json, :multipart) ||
+        encoding !== :raw && _form_encoded_shape(_request_body_bytes(req))
 end
 
 # A multipart body's text parts in `formparams`' value shape: once is a
@@ -1783,8 +1793,8 @@ text fields. Malformed JSON or multipart bodies, and non-object JSON, throw
 body bytes, so reading parameters does not consume the request body.
 """
 function bodyparams(req::HTTP.Request)
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    if _json_content_type(ct)
+    encoding = _body_encoding(req)
+    if encoding === :json
         return try
             raw = JSON.lazy(_request_body_bytes(req))
             values = JSON.parse(raw)
@@ -1800,11 +1810,8 @@ function bodyparams(req::HTTP.Request)
             throw(UnreadableBody("application/json", sprint(showerror, err)))
         end
     end
-    occursin("multipart/form-data", ct) && return multipartparams(req)
-    formparams(req)
+    encoding === :multipart ? multipartparams(req) : formparams(req)
 end
-
-_json_content_type(ct) = lowercase(strip(first(split(ct, ';'; limit=2)))) == "application/json"
 
 # Public readers see native values; typed binding retains the JSON source for
 # JSON.jl's decoder. Index the lazy fields once, avoiding a body scan per key.
@@ -1833,9 +1840,7 @@ end
 _param_request(::Nothing) = nothing
 function _param_request(req::HTTP.Request)
     ct = HTTP.header(req, "Content-Type", "")
-    has_params = !_reads_query_only(req.method) &&
-        (isempty(ct) || occursin("application/x-www-form-urlencoded", lowercase(ct)) ||
-         occursin("multipart/form-data", lowercase(ct)) || _json_content_type(ct))
+    has_params = !_reads_query_only(req.method) && _body_encoding(ct) !== :raw
     _ParamRequest(req.method, HTTP.URI(req.target).query, ct,
                   has_params ? _request_body_bytes(req) : UInt8[])
 end
@@ -12497,14 +12502,12 @@ end
 function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
     names = _wire_param_names(queryparams(req))
     _reads_query_only(verb) && return names, nothing
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    form = occursin("application/x-www-form-urlencoded", ct) ||
-        occursin("multipart/form-data", ct) || _json_content_type(ct) || (isempty(ct) && reads_form)
-    form || return names, nothing
+    encoding = _body_encoding(req)
+    (encoding === :raw || (encoding === :unlabelled && !reads_form)) && return names, nothing
     # A raw upload labelled urlencoded (curl's default) has no field names to
     # check; its text, split on `&` and `=`, must not be reported as unknown
     # parameters (snag `error-log-body-p-d870da7d`).
-    _urlencoded_label(ct) && !_submits_named_fields(req) &&
+    _submits_named_fields(req) ||
         return names, UnreadableBody("application/x-www-form-urlencoded",
             string("its ", length(_request_body_bytes(req)), " bytes are not name=value pairs"))
     fields = try
