@@ -15,6 +15,10 @@
 }
 
 #show table: set par(justify: false)
+// A column without an alignment is left-aligned, as on the page. Pandoc writes
+// it as `auto`, which takes the alignment around the table: the centering of a
+// captioned table's figure. An alignment the column or cell states still wins.
+#show table.cell: set align(start)
 #show table.cell: cell => layout(size => {
   let room = pdf-report-cell-room(cell, size.width)
   show regex("\p{L}+"): word => context {

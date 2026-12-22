@@ -72,7 +72,7 @@ end
     # Money stays as written.
     @test md(raw"costs $5 and $10.") == "costs \$5 and \$10.\n\n"
     # A table cell keeps its math on one row, with the cell's own `|` escape.
-    @test md("| a |\n|---|\n| \$|x|\$ |") == "| a |\n| --- |\n| \$\\|x\\|\$ |\n\n"
+    @test md("| a |\n|---|\n| \$|x|\$ |") == "| a |\n| :-- |\n| \$\\|x\\|\$ |\n\n"
 
     # The projection round-trips through the parser: same formulas again.
     for text in (raw"$\alpha$ and $$\beta$$", "\$\$\n\\gamma\n\$\$")

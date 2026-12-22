@@ -161,7 +161,7 @@ end
     @test !contains(html, "downloadTableCsv")
     md = repr("text/markdown", t)
     @test !contains(md, "Search") && !contains(md, "rows match") && !contains(md, "Columns")
-    @test startswith(md, "| Rank | Buyer | Deadline | EUR volume |\n| --- | --- | --- | --- |\n| 1 | DFG | 30.11.2026 | €1.2M |\n")
+    @test startswith(md, "| Rank | Buyer | Deadline | EUR volume |\n| --: | :-- | :-- | --: |\n| 1 | DFG | 30.11.2026 | €1.2M |\n")
     # Five rows: none.
     five = repr("text/html", render_markdown(join(split(F.TENDERS, "\n")[1:7], "\n")))
     @test !contains(five, "type=\"search\"")

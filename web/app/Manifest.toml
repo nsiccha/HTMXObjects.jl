@@ -126,17 +126,17 @@ uuid = "9fa8497b-333b-5362-9e8d-4d0656e87820"
 
 [[deps.HTMX]]
 deps = ["Markdown", "OrderedCollections", "PrecompileTools", "ScopedValues"]
-git-tree-sha1 = "a3c7283f8e2a017ae7169cf5f365feadba47a91a"
-repo-rev = "384b5968886c95458fb1d6c10aa525ef5ed8fcb6"
+git-tree-sha1 = "ef09819938d58c7898e6a23c2a53b142bb2afa59"
+repo-rev = "c53bbe2da3f9bc23ecb7ba2db8e4d6d3d0126c29"
 repo-url = "https://github.com/nsiccha/HTMX.jl.git"
 uuid = "27f3e1ef-6ef8-44dc-9e9a-2fb23ed44e83"
-version = "1.4.1"
+version = "1.4.13"
 
 [[deps.HTMXObjects]]
 deps = ["Base64", "CodecZlib", "CodecZstd", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
 path = "../.."
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.309"
+version = "0.1.316"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]

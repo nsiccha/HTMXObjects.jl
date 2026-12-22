@@ -53,10 +53,7 @@ using TestItemRunner
            h.tr(; id="detail-x")(h.td("detail"; colspan="2"))]
     cells = tds(repr("text/html", sortable_table(["K", ColumnSpec("V"; align=:right)], own)))
     @test !any(c -> contains(c, "data-htmxo-align=\"right\""), cells)
-    # Markdown and the plain `String` header are as they were.
-    md(t) = HTMXObjects.to_markdown_string(t)
-    @test md(sortable_table(["Model", ColumnSpec("Time (s)"; align=:right)], rows)) ==
-          md(sortable_table(["Model", "Time (s)"], rows))
+    # The plain `String` header is as it was.
     @test repr("text/html", sortable_table([ColumnSpec("Model"), "Time"], rows)) ==
           repr("text/html", sortable_table(["Model", "Time"], rows))
 end
@@ -86,6 +83,63 @@ end
     # A pre-built header is the caller's own.
     html = repr("text/html", sortable_table([h.th("A")], [h.tr(number_cell(1.5))]))
     @test contains(html, "<th>A</th>")
+end
+
+@testitem "a table's Markdown marks its columns as the page aligns them" tags=[:unit] begin
+    using HTMXObjects
+    md(t; kw...) = HTMXObjects.to_markdown_string(t; kw...)
+    rule(t; kw...) = only(m.match for m in eachmatch(r"^\|(?: :?-+:? \|)+$"m, md(t; kw...)))
+    rows = [h.tr(h.td("RK"), h.td("38.1")), h.tr(h.td("Stan"), h.td("12"))]
+    table(spec) = sortable_table(["Model", spec], rows)
+    # A declared alignment, and none.
+    @test rule(table(ColumnSpec("T"; align=:right))) == "| --- | --: |"
+    @test rule(table(ColumnSpec("T"; align=:center))) == "| --- | :-: |"
+    @test rule(table(ColumnSpec("T"; align=:left))) == "| --- | :-- |"
+    @test rule(table("T")) == "| --- | --- |"
+    # Only the separator changes.
+    @test replace(md(table(ColumnSpec("T"; align=:right))), "--:" => "---") == md(table("T"))
+    # A column of number cells, blank ones included; `align=:left` wins over it.
+    numbers = (model=["RK", "Stan"], time=[38.1, missing], n=[1.5, 2.5])
+    @test rule(render_table(numbers; columns=["model" => "Model", "time" => "Time", "n" => ColumnSpec("N"; align=:left)])) ==
+        "| --- | --: | :-- |"
+    # Text among numbers: the page aligns each cell, a Markdown column has no mark.
+    @test rule(sortable_table(["A"], [h.tr(number_cell(1.5)), h.tr(h.td("n/a"))])) == "| --- |"
+    # `header_align` moves the headers only: the text below stays at the left.
+    @test rule(render_table(numbers; columns=["model" => "Model", "time" => "Time"], header_align=:center)) == "| --- | --: | --: |"
+    # A row header is a cell of its column.
+    @test rule(render_table(numbers; columns=["model" => ColumnSpec("Model"; align=:right), "time" => "Time"], row_header=true)) ==
+        "| --: | --: | --: |"
+    # What a hand-built cell says, in the order the page's rules win.
+    cell(; kw...) = rule(h.table(h.thead(h.tr(h.th("A"))), h.tbody(h.tr(h.td("1"; kw...)))))
+    @test cell(; data_htmxo_align="left", data_htmxo_number="1") == "| :-- |"
+    @test cell(; data_htmxo_number="1", class="u-text-center") == "| --: |"
+    @test cell(; style="text-align: center", data_htmxo_align="left") == "| :-: |"
+    @test cell(; class="note u-text-right") == "| --: |"
+    @test cell(; class="u-text-rightmost") == "| --- |"
+    @test cell(; align="right") == "| --: |"
+    # A header group or a hidden column writes its Markdown when the table is
+    # built, outside any answer; a report writes the same marks.
+    grouped = sortable_table(["Model", "Primal", "Gradient"],
+        [h.tr(h.td("a"), number_cell(1.5), number_cell(2.5))]; header_groups=["Time" => 2:3])
+    hidden = sortable_table(["Model", "Id", "Time"],
+        [h.tr(h.td("a"), h.td("x"), number_cell(2.5))]; hidden_columns=["Id"])
+    @test rule(grouped) == rule(grouped; report=true) == "| --- | --: | --: |"
+    @test rule(hidden) == rule(hidden; report=true) == "| --- | --: |"
+    # A `SemanticTable` writes its own Markdown, with the marks of its page.
+    data = (name=["a", "b"], x=[1.5, missing], n=[1, 2], mixed=Any[1.5, "n/a"], none=[missing, nothing])
+    @test rule(SemanticTable(data)) == "| --- | --: | --- | --- | --: |" == rule(render_table(data))
+    @test rule(SemanticTable((x=Float64[],))) == "| --- |"
+    # A report's grid table marks the rule under its header.
+    spans = h.table(h.thead(h.tr(h.th("Model"; rowspan=2), h.th("Time"; colspan=2)), h.tr(h.th("P"), h.th("G"))),
+        h.tbody(h.tr(h.td("a"), number_cell(1.5), number_cell(2.5))))
+    @test occursin(r"\+=+\+=+:\+=+:\+", md(spans; report=true))
+    # An answer read as Markdown.
+    @htmx struct AlignedTableApp
+        @get aligned_table() = render_table((model=["RK", "Stan"], time=[38.1, 12.0]))
+    end
+    route!(AlignedTableApp())
+    answer = dispatch(:GET, "/aligned_table"; headers=["Accept" => "text/markdown"])
+    @test contains(String(answer.body), "| --- | --: |")
 end
 
 @testitem "group rows, row updates and the browser's group template carry a column's alignment" tags=[:unit] begin
