@@ -370,39 +370,35 @@ end
 @testitem "a @queued route's parts kept in the worker stream to the reader, and its memoized answer keeps them" setup=[HTMXOTestImports, HTMXOTestPorts, KeptFixtures, WorkerAppFixtures] tags=[:integration, :workers] begin
     import HTMXObjects: _clear_operation_polls!
 
-    if !HTMXObjects._has_queue_workers()
-        @test_skip "DynamicObjects before 0.5.7: no worker executor"
-    else
+    _clear_operation_polls!()
+    route!(WorkerApp.App(); root_provider=RootProvider(scope=:job, key=_ -> "kept",
+        retention=RootRetention(max_entries=4, ttl=600)))
+    port = free_port()
+    operation_log = HTMXObjects.OPERATION_LOG[]
+    try
+        configure_job_queue!(; workers=1)
+        serve(; port, async=true, access_log=nothing, operation_log=nothing)
+        gate = tempname()
+        # A cold worker loads HTMXObjects and the fixture package first.
+        stream = raw_get(port, "/kept?gate=$(gate)&plain")
+        early = until_body(r -> contains(text_of(r.body), "kept-part pid="), stream;
+            timeout=240.0)
+        pid = parse(Int, match(r"kept-part pid=(\d+)", text_of(early.body)).captures[1])
+        @test pid != getpid()
+        @test early.chunked && !early.ended
+        @test !contains(text_of(early.body), "kept-done")
+        touch(gate)
+        text = String(copy(until_body(r -> r.ended, stream; timeout=60.0).body))
+        @test startswith(text, "kept-part pid=$(pid)\n\n")
+        @test contains(text, "kept-done pid=$(pid)")
+        # The memoized value came back from the worker with its part.
+        again = dispatch(:GET, "/kept?gate=$(gate)&plain")
+        @test text_of(again) == text
+    finally
+        @isdefined(gate) && touch(gate)
+        terminate()
+        configure_job_queue!(; workers=0, worker_stall=Inf)
         _clear_operation_polls!()
-        route!(WorkerApp.App(); root_provider=RootProvider(scope=:job, key=_ -> "kept",
-            retention=RootRetention(max_entries=4, ttl=600)))
-        port = free_port()
-        operation_log = HTMXObjects.OPERATION_LOG[]
-        try
-            configure_job_queue!(; workers=1)
-            serve(; port, async=true, access_log=nothing, operation_log=nothing)
-            gate = tempname()
-            # A cold worker loads HTMXObjects and the fixture package first.
-            stream = raw_get(port, "/kept?gate=$(gate)&plain")
-            early = until_body(r -> contains(text_of(r.body), "kept-part pid="), stream;
-                timeout=240.0)
-            pid = parse(Int, match(r"kept-part pid=(\d+)", text_of(early.body)).captures[1])
-            @test pid != getpid()
-            @test early.chunked && !early.ended
-            @test !contains(text_of(early.body), "kept-done")
-            touch(gate)
-            text = String(copy(until_body(r -> r.ended, stream; timeout=60.0).body))
-            @test startswith(text, "kept-part pid=$(pid)\n\n")
-            @test contains(text, "kept-done pid=$(pid)")
-            # The memoized value came back from the worker with its part.
-            again = dispatch(:GET, "/kept?gate=$(gate)&plain")
-            @test text_of(again) == text
-        finally
-            @isdefined(gate) && touch(gate)
-            terminate()
-            configure_job_queue!(; workers=0, worker_stall=Inf)
-            _clear_operation_polls!()
-            HTMXObjects.OPERATION_LOG[] = operation_log
-        end
+        HTMXObjects.OPERATION_LOG[] = operation_log
     end
 end

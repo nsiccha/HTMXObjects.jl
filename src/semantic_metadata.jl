@@ -9,7 +9,7 @@ const _property_descriptors_memo = _WorldMemo{_PropertyDescriptorIndex}()
 
 _shared_property_index(T::Type) = _world_memo!(_property_descriptors_memo, T) do
     descriptors = NamedTuple[]
-    for descriptor in Base.invokelatest(getproperty(DynamicObjects, :property_descriptors), T)
+    for descriptor in Base.invokelatest(DynamicObjects.property_descriptors, T)
         push!(descriptors, _effective_route_descriptor(_mark_internal_inputs(descriptor)))
     end
     names = Dict{Symbol,NamedTuple}()
@@ -41,17 +41,11 @@ _shared_property_descriptors(T::Type) = _shared_property_index(T).descriptors
 # First-declaration-wins, like DO's `property_descriptor(T, name)`: that method
 # describes `metafirst(T, name)`, the first `meta(T)` entry of that name, and
 # `property_descriptors(T)` is `meta(T)` in declaration order.
-function _property_descriptor(T::Type, name::Symbol)
-    isdefined(DynamicObjects, :property_descriptors) || return nothing
-    get(_shared_property_index(T).names, name, nothing)
-end
+_property_descriptor(T::Type, name::Symbol) = get(_shared_property_index(T).names, name, nothing)
 
 # A fresh outer vector per call: the result escapes into consumer-facing
 # graphs (`semantic_descriptor`), and must not alias the memo.
-function _property_descriptors(T::Type)
-    isdefined(DynamicObjects, :property_descriptors) || return NamedTuple[]
-    copy(_shared_property_descriptors(T))
-end
+_property_descriptors(T::Type) = copy(_shared_property_descriptors(T))
 
 # Descriptor for one EXACT declaration. The `(T, name)` method resolves through
 # `metafirst` (first-declaration-wins), which collapses a name carrying several
@@ -59,14 +53,11 @@ end
 # coexist under one key. Callers already holding the `info` that
 # `_walk_route_meta` handed them pass it here so they descriptor-ize the
 # declaration they actually walked.
-function _property_descriptor(T::Type, name::Symbol, @nospecialize(info::NamedTuple))
-    isdefined(DynamicObjects, :property_descriptor) || return nothing
-    _effective_route_descriptor(_mark_internal_inputs(Base.invokelatest(
-        getproperty(DynamicObjects, :property_descriptor), T, name, info)))
-end
+_property_descriptor(T::Type, name::Symbol, @nospecialize(info::NamedTuple)) =
+    _effective_route_descriptor(_mark_internal_inputs(
+        Base.invokelatest(DynamicObjects.property_descriptor, T, name, info)))
 
 function _property_descriptor(T::Type, name::Symbol, verb::Symbol)
-    isdefined(DynamicObjects, :property_descriptors) || return nothing
     index = _shared_property_index(T)
     # Match the injected arg's exact TYPE, not just internal_input: every
     # verb carries an injected arg. Missing verbs keep first-declaration wins.

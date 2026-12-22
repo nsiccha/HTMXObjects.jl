@@ -946,24 +946,6 @@ const _QUEUE_REAPING = Threads.Atomic{Bool}(false)
 
 const _ROUTE_QUEUE_SCOPE = :htmxo_route_queue_scope
 
-_has_job_queue() = isdefined(DynamicObjects, :job_queue)
-_dynamicobjects_queue(name::Symbol) = getproperty(DynamicObjects, name)
-
-# DynamicObjects runs `@queued` computations in a worker process once its
-# `configure_queue!` takes `workers` (its worker executor behind `@queued`,
-# 0.5.7; design in brief HTMXObjects:process-split `wworuo`) and carries this
-# layer's page-language and audience scopes into that process
-# (`carry_to_worker!`, 0.5.8), without which a worker-bound body would render
-# private content and the page's words as for an anonymous reader. Both are
-# probed, so `workers=1` is offered only when it is correct. Since 0.1.71 the
-# `[compat]` floor, DynamicObjects 0.5.10, provides both, and also the worker
-# behaviour fresh request roots rely on: it builds each one there from that
-# root's own construction inputs, so a request's `@param` values reach it.
-_has_queue_workers() = _has_job_queue() &&
-    isdefined(DynamicObjects, :carry_to_worker!) &&
-    any(m -> :workers in Base.kwarg_decl(m),
-        methods(_dynamicobjects_queue(:configure_queue!)))
-
 """
     configure_job_queue!(; max_running=nothing, abandon_after=nothing, workers=nothing,
         worker_stall=nothing, worker_exeflags=nothing, worker_start=nothing,
@@ -1039,31 +1021,17 @@ costs a failed fit, not a frozen app. A heavy fit's first-call compile can run
 for tens of minutes without a frame, so set `s` well above that.
 
 The queue is DynamicObjects' (`DynamicObjects.configure_queue!`, which this
-forwards `max_running`, `workers` and the worker launch options to); `@queued` needs a DynamicObjects with
-it (`pre-inference` ≥ `64aba0c`), and `workers` one whose `configure_queue!`
-takes that keyword and that carries scoped values into the worker (0.5.8): on
-an older one `workers=0` is accepted and a positive count refused. Returns the
+forwards `max_running`, `workers` and the worker launch options to). Returns the
 current settings; omitted settings are unchanged. Setting `max_running=0`
 starts everything still queued.
 """
 function configure_job_queue!(; max_running=nothing, abandon_after=nothing,
         workers=nothing, worker_stall=nothing, worker_exeflags=nothing,
         worker_start=nothing, worker_preload=nothing)
-    if max_running !== nothing
-        max_running >= 0 || throw(ArgumentError("max_running must be non-negative"))
-        max_running > 0 && !_has_job_queue() && throw(ArgumentError(
-            "configure_job_queue! needs a DynamicObjects with its job queue " *
-            "(pre-inference ≥ 64aba0c)"))
-    end
-    if workers !== nothing
-        workers >= 0 || throw(ArgumentError("workers must be non-negative"))
-        workers > 0 && !_has_queue_workers() && throw(ArgumentError(
-            "configure_job_queue!(; workers=$(workers)) needs DynamicObjects 0.5.8: " *
-            "a configure_queue! that takes `workers` (its worker executor behind " *
-            "`@queued`) and `carry_to_worker!` (the page language and audience " *
-            "reach the worker); this one lacks them, so `@queued` computations " *
-            "stay in this process"))
-    end
+    max_running === nothing || max_running >= 0 ||
+        throw(ArgumentError("max_running must be non-negative"))
+    workers === nothing || workers >= 0 ||
+        throw(ArgumentError("workers must be non-negative"))
     if abandon_after !== nothing
         abandon_after > 0 || throw(ArgumentError("abandon_after must be positive"))
         abandon_after = Float64(abandon_after)
@@ -1073,12 +1041,11 @@ function configure_job_queue!(; max_running=nothing, abandon_after=nothing,
         worker_stall = Float64(worker_stall)
     end
     queue_options = (;
-        max_running = max_running === nothing || !_has_job_queue() ? nothing : Int(max_running),
-        # A zero on a DynamicObjects without the executor is the state it is in.
-        workers = workers === nothing || !_has_queue_workers() ? nothing : Int(workers),
+        max_running = max_running === nothing ? nothing : Int(max_running),
+        workers = workers === nothing ? nothing : Int(workers),
         worker_exeflags, worker_start, worker_preload)
     queue_kw = (; (k => v for (k, v) in pairs(queue_options) if v !== nothing)...)
-    isempty(queue_kw) || _dynamicobjects_queue(:configure_queue!)(; queue_kw...)
+    isempty(queue_kw) || DynamicObjects.configure_queue!(; queue_kw...)
     abandon_after === nothing || (_QUEUE_ABANDON_AFTER[] = abandon_after)
     worker_stall === nothing || (_WORKER_STALL[] = worker_stall)
     settings = job_queue_settings()
@@ -1087,9 +1054,8 @@ function configure_job_queue!(; max_running=nothing, abandon_after=nothing,
 end
 
 function job_queue_settings()
-    queue = _has_job_queue() ? _dynamicobjects_queue(:queue_settings)() :
-        (; max_running=0, queued=0, running=0)
-    (; queue.max_running, workers=Int(get(queue, :workers, 0)),
+    queue = DynamicObjects.queue_settings()
+    (; queue.max_running, queue.workers,
        worker_stall=_WORKER_STALL[], abandon_after=_QUEUE_ABANDON_AFTER[],
        queue.queued, queue.running)
 end
@@ -1098,11 +1064,6 @@ end
 
 const _WORKER_STALL = Ref(Inf)
 const _WORKER_WATCHDOG = Threads.Atomic{Bool}(false)
-
-# DynamicObjects' `worker_status()`: `(; workers, running, pid, started_at,
-# in_flight, last_message_at)`, or `nothing` on a DynamicObjects without it.
-_worker_status() = isdefined(DynamicObjects, :worker_status) ?
-    getproperty(DynamicObjects, :worker_status)() : nothing
 
 # CPU time of a process in clock ticks, from `/proc` (Linux); `nothing` where
 # that cannot be read, so the watchdog then judges by messages alone.
@@ -1148,8 +1109,8 @@ function _worker_watchdog()
             return nothing
         end
         sleep(clamp(stall / 4, 1.0, 60.0))
-        status = _worker_status()
-        if status === nothing || !status.running || status.in_flight == 0
+        status = DynamicObjects.worker_status()
+        if !status.running || status.in_flight == 0
             last_pid = nothing
             continue
         end
@@ -1165,8 +1126,7 @@ function _worker_watchdog()
         quiet = time() - since
         quiet > stall || continue
         record_error(_WorkerStalled(status.pid, status.in_flight, quiet), backtrace(), nothing)
-        isdefined(DynamicObjects, :restart_worker!) &&
-            getproperty(DynamicObjects, :restart_worker!)()
+        DynamicObjects.restart_worker!()
         last_pid = nothing
     end
 end
@@ -1233,8 +1193,7 @@ _queued_key(key::Function) = key()
 
 # Queue positions by ledger key, 1-based, from DynamicObjects' waiting list.
 function _job_queue_positions()
-    _has_job_queue() || return Dict{Any,Int}()
-    waiting = _dynamicobjects_queue(:queued_items)()
+    waiting = DynamicObjects.queued_items()
     positions = Dict{Any,Int}()
     lock(_QUEUE_ITEMS) do
         for (position, item) in enumerate(waiting)
@@ -1268,7 +1227,7 @@ function _job_queue_reaper()
 end
 
 function _job_queue_reap!(now_ns::UInt64=time_ns())
-    waiting = _dynamicobjects_queue(:queued_items)()
+    waiting = DynamicObjects.queued_items()
     routes = lock(_QUEUE_ITEMS) do
         [(item, _QUEUE_ITEMS[item]) for item in waiting
          if haskey(_QUEUE_ITEMS, item) && _QUEUE_ITEMS[item][3]]
@@ -1279,8 +1238,7 @@ function _job_queue_reap!(now_ns::UInt64=time_ns())
     stale = [item for (item, (tracker, key, _)) in routes
              if _runtime_elapsed(_runtime_last_seen(tracker, _queued_key(key),
                                                     item.enqueued_ns), now_ns) >= limit]
-    isempty(stale) || _dynamicobjects_queue(:abandon_queued!)(
-        _dynamicobjects_queue(:job_queue)(), stale,
+    isempty(stale) || DynamicObjects.abandon_queued!(DynamicObjects.job_queue(), stale,
         "abandoned: unwatched for $(fmt_time(limit))")
     :watching
 end
@@ -1366,7 +1324,7 @@ function _runtime_process_row(tracker::RuntimeTracker, running_jobs::Int)
        threads_default=Threads.nthreads(:default),
        threads_interactive=Threads.nthreads(:interactive),
        running_jobs,
-       worker=_worker_status(),
+       worker=DynamicObjects.worker_status(),
        _runtime_memory()...,
        gc_time=gc.total_time / 1.0e9,
        total_requests=tracker.total_requests,

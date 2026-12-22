@@ -683,7 +683,6 @@ _browser_own_closure(T::Type, operation::Symbol, browser) =
 # every read: a property in it hands `__self__` to other code or reads through
 # `__parent__`.
 function _browser_view_reads(T::Type, operation::Symbol, browser)
-    isnothing(_opaque_properties(T)) && return (; own=nothing, all=nothing)
     own = _browser_own_closure(T, operation, browser)
     own = isnothing(own) || !_closure_complete(T, setdiff(own, browser)) ? nothing : Set{Symbol}(own)
     found = _operation_reads(T, operation)
@@ -937,9 +936,7 @@ end
 # The wire values a `@param`'s control sends when the reader set nothing.
 function _browser_param_default(obj, name::Symbol)
     source = something(_param_declaring_object(obj, name), obj)
-    unbound = Base.invokelatest(getproperty(DynamicObjects, :remount), source;
-                                __req__=nothing, __param_request__=nothing)
-    _semantic_address_wire(getproperty(unbound, name))
+    _semantic_address_wire(getproperty(_without_request(source), name))
 end
 
 # The binding of the `@browser` property `name` of `obj`: which module computes
@@ -1011,8 +1008,8 @@ end
 _semantic_show_leaf(::IO, ::MIME"text/plain", ::_PageOnce) = nothing
 _tabset_key(x::_PageOnce, h::UInt) = hash(x.id, hash("page-once", h))
 
-_browser_is_property(T::Type, name::Symbol) = isdefined(DynamicObjects, :metafirst) &&
-    Base.invokelatest(getproperty(DynamicObjects, :metafirst), T, name) !== nothing
+_browser_is_property(T::Type, name::Symbol) =
+    Base.invokelatest(DynamicObjects.metafirst, T, name) !== nothing
 
 # The elements of the bindings `ids` this render has not written yet: the first
 # region that refers to a binding carries it.

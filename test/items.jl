@@ -3332,6 +3332,19 @@ end
         RootT(; __req__=HTTP.Request("GET", "/?fit_key=stale")))
     @test_throws ArgumentError _provide_root(stale, JobScopedApp, unbound_context)
 
+    # A scoped root DynamicObjects cannot remount is refused with that reason.
+    foreign = RootProvider((_RootT, _context) -> Ref(1); scope=:job, key=job_key)
+    err = try
+        _provide_root(foreign, Base.RefValue{Int},
+                      _operation_context(foreign, unbound_req, "", :http))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test contains(err.msg, "does not carry the current request")
+    @test contains(err.msg, "could not remount it: remount:")
+
 end
 
 @testitem "a detached @include child refuses to render a form it cannot fill" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit, :semantic] begin

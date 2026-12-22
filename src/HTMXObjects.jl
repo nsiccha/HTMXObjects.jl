@@ -2351,14 +2351,8 @@ Undo the `:block` the parser wraps a short-form method body in.
 mount by head alone. The payload discriminates: one statement (LineNumberNodes
 aside) is the parser's wrapping and unwraps to the bare call; several
 statements is a body the author wrote and is returned untouched.
-
-Delegates to DynamicObjects when available so both sides of the same
-declaration agree by construction rather than by two copies of one rule.
 """
 function _unwrap_short_form_body(rhs)
-    if isdefined(DynamicObjects, :_unwrap_short_form_body)
-        return getproperty(DynamicObjects, :_unwrap_short_form_body)(rhs)
-    end
     Meta.isexpr(rhs, :block) || return rhs
     body = [a for a in rhs.args if !(a isa LineNumberNode)]
     length(body) == 1 ? only(body) : rhs
@@ -2476,14 +2470,8 @@ The type whose `meta` declares the routes of the child mounted at `name`.
 
 `@htmx` records what it knows from each `@include` declaration by emitting a
 `_nested_struct_type` method — the hook DynamicObjects documents for exactly
-this. Reading goes through `nested_object_type`, which combines that with
-inline `@struct` children and DO's own `@include` externals and applies the
-DynamicObject guard: `_nested_struct_type` alone misses externals declared
-under a plain `@dynamicstruct`, and the unguarded analysis paths happily answer
-`Int` for `port::Int = 8080`, which a route walker must never follow.
-
-Falls back to the raw hook when DynamicObjects does not define the accessor;
-DynamicObjects 0.5.23, the `[compat]` floor, does not.
+this. Only a declaration that emitted one is a mount: `port::Int = 8080` has
+none, so the route walker never follows it.
 
 The name is a plain `Symbol` and `T` is neither compiled nor inferred per
 type, so one method serves every property the route walker visits on every
@@ -2492,13 +2480,8 @@ in every fresh process (317 times for the KnowledgeBase's routes; snag
 htmxobjects-chil-c0ea405d). The hook still dispatches on `Val(name)`, but that
 call is dynamic here and its default method compiles nothing per name.
 """
-Base.@nospecializeinfer function _child_struct_type(@nospecialize(T), name::Symbol)
-    if isdefined(DynamicObjects, :nested_object_type)
-        return Base.invokelatest(
-            getproperty(DynamicObjects, :nested_object_type), T, name)
-    end
+Base.@nospecializeinfer _child_struct_type(@nospecialize(T), name::Symbol) =
     _nested_struct_type(T, Val(name))
-end
 
 # Map a route-macro symbol to the verb short symbol used in `Verb{V}` and
 # `_http_verbs`. `Symbol("@get")` → `:GET`; `Symbol("@ws")` → `:WEBSOCKET`
@@ -11935,7 +11918,6 @@ _ManagedRootFactory(retention::RootRetention; clock=_root_retention_time) =
     _ManagedRootFactory(retention, clock, ReentrantLock(), Dict{Any,_RetainedRoot}())
 
 function _release_managed_root_materialization!(event)
-    isdefined(DynamicObjects, :release_materialization!) || return nothing
     context = (;
         scope=event.scope,
         key=event.key,
@@ -11944,11 +11926,9 @@ function _release_managed_root_materialization!(event)
             ttl=event.retention.ttl,
         ),
     )
-    Base.invokelatest(
-        getproperty(DynamicObjects, :release_materialization!),
-        context, event.root; reason=event.reason)
-    isdefined(DynamicObjects, :materialization_gc!) &&
-        Base.invokelatest(getproperty(DynamicObjects, :materialization_gc!))
+    Base.invokelatest(DynamicObjects.release_materialization!,
+                      context, event.root; reason=event.reason)
+    Base.invokelatest(DynamicObjects.materialization_gc!)
     nothing
 end
 
@@ -12589,10 +12569,8 @@ end
 # before the ordinary parser sees it. This is essential for node-valued domains
 # whose abstract/concrete element type deliberately has no `parse` method.
 _declared_param_domain(options, name) = Base.invokelatest(options, Val(Symbol(name)))
-function _declared_param_records(declared)
-    isdefined(DynamicObjects, :option_records) || return nothing
-    Base.invokelatest(getproperty(DynamicObjects, :option_records), declared)
-end
+_declared_param_records(declared) =
+    Base.invokelatest(DynamicObjects.option_records, declared)
 _declared_param_options(options, name) =
     _declared_param_records(_declared_param_domain(options, name))
 
@@ -13059,6 +13037,10 @@ function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
     pairs
 end
 
+# `obj` as it answers without a request: its `@param`s read their defaults.
+_without_request(obj) =
+    Base.invokelatest(DynamicObjects.remount, obj; __req__=nothing, __param_request__=nothing)
+
 # `obj` as it answers a request that carries `values` for its `@param`s (raw
 # wire strings or typed values) in place of its request's own.
 function _record_view(obj, values::AbstractDict)
@@ -13072,7 +13054,7 @@ function _record_view(obj, values::AbstractDict)
     end
     query = join((HTTP.URIs.escapeuri(k) * "=" * HTTP.URIs.escapeuri(v) for (k, v) in pairs), "&")
     synth = HTTP.Request("GET", "/?" * query)
-    Base.invokelatest(getproperty(DynamicObjects, :remount), obj;
+    Base.invokelatest(DynamicObjects.remount, obj;
                       __req__=synth, __param_request__=_param_request(synth))
 end
 
@@ -17236,15 +17218,18 @@ function _provide_root(provider::RootProvider, RootT, context::OperationContext)
     # mounted view refreshes request context and transitive dependents without
     # copying settled/in-flight/mmap/indexed cache identity. This is also what
     # makes HTMXObjects-managed RootRetention safe for immutable @htmx roots.
-    if provider.scope in (:session, :job) && isdefined(DynamicObjects, :remount)
+    unmounted = nothing
+    if provider.scope in (:session, :job)
         try
-            root = Base.invokelatest(getproperty(DynamicObjects, :remount), root;
+            root = Base.invokelatest(DynamicObjects.remount, root;
                 __req__=context.request, __route__=context.route,
                 __param_request__=_param_request(context.request),
                 __prefix__=context.prefix, __parent__=nothing)
-        catch
-            # Providers may already return a freshly bound root or use an older
-            # DynamicObjects without remount; retain the compatibility path.
+        catch err
+            # A custom factory's root need not be one DynamicObjects can
+            # remount, as long as the factory bound this request itself.
+            # `_check_root_request` refuses it otherwise, naming this error.
+            unmounted = err
         end
     end
     if ismutabletype(typeof(root))
@@ -17259,7 +17244,7 @@ function _provide_root(provider::RootProvider, RootT, context::OperationContext)
             end
         end
     end
-    _check_root_request(root, RootT, context)
+    _check_root_request(root, RootT, context, unmounted)
     provider.scope === :request && (root = _bind_param_request(root, context.request))
     _sync_root!(root)
     root
@@ -17295,23 +17280,17 @@ end
 # handing it to `route!` (`route!(App(; rows=Rows(dir)))`, docs "Scoped root
 # lifecycle"): it is synced here on every request, at one probe per tracked file
 # it holds. `:session`/`:job` roots outlive requests and need it for everything
-# they cached. Property reads are untouched.
-#
-# Guarded, not required: an older DynamicObjects has no `sync!`, and a non-DO
-# root (a custom provider may return one) has no method for it. Neither is an
-# error — it only means there is nothing tracked to invalidate.
+# they cached. Property reads are untouched. `sync!` returns at once for a root
+# that is no DynamicObject, which a custom provider may return.
 function _sync_root!(root)
-    isdefined(DynamicObjects, :sync!) || return root
-    sync! = getproperty(DynamicObjects, :sync!)
-    Base.invokelatest(applicable, sync!, root) || return root
-    Base.invokelatest(sync!, root)
+    Base.invokelatest(DynamicObjects.sync!, root)
     root
 end
 
 # A custom provider may still return a root that DynamicObjects cannot remount
-# (for example a non-DO root or an older producer version). Reject that shape at
-# the provider seam instead of surfacing stale params or a deep request error.
-function _check_root_request(root, RootT, context::OperationContext)
+# (`unmounted` is then remount's error). Reject that shape at the provider seam
+# instead of surfacing stale params or a deep request error.
+function _check_root_request(root, RootT, context::OperationContext, unmounted=nothing)
     _req_of(root) === context.request && return nothing
     detail = _req_of(root) === nothing ?
         "it carries no request (`__req__` is `nothing`)" :
@@ -17319,6 +17298,8 @@ function _check_root_request(root, RootT, context::OperationContext)
     throw(ArgumentError(string(
         "root provider for $(RootT) (scope $(repr(context.scope)), key $(repr(context.key))) ",
         "returned a root that does not carry the current request: ", detail, ".\n",
+        unmounted === nothing ? "" :
+            string("DynamicObjects could not remount it: ", sprint(showerror, unmounted), "\n"),
         "Use the managed in-process provider when the routed root is a DynamicObject:\n",
         "    RootProvider(scope=$(repr(context.scope)), key=…, retention=RootRetention())\n",
         "For an external/distributed store, return a fresh request-bound root from the ",
@@ -17470,9 +17451,7 @@ function _operation_context_value(obj, req::HTTP.Request, input, fallback_value)
     fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     name = input.name
     T = get(input, :type, nothing)
-    submitted = if isdefined(DynamicObjects, :has_option_declaration) &&
-            Base.invokelatest(getproperty(DynamicObjects, :has_option_declaration),
-                              typeof(obj), name)
+    submitted = if Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), name)
         _lookup_option_param(getproperty(obj, :__options__), src, fallback,
                              name, T)
     else
@@ -17508,18 +17487,14 @@ function _operation_chain_cursor(chain, root_segs::Int)
 end
 
 function _remake_operation_source(source, overrides, parent, target)
-    isdefined(DynamicObjects, :remake) || throw(ArgumentError(
-        "semantic context submission requires DynamicObjects.remake"))
-    remade = Base.invokelatest(getproperty(DynamicObjects, :remake), source;
-                               (; overrides...)...)
+    remade = Base.invokelatest(DynamicObjects.remake, source; (; overrides...)...)
     req = get(target, :request, nothing)
     req isa HTTP.Request || return remade
     _req_of(remade) === req && return remade
-    isdefined(DynamicObjects, :remount) || return remade
     prefix = hasproperty(source, :__prefix__) ? getproperty(source, :__prefix__) : ""
     route = hasproperty(source, :__route__) ? getproperty(source, :__route__) :
             target.context.route
-    Base.invokelatest(getproperty(DynamicObjects, :remount), remade;
+    Base.invokelatest(DynamicObjects.remount, remade;
         __req__=req, __param_request__=_param_request(req),
         __route__=route, __prefix__=prefix, __parent__=parent)
 end
@@ -17592,7 +17567,6 @@ rather than a sibling argument of the same operation: a keyword argument belongs
 to no node, so no node can be built that answers for it.
 """
 function _declared_domain_object(obj, domain, values)
-    isdefined(DynamicObjects, :remake) || return obj
     declaration = get(domain, :declaration, nothing)
     declaration === nothing && return obj
     overrides = Pair{Symbol,Any}[]
@@ -17604,7 +17578,7 @@ function _declared_domain_object(obj, domain, values)
         push!(overrides, dep => submitted)
     end
     isempty(overrides) && return obj
-    Base.invokelatest(getproperty(DynamicObjects, :remake), obj; overrides...)
+    Base.invokelatest(DynamicObjects.remake, obj; overrides...)
 end
 
 """
@@ -17620,12 +17594,11 @@ consumer downstream — validation, radio/select choice, label rendering — see
 the one shape it already handles.
 """
 function _declared_input_domain(obj, input, domain, values)
-    isdefined(DynamicObjects, :property_options) || return nothing
     source = obj
     declared = try
         _with_recovered_choices(obj, values) do view
             source = _declared_domain_object(view, domain, values)
-            Base.invokelatest(getproperty(DynamicObjects, :property_options), source, input.name)
+            Base.invokelatest(DynamicObjects.property_options, source, input.name)
         end
     catch err
         fields = get(values, :__htmxo_record_fields__, nothing)
@@ -17646,13 +17619,11 @@ function _declared_input_domain(obj, input, domain, values)
     # per-object label/help/disabled records before static_domain normalizes
     # that collection; otherwise generated controls rebuild default labels
     # from the values and discard the application's declared presentation.
-    normalized = isdefined(DynamicObjects, :option_records) ?
-        Base.invokelatest(getproperty(DynamicObjects, :option_records), declared) :
-        declared
+    normalized = _declared_param_records(declared)
     # Not a list: a range of numbers (`number_domain`, an interval) is its
     # own domain kind, `:interval`; any other domain stays unrestricted.
     normalized === nothing && return _interval_input_domain(declared, domain)
-    resolved = Base.invokelatest(getproperty(DynamicObjects, :static_domain), normalized;
+    resolved = Base.invokelatest(DynamicObjects.static_domain, normalized;
         multiple=get(domain, :multiple, false),
         allow_custom=get(domain, :allow_custom, false))
     merge(resolved, _option_table_settings(declared))
@@ -18267,16 +18238,7 @@ end
 
 (e::_PoolExecutor)(d) = (_spawn_operation(() -> DynamicObjects.run!(d), e.pool); nothing)
 
-function _pool_fetch(pool::Symbol)
-    if !isdefined(DynamicObjects, :Deferred)
-        pool === :interactive &&
-            @warn("This DynamicObjects has no `Deferred`, so memoized " *
-                  "operations start on :default; upgrade DynamicObjects to " *
-                  "keep them on the request's :interactive pool.", maxlog=1)
-        return identity
-    end
-    getproperty(DynamicObjects, :Deferred)(_PoolExecutor(pool))
-end
+_pool_fetch(pool::Symbol) = DynamicObjects.Deferred(_PoolExecutor(pool))
 
 # --- Worker-bound computations: the HTMXObjects half of the process split ----
 #
@@ -18289,10 +18251,9 @@ end
 # replica, so the operation's poller shows it unchanged), and carries requester
 # messages (`send_ahead` parts) and log records back. HTMXObjects' part is
 # `configure_job_queue!`, the `send_ahead` message, the runtime panel's worker
-# line and the stall watchdog (`src/runtime.jl`). The page language and
-# audience a worker-bound body renders under are DynamicObjects snag
-# `worker-scoped-va-a98632cc` (carried scoped values); until it lands, a body
-# in the worker renders as outside a request does.
+# line, the stall watchdog (`src/runtime.jl`) and the page language, audience
+# and report flag a worker-bound body renders under (`carry_to_worker!` in
+# `__init__`).
 
 # Every background start goes through here: a memoized compute (through
 # `_PoolExecutor`), a fresh invocation, and a preload. The task inherits the
@@ -18509,7 +18470,6 @@ function _send_ahead_content(content)
         # result. Anywhere else without an operation, DynamicObjects calls the
         # handler at once in this scope, which has no list either, so the part
         # is dropped as before.
-        _has_requester_messages() || return nothing
         DynamicObjects.send_to_requester(:htmxo_sent_ahead,
             String(_message_body_bytes(to_response(content))))
         return nothing
@@ -18517,9 +18477,6 @@ function _send_ahead_content(content)
     _add_part!(sink, String(_message_body_bytes(to_response(content))))
     nothing
 end
-
-_has_requester_messages() = isdefined(DynamicObjects, :send_to_requester) &&
-    isdefined(DynamicObjects, :on_requester_message!)
 
 struct _SentAheadRefused <: Exception
     parts::Int
@@ -19595,16 +19552,14 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
             start.tracker, nothing, fetch !== Base.fetch)
     end
     context = get(target, :context, nothing)
-    governed = get(target, :governed, false) && context isa OperationContext &&
-        isdefined(DynamicObjects, :execute_materialization)
+    governed = get(target, :governed, false) && context isa OperationContext
     prop = getproperty(target.leaf, name)
     framework_context = governed ? (;
         scope=context.scope,
         key=context.key,
         retention=get(target, :retention, nothing),
     ) : nothing
-    executor = governed ?
-        getproperty(DynamicObjects, :execute_materialization) : nothing
+    executor = governed ? DynamicObjects.execute_materialization : nothing
 
     # The declaration-site `@fresh` trait in DO is property-name-wide, while a
     # route's effective descriptor is verb-specific. Call the explicit fresh
@@ -19623,9 +19578,6 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
         compute_fresh = _UntypedCall(_compute_fresh_route,
                                      (prop, verb_inst, idx_vals, kw_pairs))
         compute = if governed
-            applicable(executor, () -> nothing, framework_context, target.root) ||
-                error("DynamicObjects' governed callback executor is required " *
-                      "for fresh routes; upgrade DynamicObjects")
             progress -> Base.invokelatest(executor,
                 () -> compute_fresh(progress), framework_context, target.root)
         else
@@ -20605,9 +20557,6 @@ function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, pre
             "through the job queue, but $(RouteT).$(name) is a $(method) route, " *
             "whose body runs on its connection's own task; drop `@queued`"))
     end
-    queued && !_has_job_queue() && throw(ArgumentError("`@queued` on " *
-        "$(RouteT).$(name) needs a DynamicObjects with its job queue " *
-        "(pre-inference ≥ 64aba0c); upgrade DynamicObjects"))
 
     let name=name, chain=chain, param_strs=param_strs, n_params=n_params, path=path,
         record_dir=record_dir, method=method, default_positions=default_positions,
@@ -20805,13 +20754,8 @@ for navigation is never called with it and its behaviour is byte-unchanged.
 
 A `navigation` keyword declared BY NAME counts, and so does a `; kwargs...`
 slurp — a slurp provably cannot error on an extra keyword, so passing one is
-safe and lets a wrapper forward navigation on to its own children. Telling the
-two apart needs DynamicObjects to mark a splat, which it does via the `vararg`
-field on each signature argument; `get(kw, :vararg, false)` keeps this correct
-against a DynamicObjects that predates that field, where a slurp is
-indistinguishable from an ordinary defaulted keyword and is therefore NOT
-counted (the conservative direction: never push an unexpected argument into a
-page wrapper that might reject it).
+safe and lets a wrapper forward navigation on to its own children.
+DynamicObjects marks a splat with the `vararg` field on each signature argument.
 """
 function _page_accepts_navigation(obj)
     _page_navigation_declaration(obj) === :yes
@@ -20847,7 +20791,7 @@ function _page_navigation_declaration(obj)
         kwargs = get(sig, :kwargs, ())
         # No parameters of any kind is the value form, not a refusal.
         isempty(get(sig, :positional, ())) && isempty(kwargs) && return :unknown
-        return any(kw -> kw.name === :navigation || get(kw, :vararg, false), kwargs) ?
+        return any(kw -> kw.name === :navigation || kw.vararg, kwargs) ?
                :yes : :no
     end
     :unknown
@@ -20996,10 +20940,9 @@ is what sends a scalar parameter down the ordinary parse path. A declared but
 genuinely empty domain admits nothing, and is not the same answer.
 """
 function _index_candidates(parent, param, T)
-    if param isa Symbol && isdefined(DynamicObjects, :property_options)
+    if param isa Symbol
         declared = try
-            Base.invokelatest(getproperty(DynamicObjects, :property_options),
-                              parent, param)
+            Base.invokelatest(DynamicObjects.property_options, parent, param)
         catch
             # No declaration, or a domain expression that cannot be evaluated
             # in this state. Neither is an error here — it only means the
@@ -21537,7 +21480,7 @@ function _reflect_call_params(OwnerT, info, method, arg_docs=Dict{Symbol,String}
         push!(path_params, mk(p, :path))
     end
     for p in sig.kwargs
-        get(p, :vararg, false) === true && (rest = p.name; continue)
+        p.vararg && (rest = p.name; continue)
         push!(kwargs, mk(p, kwsrc))
     end
     (path_params, kwargs, rest)
@@ -22800,16 +22743,11 @@ This deliberately does NOT read Julia's doc system directly. An earlier version
 did, and reported the property-list docstring `@dynamicstruct` installs as a
 `?T` fallback — reference text, not a human label — as if the author had written
 it. DynamicObjects knows which docstring is the author's and which is generated;
-HTMXObjects does not, and a wrong label is worse than no label.
-
-`nothing` against a DynamicObjects predating `type_descriptor`, which degrades
-the graph's `doc`/`options` fields to empty rather than to guessed text.
+HTMXObjects does not, and a wrong label is worse than no label. `nothing` for a
+node that is no type.
 """
-function _node_type_descriptor(T)
-    T isa Type || return nothing
-    isdefined(DynamicObjects, :type_descriptor) || return nothing
-    Base.invokelatest(getproperty(DynamicObjects, :type_descriptor), T)
-end
+_node_type_descriptor(T) =
+    T isa Type ? Base.invokelatest(DynamicObjects.type_descriptor, T) : nothing
 
 # Where a node's routes come from. HTMXObjects has exactly one structural
 # distinction available here and this is it: a bundle whose type is defined by
@@ -23037,20 +22975,14 @@ invalidates the result — evaluating here re-derives nothing and needs no cache
 its own.
 
 `nothing` means "not answered here", which is deliberately distinct from an empty
-option list meaning "no valid values". It is returned when DynamicObjects predates
-`property_options`, when no declaration governs `name`, and when evaluation
-throws — a dependent domain may legitimately fail on a node whose dependencies
-are not yet satisfied, and navigation is page chrome: it must not be able to take
-a working page down to decorate a link.
+option list meaning "no valid values". It is returned when no declaration
+governs `name` and when evaluation throws — a dependent domain may legitimately
+fail on a node whose dependencies are not yet satisfied, and navigation is page
+chrome: it must not be able to take a working page down to decorate a link.
 """
 function _nav_options(obj, name::Symbol)
-    isdefined(DynamicObjects, :property_options) || return nothing
-    isdefined(DynamicObjects, :has_option_declaration) || return nothing
-    declared = Base.invokelatest(
-        getproperty(DynamicObjects, :has_option_declaration), typeof(obj), name)
-    declared === nothing && return nothing
     try
-        Base.invokelatest(getproperty(DynamicObjects, :property_options), obj, name)
+        Base.invokelatest(DynamicObjects.property_options, obj, name)
     catch
         nothing
     end
@@ -37957,8 +37889,7 @@ _expression_names!(names, _) = names
 # expression names. Where DynamicObjects gives no direct reads for the
 # parameter, it is the parameter's own closure, which holds every such read.
 function _default_closure(T::Type, name::Symbol, default)
-    info = isdefined(DynamicObjects, :metafirst) ?
-        Base.invokelatest(getproperty(DynamicObjects, :metafirst), T, name) : nothing
+    info = Base.invokelatest(DynamicObjects.metafirst, T, name)
     direct = info === nothing ? nothing : get(info, :dependson, nothing)
     direct === nothing && return _dependency_closure(T, name)
     named = _expression_names!(Set{Symbol}(), default)
@@ -38383,7 +38314,7 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
     submitted = any(p -> startswith(first(p), name * "."), params)
     preset_attrs = (;)
     if _has_record_presets(records)
-        bare = isempty(params) ? obj : DynamicObjects.remount(obj; __req__=nothing, __param_request__=nothing)
+        bare = isempty(params) ? obj : _without_request(obj)
         base = Dict{String,Any}()
         if !submitted
             # A static copy can open older links that omit fields. Those
@@ -39243,9 +39174,8 @@ end
 
 # The properties of `T` that hand `__self__` to other code, whose reads no
 # static scan follows.
-_opaque_properties(T::Type) = isdefined(DynamicObjects, :_remount_opaque_properties) ?
-    something(Base.invokelatest(getproperty(DynamicObjects, :_remount_opaque_properties), T), ()) :
-    nothing
+_opaque_properties(T::Type) =
+    something(Base.invokelatest(DynamicObjects._remount_opaque_properties, T), ())
 
 """
     _operation_reads(T, name) -> (; names, complete)
@@ -39261,8 +39191,7 @@ nothing else.
 """
 function _operation_reads(T::Type, name::Symbol)
     closure = _dependency_closure(T, name)
-    (isnothing(closure) || isnothing(_opaque_properties(T))) &&
-        return (; names=Set{Symbol}(), complete=false)
+    isnothing(closure) && return (; names=Set{Symbol}(), complete=false)
     (; names=Set{Symbol}(closure), complete=_closure_complete(T, closure))
 end
 
@@ -39270,7 +39199,6 @@ end
 # none hands `__self__` to other code or reads through `__parent__`.
 function _closure_complete(T::Type, closure)
     opaque = _opaque_properties(T)
-    isnothing(opaque) && return false
     params = Set{Symbol}(Base.invokelatest(_param_names, T))
     all(closure) do n
         # The parameter's wire input inherits through the mount chain, but
@@ -41152,9 +41080,7 @@ function _semantic_address_value(obj, param)
     src = _kwargs_source(req, req.method)
     fallback = req.method in _queryparams_verbs ? nothing : query
     _semantic_single_choice(param) && return _semantic_lookup_value(src, fallback, param)
-    if isdefined(DynamicObjects, :has_option_declaration) &&
-            Base.invokelatest(getproperty(DynamicObjects, :has_option_declaration),
-                              typeof(obj), param.name)
+    if Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), param.name)
         _lookup_option_param(getproperty(obj, :__options__), src, fallback,
                              param.name, param.type)
     else
@@ -41235,11 +41161,8 @@ end
 function _semantic_input_default(obj, param, bare)
     isnothing(get(param, :default_reads, nothing)) || return _NO_DEFAULT
     source = _param_declaring_object(obj, param.name)
-    if source !== nothing && isdefined(DynamicObjects, :remount)
-        unbound = get!(bare, source) do
-            Base.invokelatest(getproperty(DynamicObjects, :remount), source;
-                __req__=nothing, __param_request__=nothing)
-        end
+    if source !== nothing
+        unbound = get!(() -> _without_request(source), bare, source)
         return param.type === Records ? _editor_records(unbound, param.name) : getproperty(unbound, param.name)
     end
     param.default isa Expr ? _NO_DEFAULT : param.default
@@ -52971,30 +52894,26 @@ function __init__()
     isassigned(_managed_root_release_handler) ||
         (_managed_root_release_handler[] = nothing)
     # Record DynamicObjects' queued computations in the runtime ledger.
-    _has_job_queue() && _dynamicobjects_queue(:observe_queue!)(_observe_queued!)
+    DynamicObjects.observe_queue!(_observe_queued!)
     # A part a worker-bound body sends ahead comes back as a requester message.
-    _has_requester_messages() &&
-        DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
+    DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
     # So does a part it keeps (`send_ahead(…; keep=true)`).
-    _has_requester_messages() &&
-        DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
+    DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
     # The answer's page language, audience and report flag reach a
     # worker-bound body: the worker binds these scopes to the requester's
-    # values around its computation (DynamicObjects 0.5.8, `carry_to_worker!`).
+    # values around its computation.
     # Both processes register, since the worker loads this package too. The
     # page meta travels as its plain fields; the glossary stays with the page
     # shell here.
-    if isdefined(DynamicObjects, :carry_to_worker!)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_PAGE_META;
-            wire=_wire_page_meta, unwire=_unwire_page_meta)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
-        # A worker-bound computation keeps parts for the route here, and
-        # streams them to this request's reader.
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
-    end
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_PAGE_META;
+        wire=_wire_page_meta, unwire=_unwire_page_meta)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
+    # A worker-bound computation keeps parts for the route here, and
+    # streams them to this request's reader.
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
 end
 
 _wire_page_meta(meta) = (; lang=meta.lang, title=meta.title, progress_pause=meta.progress_pause,
