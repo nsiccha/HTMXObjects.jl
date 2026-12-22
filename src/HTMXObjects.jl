@@ -415,7 +415,8 @@ path (`/foo`) outside the prefix reaches the proxy's root instead of the app.
 100 addresses. This finds what the `@htmx` macro's warning cannot see: a
 literal an app passes through a helper function onto an attribute. Raw HTML
 markup (`Raw`) and script text (a hyperscript `_` attribute, a `<script>`) are
-not read, and the overlay bar's own address is not reported.
+not read. The KB's Ask and overlay bar script sources intentionally point
+outside the app mount and are exempt from both checks.
 
 With `operation_stream=true`, a page whose `:auto` pollers are running holds
 one event stream for them, so a poller's result arrives when its computation
@@ -2090,6 +2091,24 @@ end
 
 _warn_legacy_page_name!(struct_expr) = _warn_legacy_name!(struct_expr, :page, :__page__)
 
+"""
+    KB_ORIGIN
+
+Origin prefix for the KB's Ask and overlay bar scripts. The default `""`
+loads them from the page's origin at `/overlay/ask.js` and `/overlay/bar.js`,
+including when the app is mounted at `/p/<slug>/`. An absolute origin such
+as `"http://localhost:4200"` changes where the scripts load from. Their API
+requests still go to the page's origin.
+"""
+const KB_ORIGIN = ""
+const _KB_ASK_URL = KB_ORIGIN * "/overlay/ask.js"
+const _KB_BAR_URL = KB_ORIGIN * "/overlay/bar.js"
+
+# Only these script sources belong to the KB root. Check the literal at
+# macro expansion and the rendered attribute at request time.
+_is_kb_script_src(attr, value) = attr === :src && value isa AbstractString &&
+    (value == _KB_ASK_URL || value == _KB_BAR_URL)
+
 # The attributes whose value the browser, htmx, or htmx's WebSocket and SSE
 # extensions resolve as an address, as they stand in the HTML. Their value must
 # be `__prefix__`-aware: a root-absolute one leaves an app served under a mount
@@ -2131,7 +2150,8 @@ references). Suggest `__self__/"…"` (cross-route) or `__route__`
 Only a literal written on the attribute keyword itself is seen: one passed to a
 helper function that puts it on an attribute (an app's own form builder,
 `lazy`, `sse_region`) is not. The response walk catches those
-when a request arrives under a mount prefix (`_mount_escapes!`).
+when a request arrives under a mount prefix (`_mount_escapes!`). Both checks
+allow the KB's two script sources (`_is_kb_script_src`).
 
 Warning, not error: the hardcoded form still works for root-mounted
 local dev. Apps adopt the prefix-aware form gradually.
@@ -2149,7 +2169,8 @@ function _warn_hardcoded_url_in_attrs!(struct_expr)
                 elseif arg isa Expr
                     if Meta.isexpr(arg, :kw) && length(arg.args) == 2 &&
                        arg.args[1] in _URL_BEARING_ATTRS &&
-                       _is_hardcoded_root_url(arg.args[2])
+                       _is_hardcoded_root_url(arg.args[2]) &&
+                       !_is_kb_script_src(arg.args[1], arg.args[2])
                         attr = arg.args[1]
                         val = arg.args[2]
                         key = (attr, val)
@@ -4211,7 +4232,7 @@ _runtime_mount(::Val{R}, assets) where {R} =
     error("htmx: unknown runtime mode $(repr(R)) — use :inline or :linked.")
 
 """
-    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
+    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, overlay=false, kb_ask=false, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
 
 Generate a full HTML page with HTMX and optionally Hyperscript/PicoCSS loaded from CDN.
 Pass `nothing` to any version kwarg to skip that library.
@@ -4272,9 +4293,13 @@ first time the page shows such code; the autoloader then fetches the grammar
 of each language the page shows, so a page without code fetches nothing.
 Pass `nothing` to leave the template out; code then stays plain, unless the
 page loads PrismJS itself (`window.Prism`), which the runtime then uses.
-Pass `overlay=true` to load the KB-app overlay bar (`<KB_ORIGIN>/overlay/bar.js`);
-it defaults to `false` — the bundle is served only by the KB app, so standalone
-pages omit the fetch. The bar is fixed along the window's bottom and publishes
+For apps served through the Knowledge Base (KB), pass `kb_ask=true` to load
+one deferred Ask script (`/overlay/ask.js`) in the page head. Supply one
+`data-kb-ask` element per context. Independently, pass `overlay=true` to load
+the overlay bar (`/overlay/bar.js`). Both default to `false` so standalone
+pages skip both fetches. The script origin defaults to the page's origin
+(`KB_ORIGIN = ""`).
+The bar is fixed along the window's bottom and publishes
 its live height as `--htmxo-overlay-h`, which [`pdf_overlay`](@ref) and
 [`pdf_beside`](@ref) keep clear of.
 
@@ -4430,9 +4455,8 @@ function htmx(args...;
     compose              = true,
     thread               = true,
     tables               = true,
-    # Opt-in: the bar bundle is a KB-app-only route (`KB_ORIGIN/overlay/bar.js`),
-    # so standalone pages must not fetch it by default.
     overlay              = false,
+    kb_ask               = false,
     extra_head          = (),
     treebars_assets     = true,
     error_texts         = nothing,
@@ -4571,11 +4595,8 @@ function htmx(args...;
     assets_head = (
         cdn...,
         _runtime_heads(mount, shell_blocks...)...,
-        # Thin-hook bootstrap: load the relocated overlay bundle from
-        # `KB_ORIGIN/overlay/bar.js` instead of inlining `<style>`+`<script>`.
-        # The bar is `position:fixed`, so a deferred async load has no
-        # layout-shift to guard (no skeleton/placeholder needed).
-        (overlay ? (h.script(""; src = _overlay_bar_url(), defer = true),) : ())...,
+        (overlay ? (h.script(""; src = _KB_BAR_URL, defer = true),) : ())...,
+        (kb_ask ? (h.script(""; src = _KB_ASK_URL, defer = true),) : ())...,
         _runtime_heads(mount, page_blocks...)...,
         _page_theme_heads(theme, mount)...,
         _shell_extra_head(extra_head, mount, carried)...,
@@ -10716,12 +10737,11 @@ end
 
 # Adds each address attribute of `attrs` that leaves the mount `prefix` to
 # `escapes`. An address built from the route struct (`__self__/"…"`) is not a
-# string here and carries the prefix by construction; the overlay bootstrap is
-# the KB's own address.
+# string here and carries the prefix by construction.
 function _mount_escapes!(escapes, attrs, prefix)
     for (attr, value) in attrs
         (attr in _MOUNT_URL_ATTRS && value isa AbstractString) || continue
-        (_mount_escape(value, prefix) && value != _overlay_bar_url()) || continue
+        (_mount_escape(value, prefix) && !_is_kb_script_src(attr, value)) || continue
         push!(escapes, attr => String(value))
     end
     escapes
@@ -49863,24 +49883,6 @@ document.addEventListener('DOMContentLoaded', function() {
   window.addEventListener('resize', syncOverlayPad);
 });
 """))
-
-"""
-    KB_ORIGIN
-
-Origin prefix for the relocated overlay bundle served at
-`<KB_ORIGIN>/overlay/bar.js` — the thin-hook bootstrap `htmx(...; overlay=true)`
-emits in place of the old inline `<style>`+`<script>`. Default `""` →
-root-absolute `/overlay/bar.js`, same-origin under the supported `/p/<slug>/`
-proxy. Set to an absolute origin (e.g. `"http://localhost:4200"`) for
-direct-port / dev access; the pre-existing cross-origin runtime-fetch limit
-then applies (the bar's own `/repos` + `/agents/...` calls are same-origin to
-the *page*, not to `KB_ORIGIN`) — documented here, not solved.
-"""
-const KB_ORIGIN = ""
-
-# The overlay bootstrap's address. Root-absolute by design: it is the KB's, so
-# the mount check (`_mount_escapes!`) does not report it.
-_overlay_bar_url() = KB_ORIGIN * "/overlay/bar.js"
 
 """
     overlay_bar()

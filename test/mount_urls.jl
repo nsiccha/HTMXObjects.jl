@@ -21,6 +21,7 @@ using TestItemRunner
     run_button(label, url) = h.button(label; hx_get=url, hx_target="#out")
     socket(url) = h.div(; hx_ext="ws", ws_connect=url)
     link(url) = h.a("link"; href=url)
+    script_for(url) = h.script(; src=url, defer=true)
 
     @htmx struct MountApp
         "A page whose addresses arrive every way"
@@ -49,9 +50,16 @@ using TestItemRunner
     end
 
     @htmx struct MountShellApp
-        __page__(body) = htmx(h.main(body); overlay=true)
-        "A full page in the standard shell, with the KB's overlay bar"
+        __page__(body) = htmx(h.main(body); overlay=true, kb_ask=true)
+        "A full page in the standard shell with both KB scripts"
         @get mount_shell() = h.p("shell")
+        "Helper-built addresses on a fragment"
+        @get mount_scripts() = h.section(
+            script_for("/overlay/ask.js"),
+            script_for("/overlay/bar.js"),
+            script_for("/overlay/ask.js.bak"),
+            link("/overlay/bar.js"),
+        )
     end
 
     body_text(response) = String(HTMXObjects._message_body_bytes(response))
@@ -173,17 +181,49 @@ end
     reset_mount_log!()
 end
 
-@testitem "the standard page shell leaves nothing outside the mount, the overlay bar's address aside" setup=[MountUrlFixtures] tags=[:unit] begin
-    using HTMXObjects, Test
+@testitem "only the KB script sources are exempt from both mount warnings" setup=[MountUrlFixtures] tags=[:unit] begin
+    using HTMXObjects, Logging, Test
+
+    logger = Test.TestLogger(min_level=Logging.Warn)
+    Logging.with_logger(logger) do
+        macroexpand(@__MODULE__, :(@htmx struct KBScriptsApp
+            __page__(body) = htmx(body; extra_head=(
+                h.script(; src="/overlay/ask.js", defer=true),
+                h.script(; src="/overlay/bar.js", defer=true),
+            ))
+            @get kb_scripts_page() = h.p("shell")
+        end))
+    end
+    @test !any(r -> contains(string(r.message), "hardcoded root-absolute URL"), logger.logs)
+    @test length(lint_warnings(:(h.script(; src="/overlay/ask.js.bak")))) == 1
+    @test length(lint_warnings(:(h.script(; src="/overlay/ask.js?$(query)")))) == 1
+    @test length(lint_warnings(:(h.a(; href="/overlay/bar.js")))) == 1
 
     route!(MountShellApp())
     reset_mount_log!()
+    mount = "X-Forwarded-Prefix" => "/p/app"
     warnings, response = mount_warnings(() -> served("/mount_shell",
-        "Accept" => "text/html", "X-Forwarded-Prefix" => "/p/app"))
+        "Accept" => "text/html", mount))
     @test response.status == 200
-    page = String(HTMXObjects._message_body_bytes(response))
-    @test contains(page, "src=\"/overlay/bar.js\"")
+    page = MountUrlFixtures.body_text(response)
+    @test count("src=\"/overlay/ask.js\"", page) == 1
+    @test count("src=\"/overlay/bar.js\"", page) == 1
     @test isempty(warnings)
+
+    warnings, response = mount_warnings(() -> served("/mount_shell", "HX-Request" => "true", mount))
+    @test response.status == 200
+    @test !contains(MountUrlFixtures.body_text(response), "/overlay/")
+    @test isempty(warnings)
+
+    reset_mount_log!()
+    warnings, response = mount_warnings(() -> served("/mount_scripts", "HX-Request" => "true", mount))
+    @test response.status == 200
+    fragment = MountUrlFixtures.body_text(response)
+    @test contains(fragment, "src=\"/overlay/ask.js\"")
+    @test contains(fragment, "src=\"/overlay/bar.js\"")
+    @test length(warnings) == 2
+    @test any(contains("`src=\"/overlay/ask.js.bak\"`"), warnings)
+    @test any(contains("`href=\"/overlay/bar.js\"`"), warnings)
     reset_mount_log!()
 end
 
