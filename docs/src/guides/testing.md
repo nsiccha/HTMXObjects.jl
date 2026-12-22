@@ -74,8 +74,13 @@ Run `julia --project=. test/select.jl` without filters for the full suite.
 The selector keeps Git dependencies used only by tests available in the
 test sandbox. On Julia 1.10, calling `Pkg.test()` directly can discard the
 source for `SelectiveTests` and fail before running any tests.
-Filters for names, tags and files compose according to the selector's help.
-An unknown selector fails instead of reporting an empty success.
+
+`--file`, `--name` and `--tag` choose test items, `--skip-tag` leaves some out,
+and `--htmxo-test=<file>::<name>` takes one exact item. A repeated argument adds
+alternatives; different arguments narrow each other. An unknown argument, a
+value that no item has, and a choice without items are refused before any test
+runs, also with `--list`. The arguments are those of
+[SelectiveTests](https://github.com/nsiccha/SelectiveTests.jl)' `run_test_items`.
 
 ## Web runner
 
