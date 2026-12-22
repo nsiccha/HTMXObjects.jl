@@ -1964,15 +1964,6 @@ function _keeps_parts(body)
         stmts[1].args[1] == GlobalRef(@__MODULE__, :_keeping_parts)
 end
 
-"""
-    _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
-
-Scan the struct body for top-level property definitions named `legacy` and
-emit a deprecation `@warn` pointing at `replacement`. Skips route-marked
-properties (so `@get legacy(...)` — a user route literally named `legacy` —
-is not flagged). The warning includes `file:line` from the nearest
-`LineNumberNode` so the fix is mechanical.
-"""
 # Resolve the bound property name from the LHS of a `name = ...` (or
 # `name(...) = ...`, `name[...] = ...`, `name::T = ...`) inside an `@htmx`
 # struct body. Returns `nothing` when the LHS doesn't bind a plain symbol.
@@ -2020,6 +2011,15 @@ function _split_param_lhs(lhs::Expr)
     isnothing(name) ? (nothing, nothing) : (name, lhs.args[2])
 end
 
+"""
+    _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
+
+Scan the struct body for top-level property definitions named `legacy` and
+emit a deprecation `@warn` pointing at `replacement`. Skips route-marked
+properties (so `@get legacy(...)` — a user route literally named `legacy` —
+is not flagged). The warning includes `file:line` from the nearest
+`LineNumberNode` so the fix is mechanical.
+"""
 function _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
     body = struct_expr.args[3]
     route_macros = _route_macros()
@@ -7409,6 +7409,10 @@ _to_markdown_string(val, audience) =
 
 # --- Dual-view wrappers: html_only / markdown_only ---
 
+struct HtmlOnly
+    content
+end
+
 """
     html_only(content)
 
@@ -7416,10 +7420,11 @@ Wrap content that should only appear in HTML responses. In markdown mode,
 this produces an empty string. Use for interactive elements, styling, badges,
 etc. that have no meaningful text representation.
 """
-struct HtmlOnly
-    content
-end
 html_only(content) = HtmlOnly(content)
+
+struct MarkdownOnly
+    text::String
+end
 
 """
     markdown_only(text)
@@ -7428,9 +7433,6 @@ Wrap text that should only appear in markdown responses. In HTML mode,
 this is invisible (renders as empty string). Use for structured markdown
 output (code blocks with markers, custom formatting) that has no HTML equivalent.
 """
-struct MarkdownOnly
-    text::String
-end
 markdown_only(text) = MarkdownOnly(text)
 
 # HTML rendering: HtmlOnly renders its content, MarkdownOnly is invisible
@@ -7470,6 +7472,11 @@ Base.show(io::IO, ::MIME"text/markdown", val::MarkdownOnly) = print(io, val.text
 # (a `SemanticProse`'s plain peer is its Markdown source as well).
 _semantic_show_leaf(io::IO, ::MIME"text/plain", val::MarkdownOnly) = print(io, val.text)
 
+struct ReportView
+    content::Any
+    report::Any
+end
+
 """
     report_view(content, report)
 
@@ -7498,10 +7505,6 @@ costly to make (a rendered image, say) costs nothing outside reports when it
 renders itself in its `show(io, MIME"text/markdown"(), x)`. The readers of the
 HTML (`?error`, static exports, the page's prestarted fragments) see `content`.
 """
-struct ReportView
-    content::Any
-    report::Any
-end
 report_view(content, report) = ReportView(content, report)
 
 # The view that the Markdown being written shows.
@@ -11429,58 +11432,6 @@ function _carry_query(location::AbstractString, query::AbstractString)
              (isempty(own) || endswith(own, '&')) ? "" : "&"
     string(base, joiner, join(carried, '&'), fragment)
 end
-
-"""
-    route!(obj; prefix="", record_dir=nothing)
-
-Register all `@get`/`@post`/`@put`/`@patch`/`@delete`-marked properties of `obj`
-on `ROUTER`. The type is stored in `_registered_types` so that `_reroute!`
-(called automatically by the `@htmx` macro) can re-register routes when Revise
-updates the struct.
-
-- Non-indexed properties map to `METHOD /name` (e.g. `obj.about` → `GET /about`)
-- Indexed properties map to `METHOD /name/{p1}/{p2}/...`
-- Type annotations auto-parse URL strings: `@get item(id::Int)` parses `id` to `Int`
-- Trailing defaults register shortened routes: `@get filter(a, b=1)` registers
-  both `GET /filter/{a}/{b}` and `GET /filter/{a}` (with `b=1` filled in)
-- Kwargs (via call syntax) auto-extract from query params or form data:
-  `@get search(; q="", page::Int=1)` extracts `q` and `page` from the query string
-  (`GET` / `DELETE` → `queryparams`; `POST` / `PUT` / `PATCH` → `bodyparams`, a
-  urlencoded, multipart or JSON body, then the query string).
-  Both preserve multi-value keys, so a `Vector`-typed kwarg receives
-  every repeated value (`?tag=a&tag=b` or repeated `image=a&image=b` body fields).
-- A submitted value its declared type rejects — `?page=abc` for `page::Int`, a
-  path segment, `@param`, `@header` or indexed-mount key that does not parse, a
-  repeated value for a scalar — is the caller's fault: a `400` (`200` under
-  HTMX) naming the parameter, the value and the expected type (for `Bool` or an
-  `Enum`, the allowed values), recorded like every error answer with its
-  status. A declared type with no `parse` method is the declaration's fault
-  and stays a `500`.
-- `@post` / `@put` / `@patch` / `@delete` execute fresh on every request,
-  including identical submissions on a retained root. `@get`, `@ws`, `@sse`,
-  and properties read inside a mutation retain their own declared cache policy.
-- Freshness is cache policy, not transport: under the default
-  [`OperationPolicy`](@ref) a slow `@fresh` read or HTMX mutation (one whose
-  response swaps into a target) is answered by a poller like any other slow
-  route. A mutation path also answers the GET resumes of its pollers (a plain
-  GET there is still `405`).
-- `@direct` (alongside the verb marker, e.g. `@fresh @direct @get rows()`) pins a
-  route to direct transport: it always answers inline on the request's own task.
-- `@queued` (e.g. `@queued @get results(id::String)`) declares heavy computation.
-  An ordinary route's background operation starts on the pool of the request that
-  started it; a `@queued` route's computation runs on `:default` instead, admitted
-  through [`configure_job_queue!`](@ref), however the request is answered (a
-  blocking or `@direct` request waits for it). It is an `ArgumentError` on a `@ws`
-  or `@sse` route, whose body runs on its connection's task.
-- The `:index` property (with empty prefix) maps to `GET /`
-
-If `record_dir` is given, each response is also written to disk under that
-directory, mirroring the URL path structure. This enables later replay via any
-static HTTP server.
-
-Returns `obj`.
-"""
-
 
 const _http_verbs = Dict(
     Symbol("@get") => "GET",
@@ -16885,13 +16836,6 @@ _caller_fault_title(::OperationResultUnavailable, texts::ErrorTexts) = texts.res
 _caller_fault_title(::OperationStalled, texts::ErrorTexts) = texts.stalled
 _caller_fault_title(_err, ::ErrorTexts) = nothing
 
-"""
-    _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[])
-
-Record the error, invoke the user's `__error__` hook (or the default), and
-return an `HTTP.Response` — honoring markdown mode, HTMX fragment mode, and
-`page` wrappers the same way a successful response would.
-"""
 # Status-code policy for caught route exceptions:
 #   HTMX requests keep 200 so vanilla HTMX still swaps in the error article
 #     without needing `htmx.config.responseHandling` or response-targets.
@@ -16959,6 +16903,13 @@ end
 # longer holds) as well as a server fault, so every error article the user sees
 # has an error log they can forward; the log's `status:` line tells the two
 # apart (user decision `06kz9d3`, replacing `1danmww`'s unrecorded 4xx).
+"""
+    _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[])
+
+Record the error, invoke the user's `__error__` hook (or the default), and
+return an `HTTP.Response` — honoring markdown mode, HTMX fragment mode, and
+`page` wrappers the same way a successful response would.
+"""
 function _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[],
         wrap=identity)
     # A prestart that fails before its operation starts starts nothing; the
@@ -22944,6 +22895,43 @@ fresh for every request, even when a managed `root_provider` retains the root
 and the submitted arguments are identical. GET/WS/SSE routes and any child
 properties a mutation reads keep their own DynamicObjects cache semantics.
 
+How a declaration becomes a route:
+
+- Non-indexed properties map to `METHOD /name` (e.g. `obj.about` → `GET /about`)
+- Indexed properties map to `METHOD /name/{p1}/{p2}/...`
+- Type annotations auto-parse URL strings: `@get item(id::Int)` parses `id` to `Int`
+- Trailing defaults register shortened routes: `@get filter(a, b=1)` registers
+  both `GET /filter/{a}/{b}` and `GET /filter/{a}` (with `b=1` filled in)
+- Kwargs (via call syntax) auto-extract from query params or form data:
+  `@get search(; q="", page::Int=1)` extracts `q` and `page` from the query string
+  (`GET` / `DELETE` → `queryparams`; `POST` / `PUT` / `PATCH` → `bodyparams`, a
+  urlencoded, multipart or JSON body, then the query string).
+  Both preserve multi-value keys, so a `Vector`-typed kwarg receives
+  every repeated value (`?tag=a&tag=b` or repeated `image=a&image=b` body fields).
+- A submitted value its declared type rejects — `?page=abc` for `page::Int`, a
+  path segment, `@param`, `@header` or indexed-mount key that does not parse, a
+  repeated value for a scalar — is the caller's fault: a `400` (`200` under
+  HTMX) naming the parameter, the value and the expected type (for `Bool` or an
+  `Enum`, the allowed values), recorded like every error answer with its
+  status. A declared type with no `parse` method is the declaration's fault
+  and stays a `500`.
+- Freshness is cache policy, not transport: under the default
+  [`OperationPolicy`](@ref) a slow `@fresh` read or HTMX mutation (one whose
+  response swaps into a target) is answered by a poller like any other slow
+  route. A mutation path also answers the GET resumes of its pollers (a plain
+  GET there is still `405`).
+- `@direct` (alongside the verb marker, e.g. `@fresh @direct @get rows()`) pins a
+  route to direct transport: it always answers inline on the request's own task.
+- `@queued` (e.g. `@queued @get results(id::String)`) declares heavy computation.
+  An ordinary route's background operation starts on the pool of the request that
+  started it; a `@queued` route's computation runs on `:default` instead, admitted
+  through [`configure_job_queue!`](@ref), however the request is answered (a
+  blocking or `@direct` request waits for it). It is an `ArgumentError` on a `@ws`
+  or `@sse` route, whose body runs on its connection's task.
+- The `:index` property (with empty prefix) maps to `GET /`
+
+Keywords:
+
 - `prefix` — mount the entire app under a URL prefix (e.g. `prefix="api"` puts
   the root route at `/api/`; `"/api"` and `"/api/"` mean the same). Default:
   root (`""`). `app` and the objects built from it outside a request are
@@ -23951,12 +23939,13 @@ _md_has_text(m::MarkdownOnly) = _md_has_text(m.text)
 _md_has_text(::HtmlOnly) = false
 _md_has_text(x) = true  # a caption number, a semantic value: they write their own text
 
+const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
+
 """
     markdown_response(text) -> HTTP.Response
 
 Create a `text/markdown` HTTP response from a string.
 """
-const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
 markdown_response(text) = HTTP.Response(200, ["Content-Type" => _MARKDOWN_CONTENT_TYPE], body=text)
 
 # --- Accessible PDF export ---
@@ -36380,6 +36369,8 @@ function hidden_inputs(obj; skip=(), overrides...)
     hidden_inputs(; kws...)
 end
 
+_is_form_attr(k) = startswith(String(k), "hx_") || k in (:id, :class, :style, :enctype)
+
 """
     _form(method, url, children...; obj=nothing, skip=(), label="Submit", btn_class="btn", confirm="", form_class="", kwargs...)
 
@@ -36407,8 +36398,6 @@ semantics), it does not insert before it. To place visible widgets before the
 button, pass them positionally — collect them first and splat
 (`post_form(url, rows...; …)`) when they are built conditionally.
 """
-_is_form_attr(k) = startswith(String(k), "hx_") || k in (:id, :class, :style, :enctype)
-
 function _form(method, url, children...; obj=nothing, skip=(), label="Submit", btn_class="btn", confirm="", form_class="", kwargs...)
     form_kw = filter(((k, _),) -> _is_form_attr(k), pairs(kwargs))
     hidden_kw = filter(((k, _),) -> !_is_form_attr(k), pairs(kwargs))
@@ -36503,6 +36492,14 @@ lazy(url, content...; tag=h.div, swap="outerHTML", kwargs...) =
         (isempty(content) ? (h.progress(),) : content)...
     )
 
+# Append URL-encoded query-param entries: `Vector` values produce repeated keys,
+# everything else produces one `key=value` pair.
+function _push_qparam!(parts, k, v)
+    for (key, value) in _param_wire_pairs(k, v)
+        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
+    end
+end
+
 """
     query_url(path; kwargs...) -> String
 
@@ -36516,14 +36513,6 @@ are preserved as-is (no deduplication or override).
     query_url("/search"; q="hello world", page=2)  # → "/search?q=hello%20world&page=2"
     query_url("/search?q=hello"; page=2)            # → "/search?q=hello&page=2"
 """
-# Append URL-encoded query-param entries: `Vector` values produce repeated keys,
-# everything else produces one `key=value` pair.
-function _push_qparam!(parts, k, v)
-    for (key, value) in _param_wire_pairs(k, v)
-        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
-    end
-end
-
 query_url(path; kwargs...) = begin
     filtered = filter(p -> !isnothing(p.second), pairs(kwargs))
     isempty(filtered) && return path

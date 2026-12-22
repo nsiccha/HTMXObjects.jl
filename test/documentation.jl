@@ -229,3 +229,43 @@ end
         @test isfile(joinpath(dir, "vendor/prism/components/prism-julia.min.js"))
     end
 end
+
+# A comment or helper between a docstring and its function detaches it: Julia
+# documents the next definition, or nothing at all when a comment follows. Most
+# of `route!`'s documentation was missing from its help that way.
+@testitem "every docstring documents the definition it names" tags=[:unit] begin
+    name_of(x::Symbol) = x
+    name_of(x::QuoteNode) = name_of(x.value)
+    name_of(x::Expr) = isempty(x.args) ? nothing :
+        name_of(x.head in (:struct, :abstract, :primitive) ? x.args[x.head === :struct ? 2 : 1] :
+                x.head in (:., :macrocall) ? x.args[end] : x.args[1])
+    name_of(_) = nothing
+    is_text(x) = x isa String || Meta.isexpr(x, :string)
+    text(x) = x isa String ? x : join(part isa String ? part : "\$" for part in x.args)
+
+    problems = String[]
+    function check(ex, file, line)
+        ex isa Expr || return
+        if ex.head === :macrocall && ex.args[1] == GlobalRef(Core, Symbol("@doc"))
+            signature = match(r"^    (@?[\w!]+)", text(ex.args[3]))
+            defined = name_of(ex.args[4])
+            signature === nothing || defined === nothing || !startswith(string(defined), "_") ||
+                signature[1] == string(defined) ||
+                push!(problems, "$file:$line documents $defined, not $(signature[1])")
+        elseif ex.head in (:toplevel, :module, :block)
+            for (i, arg) in enumerate(ex.args)
+                arg isa LineNumberNode && (line = arg.line; continue)
+                is_text(arg) && i < length(ex.args) &&
+                    push!(problems, "$file:$line documents nothing: $(first(strip(text(arg)), 60))")
+                check(arg, file, line)
+            end
+        end
+    end
+    root = joinpath(@__DIR__, "..")
+    for source in ("src", "ext"), (dir, _, files) in walkdir(joinpath(root, source)), file in files
+        endswith(file, ".jl") || continue
+        path = joinpath(dir, file)
+        check(Meta.parseall(read(path, String); filename=file), relpath(path, root), 0)
+    end
+    @test problems == String[]
+end
