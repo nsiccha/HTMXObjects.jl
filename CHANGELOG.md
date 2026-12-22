@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A docstring on one line of a `@param begin … end` or `@header begin … end`
+  block documents that input. Before, the line was dropped and the input did not
+  exist. A line that declares no input (`@param a, b::Int`, `@param x[1] = 2`)
+  was dropped too, and is now an `ArgumentError` when the struct is defined.
+
+- With `record_dir`, an `?error` read of a route in an `@include`d object
+  records the whole page, as one of a root route does. It used to save only the
+  error nodes, under the page's own path.
+
 ## 0.1.314
 
 - `SemanticDisclosure("Model", tabs; mount=:on_open)` lets a reader open a

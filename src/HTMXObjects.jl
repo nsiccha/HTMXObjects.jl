@@ -2032,6 +2032,35 @@ function _typed_param_name(e::Expr)
     _as_symbol(e.args[1])
 end
 
+_macro_symbol(x::Symbol) = x
+_macro_symbol(x::GlobalRef) = x.name
+_macro_symbol(x::QuoteNode) = _macro_symbol(x.value)
+function _macro_symbol(x::Expr)
+    x.head == :. || return nothing
+    isempty(x.args) && return nothing
+    _macro_symbol(last(x.args))
+end
+_macro_symbol(_) = nothing
+
+function _is_macrocall(ex, name::Symbol)
+    ex isa Expr || return false
+    ex.head == :macrocall || return false
+    !isempty(ex.args) && _macro_symbol(first(ex.args)) == name
+end
+
+# What a macro call is given, without the line number after its name.
+_macro_payload(ex) = Any[x for x in ex.args[2:end] if !(x isa LineNumberNode)]
+
+# A `@param` or `@header` line (`name::T = default`, `name = default`, `name::T`
+# or `name`) as `(; name, type, default)`: `type` is `:nothing` when undeclared,
+# `default` is `()` or `(expr,)`. `nothing` for any other expression.
+function _split_param_line(expr)
+    lhs, default... = Meta.isexpr(expr, :(=), 2) ? expr.args : (expr,)
+    name, type = _split_param_lhs(lhs)
+    name === nothing && return nothing
+    (; name, type=type === nothing ? :nothing : type, default=Tuple(default))
+end
+
 # Split a `@param`-style LHS into `(name, type_or_nothing)`. Returns
 # `(nothing, nothing)` if the LHS is not a recognized shape.
 _split_param_lhs(_) = (nothing, nothing)
@@ -2705,30 +2734,22 @@ function _convert_params!(struct_expr; parent_params=())
         control = _control_declaration(arg)
         control === nothing || push!(controls, control)
     end
-    allunique(first.(controls)) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@control` declarations: ",
-        join(unique(n for n in first.(controls) if count(==(n), first.(controls)) > 1), ", "))))
+    _refuse_duplicates(first.(controls), "a `@param` has two `@control` declarations")
+    _refuse_duplicates(first.(relevance), "a `@param` has two `@relevant` declarations")
     relevant_names = Set{Symbol}(first.(relevance))
-    length(relevant_names) == length(relevance) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@relevant` declarations: ",
-        join(unique(n for n in first.(relevance) if count(==(n), first.(relevance)) > 1), ", "))))
     helps = Symbol[first(declared) for declared in
                    (_help_declaration(arg) for arg in body.args) if declared !== nothing]
-    allunique(helps) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@help` declarations: ",
-        join(unique(n for n in helps if count(==(n), helps) > 1), ", "))))
+    _refuse_duplicates(helps, "a `@param` has two `@help` declarations")
     reset_names = Set(first.(resets))
     length(reset_names) == length(resets) || throw(ArgumentError(
         "@htmx: an input has two `@resets` declarations; name its sources in one tuple"))
     browser = Symbol[first(declared) for declared in
                      (_browser_declaration(arg) for arg in body.args) if declared !== nothing]
-    allunique(browser) || throw(ArgumentError(string(
-        "@htmx: a property has two `@browser` declarations: ",
-        join(unique(n for n in browser if count(==(n), browser) > 1), ", "))))
+    _refuse_duplicates(browser, "a property has two `@browser` declarations")
     names = Symbol[]
     new_args = Any[]
     record_inputs = Expr[]
-    process_line! = inner -> begin
+    declare! = inner -> begin
         delegated = _rewrite_param_delegation(inner)
         if delegated !== nothing
             for (n, assign) in delegated
@@ -2740,10 +2761,10 @@ function _convert_params!(struct_expr; parent_params=())
                 push!(names, n)
                 push!(new_args, assign)
             end
-            return
+            return true
         end
         rewritten = _rewrite_param_line(inner, option_names, relevant_names)
-        rewritten === nothing && return
+        rewritten === nothing && return false
         rewritten[1] in reset_names && !Meta.isexpr(inner, :(=), 2) &&
             throw(ArgumentError("@htmx: `@resets($(rewritten[1]))` needs a `@param` with a default"))
         push!(names, rewritten[1])
@@ -2751,6 +2772,7 @@ function _convert_params!(struct_expr; parent_params=())
         if length(rewritten) == 3
             push!(record_inputs, rewritten[3])
         end
+        true
     end
     for arg in body.args
         _reset_declaration(arg) === nothing || continue
@@ -2776,52 +2798,7 @@ function _convert_params!(struct_expr; parent_params=())
             push!(new_args, Expr(:(=), _browser_property(first(declared)), last(declared)))
             continue
         end
-        if !(arg isa Expr)
-            push!(new_args, arg); continue
-        end
-        # Peel a `Core.@doc "str" @param …` wrapper — Julia's parser wraps
-        # `"doc"\n@param x = …` inside a struct body, making arg.args[1] a
-        # GlobalRef(Core,:@doc) rather than Symbol("@param"), which the bare
-        # check below would miss. Capture the wrapper so it can be re-attached
-        # on the lowered property, letting DynamicObjects capture info.doc.
-        doc_wrapper = nothing
-        param_arg = arg
-        if Meta.isexpr(arg, :macrocall)
-            mname = arg.args[1]
-            if (mname isa GlobalRef ? mname.name : mname) === Symbol("@doc") &&
-               length(arg.args) >= 4
-                doc_wrapper = arg
-                param_arg = arg.args[end]
-            end
-        end
-        if Meta.isexpr(param_arg, :macrocall) && param_arg.args[1] === Symbol("@param")
-            # Strip the LineNumberNode that follows the macro name
-            payload = [a for a in param_arg.args[2:end] if !(a isa LineNumberNode)]
-            # Block form: @param begin ... end → expand each line
-            is_block = length(payload) == 1 && Meta.isexpr(payload[1], :block)
-            if is_block
-                # Block form: outer @doc wrapper is ambiguous across multiple params —
-                # don't re-attach (each block-line param gets info.doc=nothing). Deferred.
-                for inner in payload[1].args
-                    inner isa LineNumberNode && (push!(new_args, inner); continue)
-                    process_line!(inner)
-                end
-            else
-                # Single-line form: @param vessels::T = default
-                # Multiple payload elements are a tuple literal (comma-separated)
-                n_before = length(new_args)
-                for inner in payload
-                    process_line!(inner)
-                end
-                # Single-param with outer @doc: re-attach the wrapper on the one
-                # newly-pushed rewrite so DO captures the doc string onto info.doc.
-                if !isnothing(doc_wrapper) && length(new_args) - n_before == 1
-                    new_args[end] = Expr(:macrocall, doc_wrapper.args[1:end-1]..., new_args[end])
-                end
-            end
-        else
-            push!(new_args, arg)
-        end
+        _convert_declarations!(declare!, new_args, arg, Symbol("@param")) || push!(new_args, arg)
     end
     body.args = append!(new_args, record_inputs)
     for (name, _) in relevance
@@ -2855,24 +2832,52 @@ function _convert_params!(struct_expr; parent_params=())
     names, relevance, resets, browser, controls
 end
 
+function _refuse_duplicates(names, what)
+    seen = Set{Symbol}()
+    twice = unique(name for name in names if name in seen || (push!(seen, name); false))
+    isempty(twice) || throw(ArgumentError(string("@htmx: ", what, ": ", join(twice, ", "))))
+end
+
+# Lower a `@param` or `@header` statement: `declare!` pushes each declaration it
+# holds (one, or a `begin … end` block's lines) onto `new_args` and returns
+# whether it could read it. `false` for any other statement. A docstring in front
+# of a declaration goes to the property it becomes; one in front of a whole block
+# belongs to none of its declarations.
+function _convert_declarations!(declare!, new_args, arg, macro_name::Symbol)
+    doc, statement = _split_docstring(arg)
+    _is_macrocall(statement, macro_name) || return false
+    payload = _macro_payload(statement)
+    block = length(payload) == 1 && Meta.isexpr(only(payload), :block)
+    for line in (block ? only(payload).args : payload)
+        line isa LineNumberNode && (push!(new_args, line); continue)
+        line_doc, declaration = block ? _split_docstring(line) : (doc, line)
+        before = length(new_args)
+        declare!(declaration) || throw(ArgumentError(string(
+            "@htmx: `", macro_name, "` cannot read `", declaration, "`; declare one ",
+            "`name::Type = default` per line, several in a `", macro_name, " begin … end` block")))
+        line_doc === nothing || length(new_args) != before + 1 ||
+            (new_args[end] = Expr(:macrocall, line_doc.args[1:end-1]..., new_args[end]))
+    end
+    true
+end
+
+# A documented statement as `(docstring macro call, statement)`: Julia parses a
+# string in front of a statement as `Core.@doc "…" statement`.
+_split_docstring(arg) = _is_macrocall(arg, Symbol("@doc")) && length(arg.args) >= 4 ?
+    (arg, arg.args[end]) : (nothing, arg)
+
 # Companion declarations share the two Julia parser shapes, including
 # `@marker(name) = value` and `@marker name = value`.
 function _param_declaration(arg, marker, value; what="one `@param`")
     message = "@htmx: write `$marker(name) = $value` with the name of $what"
     if Meta.isexpr(arg, :(=), 2) && Meta.isexpr(arg.args[1], :macrocall)
-        lhs = arg.args[1]
-        mname = lhs.args[1]
-        (mname isa GlobalRef ? mname.name : mname) === marker ||
-            return nothing
-        payload = Any[x for x in lhs.args[2:end] if !(x isa LineNumberNode)]
+        _is_macrocall(arg.args[1], marker) || return nothing
+        payload = _macro_payload(arg.args[1])
         length(payload) == 1 && only(payload) isa Symbol || throw(ArgumentError(message))
         return only(payload) => arg.args[2]
     end
-    Meta.isexpr(arg, :macrocall) || return nothing
-    mname = arg.args[1]
-    (mname isa GlobalRef ? mname.name : mname) === marker ||
-        return nothing
-    payload = Any[x for x in arg.args[2:end] if !(x isa LineNumberNode)]
+    _is_macrocall(arg, marker) || return nothing
+    payload = _macro_payload(arg)
     length(payload) == 1 && Meta.isexpr(only(payload), :(=), 2) &&
         only(payload).args[1] isa Symbol || throw(ArgumentError(message))
     only(payload).args[1] => only(payload).args[2]
@@ -2986,18 +2991,12 @@ end
 #     @options(node) = catalogue
 function _option_parameter_name(arg)
     if Meta.isexpr(arg, :(=), 2) && Meta.isexpr(arg.args[1], :macrocall)
-        lhs = arg.args[1]
-        mname = lhs.args[1]
-        (mname isa GlobalRef ? mname.name : mname) === Symbol("@options") ||
-            return nothing
-        payload = Any[x for x in lhs.args[2:end] if !(x isa LineNumberNode)]
+        _is_macrocall(arg.args[1], Symbol("@options")) || return nothing
+        payload = _macro_payload(arg.args[1])
         return length(payload) == 1 && only(payload) isa Symbol ? only(payload) : nothing
     end
-    Meta.isexpr(arg, :macrocall) || return nothing
-    mname = arg.args[1]
-    (mname isa GlobalRef ? mname.name : mname) === Symbol("@options") ||
-        return nothing
-    payload = Any[x for x in arg.args[2:end] if !(x isa LineNumberNode)]
+    _is_macrocall(arg, Symbol("@options")) || return nothing
+    payload = _macro_payload(arg)
     length(payload) == 1 && Meta.isexpr(only(payload), :(=), 2) || return nothing
     lhs = only(payload).args[1]
     lhs isa Symbol ? lhs : nothing
@@ -3032,47 +3031,39 @@ end
 # and return the name and public assignment, plus a private input assignment
 # for Records, or `nothing` if unrecognized.
 function _rewrite_param_line(expr, option_names=Set{Symbol}(), relevant_names=Set{Symbol}())
-    default_expr = nothing
-    lhs = expr
-    if Meta.isexpr(expr, :(=))
-        lhs = expr.args[1]
-        default_expr = expr.args[2]
-    end
-    name_sym, type_expr = _split_param_lhs(lhs)
-    name_sym === nothing && return nothing
-    t = type_expr === nothing ? :nothing : type_expr
+    line = _split_param_line(expr)
+    line === nothing && return nothing
+    (; name, type, default) = line
     req_expr = :($(_param_sources_of)(__self__, __param_request__))
-    relevant = name_sym in relevant_names
-    relevant && default_expr === nothing && throw(ArgumentError(string(
-        "@htmx: `@param $name_sym` has a `@relevant` condition and no default; give it ",
-        "the default it takes where it does not apply (`@param $name_sym::T = default`)")))
+    relevant = name in relevant_names
+    relevant && isempty(default) && throw(ArgumentError(string(
+        "@htmx: `@param $name` has a `@relevant` condition and no default; give it ",
+        "the default it takes where it does not apply (`@param $name::T = default`)")))
     # A `@relevant` parameter's extractor takes its condition first; the
     # extractor stays the outermost call, which `_reflect_local_param` reads.
-    if _is_records_type_expr(type_expr)
-        (relevant || name_sym in option_names) && throw(ArgumentError(string(
-            "@htmx: `@param $name_sym::Records` is a list of records; declare `@options` ",
+    if _is_records_type_expr(type)
+        (relevant || name in option_names) && throw(ArgumentError(string(
+            "@htmx: `@param $name::Records` is a list of records; declare `@options` ",
             "and `@relevant` for its fields, not for the list")))
-        default_expr === nothing && throw(ArgumentError(string(
-            "@htmx: `@param $name_sym::Records` needs its fields as its default: ",
-            "`@param $name_sym::Records = Records(:field, …)`")))
-        rhs = Expr(:call, _extract_records_param, :__self__, req_expr, QuoteNode(name_sym), t,
-                   default_expr)
-        input = _record_input_property(name_sym)
-        return (name_sym, Expr(:(=), name_sym, Expr(:call, _record_value, input)),
+        isempty(default) && throw(ArgumentError(string(
+            "@htmx: `@param $name::Records` needs its fields as its default: ",
+            "`@param $name::Records = Records(:field, …)`")))
+        rhs = Expr(:call, _extract_records_param, :__self__, req_expr, QuoteNode(name), type,
+                   default...)
+        input = _record_input_property(name)
+        return (name, Expr(:(=), name, Expr(:call, _record_value, input)),
                 Expr(:(=), input, rhs))
     end
-    extractor, args = if name_sym in option_names
+    extractor, args = if name in option_names
         relevant ? (_extract_relevant_option_param,
-                    Any[_relevance_property(name_sym), :(__self__.__options__), req_expr]) :
+                    Any[_relevance_property(name), :(__self__.__options__), req_expr]) :
                    (_extract_option_param, Any[:(__self__.__options__), req_expr])
     else
-        relevant ? (_extract_relevant_param, Any[_relevance_property(name_sym), req_expr]) :
+        relevant ? (_extract_relevant_param, Any[_relevance_property(name), req_expr]) :
                    (_extract_param, Any[req_expr])
     end
-    append!(args, (QuoteNode(name_sym), t))
-    default_expr === nothing || push!(args, default_expr)
-    rhs = Expr(:call, extractor, args...)
-    (name_sym, Expr(:(=), name_sym, rhs))
+    rhs = Expr(:call, extractor, args..., QuoteNode(name), type, default...)
+    (name, Expr(:(=), name, rhs))
 end
 
 # `Records` or `HTMXObjects.Records` as a `@param`'s declared type.
@@ -3084,20 +3075,10 @@ _is_records_type_expr(t) = t === :Records ||
 # and return `(name_sym, rewritten_assignment)` for @header, or `nothing` if unrecognized.
 # Produces `name = _extract_header(_req_of(__self__), :name, T, default)`.
 function _rewrite_header_line(expr)
-    default_expr = nothing
-    lhs = expr
-    if Meta.isexpr(expr, :(=))
-        lhs = expr.args[1]
-        default_expr = expr.args[2]
-    end
-    name_sym, type_expr = _split_param_lhs(lhs)
-    name_sym === nothing && return nothing
-    t = type_expr === nothing ? :nothing : type_expr
-    req_expr = :($(_req_of)(__self__))
-    rhs = default_expr === nothing ?
-        :($(_extract_header)($req_expr, $(QuoteNode(name_sym)), $t)) :
-        :($(_extract_header)($req_expr, $(QuoteNode(name_sym)), $t, $default_expr))
-    (name_sym, Expr(:(=), name_sym, rhs))
+    line = _split_param_line(expr)
+    line === nothing && return nothing
+    (; name, type, default) = line
+    (name, :($name = $(_extract_header)($(_req_of)(__self__), $(QuoteNode(name)), $type, $(default...))))
 end
 
 """
@@ -3116,31 +3097,15 @@ function _convert_headers!(struct_expr)
     body = struct_expr.args[3]
     names = Symbol[]
     new_args = Any[]
-    process_line! = inner -> begin
+    declare! = inner -> begin
         rewritten = _rewrite_header_line(inner)
-        rewritten === nothing && return
+        rewritten === nothing && return false
         push!(names, rewritten[1])
         push!(new_args, rewritten[2])
+        true
     end
     for arg in body.args
-        if !(arg isa Expr)
-            push!(new_args, arg); continue
-        end
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] === Symbol("@header")
-            payload = [a for a in arg.args[2:end] if !(a isa LineNumberNode)]
-            if length(payload) == 1 && Meta.isexpr(payload[1], :block)
-                for inner in payload[1].args
-                    inner isa LineNumberNode && (push!(new_args, inner); continue)
-                    process_line!(inner)
-                end
-            else
-                for inner in payload
-                    process_line!(inner)
-                end
-            end
-        else
-            push!(new_args, arg)
-        end
+        _convert_declarations!(declare!, new_args, arg, Symbol("@header")) || push!(new_args, arg)
     end
     body.args = new_args
     names

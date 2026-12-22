@@ -6900,6 +6900,33 @@ end
     @test app.b == "x"
 end
 
+# Both used to drop such a line without a word: the property did not exist.
+@testitem "@param and @header — a documented block line declares, an unreadable one is refused" tags=[:unit] begin
+    using HTMXObjects, HTTP
+    @htmx struct DocumentedBlockApp
+        @param begin
+            "How many rows the table shows."
+            rows::Int = 10
+            order = "name"
+        end
+        @header begin
+            "Who asks."
+            x_agent::String = "nobody"
+        end
+        @get index() = "$rows $order $x_agent"
+    end
+    app = DocumentedBlockApp(; __req__=HTTP.Request("GET", "/?rows=3", ["X-Agent" => "a"]))
+    @test (app.rows, app.order, app.x_agent) == (3, "name", "a")
+    @test HTMXObjects._param_names(DocumentedBlockApp) == (:rows, :order)
+    doc(name) = string(HTMXObjects.DynamicObjects.metafirst(DocumentedBlockApp, name).doc)
+    @test occursin("How many rows the table shows.", doc(:rows))
+    @test occursin("Who asks.", doc(:x_agent))
+    @test_throws "`@param` cannot read `x[1] = 2`" HTMXObjects._convert_params!(
+        Meta.parse("struct A; @param x[1] = 2; end"))
+    @test_throws "`@header` cannot read `(a, b::Int)`" HTMXObjects._convert_headers!(
+        Meta.parse("struct A; @header a, b::Int; end"))
+end
+
 @testitem "@param — required throws on miss" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     req = HTTP.Request("GET", "/")
     app = ParamRequiredApp(; __req__=req)
