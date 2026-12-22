@@ -6,7 +6,7 @@ using TestItemRunner
 # sends ahead comes back as a DynamicObjects requester message; and a `@queued`
 # route of a real package computes in the worker process end to end.
 
-@testitem "configure_job_queue! takes workers and worker_stall; a positive worker count needs DynamicObjects' executor" tags=[:unit] begin
+@testitem "configure_job_queue! takes workers and worker_stall" tags=[:unit] begin
     using HTMXObjects, Test
 
     settings = configure_job_queue!()
@@ -16,22 +16,10 @@ using TestItemRunner
     @test_throws ArgumentError configure_job_queue!(; worker_stall=0)
     @test configure_job_queue!(; worker_stall=120).worker_stall == 120
     @test configure_job_queue!(; worker_stall=Inf).worker_stall == Inf
-    if HTMXObjects._has_queue_workers()
-        try
-            @test configure_job_queue!(; workers=1).workers == 1
-        finally
-            configure_job_queue!(; workers=settings.workers)
-        end
-    else
-        err = try
-            configure_job_queue!(; workers=1)
-            nothing
-        catch e
-            e
-        end
-        @test err isa ArgumentError
-        @test occursin("workers", sprint(showerror, err))
-        @test configure_job_queue!().workers == 0
+    try
+        @test configure_job_queue!(; workers=1).workers == 1
+    finally
+        configure_job_queue!(; workers=settings.workers)
     end
     # A workers call leaves the other settings as they were.
     @test configure_job_queue!(; workers=0).max_running == settings.max_running
@@ -136,25 +124,21 @@ end
     using HTMXObjects, Test
     import HTMXObjects: h, _SentAhead, _SENT_AHEAD, _sent_ahead_parts, _receive_sent_ahead!
 
-    if !HTMXObjects._has_requester_messages()
-        @test_skip "DynamicObjects before 0.5.7: no requester messages"
-    else
-        send = HTMXObjects.DynamicObjects.send_to_requester
-        # In the requesting operation's scope (where DynamicObjects runs the
-        # handler for a message from the worker), the part lands on its list.
-        sink = _SentAhead()
-        HTMXObjects.ScopedValues.with(_SENT_AHEAD => sink) do
-            send(:htmxo_sent_ahead, "<p>from the worker</p>")
-            send(:htmxo_sent_ahead, "<p>and again</p>")
-        end
-        @test last.(_sent_ahead_parts(sink, 0)) == ["<p>from the worker</p>", "<p>and again</p>"]
-        @test first.(_sent_ahead_parts(sink, 1)) == [2]
-        # Outside an operation the message is dropped, as `send_ahead` is.
-        @test send(:htmxo_sent_ahead, "<p>nowhere</p>") === nothing
-        @test send_ahead(h.p("nowhere")) === nothing
-        @test length(_sent_ahead_parts(sink, 0)) == 2
-        @test _receive_sent_ahead!("<p>outside</p>") === nothing
+    send = HTMXObjects.DynamicObjects.send_to_requester
+    # In the requesting operation's scope (where DynamicObjects runs the
+    # handler for a message from the worker), the part lands on its list.
+    sink = _SentAhead()
+    HTMXObjects.ScopedValues.with(_SENT_AHEAD => sink) do
+        send(:htmxo_sent_ahead, "<p>from the worker</p>")
+        send(:htmxo_sent_ahead, "<p>and again</p>")
     end
+    @test last.(_sent_ahead_parts(sink, 0)) == ["<p>from the worker</p>", "<p>and again</p>"]
+    @test first.(_sent_ahead_parts(sink, 1)) == [2]
+    # Outside an operation the message is dropped, as `send_ahead` is.
+    @test send(:htmxo_sent_ahead, "<p>nowhere</p>") === nothing
+    @test send_ahead(h.p("nowhere")) === nothing
+    @test length(_sent_ahead_parts(sink, 0)) == 2
+    @test _receive_sent_ahead!("<p>outside</p>") === nothing
 end
 
 # The toy application is a real package (`test/fixtures/worker_app/WorkerApp`):
@@ -225,80 +209,76 @@ end
     using HTMXObjects, Test
     import HTMXObjects: _clear_operation_polls!
 
-    if !HTMXObjects._has_queue_workers()
-        @test_skip "DynamicObjects before 0.5.7: no worker executor"
-    else
+    _clear_operation_polls!()
+    route!(WorkerApp.App())
+    # A cold worker loads HTMXObjects and the fixture package first.
+    function settle_slowly(url; seconds=240.0)
+        body = Ref("")
+        ok = timedwait(seconds; pollint=0.25) do
+            body[] = body_text(hx_get(url))
+            !running(body[])
+        end
+        ok === :ok || error("operation never settled within $(seconds) s: $(url)\n$(body[])")
+        body[]
+    end
+    try
+        configure_job_queue!(; workers=1)
+        # A live request's reader is private; the fixtures' `dispatch` is
+        # public outside any request, so the private requests say so.
+        private_get(target) = dispatch(:GET, target;
+            headers=["HX-Request" => "true"], audience=:private)
+        # The heavy route's value names the worker's pid, not this process's.
+        first = body_text(private_get("/heavy?n=1"))
+        done = running(first) ? settle_slowly(poll_url(first)) : first
+        pid = match(r"heavy pid=(\d+)", done)
+        @test pid !== nothing
+        @test parse(Int, pid.captures[1]) != getpid()
+        status = HTMXObjects.DynamicObjects.worker_status()
+        @test status.running && status.pid == parse(Int, pid.captures[1])
+        # The worker binds the answer's page language (the app declares
+        # `__lang__ = "de"`) and the reader's audience around the
+        # computation, as this process does for its light route: a private
+        # request's answer reads private, a public request's public.
+        light = body_text(private_get("/light"))
+        @test contains(light, "light pid=$(getpid()) lang=de audience=private")
+        @test contains(done, "n=1 lang=de audience=private")
+        public = body_text(hx_get("/heavy?n=2"))
+        public = running(public) ? settle_slowly(poll_url(public)) : public
+        @test contains(public, "heavy pid=$(status.pid) n=2 lang=de audience=public report=false")
+        # A report's request is one in the worker too (`page_report`).
+        report = body_text(dispatch(:GET, "/heavy?n=3"; headers=["HX-Request" => "true"], report=true))
+        report = running(report) ? settle_slowly(poll_url(report)) : report
+        @test contains(report, "heavy pid=$(status.pid) n=3 lang=de audience=public report=true")
+        # A part the worker sends ahead reaches the running poller's answer
+        # before the route finishes, and the finished answer replaces it.
+        gate = tempname()
+        started = body_text(hx_get("/ahead?gate=$(gate)"))
+        @test running(started)
+        poll = poll_url(started)
+        seen = Ref("")
+        @test timedwait(240.0; pollint=0.25) do
+            seen[] = body_text(hx_get(poll))
+            contains(seen[], "ahead-part pid=") || !running(seen[])
+        end === :ok
+        @test contains(seen[], "ahead-part pid=$(status.pid)")
+        @test running(seen[])
+        touch(gate)
+        @test timedwait(30.0; pollint=0.1) do
+            contains(body_text(hx_get(poll)), "lazy-part pid=$(status.pid)")
+        end === :ok
+        touch(gate * ".finish")
+        finished = settle_slowly(poll)
+        @test contains(finished, "ahead-done pid=$(status.pid) built=true")
+        blocking = dispatch(:GET, "/ahead"; headers=["HX-Request" => "true"],
+                            operation_policy=:blocking)
+        @test contains(body_text(blocking), "ahead-done pid=$(status.pid) built=false")
+        @test !contains(finished, "ahead-part pid=")
+        # The runtime panel names the worker.
+        panel = repr(MIME"text/html"(), system_load_panel("/load"))
+        @test contains(panel, "Worker") && contains(panel, "pid $(status.pid)")
+    finally
+        configure_job_queue!(; workers=0, worker_stall=Inf)
         _clear_operation_polls!()
-        route!(WorkerApp.App())
-        # A cold worker loads HTMXObjects and the fixture package first.
-        function settle_slowly(url; seconds=240.0)
-            body = Ref("")
-            ok = timedwait(seconds; pollint=0.25) do
-                body[] = body_text(hx_get(url))
-                !running(body[])
-            end
-            ok === :ok || error("operation never settled within $(seconds) s: $(url)\n$(body[])")
-            body[]
-        end
-        try
-            configure_job_queue!(; workers=1)
-            # A live request's reader is private; the fixtures' `dispatch` is
-            # public outside any request, so the private requests say so.
-            private_get(target) = dispatch(:GET, target;
-                headers=["HX-Request" => "true"], audience=:private)
-            # The heavy route's value names the worker's pid, not this process's.
-            first = body_text(private_get("/heavy?n=1"))
-            done = running(first) ? settle_slowly(poll_url(first)) : first
-            pid = match(r"heavy pid=(\d+)", done)
-            @test pid !== nothing
-            @test parse(Int, pid.captures[1]) != getpid()
-            status = HTMXObjects._worker_status()
-            @test status.running && status.pid == parse(Int, pid.captures[1])
-            # The worker binds the answer's page language (the app declares
-            # `__lang__ = "de"`) and the reader's audience around the
-            # computation, as this process does for its light route: a private
-            # request's answer reads private, a public request's public.
-            light = body_text(private_get("/light"))
-            @test contains(light, "light pid=$(getpid()) lang=de audience=private")
-            @test contains(done, "n=1 lang=de audience=private")
-            public = body_text(hx_get("/heavy?n=2"))
-            public = running(public) ? settle_slowly(poll_url(public)) : public
-            @test contains(public, "heavy pid=$(status.pid) n=2 lang=de audience=public report=false")
-            # A report's request is one in the worker too (`page_report`).
-            report = body_text(dispatch(:GET, "/heavy?n=3"; headers=["HX-Request" => "true"], report=true))
-            report = running(report) ? settle_slowly(poll_url(report)) : report
-            @test contains(report, "heavy pid=$(status.pid) n=3 lang=de audience=public report=true")
-            # A part the worker sends ahead reaches the running poller's answer
-            # before the route finishes, and the finished answer replaces it.
-            gate = tempname()
-            started = body_text(hx_get("/ahead?gate=$(gate)"))
-            @test running(started)
-            poll = poll_url(started)
-            seen = Ref("")
-            @test timedwait(240.0; pollint=0.25) do
-                seen[] = body_text(hx_get(poll))
-                contains(seen[], "ahead-part pid=") || !running(seen[])
-            end === :ok
-            @test contains(seen[], "ahead-part pid=$(status.pid)")
-            @test running(seen[])
-            touch(gate)
-            @test timedwait(30.0; pollint=0.1) do
-                contains(body_text(hx_get(poll)), "lazy-part pid=$(status.pid)")
-            end === :ok
-            touch(gate * ".finish")
-            finished = settle_slowly(poll)
-            @test contains(finished, "ahead-done pid=$(status.pid) built=true")
-            blocking = dispatch(:GET, "/ahead"; headers=["HX-Request" => "true"],
-                                operation_policy=:blocking)
-            @test contains(body_text(blocking), "ahead-done pid=$(status.pid) built=false")
-            @test !contains(finished, "ahead-part pid=")
-            # The runtime panel names the worker.
-            panel = repr(MIME"text/html"(), system_load_panel("/load"))
-            @test contains(panel, "Worker") && contains(panel, "pid $(status.pid)")
-        finally
-            configure_job_queue!(; workers=0, worker_stall=Inf)
-            _clear_operation_polls!()
-        end
     end
 end
 
@@ -399,49 +379,45 @@ end
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _clear_operation_polls!
 
-    if !HTMXObjects._has_queue_workers()
-        @test_skip "DynamicObjects before 0.5.7: no worker executor"
-    else
-        unescaped(s) = replace(s, "&#39;" => "'", "&quot;" => "\"", "&lt;" => "<", "&gt;" => ">", "&amp;" => "&")
-        function cause(body)
-            m = match(r"<p><strong>(\w+)</strong></p><pre class=\"htmxo-error-cause\">(.*?)</pre>"s, body)
-            m === nothing ? nothing : [unescaped(String(c)) for c in m.captures]
-        end
-        old_dir = HTMXObjects.ERROR_DIR[]
-        try
-            mktempdir() do dir
-                HTMXObjects.ERROR_DIR[] = dir
-                for workers in (0, 1)
-                    configure_job_queue!(; workers)
-                    _clear_operation_polls!()
-                    route!(WorkerApp.ShownFaultApp(); root_provider=RootProvider())
-                    # A cold worker loads HTMXObjects and the fixture package first.
-                    boom = dispatch(:GET, "/boom"; headers=["HX-Request" => "true"], operation_policy=:blocking)
-                    @test cause(body_text(boom)) == ["ErrorException", "server fault shown\nits second line"]
-                    @test contains(body_text(boom), "<summary>Log entry <code>")
-                    # An exception that holds the app cannot cross: the worker's
-                    # printout up to its backtrace stands for it.
-                    held = cause(body_text(dispatch(:GET, "/held"; headers=["HX-Request" => "true"],
-                                                    operation_policy=:blocking)))
-                    # A caller fault that names its input names it across the process boundary.
-                    named = dispatch(:GET, "/param_fault"; headers=["HX-Request" => "true"],
-                                     operation_policy=:blocking)
-                    @test HTTP.header(named, "X-HTMXO-Error-Param") == "regimen"
-                    @test contains(body_text(named), "data-htmxo-param=\"regimen\"")
-                    if workers == 0
-                        @test held == ["HeldFault", "the held fault's message"]
-                    else
-                        @test held[1] == "RemoteComputationError"
-                        @test contains(held[2], "HeldFault: the held fault's message")
-                        @test !contains(held[2], "Stacktrace:")
-                    end
+    unescaped(s) = replace(s, "&#39;" => "'", "&quot;" => "\"", "&lt;" => "<", "&gt;" => ">", "&amp;" => "&")
+    function cause(body)
+        m = match(r"<p><strong>(\w+)</strong></p><pre class=\"htmxo-error-cause\">(.*?)</pre>"s, body)
+        m === nothing ? nothing : [unescaped(String(c)) for c in m.captures]
+    end
+    old_dir = HTMXObjects.ERROR_DIR[]
+    try
+        mktempdir() do dir
+            HTMXObjects.ERROR_DIR[] = dir
+            for workers in (0, 1)
+                configure_job_queue!(; workers)
+                _clear_operation_polls!()
+                route!(WorkerApp.ShownFaultApp(); root_provider=RootProvider())
+                # A cold worker loads HTMXObjects and the fixture package first.
+                boom = dispatch(:GET, "/boom"; headers=["HX-Request" => "true"], operation_policy=:blocking)
+                @test cause(body_text(boom)) == ["ErrorException", "server fault shown\nits second line"]
+                @test contains(body_text(boom), "<summary>Log entry <code>")
+                # An exception that holds the app cannot cross: the worker's
+                # printout up to its backtrace stands for it.
+                held = cause(body_text(dispatch(:GET, "/held"; headers=["HX-Request" => "true"],
+                                                operation_policy=:blocking)))
+                # A caller fault that names its input names it across the process boundary.
+                named = dispatch(:GET, "/param_fault"; headers=["HX-Request" => "true"],
+                                 operation_policy=:blocking)
+                @test HTTP.header(named, "X-HTMXO-Error-Param") == "regimen"
+                @test contains(body_text(named), "data-htmxo-param=\"regimen\"")
+                if workers == 0
+                    @test held == ["HeldFault", "the held fault's message"]
+                else
+                    @test held[1] == "RemoteComputationError"
+                    @test contains(held[2], "HeldFault: the held fault's message")
+                    @test !contains(held[2], "Stacktrace:")
                 end
             end
-        finally
-            HTMXObjects.ERROR_DIR[] = old_dir
-            configure_job_queue!(; workers=0, worker_stall=Inf)
-            _clear_operation_polls!()
         end
+    finally
+        HTMXObjects.ERROR_DIR[] = old_dir
+        configure_job_queue!(; workers=0, worker_stall=Inf)
+        _clear_operation_polls!()
     end
 end
 
@@ -449,32 +425,28 @@ end
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _clear_operation_polls!
 
-    if !HTMXObjects._has_queue_workers()
-        @test_skip "DynamicObjects before 0.5.7: no worker executor"
-    else
-        try
-            seen = Dict{Int,String}()
-            for workers in (0, 1)
-                configure_job_queue!(; workers)
-                _clear_operation_polls!()
-                route!(WorkerApp.RecordsWorkerApp(); root_provider=RootProvider())
-                answer = body_text(dispatch(:GET, "/ages?scenarios.1.label=A&scenarios.1.age=40" *
-                    "&scenarios.2.label=B&scenarios.2.age=30&scenarios.2.on=false&scenarios.3.label=C";
-                    operation_policy=:blocking))
-                pid = parse(Int, only(match(r"pid=(\d+)", answer).captures))
-                @test (pid == getpid()) == (workers == 0)
-                seen[workers] = replace(answer, r"pid=\d+" => "pid")
-                # The request's other inputs reach each record: here, its age does not apply.
-                cohort = body_text(dispatch(:GET, "/ages?basis=cohort&scenarios.1.label=A&scenarios.1.age=40";
-                    operation_policy=:blocking))
-                @test contains(cohort, "A=50.0")
-            end
-            @test seen[0] == seen[1]
-            @test contains(seen[1], "A=40.0,C=50.0")
-        finally
-            configure_job_queue!(; workers=0, worker_stall=Inf)
+    try
+        seen = Dict{Int,String}()
+        for workers in (0, 1)
+            configure_job_queue!(; workers)
             _clear_operation_polls!()
+            route!(WorkerApp.RecordsWorkerApp(); root_provider=RootProvider())
+            answer = body_text(dispatch(:GET, "/ages?scenarios.1.label=A&scenarios.1.age=40" *
+                "&scenarios.2.label=B&scenarios.2.age=30&scenarios.2.on=false&scenarios.3.label=C";
+                operation_policy=:blocking))
+            pid = parse(Int, only(match(r"pid=(\d+)", answer).captures))
+            @test (pid == getpid()) == (workers == 0)
+            seen[workers] = replace(answer, r"pid=\d+" => "pid")
+            # The request's other inputs reach each record: here, its age does not apply.
+            cohort = body_text(dispatch(:GET, "/ages?basis=cohort&scenarios.1.label=A&scenarios.1.age=40";
+                operation_policy=:blocking))
+            @test contains(cohort, "A=50.0")
         end
+        @test seen[0] == seen[1]
+        @test contains(seen[1], "A=40.0,C=50.0")
+    finally
+        configure_job_queue!(; workers=0, worker_stall=Inf)
+        _clear_operation_polls!()
     end
 end
 
@@ -486,39 +458,35 @@ end
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _clear_operation_polls!
 
-    if !HTMXObjects._has_queue_workers()
-        @test_skip "DynamicObjects before 0.5.7: no worker executor"
-    else
-        try
-            seen = Dict{Int,String}()
-            for workers in (0, 1)
-                configure_job_queue!(; workers)
-                _clear_operation_polls!()
-                route!(WorkerApp.LinkApp(); root_provider=RootProvider())
-                answer = body_text(dispatch(:GET, "/sweep/links?dataset=tiny&cursor=2&band=high";
-                    operation_policy=:blocking))
-                m = match(r"links pid=(\d+)", answer)
-                m === nothing && error("workers=$workers answered no links:\n$answer")
-                @test (parse(Int, only(m.captures)) == getpid()) == (workers == 0)
-                seen[workers] = replace(answer, r"pid=\d+" => "pid")
-            end
-            @test seen[0] == seen[1]
-            answer = seen[1]
-            # What the request set travels; `level`, left at its default, stays implicit.
-            # A URL's parameters, in whatever order `query_url` writes them.
-            href(id) = replace(only(match(Regex("id=\"$id\" href=\"([^\"]*)\""), answer).captures), "&amp;" => "&")
-            query(url) = (split(url, '?')[1], Set(split(split(url, '?')[2], '&')))
-            @test query(href("report")) == ("/sweep/report/high", Set(["dataset=tiny", "cursor=2", "force=false"]))
-            @test query(href("next")) == ("/sweep/links", Set(["dataset=tiny", "cursor=3"]))
-            @test contains(answer, r"name=\"dataset\"[^>]*value=\"tiny\"|value=\"tiny\"[^>]*name=\"dataset\"")
-            @test contains(answer, r"name=\"cursor\"[^>]*value=\"2\"|value=\"2\"[^>]*name=\"cursor\"")
-            @test contains(answer, r"name=\"cursor\"[^>]*value=\"1\"|value=\"1\"[^>]*name=\"cursor\"")
-            @test !contains(answer, "name=\"level\"")
-            @test !contains(answer, "MethodError")
-        finally
-            configure_job_queue!(; workers=0, worker_stall=Inf)
+    try
+        seen = Dict{Int,String}()
+        for workers in (0, 1)
+            configure_job_queue!(; workers)
             _clear_operation_polls!()
+            route!(WorkerApp.LinkApp(); root_provider=RootProvider())
+            answer = body_text(dispatch(:GET, "/sweep/links?dataset=tiny&cursor=2&band=high";
+                operation_policy=:blocking))
+            m = match(r"links pid=(\d+)", answer)
+            m === nothing && error("workers=$workers answered no links:\n$answer")
+            @test (parse(Int, only(m.captures)) == getpid()) == (workers == 0)
+            seen[workers] = replace(answer, r"pid=\d+" => "pid")
         end
+        @test seen[0] == seen[1]
+        answer = seen[1]
+        # What the request set travels; `level`, left at its default, stays implicit.
+        # A URL's parameters, in whatever order `query_url` writes them.
+        href(id) = replace(only(match(Regex("id=\"$id\" href=\"([^\"]*)\""), answer).captures), "&amp;" => "&")
+        query(url) = (split(url, '?')[1], Set(split(split(url, '?')[2], '&')))
+        @test query(href("report")) == ("/sweep/report/high", Set(["dataset=tiny", "cursor=2", "force=false"]))
+        @test query(href("next")) == ("/sweep/links", Set(["dataset=tiny", "cursor=3"]))
+        @test contains(answer, r"name=\"dataset\"[^>]*value=\"tiny\"|value=\"tiny\"[^>]*name=\"dataset\"")
+        @test contains(answer, r"name=\"cursor\"[^>]*value=\"2\"|value=\"2\"[^>]*name=\"cursor\"")
+        @test contains(answer, r"name=\"cursor\"[^>]*value=\"1\"|value=\"1\"[^>]*name=\"cursor\"")
+        @test !contains(answer, "name=\"level\"")
+        @test !contains(answer, "MethodError")
+    finally
+        configure_job_queue!(; workers=0, worker_stall=Inf)
+        _clear_operation_polls!()
     end
 end
 

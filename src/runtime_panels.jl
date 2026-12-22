@@ -50,8 +50,8 @@ end
 # one is configured: its pid, what it has in flight and how fresh its last
 # message is, so a stall shows here before the watchdog acts.
 function _worker_dl_items()
-    status = _worker_status()
-    (status === nothing || status.workers == 0) && return ()
+    status = DynamicObjects.worker_status()
+    status.workers == 0 && return ()
     text = if status.running
         age = status.last_message_at isa Real ?
             string(", last message ", round(Int, time() - status.last_message_at), " s ago") : ""

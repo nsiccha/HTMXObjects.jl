@@ -576,7 +576,7 @@ function terminate()
 end
 
 # Marks a request as one `serve` received, which is the only kind whose
-# response prestarts its fragments (`_prestart_wanted`).
+# response prestarts its fragments (`_response_walk_wanted`).
 struct _ServedHandler{F} <: Function
     handler::F
 end
@@ -790,16 +790,21 @@ end
 const _COMPRESSIBLE_TYPES = ("application/json", "application/javascript",
     "application/xml", "image/svg+xml")
 
-# The bytes of a body held in memory, in a form `transcode` takes, or `nothing`
-# for a streamed one. HTTP.jl 2 keeps them in a `BytesBody`; converting it
+# A message's body as HTTP.jl 1 holds it: its bytes, text or stream. HTTP.jl 2
+# wraps bytes in a `BytesBody`, or an `EmptyBody` for none; converting one
 # copies the unread bytes without consuming them.
+_unwrapped_body(body) = body
+
+# The bytes of a body held in memory, in a form `transcode` takes, or `nothing`
+# for a streamed one and for HTTP.jl 2's `EmptyBody`.
 _buffered_bytes(body::Union{Vector{UInt8},Base.CodeUnits{UInt8}}) = body
 _buffered_bytes(body::AbstractVector{UInt8}) = Vector{UInt8}(body)
 _buffered_bytes(body::AbstractString) = codeunits(String(body))
-function _buffered_bytes(body)
-    isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody)) &&
-        return Vector{UInt8}(body)
-    return nothing
+_buffered_bytes(body) = nothing
+
+@static if isdefined(HTTP, :BytesBody)
+    _unwrapped_body(body::Union{HTTP.BytesBody,HTTP.EmptyBody}) = Vector{UInt8}(body)
+    _buffered_bytes(body::HTTP.BytesBody) = _unwrapped_body(body)
 end
 
 # The codings an `Accept-Encoding` value admits (RFC 9110 §12.5.3), as
@@ -1296,7 +1301,7 @@ function _service_raw_specs(handlers)::Vector{Tuple{Symbol,String}}
     out
 end
 
-_service_raw_mutating(verb::Symbol) = verb === :* || _verb_mutation(string(verb))
+_service_raw_mutating(verb::Symbol) = verb === :* || _verb_mutation(verb)
 
 # `path` relative to `base` with `/` between its parts on every platform: the
 # spelling of a URL path and of a file's place in an exported bundle.
@@ -1477,6 +1482,13 @@ function _percent_decode_lenient(s::AbstractString)
     String(take!(out))
 end
 
+# One name or value of form-encoded data, where '+' stands for a space.
+# Percent-decoding alone does not cover it, so translate '+' → ' ' first.
+# Without this, values produced by JS `URLSearchParams.toString()` (which
+# form-encodes spaces as '+') would keep literal '+' characters and break
+# downstream lookups.
+_form_unescape(s::AbstractString) = _percent_decode_lenient(replace(s, '+' => ' '))
+
 # Parse a form-encoded string ("a=1&b=2&b=3") into a multi-value-preserving
 # Dict. Shared by `queryparams` (URL query string) and `formparams` (request
 # body). Query and `application/x-www-form-urlencoded` bodies use the same
@@ -1489,12 +1501,6 @@ end
 function _parse_form_encoded(s::AbstractString)
     isempty(s) && return Dict{String, Union{String, Vector{String}}}()
     d = Dict{String, Union{String, Vector{String}}}()
-    # '+' represents a space in form-encoded data. Percent-decoding alone does
-    # not cover it, so translate '+' → ' ' before unescaping. Without this,
-    # values produced by JS `URLSearchParams.toString()` (which form-encodes
-    # spaces as '+') round-trip spaces as literal '+' characters and break
-    # downstream lookups.
-    _form_unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     for part in split(s, "&", keepempty=false)
         kv = split(part, "=", limit=2)
         k = _form_unescape(kv[1])
@@ -1527,29 +1533,33 @@ queryparams(req::HTTP.Request) = _parse_form_encoded(HTTP.URI(req.target).query)
 _request_body_bytes(req::HTTP.Request) = _message_body_bytes(req)
 
 function _message_body_bytes(message::Union{HTTP.Request,HTTP.Response})
-    # HTTP 1.x exposes `payload(message)` and stores ordinary request bodies as
-    # byte vectors. HTTP 2.x replaced it with explicit body objects; BytesBody
-    # conversion copies only the unread bytes and therefore keeps argument
-    # extraction non-destructive in both worlds.
+    # A copy in both HTTP majors, so reading arguments leaves the body intact.
+    # HTTP 1.x's `payload(message)` also undoes a transfer encoding.
     if isdefined(HTTP, :payload)
         return copy(getproperty(HTTP, :payload)(message))
     end
-    body = message.body
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        return Vector{UInt8}(body)
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        return UInt8[]
-    elseif body isa AbstractVector{UInt8}
-        return copy(body)
-    elseif body isa AbstractString
-        return Vector{UInt8}(codeunits(body))
-    end
+    body = _unwrapped_body(message.body)
+    body === message.body || return body
+    body isa AbstractVector{UInt8} && return copy(body)
+    body isa AbstractString && return Vector{UInt8}(codeunits(body))
     # A streaming body cannot be copied without consuming it. Server-side form
     # requests arrive buffered in both supported HTTP worlds; for a custom
     # programmatic request, preserve the non-destructive contract and expose no
     # body-sourced kwargs rather than draining its stream.
     return UInt8[]
 end
+
+# How a body carries parameters, by its Content-Type: `:json`, `:multipart`,
+# `:urlencoded`, `:unlabelled` (no Content-Type, which reads as urlencoded), or
+# `:raw`, which carries none.
+function _body_encoding(content_type::AbstractString)
+    ct = lowercase(content_type)
+    isempty(ct) && return :unlabelled
+    strip(first(eachsplit(ct, ';'))) == "application/json" && return :json
+    occursin("multipart/form-data", ct) && return :multipart
+    occursin("application/x-www-form-urlencoded", ct) ? :urlencoded : :raw
+end
+_body_encoding(req::HTTP.Request) = _body_encoding(HTTP.header(req, "Content-Type", ""))
 
 """
     formparams(req::HTTP.Request) -> Dict{String, Union{String, Vector{String}}}
@@ -1582,9 +1592,9 @@ function formparams(req::HTTP.Request)
     # for one) walks straight through it. That case must therefore be
     # survivable in the parser itself, which is why `_parse_form_encoded` is
     # non-throwing (snag `bodyparams-form-525c2ab8`).
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    occursin("multipart/form-data", ct) && return _multipart_text_fields(req)
-    isempty(ct) || occursin("application/x-www-form-urlencoded", ct) ||
+    encoding = _body_encoding(req)
+    encoding === :multipart && return _multipart_text_fields(req)
+    encoding in (:urlencoded, :unlabelled) ||
         return Dict{String, Union{String, Vector{String}}}()
     # `String(::Vector{UInt8})` takes ownership and empties the vector, so the
     # compatibility helper above always hands it a detached copy.
@@ -1619,15 +1629,13 @@ function _form_encoded_shape(bytes::AbstractVector{UInt8})
     !started || named
 end
 
-_urlencoded_label(ct) = isempty(ct) || occursin("application/x-www-form-urlencoded", ct)
-
 # Whether `req`'s body submits named fields: a JSON or multipart body, or a
 # urlencoded (or unlabelled) one shaped like a form (`_form_encoded_shape`).
 # Any other body is raw content: an upload, an image, text.
 function _submits_named_fields(req::HTTP.Request)
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    (_json_content_type(ct) || occursin("multipart/form-data", ct)) && return true
-    _urlencoded_label(ct) && _form_encoded_shape(_request_body_bytes(req))
+    encoding = _body_encoding(req)
+    encoding in (:json, :multipart) ||
+        encoding !== :raw && _form_encoded_shape(_request_body_bytes(req))
 end
 
 # A multipart body's text parts in `formparams`' value shape: once is a
@@ -1784,8 +1792,8 @@ text fields. Malformed JSON or multipart bodies, and non-object JSON, throw
 body bytes, so reading parameters does not consume the request body.
 """
 function bodyparams(req::HTTP.Request)
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    if _json_content_type(ct)
+    encoding = _body_encoding(req)
+    if encoding === :json
         return try
             raw = JSON.lazy(_request_body_bytes(req))
             values = JSON.parse(raw)
@@ -1801,11 +1809,8 @@ function bodyparams(req::HTTP.Request)
             throw(UnreadableBody("application/json", sprint(showerror, err)))
         end
     end
-    occursin("multipart/form-data", ct) && return multipartparams(req)
-    formparams(req)
+    encoding === :multipart ? multipartparams(req) : formparams(req)
 end
-
-_json_content_type(ct) = lowercase(strip(first(split(ct, ';'; limit=2)))) == "application/json"
 
 # Public readers see native values; typed binding retains the JSON source for
 # JSON.jl's decoder. Index the lazy fields once, avoiding a body scan per key.
@@ -1834,9 +1839,7 @@ end
 _param_request(::Nothing) = nothing
 function _param_request(req::HTTP.Request)
     ct = HTTP.header(req, "Content-Type", "")
-    has_params = !(req.method in _queryparams_verbs) &&
-        (isempty(ct) || occursin("application/x-www-form-urlencoded", lowercase(ct)) ||
-         occursin("multipart/form-data", lowercase(ct)) || _json_content_type(ct))
+    has_params = !_reads_query_only(req.method) && _body_encoding(ct) !== :raw
     _ParamRequest(req.method, HTTP.URI(req.target).query, ct,
                   has_params ? _request_body_bytes(req) : UInt8[])
 end
@@ -1850,6 +1853,10 @@ function _param_request_of(obj, snapshot)
     req = _req_of(obj)
     req === nothing ? snapshot : req
 end
+
+# What a `@param` of `obj` reads: that request's parameters, parsed once for
+# all of them.
+_param_sources_of(obj, snapshot) = _held_param_sources(obj, _param_request_of(obj, snapshot))
 
 # The request input `obj` answers: its live request, or in DynamicObjects'
 # worker process the snapshot it carries (`__param_request__`); `nothing`
@@ -1958,15 +1965,6 @@ function _keeps_parts(body)
         stmts[1].args[1] == GlobalRef(@__MODULE__, :_keeping_parts)
 end
 
-"""
-    _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
-
-Scan the struct body for top-level property definitions named `legacy` and
-emit a deprecation `@warn` pointing at `replacement`. Skips route-marked
-properties (so `@get legacy(...)` — a user route literally named `legacy` —
-is not flagged). The warning includes `file:line` from the nearest
-`LineNumberNode` so the fix is mechanical.
-"""
 # Resolve the bound property name from the LHS of a `name = ...` (or
 # `name(...) = ...`, `name[...] = ...`, `name::T = ...`) inside an `@htmx`
 # struct body. Returns `nothing` when the LHS doesn't bind a plain symbol.
@@ -1978,6 +1976,37 @@ function _property_lhs_name(lhs::Expr)
     (lhs.head === :call || lhs.head === :ref) && return _as_symbol(first(lhs.args))
     lhs.head === :(::) && length(lhs.args) >= 1 && return _property_lhs_name(lhs.args[1])
     nothing
+end
+
+# The properties a struct body assigns, other than its routes, under any macros
+# (`@cached x = …`): `(; name, assignment, near)`, where `name` is `nothing` for
+# a left side that binds none and `near` is the ` (near file:line)` of a warning.
+function _property_assignments(struct_expr)
+    route_macros = _route_macros()
+    found = @NamedTuple{name::Union{Nothing,Symbol}, assignment::Expr, near::String}[]
+    near = ""
+    for arg in struct_expr.args[3].args
+        arg isa LineNumberNode && (near = " (near $(arg.file):$(arg.line))")
+        arg isa Expr || continue
+        Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros && continue
+        while Meta.isexpr(arg, :macrocall)
+            arg = arg.args[end]
+        end
+        Meta.isexpr(arg, :(=)) || continue
+        push!(found, (; name=_property_lhs_name(arg.args[1]), assignment=arg, near))
+    end
+    found
+end
+
+# The `mount = child` that a struct body's `@include` wraps, under any other
+# macros; `nothing` for any other statement.
+function _include_assignment(arg)
+    while Meta.isexpr(arg, :macrocall) && arg.args[1] != Symbol("@include")
+        arg = arg.args[end]
+    end
+    Meta.isexpr(arg, :macrocall) || return nothing
+    inner = arg.args[end]
+    Meta.isexpr(inner, :(=)) ? inner : nothing
 end
 
 # Return-annotated route definitions have an outer `::ReturnType` around the
@@ -2004,6 +2033,35 @@ function _typed_param_name(e::Expr)
     _as_symbol(e.args[1])
 end
 
+_macro_symbol(x::Symbol) = x
+_macro_symbol(x::GlobalRef) = x.name
+_macro_symbol(x::QuoteNode) = _macro_symbol(x.value)
+function _macro_symbol(x::Expr)
+    x.head == :. || return nothing
+    isempty(x.args) && return nothing
+    _macro_symbol(last(x.args))
+end
+_macro_symbol(_) = nothing
+
+function _is_macrocall(ex, name::Symbol)
+    ex isa Expr || return false
+    ex.head == :macrocall || return false
+    !isempty(ex.args) && _macro_symbol(first(ex.args)) == name
+end
+
+# What a macro call is given, without the line number after its name.
+_macro_payload(ex) = Any[x for x in ex.args[2:end] if !(x isa LineNumberNode)]
+
+# A `@param` or `@header` line (`name::T = default`, `name = default`, `name::T`
+# or `name`) as `(; name, type, default)`: `type` is `:nothing` when undeclared,
+# `default` is `()` or `(expr,)`. `nothing` for any other expression.
+function _split_param_line(expr)
+    lhs, default... = Meta.isexpr(expr, :(=), 2) ? expr.args : (expr,)
+    name, type = _split_param_lhs(lhs)
+    name === nothing && return nothing
+    (; name, type=type === nothing ? :nothing : type, default=Tuple(default))
+end
+
 # Split a `@param`-style LHS into `(name, type_or_nothing)`. Returns
 # `(nothing, nothing)` if the LHS is not a recognized shape.
 _split_param_lhs(_) = (nothing, nothing)
@@ -2014,29 +2072,19 @@ function _split_param_lhs(lhs::Expr)
     isnothing(name) ? (nothing, nothing) : (name, lhs.args[2])
 end
 
+"""
+    _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
+
+Scan the struct body for top-level property definitions named `legacy` and
+emit a deprecation `@warn` pointing at `replacement`. Skips route-marked
+properties (so `@get legacy(...)` — a user route literally named `legacy` —
+is not flagged). The warning includes `file:line` from the nearest
+`LineNumberNode` so the fix is mechanical.
+"""
 function _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
-    body = struct_expr.args[3]
-    route_macros = _route_macros()
-    lnn = nothing
-    for arg in body.args
-        if arg isa LineNumberNode
-            lnn = arg
-            continue
-        end
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        name = _property_lhs_name(inner.args[1])
-        if name === legacy
-            loc = isnothing(lnn) ? "" : " (near $(lnn.file):$(lnn.line))"
-            @warn "Deprecated: `$legacy` is a legacy framework property name — rename to `$replacement`$loc. The legacy name still works but will be emitted as a warning on every macro expansion."
-        end
+    for (; name, near) in _property_assignments(struct_expr)
+        name === legacy &&
+            @warn "Deprecated: `$legacy` is a legacy framework property name — rename to `$replacement`$near. The legacy name still works but will be emitted as a warning on every macro expansion."
     end
     struct_expr
 end
@@ -2159,29 +2207,11 @@ adds this line automatically when no `__req__` is declared, so an explicit
 declaration is redundant noise.
 """
 function _warn_redundant_req_decl!(struct_expr)
-    body = struct_expr.args[3]
-    route_macros = _route_macros()
-    lnn = nothing
-    for arg in body.args
-        if arg isa LineNumberNode
-            lnn = arg
-            continue
-        end
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
+    for (; assignment, near) in _property_assignments(struct_expr)
+        lhs, rhs = assignment.args
         lhs === :__req__ || continue
-        rhs = inner.args[2]
         rhs === :nothing || (rhs isa QuoteNode && rhs.value === nothing) || continue
-        loc = isnothing(lnn) ? "" : " (near $(lnn.file):$(lnn.line))"
-        @warn "Redundant: `__req__ = nothing` is injected automatically by `@htmx` — remove this line$loc."
+        @warn "Redundant: `__req__ = nothing` is injected automatically by `@htmx` — remove this line$near."
     end
     struct_expr
 end
@@ -2235,7 +2265,7 @@ _mount_prefix(prefix::AbstractString) = isempty(prefix) ? "" : "/" * prefix
     _inject_dunder_props!(struct_expr)
 
 Ensure that `@htmx` struct bodies always declare `__parent__`, `__mount_step__`,
-`__prefix__`, `__req__`, `__param_request__`, `__appdata__`, `__route__`, `__on_error__`, and
+`__prefix__`, `__req__`, `__param_request__`, `__param_sources__`, `__appdata__`, `__route__`, `__on_error__`, and
 `__error_texts__` as properties so route bodies can reference them and so the
 `__parent__` chain threads request context, appdata, the mount prefix, the
 per-request route URL, the error hook, and the error answers' texts down through
@@ -2245,6 +2275,8 @@ Defaults:
 - `__param_request__ = nothing` at the root, inherited by mounted children —
   request providers bind a serializable query/body snapshot for worker execution.
   A live request remains authoritative when a caller explicitly remounts it.
+- `__param_sources__` — that request's parameters, parsed at the first read and
+  shared by every `@param` of the mount chain (`_held_param_sources`).
 - `__parent__ = nothing` — set by `@include` desugar to point at the enclosing struct.
 - `__mount_step__ = nothing` — the PARENT-RELATIVE URL step this object is
   mounted at (`"/childname"`, `""` for an `:index` mount, or a step carrying
@@ -2285,76 +2317,27 @@ The legacy short names `req` / `appdata` are no longer recognised.
 """
 function _inject_dunder_props!(struct_expr)
     body = struct_expr.args[3]
-    route_macros = _route_macros()
-    has_req = false
-    has_param_request = false
-    has_appdata = false
-    has_parent = false
-    has_prefix = false
-    has_mount_step = false
-    has_route = false
-    has_on_error = false
-    has_error_texts = false
-    for arg in body.args
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] in route_macros
-            continue
-        end
-        inner = arg
-        while Meta.isexpr(inner, :macrocall)
-            inner = inner.args[end]
-        end
-        Meta.isexpr(inner, :(=)) || continue
-        name = _property_lhs_name(inner.args[1])
-        name === :__req__      && (has_req = true)
-        name === :__param_request__ && (has_param_request = true)
-        name === :__appdata__  && (has_appdata = true)
-        name === :__parent__   && (has_parent = true)
-        name === :__prefix__   && (has_prefix = true)
-        name === :__mount_step__ && (has_mount_step = true)
-        name === :__route__    && (has_route = true)
-        name === :__on_error__ && (has_on_error = true)
-        name === :__error_texts__ && (has_error_texts = true)
-    end
-    prepend = Any[]
-    has_parent   || push!(prepend, :(__parent__ = nothing))
-    has_mount_step || push!(prepend, :(__mount_step__ = nothing))
-    # A root's prefix is where `route!` mounted its type (`_route_mount_prefix`).
-    has_prefix   || push!(prepend, :(__prefix__ =
-        $(GlobalRef(@__MODULE__, :_mounted_prefix))(__parent__, __mount_step__,
-            $(_struct_type_name(struct_expr)))))
-    has_req      || push!(prepend, :(__req__      = isnothing(__parent__) ? nothing : __parent__.__req__))
-    has_param_request || push!(prepend, :(__param_request__ = isnothing(__parent__) ?
-        nothing : __parent__.__param_request__))
-    has_appdata  || push!(prepend, :(__appdata__  = isnothing(__parent__) ? nothing : __parent__.__appdata__))
-    has_route    || push!(prepend, :(__route__    = isnothing(__parent__) ? "" : __parent__.__route__))
-    has_on_error || push!(prepend, :(__on_error__ = isnothing(__parent__) ? nothing : __parent__.__on_error__))
-    has_error_texts || push!(prepend, :(__error_texts__ = isnothing(__parent__) ? nothing : __parent__.__error_texts__))
-    if !isempty(prepend)
-        body.args = vcat(prepend, body.args)
-    end
+    declared = Set(name for (; name) in _property_assignments(struct_expr))
+    inherited(name, root) = :(isnothing(__parent__) ? $root : __parent__.$name)
+    defaults = (
+        :__parent__ => :nothing,
+        :__mount_step__ => :nothing,
+        # A root's prefix is where `route!` mounted its type (`_route_mount_prefix`).
+        :__prefix__ => :($(GlobalRef(@__MODULE__, :_mounted_prefix))(__parent__, __mount_step__,
+            $(_struct_type_name(struct_expr)))),
+        :__req__ => inherited(:__req__, :nothing),
+        :__param_request__ => inherited(:__param_request__, :nothing),
+        # `_param_request_of`, reading `__req__` by name so that DynamicObjects sees it.
+        :__param_sources__ => :($(GlobalRef(@__MODULE__, :_held_param_sources))(
+            __parent__, isnothing(__req__) ? __param_request__ : __req__)),
+        :__appdata__ => inherited(:__appdata__, :nothing),
+        :__route__ => inherited(:__route__, ""),
+        :__on_error__ => inherited(:__on_error__, :nothing),
+        :__error_texts__ => inherited(:__error_texts__, :nothing),
+    )
+    prepend!(body.args, Any[:($name = $default) for (name, default) in defaults
+                            if !(name in declared)])
     struct_expr
-end
-
-# Find inline struct properties: prop = struct Name ... end
-# Returns list of (prop_name, child_struct_name) pairs.
-function _find_inline_structs(struct_expr)
-    parent_name = _struct_type_name(struct_expr)
-    body = struct_expr.args[3]
-    result = Tuple{Symbol, Symbol}[]
-    for arg in body.args
-        arg isa Expr || continue
-        if Meta.isexpr(arg, :(=)) && Meta.isexpr(arg.args[2], :struct)
-            lhs = arg.args[1]
-            Meta.isexpr(lhs, (:call, :ref)) && (lhs = lhs.args[1])
-            Meta.isexpr(lhs, :(::)) && (lhs = lhs.args[1])
-            child_name = arg.args[2].args[2]  # struct Name from `prop = struct Name ... end`
-            # DO renames child to Parent_ChildName
-            gen_name = Symbol(parent_name, "_", child_name)
-            let n = _as_symbol(lhs); isnothing(n) || push!(result, (n, gen_name)) end
-        end
-    end
-    result
 end
 
 # Find @include external struct properties:
@@ -2372,14 +2355,8 @@ Undo the `:block` the parser wraps a short-form method body in.
 mount by head alone. The payload discriminates: one statement (LineNumberNodes
 aside) is the parser's wrapping and unwraps to the bare call; several
 statements is a body the author wrote and is returned untouched.
-
-Delegates to DynamicObjects when available so both sides of the same
-declaration agree by construction rather than by two copies of one rule.
 """
 function _unwrap_short_form_body(rhs)
-    if isdefined(DynamicObjects, :_unwrap_short_form_body)
-        return getproperty(DynamicObjects, :_unwrap_short_form_body)(rhs)
-    end
     Meta.isexpr(rhs, :block) || return rhs
     body = [a for a in rhs.args if !(a isa LineNumberNode)]
     length(body) == 1 ? only(body) : rhs
@@ -2431,16 +2408,9 @@ function _find_include_externals(struct_expr)
     body = struct_expr.args[3]
     result = Tuple{Symbol, Any, Vector{Symbol}}[]
     for arg in body.args
-        arg isa Expr || continue
-        expr = arg
-        while Meta.isexpr(expr, :macrocall) && expr.args[1] != Symbol("@include")
-            expr = expr.args[end]
-        end
-        Meta.isexpr(expr, :macrocall) && expr.args[1] == Symbol("@include") || continue
-        inner = expr.args[end]
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
-        rhs = inner.args[2]
+        inner = _include_assignment(arg)
+        inner === nothing && continue
+        lhs, rhs = inner.args
         # The INDEXED form `@include mount(key::T) = Child(key)` is a short-form
         # function definition, and the parser wraps a short form's body in a
         # `begin` block carrying its LineNumberNode. The value form
@@ -2487,9 +2457,6 @@ function _struct_type_name(struct_expr)
     type_name
 end
 
-# Default: no inline struct properties.
-_inline_struct_props(::Type) = ()
-
 """
     _child_struct_type(T, name::Symbol) -> Type or nothing
 
@@ -2497,14 +2464,8 @@ The type whose `meta` declares the routes of the child mounted at `name`.
 
 `@htmx` records what it knows from each `@include` declaration by emitting a
 `_nested_struct_type` method — the hook DynamicObjects documents for exactly
-this. Reading goes through `nested_object_type`, which combines that with
-inline `@struct` children and DO's own `@include` externals and applies the
-DynamicObject guard: `_nested_struct_type` alone misses externals declared
-under a plain `@dynamicstruct`, and the unguarded analysis paths happily answer
-`Int` for `port::Int = 8080`, which a route walker must never follow.
-
-Falls back to the raw hook when DynamicObjects does not define the accessor;
-DynamicObjects 0.5.23, the `[compat]` floor, does not.
+this. Only a declaration that emitted one is a mount: `port::Int = 8080` has
+none, so the route walker never follows it.
 
 The name is a plain `Symbol` and `T` is neither compiled nor inferred per
 type, so one method serves every property the route walker visits on every
@@ -2513,13 +2474,8 @@ in every fresh process (317 times for the KnowledgeBase's routes; snag
 htmxobjects-chil-c0ea405d). The hook still dispatches on `Val(name)`, but that
 call is dynamic here and its default method compiles nothing per name.
 """
-Base.@nospecializeinfer function _child_struct_type(@nospecialize(T), name::Symbol)
-    if isdefined(DynamicObjects, :nested_object_type)
-        return Base.invokelatest(
-            getproperty(DynamicObjects, :nested_object_type), T, name)
-    end
+Base.@nospecializeinfer _child_struct_type(@nospecialize(T), name::Symbol) =
     _nested_struct_type(T, Val(name))
-end
 
 # Map a route-macro symbol to the verb short symbol used in `Verb{V}` and
 # `_http_verbs`. `Symbol("@get")` → `:GET`; `Symbol("@ws")` → `:WEBSOCKET`
@@ -2548,17 +2504,9 @@ Pre-process `@include` lines:
 function _convert_include_to_struct!(struct_expr)
     body = struct_expr.args[3]
     for (i, arg) in enumerate(body.args)
-        arg isa Expr || continue
-        # Walk through nested macrocall layers to find @include
-        expr = arg
-        while Meta.isexpr(expr, :macrocall) && expr.args[1] != Symbol("@include")
-            expr = expr.args[end]
-        end
-        Meta.isexpr(expr, :macrocall) && expr.args[1] == Symbol("@include") || continue
-        inner = expr.args[end]
-        Meta.isexpr(inner, :(=)) || continue
-        lhs = inner.args[1]
-        rhs = inner.args[2]
+        inner = _include_assignment(arg)
+        inner === nothing && continue
+        lhs, rhs = inner.args
         prop_name, index_params, lhs_idx_exprs = if lhs isa Symbol
             (lhs, Symbol[], Any[])
         elseif Meta.isexpr(lhs, :call) && lhs.args[1] isa Symbol
@@ -2753,7 +2701,7 @@ _param_names(::Type) = ()
 
 Find `@param name::T = default` lines in a `@htmx` struct body and rewrite them
 to plain derived-property assignments that call
-`_extract_param(_param_request_of(__self__, __param_request__), ...)` at
+`_extract_param(_param_sources_of(__self__, __param_request__), ...)` at
 property-access time. The request-bound snapshot supplies the same input in
 a worker, where the live request is absent. A parameter
 with a matching `@options` declaration instead calls `_extract_option_param`
@@ -2807,30 +2755,22 @@ function _convert_params!(struct_expr; parent_params=())
         control = _control_declaration(arg)
         control === nothing || push!(controls, control)
     end
-    allunique(first.(controls)) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@control` declarations: ",
-        join(unique(n for n in first.(controls) if count(==(n), first.(controls)) > 1), ", "))))
+    _refuse_duplicates(first.(controls), "a `@param` has two `@control` declarations")
+    _refuse_duplicates(first.(relevance), "a `@param` has two `@relevant` declarations")
     relevant_names = Set{Symbol}(first.(relevance))
-    length(relevant_names) == length(relevance) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@relevant` declarations: ",
-        join(unique(n for n in first.(relevance) if count(==(n), first.(relevance)) > 1), ", "))))
     helps = Symbol[first(declared) for declared in
                    (_help_declaration(arg) for arg in body.args) if declared !== nothing]
-    allunique(helps) || throw(ArgumentError(string(
-        "@htmx: a `@param` has two `@help` declarations: ",
-        join(unique(n for n in helps if count(==(n), helps) > 1), ", "))))
+    _refuse_duplicates(helps, "a `@param` has two `@help` declarations")
     reset_names = Set(first.(resets))
     length(reset_names) == length(resets) || throw(ArgumentError(
         "@htmx: an input has two `@resets` declarations; name its sources in one tuple"))
     browser = Symbol[first(declared) for declared in
                      (_browser_declaration(arg) for arg in body.args) if declared !== nothing]
-    allunique(browser) || throw(ArgumentError(string(
-        "@htmx: a property has two `@browser` declarations: ",
-        join(unique(n for n in browser if count(==(n), browser) > 1), ", "))))
+    _refuse_duplicates(browser, "a property has two `@browser` declarations")
     names = Symbol[]
     new_args = Any[]
     record_inputs = Expr[]
-    process_line! = inner -> begin
+    declare! = inner -> begin
         delegated = _rewrite_param_delegation(inner)
         if delegated !== nothing
             for (n, assign) in delegated
@@ -2842,10 +2782,10 @@ function _convert_params!(struct_expr; parent_params=())
                 push!(names, n)
                 push!(new_args, assign)
             end
-            return
+            return true
         end
         rewritten = _rewrite_param_line(inner, option_names, relevant_names)
-        rewritten === nothing && return
+        rewritten === nothing && return false
         rewritten[1] in reset_names && !Meta.isexpr(inner, :(=), 2) &&
             throw(ArgumentError("@htmx: `@resets($(rewritten[1]))` needs a `@param` with a default"))
         push!(names, rewritten[1])
@@ -2853,6 +2793,7 @@ function _convert_params!(struct_expr; parent_params=())
         if length(rewritten) == 3
             push!(record_inputs, rewritten[3])
         end
+        true
     end
     for arg in body.args
         _reset_declaration(arg) === nothing || continue
@@ -2878,52 +2819,7 @@ function _convert_params!(struct_expr; parent_params=())
             push!(new_args, Expr(:(=), _browser_property(first(declared)), last(declared)))
             continue
         end
-        if !(arg isa Expr)
-            push!(new_args, arg); continue
-        end
-        # Peel a `Core.@doc "str" @param …` wrapper — Julia's parser wraps
-        # `"doc"\n@param x = …` inside a struct body, making arg.args[1] a
-        # GlobalRef(Core,:@doc) rather than Symbol("@param"), which the bare
-        # check below would miss. Capture the wrapper so it can be re-attached
-        # on the lowered property, letting DynamicObjects capture info.doc.
-        doc_wrapper = nothing
-        param_arg = arg
-        if Meta.isexpr(arg, :macrocall)
-            mname = arg.args[1]
-            if (mname isa GlobalRef ? mname.name : mname) === Symbol("@doc") &&
-               length(arg.args) >= 4
-                doc_wrapper = arg
-                param_arg = arg.args[end]
-            end
-        end
-        if Meta.isexpr(param_arg, :macrocall) && param_arg.args[1] === Symbol("@param")
-            # Strip the LineNumberNode that follows the macro name
-            payload = [a for a in param_arg.args[2:end] if !(a isa LineNumberNode)]
-            # Block form: @param begin ... end → expand each line
-            is_block = length(payload) == 1 && Meta.isexpr(payload[1], :block)
-            if is_block
-                # Block form: outer @doc wrapper is ambiguous across multiple params —
-                # don't re-attach (each block-line param gets info.doc=nothing). Deferred.
-                for inner in payload[1].args
-                    inner isa LineNumberNode && (push!(new_args, inner); continue)
-                    process_line!(inner)
-                end
-            else
-                # Single-line form: @param vessels::T = default
-                # Multiple payload elements are a tuple literal (comma-separated)
-                n_before = length(new_args)
-                for inner in payload
-                    process_line!(inner)
-                end
-                # Single-param with outer @doc: re-attach the wrapper on the one
-                # newly-pushed rewrite so DO captures the doc string onto info.doc.
-                if !isnothing(doc_wrapper) && length(new_args) - n_before == 1
-                    new_args[end] = Expr(:macrocall, doc_wrapper.args[1:end-1]..., new_args[end])
-                end
-            end
-        else
-            push!(new_args, arg)
-        end
+        _convert_declarations!(declare!, new_args, arg, Symbol("@param")) || push!(new_args, arg)
     end
     body.args = append!(new_args, record_inputs)
     for (name, _) in relevance
@@ -2957,24 +2853,52 @@ function _convert_params!(struct_expr; parent_params=())
     names, relevance, resets, browser, controls
 end
 
+function _refuse_duplicates(names, what)
+    seen = Set{Symbol}()
+    twice = unique(name for name in names if name in seen || (push!(seen, name); false))
+    isempty(twice) || throw(ArgumentError(string("@htmx: ", what, ": ", join(twice, ", "))))
+end
+
+# Lower a `@param` or `@header` statement: `declare!` pushes each declaration it
+# holds (one, or a `begin … end` block's lines) onto `new_args` and returns
+# whether it could read it. `false` for any other statement. A docstring in front
+# of a declaration goes to the property it becomes; one in front of a whole block
+# belongs to none of its declarations.
+function _convert_declarations!(declare!, new_args, arg, macro_name::Symbol)
+    doc, statement = _split_docstring(arg)
+    _is_macrocall(statement, macro_name) || return false
+    payload = _macro_payload(statement)
+    block = length(payload) == 1 && Meta.isexpr(only(payload), :block)
+    for line in (block ? only(payload).args : payload)
+        line isa LineNumberNode && (push!(new_args, line); continue)
+        line_doc, declaration = block ? _split_docstring(line) : (doc, line)
+        before = length(new_args)
+        declare!(declaration) || throw(ArgumentError(string(
+            "@htmx: `", macro_name, "` cannot read `", declaration, "`; declare one ",
+            "`name::Type = default` per line, several in a `", macro_name, " begin … end` block")))
+        line_doc === nothing || length(new_args) != before + 1 ||
+            (new_args[end] = Expr(:macrocall, line_doc.args[1:end-1]..., new_args[end]))
+    end
+    true
+end
+
+# A documented statement as `(docstring macro call, statement)`: Julia parses a
+# string in front of a statement as `Core.@doc "…" statement`.
+_split_docstring(arg) = _is_macrocall(arg, Symbol("@doc")) && length(arg.args) >= 4 ?
+    (arg, arg.args[end]) : (nothing, arg)
+
 # Companion declarations share the two Julia parser shapes, including
 # `@marker(name) = value` and `@marker name = value`.
 function _param_declaration(arg, marker, value; what="one `@param`")
     message = "@htmx: write `$marker(name) = $value` with the name of $what"
     if Meta.isexpr(arg, :(=), 2) && Meta.isexpr(arg.args[1], :macrocall)
-        lhs = arg.args[1]
-        mname = lhs.args[1]
-        (mname isa GlobalRef ? mname.name : mname) === marker ||
-            return nothing
-        payload = Any[x for x in lhs.args[2:end] if !(x isa LineNumberNode)]
+        _is_macrocall(arg.args[1], marker) || return nothing
+        payload = _macro_payload(arg.args[1])
         length(payload) == 1 && only(payload) isa Symbol || throw(ArgumentError(message))
         return only(payload) => arg.args[2]
     end
-    Meta.isexpr(arg, :macrocall) || return nothing
-    mname = arg.args[1]
-    (mname isa GlobalRef ? mname.name : mname) === marker ||
-        return nothing
-    payload = Any[x for x in arg.args[2:end] if !(x isa LineNumberNode)]
+    _is_macrocall(arg, marker) || return nothing
+    payload = _macro_payload(arg)
     length(payload) == 1 && Meta.isexpr(only(payload), :(=), 2) &&
         only(payload).args[1] isa Symbol || throw(ArgumentError(message))
     only(payload).args[1] => only(payload).args[2]
@@ -3052,6 +2976,10 @@ function _bound_path(ex::Expr)
     nothing
 end
 
+# Whether DynamicObjects holds a property table for `T`: `T` is an `@htmx` (or
+# `@dynamicstruct`) type, not a plain value some page or route returned.
+_has_property_table(@nospecialize(T::Type)) = hasmethod(DynamicObjects.meta, Tuple{Type{T}})
+
 # Default: no `@relevant` declarations.
 _param_relevance(::Type) = (;)
 
@@ -3088,18 +3016,12 @@ end
 #     @options(node) = catalogue
 function _option_parameter_name(arg)
     if Meta.isexpr(arg, :(=), 2) && Meta.isexpr(arg.args[1], :macrocall)
-        lhs = arg.args[1]
-        mname = lhs.args[1]
-        (mname isa GlobalRef ? mname.name : mname) === Symbol("@options") ||
-            return nothing
-        payload = Any[x for x in lhs.args[2:end] if !(x isa LineNumberNode)]
+        _is_macrocall(arg.args[1], Symbol("@options")) || return nothing
+        payload = _macro_payload(arg.args[1])
         return length(payload) == 1 && only(payload) isa Symbol ? only(payload) : nothing
     end
-    Meta.isexpr(arg, :macrocall) || return nothing
-    mname = arg.args[1]
-    (mname isa GlobalRef ? mname.name : mname) === Symbol("@options") ||
-        return nothing
-    payload = Any[x for x in arg.args[2:end] if !(x isa LineNumberNode)]
+    _is_macrocall(arg, Symbol("@options")) || return nothing
+    payload = _macro_payload(arg)
     length(payload) == 1 && Meta.isexpr(only(payload), :(=), 2) || return nothing
     lhs = only(payload).args[1]
     lhs isa Symbol ? lhs : nothing
@@ -3134,47 +3056,39 @@ end
 # and return the name and public assignment, plus a private input assignment
 # for Records, or `nothing` if unrecognized.
 function _rewrite_param_line(expr, option_names=Set{Symbol}(), relevant_names=Set{Symbol}())
-    default_expr = nothing
-    lhs = expr
-    if Meta.isexpr(expr, :(=))
-        lhs = expr.args[1]
-        default_expr = expr.args[2]
-    end
-    name_sym, type_expr = _split_param_lhs(lhs)
-    name_sym === nothing && return nothing
-    t = type_expr === nothing ? :nothing : type_expr
-    req_expr = :($(_param_request_of)(__self__, __param_request__))
-    relevant = name_sym in relevant_names
-    relevant && default_expr === nothing && throw(ArgumentError(string(
-        "@htmx: `@param $name_sym` has a `@relevant` condition and no default; give it ",
-        "the default it takes where it does not apply (`@param $name_sym::T = default`)")))
+    line = _split_param_line(expr)
+    line === nothing && return nothing
+    (; name, type, default) = line
+    req_expr = :($(_param_sources_of)(__self__, __param_request__))
+    relevant = name in relevant_names
+    relevant && isempty(default) && throw(ArgumentError(string(
+        "@htmx: `@param $name` has a `@relevant` condition and no default; give it ",
+        "the default it takes where it does not apply (`@param $name::T = default`)")))
     # A `@relevant` parameter's extractor takes its condition first; the
     # extractor stays the outermost call, which `_reflect_local_param` reads.
-    if _is_records_type_expr(type_expr)
-        (relevant || name_sym in option_names) && throw(ArgumentError(string(
-            "@htmx: `@param $name_sym::Records` is a list of records; declare `@options` ",
+    if _is_records_type_expr(type)
+        (relevant || name in option_names) && throw(ArgumentError(string(
+            "@htmx: `@param $name::Records` is a list of records; declare `@options` ",
             "and `@relevant` for its fields, not for the list")))
-        default_expr === nothing && throw(ArgumentError(string(
-            "@htmx: `@param $name_sym::Records` needs its fields as its default: ",
-            "`@param $name_sym::Records = Records(:field, …)`")))
-        rhs = Expr(:call, _extract_records_param, :__self__, req_expr, QuoteNode(name_sym), t,
-                   default_expr)
-        input = _record_input_property(name_sym)
-        return (name_sym, Expr(:(=), name_sym, Expr(:call, _record_value, input)),
+        isempty(default) && throw(ArgumentError(string(
+            "@htmx: `@param $name::Records` needs its fields as its default: ",
+            "`@param $name::Records = Records(:field, …)`")))
+        rhs = Expr(:call, _extract_records_param, :__self__, req_expr, QuoteNode(name), type,
+                   default...)
+        input = _record_input_property(name)
+        return (name, Expr(:(=), name, Expr(:call, _record_value, input)),
                 Expr(:(=), input, rhs))
     end
-    extractor, args = if name_sym in option_names
+    extractor, args = if name in option_names
         relevant ? (_extract_relevant_option_param,
-                    Any[_relevance_property(name_sym), :(__self__.__options__), req_expr]) :
+                    Any[_relevance_property(name), :(__self__.__options__), req_expr]) :
                    (_extract_option_param, Any[:(__self__.__options__), req_expr])
     else
-        relevant ? (_extract_relevant_param, Any[_relevance_property(name_sym), req_expr]) :
+        relevant ? (_extract_relevant_param, Any[_relevance_property(name), req_expr]) :
                    (_extract_param, Any[req_expr])
     end
-    append!(args, (QuoteNode(name_sym), t))
-    default_expr === nothing || push!(args, default_expr)
-    rhs = Expr(:call, extractor, args...)
-    (name_sym, Expr(:(=), name_sym, rhs))
+    rhs = Expr(:call, extractor, args..., QuoteNode(name), type, default...)
+    (name, Expr(:(=), name, rhs))
 end
 
 # `Records` or `HTMXObjects.Records` as a `@param`'s declared type.
@@ -3186,20 +3100,10 @@ _is_records_type_expr(t) = t === :Records ||
 # and return `(name_sym, rewritten_assignment)` for @header, or `nothing` if unrecognized.
 # Produces `name = _extract_header(_req_of(__self__), :name, T, default)`.
 function _rewrite_header_line(expr)
-    default_expr = nothing
-    lhs = expr
-    if Meta.isexpr(expr, :(=))
-        lhs = expr.args[1]
-        default_expr = expr.args[2]
-    end
-    name_sym, type_expr = _split_param_lhs(lhs)
-    name_sym === nothing && return nothing
-    t = type_expr === nothing ? :nothing : type_expr
-    req_expr = :($(_req_of)(__self__))
-    rhs = default_expr === nothing ?
-        :($(_extract_header)($req_expr, $(QuoteNode(name_sym)), $t)) :
-        :($(_extract_header)($req_expr, $(QuoteNode(name_sym)), $t, $default_expr))
-    (name_sym, Expr(:(=), name_sym, rhs))
+    line = _split_param_line(expr)
+    line === nothing && return nothing
+    (; name, type, default) = line
+    (name, :($name = $(_extract_header)($(_req_of)(__self__), $(QuoteNode(name)), $type, $(default...))))
 end
 
 """
@@ -3218,31 +3122,15 @@ function _convert_headers!(struct_expr)
     body = struct_expr.args[3]
     names = Symbol[]
     new_args = Any[]
-    process_line! = inner -> begin
+    declare! = inner -> begin
         rewritten = _rewrite_header_line(inner)
-        rewritten === nothing && return
+        rewritten === nothing && return false
         push!(names, rewritten[1])
         push!(new_args, rewritten[2])
+        true
     end
     for arg in body.args
-        if !(arg isa Expr)
-            push!(new_args, arg); continue
-        end
-        if Meta.isexpr(arg, :macrocall) && arg.args[1] === Symbol("@header")
-            payload = [a for a in arg.args[2:end] if !(a isa LineNumberNode)]
-            if length(payload) == 1 && Meta.isexpr(payload[1], :block)
-                for inner in payload[1].args
-                    inner isa LineNumberNode && (push!(new_args, inner); continue)
-                    process_line!(inner)
-                end
-            else
-                for inner in payload
-                    process_line!(inner)
-                end
-            end
-        else
-            push!(new_args, arg)
-        end
+        _convert_declarations!(declare!, new_args, arg, Symbol("@header")) || push!(new_args, arg)
     end
     body.args = new_args
     names
@@ -3311,7 +3199,6 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     for n in own_headers
         n in header_names || push!(header_names, n)
     end
-    inline_props = _find_inline_structs(struct_expr)
 
     block = DynamicObjects.dynamicstruct(struct_expr;
         child_handler=s -> _htmx_transform(s; reroute=false, parent_params=param_names, parent_headers=header_names, is_child=true),
@@ -3384,14 +3271,6 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
             Expr(:call, GlobalRef(@__MODULE__, :_browser_properties), :(::Type{$type_name})),
             Tuple(own_browser)))
     end
-    # Emit _inline_struct_props for backward compat
-    all_nested = Symbol[p for (p, _) in inline_props]
-    if !isempty(all_nested)
-        _fname = Expr(:., @__MODULE__, QuoteNode(:_inline_struct_props))
-        push!(block.args[1].args, Expr(:(=),
-            Expr(:call, _fname, :(::Type{$type_name})),
-            Tuple(all_nested)))
-    end
     # Emit `Base.:/(::T, ::AbstractString)` so route bodies can write
     # `__self__/"plots"` and get the fully-qualified URL relative to this
     # struct's mount point. `__prefix__` is threaded through construction:
@@ -3424,7 +3303,7 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     block
 end
 
-_route_macros() = Set([Symbol("@get"), Symbol("@post"), Symbol("@put"), Symbol("@patch"), Symbol("@delete"), Symbol("@ws"), Symbol("@sse")])
+_route_macros() = keys(_http_verbs)
 
 # Extract route property info from the struct body AST at macro expansion time.
 # Returns [(prop_name::Symbol, verb::Symbol, positional_params, kwargs_params), ...]
@@ -3580,13 +3459,12 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
                                                    $(QuoteNode(bound)))))
     end
 
-    # Source selection is fixed at codegen time: GET/DELETE/WEBSOCKET/SSE pull
-    # from queryparams, the rest from bodyparams (with queryparams fallback).
+    # Source selection is fixed at codegen time (`_reads_query_only`), so the
+    # generated method infers its verb's sources concretely.
     # bodyparams routes by Content-Type: urlencoded → formparams (multi-value
     # preserved, repeated `image=a&image=b` → `Vector{String}`), multipart →
     # multipartparams (file fields → `Upload`, text fields → `String`).
-    _is_query_verb = verb_short in (:GET, :DELETE, :WEBSOCKET, :SSE)
-
+    #
     # …and the sources are computed ONLY when the route declares kwargs to bind.
     # A route with no kwargs (`@post stalecheck()`) has nothing to look them up
     # for, so reading and parsing the request body for it is pure waste — and,
@@ -3598,16 +3476,9 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
     # omitting these assignments is unobservable for every other route shape.
     _src_expr = if isempty(kw_stmts)
         quote end
-    elseif _is_query_verb
-        quote
-            __src__ = $(_binding_queryparams)(__req__)
-            __fallback__ = nothing
-        end
     else
-        quote
-            __src__ = $(_binding_params)($(bodyparams)(__req__))
-            __fallback__ = $(_binding_queryparams)(__req__)
-        end
+        _sources = _reads_query_only(verb_short) ? _query_param_sources : _body_param_sources
+        :((__src__, __fallback__) = $(_sources)(__req__))
     end
 
     _M = @__MODULE__
@@ -4255,7 +4126,7 @@ function _vendor_named(pages)
         panel |= occursin(_PDF_PANEL_MARK, html)
         for address in _site_references(html)
             _site_internal(address) || continue
-            path = _static_unescape(first(split(address, r"[?#]"; limit=2)))
+            path = _percent_decode_lenient(first(split(address, r"[?#]"; limit=2)))
             push!(named, path)
             foreach(i -> push!(named, path[nextind(path, i):end]), findall('/', path))
         end
@@ -7406,7 +7277,7 @@ end
 to_response(m::MIMEResponse) =
     HTTP.Response(200, ["Content-Type" => m.content_type]; body=m.body)
 
-# Dispatch hook used by `_resolve_response` / `_resolve_response_nested`
+# Dispatch hook used by `_resolve_response`
 # to bypass the HTML-page pipeline for handler return values that are
 # already a final HTTP response shape. Methods return the finalized
 # `HTTP.Response` (or `nothing` for values that should still flow
@@ -7476,6 +7347,10 @@ _to_markdown_string(val, audience) =
 
 # --- Dual-view wrappers: html_only / markdown_only ---
 
+struct HtmlOnly
+    content
+end
+
 """
     html_only(content)
 
@@ -7483,10 +7358,11 @@ Wrap content that should only appear in HTML responses. In markdown mode,
 this produces an empty string. Use for interactive elements, styling, badges,
 etc. that have no meaningful text representation.
 """
-struct HtmlOnly
-    content
-end
 html_only(content) = HtmlOnly(content)
+
+struct MarkdownOnly
+    text::String
+end
 
 """
     markdown_only(text)
@@ -7495,9 +7371,6 @@ Wrap text that should only appear in markdown responses. In HTML mode,
 this is invisible (renders as empty string). Use for structured markdown
 output (code blocks with markers, custom formatting) that has no HTML equivalent.
 """
-struct MarkdownOnly
-    text::String
-end
 markdown_only(text) = MarkdownOnly(text)
 
 # HTML rendering: HtmlOnly renders its content, MarkdownOnly is invisible
@@ -7537,6 +7410,11 @@ Base.show(io::IO, ::MIME"text/markdown", val::MarkdownOnly) = print(io, val.text
 # (a `SemanticProse`'s plain peer is its Markdown source as well).
 _semantic_show_leaf(io::IO, ::MIME"text/plain", val::MarkdownOnly) = print(io, val.text)
 
+struct ReportView
+    content::Any
+    report::Any
+end
+
 """
     report_view(content, report)
 
@@ -7565,10 +7443,6 @@ costly to make (a rendered image, say) costs nothing outside reports when it
 renders itself in its `show(io, MIME"text/markdown"(), x)`. The readers of the
 HTML (`?error`, static exports, the page's prestarted fragments) see `content`.
 """
-struct ReportView
-    content::Any
-    report::Any
-end
 report_view(content, report) = ReportView(content, report)
 
 # The view that the Markdown being written shows.
@@ -8181,16 +8055,7 @@ end
 
 # A response body as what a file holds (bytes, or the `String` a route
 # answered), whichever body type HTTP.jl gave it.
-function _response_bytes(response::HTTP.Response)
-    body = response.body
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        Vector{UInt8}(body)
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        UInt8[]
-    else
-        body
-    end
-end
+_response_bytes(response::HTTP.Response) = _unwrapped_body(response.body)
 
 # A record! call is synchronous, but multiple calls may run on independent
 # Tasks. Keep collision state task-local so a second requested URL cannot
@@ -9297,7 +9162,7 @@ it names the file with an extension of its choosing
 function static_file_name(address::AbstractString; fragment::Bool=false, ext::AbstractString=".html")
     path, query = _split_once(first(_split_once(address, '#')), '?')
     name = if !isnothing(_static_own_extension(path))
-        _static_unescape(lstrip(path, '/'))
+        _percent_decode_lenient(lstrip(path, '/'))
     else
         stem = strip(path, '/')
         params = sort!(split(something(query, ""), '&'; keepempty=false); by=p -> first(split(p, '='; limit=2)))
@@ -9314,13 +9179,9 @@ function _static_own_extension(path::AbstractString)
     isnothing(m) ? nothing : lowercase(m.captures[1])
 end
 
-# `%XX` escapes decoded as the bytes they stand for (a static server does the
-# same before it looks a file up); a malformed `%` stays as it is.
-_static_unescape(s::AbstractString) =
-    replace(s, r"%[0-9A-Fa-f]{2}" => m -> String([parse(UInt8, m[2:3]; base=16)]))
-
 _static_name_char(c::Char) = isvalid(c) && isascii(c) && (isletter(c) || isdigit(c) || c in "._,-")
-_static_name_part(s::AbstractString) = map(c -> _static_name_char(c) ? c : '_', _static_unescape(s))
+_static_name_part(s::AbstractString) =
+    map(c -> _static_name_char(c) ? c : '_', _percent_decode_lenient(s))
 
 # A file name as the address a page links it by: each character a URL path
 # cannot carry as it is, percent-escaped (the server decodes it back).
@@ -9405,9 +9266,8 @@ _site_alias_refusal(address, target) =
 # builds a `url_params` value's address in its own order and escaping.
 function _site_alias_key(address::AbstractString)
     path, query = _split_once(address, '?')
-    decode(s) = _static_unescape(replace(s, '+' => ' '))
     params = isnothing(query) ? Tuple{String,String}[] :
-        sort!([(decode(n), decode(something(v, ""))) for (n, v) in
+        sort!([(_form_unescape(n), _form_unescape(something(v, ""))) for (n, v) in
                (_split_once(p, '=') for p in split(query, '&'; keepempty=false))])
     (path, params)
 end
@@ -10238,7 +10098,7 @@ end
 
 # A query parameter's name, as the page's runtime reads it (`URLSearchParams`:
 # `+` is a space).
-_site_query_name(part::AbstractString) = _static_unescape(replace(first(_split_once(part, '=')), '+' => ' '))
+_site_query_name(part::AbstractString) = _form_unescape(first(_split_once(part, '=')))
 
 # Entry `i`, a page address with a query, shares the file of the page it
 # extends: the same address with some of its parameters left out (all of them:
@@ -10276,7 +10136,7 @@ end
 function _site_applies(declared, query::AbstractString)
     names = String[]
     for part in split(query, '&'; keepempty=false)
-        name, value = (_static_unescape(replace(something(s, ""), '+' => ' ')) for s in _split_once(part, '='))
+        name, value = (_form_unescape(something(s, "")) for s in _split_once(part, '='))
         name in names && return false
         push!(names, name)
         ps = filter(p -> p.name == name, declared)
@@ -10597,7 +10457,7 @@ function _site_unresolved(root::AbstractString, failed::Set{String}, outside::Se
             (_site_internal(address) && address != "true" && address != "false") || continue
             address in outside && continue
             path = first(split(address, r"[?#]"; limit=2))
-            target = normpath(joinpath(page, _static_unescape(path)))
+            target = normpath(joinpath(page, _percent_decode_lenient(path)))
             ok = startswith(path, '/') ? path in failed :
                  startswith(target, joinpath(root, "")) && isfile(target)
             if !ok
@@ -10703,9 +10563,6 @@ function _response_walk_wanted(req::HTTP.Request)
     end
     is_htmx(req) || _operation_rich_page_request(req)
 end
-
-_prestart_wanted(req::HTTP.Request) =
-    _PRESTART_APP[] !== nothing && _response_walk_wanted(req)
 
 struct _PrestartWalk
     req::HTTP.Request
@@ -11513,58 +11370,6 @@ function _carry_query(location::AbstractString, query::AbstractString)
     string(base, joiner, join(carried, '&'), fragment)
 end
 
-"""
-    route!(obj; prefix="", record_dir=nothing)
-
-Register all `@get`/`@post`/`@put`/`@patch`/`@delete`-marked properties of `obj`
-on `ROUTER`. The type is stored in `_registered_types` so that `_reroute!`
-(called automatically by the `@htmx` macro) can re-register routes when Revise
-updates the struct.
-
-- Non-indexed properties map to `METHOD /name` (e.g. `obj.about` → `GET /about`)
-- Indexed properties map to `METHOD /name/{p1}/{p2}/...`
-- Type annotations auto-parse URL strings: `@get item(id::Int)` parses `id` to `Int`
-- Trailing defaults register shortened routes: `@get filter(a, b=1)` registers
-  both `GET /filter/{a}/{b}` and `GET /filter/{a}` (with `b=1` filled in)
-- Kwargs (via call syntax) auto-extract from query params or form data:
-  `@get search(; q="", page::Int=1)` extracts `q` and `page` from the query string
-  (`GET` / `DELETE` → `queryparams`; `POST` / `PUT` / `PATCH` → `bodyparams`, a
-  urlencoded, multipart or JSON body, then the query string).
-  Both preserve multi-value keys, so a `Vector`-typed kwarg receives
-  every repeated value (`?tag=a&tag=b` or repeated `image=a&image=b` body fields).
-- A submitted value its declared type rejects — `?page=abc` for `page::Int`, a
-  path segment, `@param`, `@header` or indexed-mount key that does not parse, a
-  repeated value for a scalar — is the caller's fault: a `400` (`200` under
-  HTMX) naming the parameter, the value and the expected type (for `Bool` or an
-  `Enum`, the allowed values), recorded like every error answer with its
-  status. A declared type with no `parse` method is the declaration's fault
-  and stays a `500`.
-- `@post` / `@put` / `@patch` / `@delete` execute fresh on every request,
-  including identical submissions on a retained root. `@get`, `@ws`, `@sse`,
-  and properties read inside a mutation retain their own declared cache policy.
-- Freshness is cache policy, not transport: under the default
-  [`OperationPolicy`](@ref) a slow `@fresh` read or HTMX mutation (one whose
-  response swaps into a target) is answered by a poller like any other slow
-  route. A mutation path also answers the GET resumes of its pollers (a plain
-  GET there is still `405`).
-- `@direct` (alongside the verb marker, e.g. `@fresh @direct @get rows()`) pins a
-  route to direct transport: it always answers inline on the request's own task.
-- `@queued` (e.g. `@queued @get results(id::String)`) declares heavy computation.
-  An ordinary route's background operation starts on the pool of the request that
-  started it; a `@queued` route's computation runs on `:default` instead, admitted
-  through [`configure_job_queue!`](@ref), however the request is answered (a
-  blocking or `@direct` request waits for it). It is an `ArgumentError` on a `@ws`
-  or `@sse` route, whose body runs on its connection's task.
-- The `:index` property (with empty prefix) maps to `GET /`
-
-If `record_dir` is given, each response is also written to disk under that
-directory, mirroring the URL path structure. This enables later replay via any
-static HTTP server.
-
-Returns `obj`.
-"""
-
-
 const _http_verbs = Dict(
     Symbol("@get") => "GET",
     Symbol("@post") => "POST",
@@ -11955,7 +11760,6 @@ _ManagedRootFactory(retention::RootRetention; clock=_root_retention_time) =
     _ManagedRootFactory(retention, clock, ReentrantLock(), Dict{Any,_RetainedRoot}())
 
 function _release_managed_root_materialization!(event)
-    isdefined(DynamicObjects, :release_materialization!) || return nothing
     context = (;
         scope=event.scope,
         key=event.key,
@@ -11964,11 +11768,9 @@ function _release_managed_root_materialization!(event)
             ttl=event.retention.ttl,
         ),
     )
-    Base.invokelatest(
-        getproperty(DynamicObjects, :release_materialization!),
-        context, event.root; reason=event.reason)
-    isdefined(DynamicObjects, :materialization_gc!) &&
-        Base.invokelatest(getproperty(DynamicObjects, :materialization_gc!))
+    Base.invokelatest(DynamicObjects.release_materialization!,
+                      context, event.root; reason=event.reason)
+    Base.invokelatest(DynamicObjects.materialization_gc!)
     nothing
 end
 
@@ -12323,8 +12125,15 @@ function _convert_json_param(raw, T)
     end
 end
 
-# Determine whether kwargs come from queryparams (GET/DELETE) or bodyparams (POST/PUT/PATCH).
-const _queryparams_verbs = Set(["GET", "DELETE"])
+# GET, DELETE and the stream upgrades carry their parameters in the query
+# string; every other verb carries them in its body, with the query string
+# behind it. The generated extractors, `@param`, reflection and the generated
+# forms all ask here.
+const _QUERY_ONLY_VERBS = ("GET", "DELETE", "WEBSOCKET", "SSE")
+_reads_query_only(verb::AbstractString) = verb in _QUERY_ONLY_VERBS
+_reads_query_only(verb::Symbol) = _reads_query_only(String(verb))
+_reads_query_only(::Verb{V}) where {V} = _reads_query_only(V)
+
 # Decode the explicit collection protocol only when binding parameters. Raw
 # readers keep their wire values, and speculative form parsing stays lenient.
 const _EMPTY_VECTOR_PARAM = "__htmxo_empty"
@@ -12345,9 +12154,38 @@ function _binding_params(src::AbstractDict)
     result
 end
 _binding_queryparams(req) = _binding_params(queryparams(req))
-function _kwargs_source(req, method)
-    method in _queryparams_verbs && return _binding_queryparams(req)
-    _binding_params(bodyparams(req))
+
+# `(source, fallback)`: where a request's route looks a parameter up, and what
+# stands behind it (`nothing` when nothing does). Every call parses the
+# request, so a caller that reads several names asks once.
+_query_param_sources(req) = (_binding_queryparams(req), nothing)
+_body_param_sources(req) = (_binding_params(bodyparams(req)), _binding_queryparams(req))
+_param_sources(req) =
+    _reads_query_only(req.method) ? _query_param_sources(req) : _body_param_sources(req)
+
+_param_sources(::Nothing) = nothing
+
+# The same, parsed at the first read and kept: a request is parsed once however
+# many names are read, and a body nothing reads cannot fail it. Its readers
+# share the parsed values, so none may change them: `_submitted_raw`
+# hands out copies, and a JSON value is decoded for each `@param`.
+mutable struct _LazyParamSources
+    const request::Union{Nothing,HTTP.Request,_ParamRequest}
+    @atomic parsed::Any
+end
+_LazyParamSources(request) = _LazyParamSources(request, nothing)
+function _param_sources(lazy::_LazyParamSources)
+    parsed = @atomic lazy.parsed
+    parsed === nothing || return parsed
+    @atomic lazy.parsed = _param_sources(lazy.request)
+end
+
+# The parameters of `request` as `obj` holds them (`__param_sources__`, which
+# the objects of one mount chain share), or unparsed ones when it holds another
+# request's: an object remounted on a new request never reads the old one's.
+function _held_param_sources(obj, request)
+    held = hasproperty(obj, :__param_sources__) ? getproperty(obj, :__param_sources__) : nothing
+    held isa _LazyParamSources && held.request === request ? held : _LazyParamSources(request)
 end
 
 # Sentinel for "no default provided" / "key was absent". Distinguishes required
@@ -12390,10 +12228,11 @@ function _submitted_raw(src, fallback, name; keep_empty=false)
     if (v === nothing || (!keep_empty && v == "")) && fallback !== nothing
         v = get(fallback, key, nothing)
     end
-    (v === nothing || (!keep_empty && v == "")) ? _NO_DEFAULT : v
+    (v === nothing || (!keep_empty && v == "")) ? _NO_DEFAULT :
+        v isa AbstractVector ? copy(v) : v
 end
 _submitted_raw(src::_JSONParams, fallback, name; keep_empty=false) = haskey(src, String(name)) ?
-    src[String(name)] : fallback === nothing ? _NO_DEFAULT :
+    deepcopy(src[String(name)]) : fallback === nothing ? _NO_DEFAULT :
     _submitted_raw(fallback, nothing, name; keep_empty)
 
 _blank_submitted(src, value) = value == ""
@@ -12499,9 +12338,6 @@ _framework_param_name(key::AbstractString) = _reserved_param_name(key) || key ==
 _page_load_request(req::HTTP.Request) =
     req.method == "GET" && _operation_rich_page_request(req)
 
-_reads_query_only(::Union{Verb{:GET},Verb{:DELETE},Verb{:WEBSOCKET},Verb{:SSE}}) = true
-_reads_query_only(::Verb) = false
-
 # The parameter names a request submits where its route reads them: the query
 # string, and for POST/PUT/PATCH also the body when it is a form or JSON object.
 # A body says so with its Content-Type; a body without one is a
@@ -12524,14 +12360,12 @@ end
 function _submitted_param_names(req::HTTP.Request, verb::Verb, reads_form::Bool)
     names = _wire_param_names(queryparams(req))
     _reads_query_only(verb) && return names, nothing
-    ct = lowercase(HTTP.header(req, "Content-Type", ""))
-    form = occursin("application/x-www-form-urlencoded", ct) ||
-        occursin("multipart/form-data", ct) || _json_content_type(ct) || (isempty(ct) && reads_form)
-    form || return names, nothing
+    encoding = _body_encoding(req)
+    (encoding === :raw || (encoding === :unlabelled && !reads_form)) && return names, nothing
     # A raw upload labelled urlencoded (curl's default) has no field names to
     # check; its text, split on `&` and `=`, must not be reported as unknown
     # parameters (snag `error-log-body-p-d870da7d`).
-    _urlencoded_label(ct) && !_submits_named_fields(req) &&
+    _submits_named_fields(req) ||
         return names, UnreadableBody("application/x-www-form-urlencoded",
             string("its ", length(_request_body_bytes(req)), " bytes are not name=value pairs"))
     fields = try
@@ -12609,10 +12443,8 @@ end
 # before the ordinary parser sees it. This is essential for node-valued domains
 # whose abstract/concrete element type deliberately has no `parse` method.
 _declared_param_domain(options, name) = Base.invokelatest(options, Val(Symbol(name)))
-function _declared_param_records(declared)
-    isdefined(DynamicObjects, :option_records) || return nothing
-    Base.invokelatest(getproperty(DynamicObjects, :option_records), declared)
-end
+_declared_param_records(declared) =
+    Base.invokelatest(DynamicObjects.option_records, declared)
 _declared_param_options(options, name) =
     _declared_param_records(_declared_param_domain(options, name))
 
@@ -12628,12 +12460,27 @@ function _check_number_domain(declared, value, name)
     value
 end
 
+# The values a list of option records admits: each it does not disable.
+_enabled_option_values(options) =
+    Any[option.value for option in options if !get(option, :disabled, false)]
+
+# Refuse the first of `values` the option records do not admit. The set answers
+# an admitted value without scanning the options for each of a multiple
+# selection; the scan decides for a value type with `==` but no `hash`.
+function _check_option_values(name, values, options)
+    allowed = _enabled_option_values(options)
+    admitted = Set(allowed)
+    for value in values
+        value in admitted || any(isequal(value), allowed) ||
+            throw(InvalidDomainValue(Symbol(name), value, allowed))
+    end
+end
+
 function _convert_option_param(options, val::Union{AbstractString,AbstractVector}, name, T)
     declared = _declared_param_domain(options, name)
     records = _declared_param_records(declared)
     records === nothing && return _check_number_domain(declared, _convert_submitted(val, T, name), name)
-    allowed = Any[option.value for option in records
-                  if !get(option, :disabled, false)]
+    allowed = _enabled_option_values(records)
     by_wire = Dict{String,Any}()
     for candidate in allowed
         # Preserve the first match, as the scalar lookup does, and build the
@@ -12695,19 +12542,22 @@ function _lookup_option_param(options, src::_JSONParams, fallback, name, T)
     end
     converted = _lookup_param(src, nothing, name, T)
     if records !== nothing
-        allowed = Any[option.value for option in records if !get(option, :disabled, false)]
         # A vector declaration selects each of its elements from the domain.
         selected = _json_vector_type(T) !== nothing && converted isa AbstractVector ?
             converted : (converted,)
-        for x in selected
-            any(candidate -> isequal(candidate, x), allowed) ||
-                throw(InvalidDomainValue(Symbol(name), x, allowed))
-        end
+        _check_option_values(name, selected, records)
     else
         _check_number_domain(declared, converted, name)
     end
     converted
 end
+
+# `name` looked up as `obj` declares it: in its `@options` domain when it has
+# one, else by its type alone.
+_lookup_declared_param(obj, src, fallback, name, T) =
+    Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), name) ?
+        _lookup_option_param(getproperty(obj, :__options__), src, fallback, name, T) :
+        _lookup_param(src, fallback, name, T)
 
 """
     _extract_param(req, name, T, default=_NO_DEFAULT) -> value
@@ -12722,26 +12572,17 @@ Throws `MissingRequiredParam(name)` if no default was supplied.
 `T` may be `nothing` for untyped params, retaining the parsed value.
 """
 function _extract_param(req, name, T, default=_NO_DEFAULT)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    v = _lookup_param(src, fallback, name, T)
+    sources = _param_sources(req)
+    # Outside a request (a form rendered from a bare instance) a `@param` is its
+    # default, with `@options` or without.
+    v = sources === nothing ? _NO_DEFAULT : _lookup_param(sources..., name, T)
     _resolve_extracted(v, default, name)
 end
-function _extract_option_param(options, req::Union{HTTP.Request,_ParamRequest}, name, T,
-        default=_NO_DEFAULT)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    v = _lookup_option_param(options, src, fallback, name, T)
+function _extract_option_param(options, req, name, T, default=_NO_DEFAULT)
+    sources = _param_sources(req)
+    v = sources === nothing ? _NO_DEFAULT : _lookup_option_param(options, sources..., name, T)
     _resolve_extracted(v, default, name)
 end
-_extract_option_param(_options, ::Nothing, name, _T, default=_NO_DEFAULT) =
-    _resolve_extracted(_NO_DEFAULT, default, name)
-# Outside a request (a form rendered from a bare instance) a `@param` is its
-# default, as one with `@options` is.
-_extract_param(::Nothing, name, _T, default=_NO_DEFAULT) =
-    _resolve_extracted(_NO_DEFAULT, default, name)
 # A `@param` with a `@relevant` condition: its submitted value while the
 # condition holds, its default otherwise, so a value that does not apply never
 # reaches what reads it (and two requests differing only there compute alike).
@@ -12916,7 +12757,8 @@ function _submitted_records(src, fallback, name::Symbol, vector_fields)
                     "an empty-collection marker requires a Vector declaration"))
             raw = repeated && !(field in vector_fields) ? (isempty(value) ? "" : last(value)) : value
             (raw isa AbstractString || (raw isa AbstractVector && all(v -> v isa AbstractString, raw))) || continue
-            get!(found, parse(Int, m[1]), Dict{String,Any}())[field] = raw
+            get!(found, parse(Int, m[1]), Dict{String,Any}())[field] =
+                raw isa AbstractVector ? copy(raw) : raw
         end
     end
     [found[i] for i in sort!(collect(keys(found)))]
@@ -12925,16 +12767,14 @@ end
 # The `@param name::Records` extractor: the submitted records, typed by `obj`
 # as it answers each, or the declaration's defaults.
 function _extract_records_param(obj, req, name::Symbol, _T, declared::Records)
-    req === nothing && return _default_records(obj, name, declared)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
+    sources = _param_sources(req)
+    sources === nothing && return _default_records(obj, name, declared)
     vector_fields = Set{String}()
     for field in declared.fields
         info = _reflect_local_param(typeof(obj), field)
         info !== nothing && _vector_param(info.type) && push!(vector_fields, string(field))
     end
-    raw = _submitted_records(src, fallback, name, vector_fields)
+    raw = _submitted_records(sources..., name, vector_fields)
     isempty(raw) ? _default_records(obj, name, declared) : _resolve_records(obj, name, declared, raw)
 end
 _extract_records_param(_obj, _req, name::Symbol, _T, declared) = throw(ArgumentError(string(
@@ -13063,13 +12903,12 @@ end
 # The request parameters `obj` answers, as name => raw value pairs: its query,
 # and a urlencoded body's fields. In DynamicObjects' worker process an object
 # carries only its request's snapshot (`__param_request__`).
-_request_param_pairs(::Nothing) = Pair{String,String}[]
-function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
+function _request_param_pairs(obj)
     pairs = Pair{String,String}[]
-    source = Dict{String,Any}(_binding_queryparams(req))
-    if !(req.method in _queryparams_verbs)
-        merge!(source, _binding_params(bodyparams(req)))
-    end
+    sources = _param_sources(_held_param_sources(obj, _request_input_of(obj)))
+    sources === nothing && return pairs
+    src, fallback = sources
+    source = fallback === nothing ? src : merge!(Dict{String,Any}(fallback), src)
     for (key, value) in source
         if value isa AbstractString ||
                 (value isa AbstractVector && all(v -> v isa AbstractString, value))
@@ -13079,12 +12918,15 @@ function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
     pairs
 end
 
+# `obj` as it answers without a request: its `@param`s read their defaults.
+_without_request(obj) =
+    Base.invokelatest(DynamicObjects.remount, obj; __req__=nothing, __param_request__=nothing)
+
 # `obj` as it answers a request that carries `values` for its `@param`s (raw
 # wire strings or typed values) in place of its request's own.
 function _record_view(obj, values::AbstractDict)
-    req = _request_input_of(obj)
     names = Set{String}(string(key) for key in keys(values))
-    pairs = Pair{String,String}[p for p in _request_param_pairs(req)
+    pairs = Pair{String,String}[p for p in _request_param_pairs(obj)
         if !((first(p) == _EMPTY_VECTOR_PARAM ? last(p) : first(p)) in names)]
     for (field, value) in values
         value === _NO_DEFAULT && continue
@@ -13092,7 +12934,7 @@ function _record_view(obj, values::AbstractDict)
     end
     query = join((HTTP.URIs.escapeuri(k) * "=" * HTTP.URIs.escapeuri(v) for (k, v) in pairs), "&")
     synth = HTTP.Request("GET", "/?" * query)
-    Base.invokelatest(getproperty(DynamicObjects, :remount), obj;
+    Base.invokelatest(DynamicObjects.remount, obj;
                       __req__=synth, __param_request__=_param_request(synth))
 end
 
@@ -13611,13 +13453,10 @@ end
 _sse_text(body::AbstractString) = String(body)
 _sse_text(body::AbstractVector{UInt8}) = String(copy(body))
 function _sse_text(body)
-    # HTTP 2.x wraps response bodies in explicit body objects.
-    if isdefined(HTTP, :BytesBody) && isa(body, getproperty(HTTP, :BytesBody))
-        return String(Vector{UInt8}(body))
-    elseif isdefined(HTTP, :EmptyBody) && isa(body, getproperty(HTTP, :EmptyBody))
-        return ""
-    end
-    throw(ArgumentError("cannot send a $(typeof(body)) response body as SSE data"))
+    bytes = _unwrapped_body(body)
+    bytes === body &&
+        throw(ArgumentError("cannot send a $(typeof(body)) response body as SSE data"))
+    String(bytes)
 end
 
 # Event data is rendered exactly like a route return value.
@@ -16612,7 +16451,7 @@ function _print_req_meta(io, req::HTTP.Request)
             (:swap_target, hx_target(req)))
         isempty(value) || _print_log_field(io, key, value)
     end
-    req.method in _queryparams_verbs || _print_log_field(io, :body_params, _body_param_names(req))
+    _reads_query_only(req.method) || _print_log_field(io, :body_params, _body_param_names(req))
 end
 _print_req_meta(args...) = nothing
 
@@ -16831,7 +16670,7 @@ function _show_error_cause(obj)
                 "__show_error_cause__ must be true or false, got ", repr(shown))))
             return shown
         end
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     false
 end
@@ -16916,7 +16755,7 @@ end
 # (`__error__ = f`) declares none, and the callable answers for itself.
 function _error_hook_takes_id(obj, hook, err, uid)
     T = typeof(obj)
-    sig = hasmethod(DynamicObjects.meta, Tuple{Type{T}}) ?
+    sig = _has_property_table(T) ?
         Base.invokelatest(DynamicObjects.property_signature, T, :__error__) : nothing
     positional = sig === nothing ? () : sig.positional
     isempty(positional) && return applicable(hook, err, uid)
@@ -16934,13 +16773,6 @@ _caller_fault_title(::OperationResultUnavailable, texts::ErrorTexts) = texts.res
 _caller_fault_title(::OperationStalled, texts::ErrorTexts) = texts.stalled
 _caller_fault_title(_err, ::ErrorTexts) = nothing
 
-"""
-    _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[])
-
-Record the error, invoke the user's `__error__` hook (or the default), and
-return an `HTTP.Response` — honoring markdown mode, HTMX fragment mode, and
-`page` wrappers the same way a successful response would.
-"""
 # Status-code policy for caught route exceptions:
 #   HTMX requests keep 200 so vanilla HTMX still swaps in the error article
 #     without needing `htmx.config.responseHandling` or response-targets.
@@ -17008,6 +16840,13 @@ end
 # longer holds) as well as a server fault, so every error article the user sees
 # has an error log they can forward; the log's `status:` line tells the two
 # apart (user decision `06kz9d3`, replacing `1danmww`'s unrecorded 4xx).
+"""
+    _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[])
+
+Record the error, invoke the user's `__error__` hook (or the default), and
+return an `HTTP.Response` — honoring markdown mode, HTMX fragment mode, and
+`page` wrappers the same way a successful response would.
+"""
 function _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[],
         wrap=identity)
     # A prestart that fails before its operation starts starts nothing; the
@@ -17057,18 +16896,6 @@ function safely(f; obj=nothing, req=nothing)
     end
 end
 
-"""
-    _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing)
-
-Convert a route handler's return value to an HTTP response, automatically
-handling markdown, HTMX fragment, and full-page modes.
-
-Convention-based properties on `obj`:
-- `__page__(content)` — wraps fragment in full page (for direct browser requests). Legacy name `page` still works with a deprecation warning.
-- `to_markdown(val)` — custom markdown serializer
-
-If the route returns an `HTTP.Response` directly, it passes through unchanged.
-"""
 # A recording is public: it renders for the public audience, holds no private
 # page, and refuses private markup rendered before it.
 function _record_public(f, record_dir, save_path, val)
@@ -17082,89 +16909,6 @@ _save_recording(record_dir, path, resp; kwargs...) =
     save_response(record_dir, path, _check_public(resp, "the recording of $path"); kwargs...)
 _save_markdown_recording(record_dir, path, val) =
     _save_recording(record_dir, "/md" * path, markdown_response(to_markdown_string(val)); ext=".md")
-
-function _resolve_response(obj, req, val; record_dir=nothing, save_path=nothing, record_base::String="")
-    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
-    # Markdown as blocks, each part and then the value's own answer, which is
-    # what a streamed read gets; otherwise as the vector they are.
-    if val isa _KeptAnswer
-        _kept_markdown_read(req) &&
-            return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
-                _resolve_response(obj, req, value; record_base)
-            end
-        val = Any[_checked_kept(val)...]
-    end
-    _private_page(req, val) && return _private_page_response()
-    val = _glossary_answer(_built_answer(req, val))
-    # Pre-finalized values (a route handler returning an `HTTP.Response`
-    # or a `MIMEResponse` escape hatch for non-HTML bodies) bypass the
-    # `__page__` wrap entirely — adding `<html>…</html>` around raw JS
-    # / JSON / CSS bytes would break the Content-Type contract. Dispatch
-    # on `_finalized_response`: the method on bare values returns
-    # `nothing` so we fall through to the regular pipeline.
-    let finalized = _finalized_response(val)
-        if !isnothing(finalized)
-            # A static export has no value to transform here; refuse rather
-            # than hand back live markup.
-            isnothing(static_export(req)) ||
-                throw(StaticExportRefused(req, finalized))
-            _record_public(record_dir, save_path, val) do
-                recorded = _finalized_response(val)
-                isnothing(recorded) ||
-                    _save_typed_response(record_dir, save_path, _check_public(recorded, "the recording of $save_path"))
-            end
-            return finalized
-        end
-    end
-
-    # Recording for the regular HTML pipeline. Mirrors the runtime branches
-    # below (markdown / HX-fragment / wrapped page) so the on-disk shape
-    # matches what a live request would produce.
-    _record_public(record_dir, save_path, val) do
-        wrapper = _page_wrapper(obj)
-        if wants_markdown(req)
-            _save_markdown_recording(record_dir, save_path, val)
-        elseif _hx_partial_swap(req)
-            _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
-        elseif !isnothing(wrapper)
-            _save_recording(record_dir, save_path, to_response(static_transform(_apply_page(obj, wrapper, _html_value(val)); record_base)))
-        else
-            _save_recording(record_dir, save_path, to_response(static_transform(val; record_base)))
-        end
-    end
-
-    # Error filter: keep only data-error nodes (applied before markdown/rich)
-    if wants_errors(req)
-        val = filter_errors(val)
-        isnothing(val) && return markdown_response("(no errors)")
-    end
-
-    # Markdown mode
-    if wants_markdown(req)
-        if hasproperty(obj, :to_markdown)
-            return to_response(getproperty(obj, :to_markdown)(val))
-        else
-            return markdown_response(to_markdown_string(_numbered_from(req, val)))
-        end
-    end
-
-    # HTMX fragment or no page wrapper defined → return as-is. A single-object
-    # chain is the root's own, so `_page_chain_skip` drops it for every swap
-    # made from inside this mount — the same answer `_hx_partial_swap(req)`
-    # gives — while still honouring an explicit `?__chrome__=` override in
-    # either direction.
-    wrapper = _page_wrapper(obj)
-    (isnothing(wrapper) || isempty(_page_chain_to_apply(Any[obj], req; root=obj))) &&
-        return to_response(_prepared_response_value(req, val))
-
-    # Full page wrap for direct browser navigation. Normalize first so
-    # `__page__` receives the same renderable the HX branch above sent —
-    # otherwise a plain value reaches the wrapper as a bare Node child and
-    # renders as `show(::MIME"text/plain")` text in full-page mode while
-    # rendering structurally over HX.
-    to_response(_prepared_response_value(req,
-        _apply_page(obj, wrapper, _html_value(val))))
-end
 
 # For URL paths whose only `{x}` placeholders are at the very end (the
 # common single-route case), this is equivalent to "count the fixed
@@ -17256,15 +17000,18 @@ function _provide_root(provider::RootProvider, RootT, context::OperationContext)
     # mounted view refreshes request context and transitive dependents without
     # copying settled/in-flight/mmap/indexed cache identity. This is also what
     # makes HTMXObjects-managed RootRetention safe for immutable @htmx roots.
-    if provider.scope in (:session, :job) && isdefined(DynamicObjects, :remount)
+    unmounted = nothing
+    if provider.scope in (:session, :job)
         try
-            root = Base.invokelatest(getproperty(DynamicObjects, :remount), root;
+            root = Base.invokelatest(DynamicObjects.remount, root;
                 __req__=context.request, __route__=context.route,
                 __param_request__=_param_request(context.request),
                 __prefix__=context.prefix, __parent__=nothing)
-        catch
-            # Providers may already return a freshly bound root or use an older
-            # DynamicObjects without remount; retain the compatibility path.
+        catch err
+            # A custom factory's root need not be one DynamicObjects can
+            # remount, as long as the factory bound this request itself.
+            # `_check_root_request` refuses it otherwise, naming this error.
+            unmounted = err
         end
     end
     if ismutabletype(typeof(root))
@@ -17279,7 +17026,7 @@ function _provide_root(provider::RootProvider, RootT, context::OperationContext)
             end
         end
     end
-    _check_root_request(root, RootT, context)
+    _check_root_request(root, RootT, context, unmounted)
     provider.scope === :request && (root = _bind_param_request(root, context.request))
     _sync_root!(root)
     root
@@ -17315,23 +17062,17 @@ end
 # handing it to `route!` (`route!(App(; rows=Rows(dir)))`, docs "Scoped root
 # lifecycle"): it is synced here on every request, at one probe per tracked file
 # it holds. `:session`/`:job` roots outlive requests and need it for everything
-# they cached. Property reads are untouched.
-#
-# Guarded, not required: an older DynamicObjects has no `sync!`, and a non-DO
-# root (a custom provider may return one) has no method for it. Neither is an
-# error — it only means there is nothing tracked to invalidate.
+# they cached. Property reads are untouched. `sync!` returns at once for a root
+# that is no DynamicObject, which a custom provider may return.
 function _sync_root!(root)
-    isdefined(DynamicObjects, :sync!) || return root
-    sync! = getproperty(DynamicObjects, :sync!)
-    Base.invokelatest(applicable, sync!, root) || return root
-    Base.invokelatest(sync!, root)
+    Base.invokelatest(DynamicObjects.sync!, root)
     root
 end
 
 # A custom provider may still return a root that DynamicObjects cannot remount
-# (for example a non-DO root or an older producer version). Reject that shape at
-# the provider seam instead of surfacing stale params or a deep request error.
-function _check_root_request(root, RootT, context::OperationContext)
+# (`unmounted` is then remount's error). Reject that shape at the provider seam
+# instead of surfacing stale params or a deep request error.
+function _check_root_request(root, RootT, context::OperationContext, unmounted=nothing)
     _req_of(root) === context.request && return nothing
     detail = _req_of(root) === nothing ?
         "it carries no request (`__req__` is `nothing`)" :
@@ -17339,6 +17080,8 @@ function _check_root_request(root, RootT, context::OperationContext)
     throw(ArgumentError(string(
         "root provider for $(RootT) (scope $(repr(context.scope)), key $(repr(context.key))) ",
         "returned a root that does not carry the current request: ", detail, ".\n",
+        unmounted === nothing ? "" :
+            string("DynamicObjects could not remount it: ", sprint(showerror, unmounted), "\n"),
         "Use the managed in-process provider when the routed root is a DynamicObject:\n",
         "    RootProvider(scope=$(repr(context.scope)), key=…, retention=RootRetention())\n",
         "For an external/distributed store, return a fresh request-bound root from the ",
@@ -17484,20 +17227,9 @@ _operation_context_inputs(descriptor) = descriptor === nothing ? NamedTuple[] :
     [input for input in get(descriptor, :inputs, NamedTuple[])
      if get(input, :kind, nothing) === :context && !_execution_configuration(input)]
 
-function _operation_context_value(obj, req::HTTP.Request, input, fallback_value)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    name = input.name
-    T = get(input, :type, nothing)
-    submitted = if isdefined(DynamicObjects, :has_option_declaration) &&
-            Base.invokelatest(getproperty(DynamicObjects, :has_option_declaration),
-                              typeof(obj), name)
-        _lookup_option_param(getproperty(obj, :__options__), src, fallback,
-                             name, T)
-    else
-        _lookup_param(src, fallback, name, T)
-    end
+function _operation_context_value(obj, sources::_LazyParamSources, input, fallback_value)
+    submitted = _lookup_declared_param(obj, _param_sources(sources)..., input.name,
+                                       get(input, :type, nothing))
     submitted === _NO_DEFAULT ? fallback_value : submitted
 end
 
@@ -17514,32 +17246,21 @@ function _operation_source_index(objects, source)
         "semantic context source $(repr(source)) is not mounted in the routed object chain")))
 end
 
-function _operation_chain_cursor(chain, root_segs::Int)
-    cursor = root_segs
-    for step in chain
-        name = step isa Symbol ? step : step.name
-        types = step isa Symbol ? Any[] : step.types
-        url_name = step isa Symbol ? name :
-                   (hasproperty(step, :url_name) ? step.url_name : name)
-        url_name === :index || (cursor += 1)
-        cursor += length(types)
-    end
-    cursor
-end
+# The URL segments one mount step takes: its name, which `:index` leaves out
+# (`_nested_prefix_and_step`), and one per index parameter.
+_step_name_segments(step) = step.name === :index ? 0 : 1
+_operation_chain_cursor(chain, root_segs::Int) =
+    root_segs + sum(step -> _step_name_segments(step) + length(step.types), chain; init=0)
 
 function _remake_operation_source(source, overrides, parent, target)
-    isdefined(DynamicObjects, :remake) || throw(ArgumentError(
-        "semantic context submission requires DynamicObjects.remake"))
-    remade = Base.invokelatest(getproperty(DynamicObjects, :remake), source;
-                               (; overrides...)...)
+    remade = Base.invokelatest(DynamicObjects.remake, source; (; overrides...)...)
     req = get(target, :request, nothing)
     req isa HTTP.Request || return remade
     _req_of(remade) === req && return remade
-    isdefined(DynamicObjects, :remount) || return remade
     prefix = hasproperty(source, :__prefix__) ? getproperty(source, :__prefix__) : ""
     route = hasproperty(source, :__route__) ? getproperty(source, :__route__) :
             target.context.route
-    Base.invokelatest(getproperty(DynamicObjects, :remount), remade;
+    Base.invokelatest(DynamicObjects.remount, remade;
         __req__=req, __param_request__=_param_request(req),
         __route__=route, __prefix__=prefix, __parent__=parent)
 end
@@ -17553,6 +17274,7 @@ Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
     overrides = Dict{Int,Vector{Pair{Symbol,Any}}}()
     values = Dict{Symbol,Any}()
     sources = Dict{Symbol,Tuple{Int,Any,Any}}()
+    submitted = _held_param_sources(target.leaf, req)
     for input in inputs
         source = get(input, :source, nothing)
         source isa NamedTuple || throw(ArgumentError(
@@ -17560,7 +17282,7 @@ Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
         index = _operation_source_index(objects, source)
         source_obj = objects[index]
         current = getproperty(source_obj, source.property)
-        value = _operation_context_value(source_obj, req, input, current)
+        value = _operation_context_value(source_obj, submitted, input, current)
         values[input.name] = value
         sources[input.name] = (index, source_obj, input)
         isequal(value, current) && continue
@@ -17612,7 +17334,6 @@ rather than a sibling argument of the same operation: a keyword argument belongs
 to no node, so no node can be built that answers for it.
 """
 function _declared_domain_object(obj, domain, values)
-    isdefined(DynamicObjects, :remake) || return obj
     declaration = get(domain, :declaration, nothing)
     declaration === nothing && return obj
     overrides = Pair{Symbol,Any}[]
@@ -17624,7 +17345,7 @@ function _declared_domain_object(obj, domain, values)
         push!(overrides, dep => submitted)
     end
     isempty(overrides) && return obj
-    Base.invokelatest(getproperty(DynamicObjects, :remake), obj; overrides...)
+    Base.invokelatest(DynamicObjects.remake, obj; overrides...)
 end
 
 """
@@ -17640,12 +17361,11 @@ consumer downstream — validation, radio/select choice, label rendering — see
 the one shape it already handles.
 """
 function _declared_input_domain(obj, input, domain, values)
-    isdefined(DynamicObjects, :property_options) || return nothing
     source = obj
     declared = try
         _with_recovered_choices(obj, values) do view
             source = _declared_domain_object(view, domain, values)
-            Base.invokelatest(getproperty(DynamicObjects, :property_options), source, input.name)
+            Base.invokelatest(DynamicObjects.property_options, source, input.name)
         end
     catch err
         fields = get(values, :__htmxo_record_fields__, nothing)
@@ -17666,13 +17386,11 @@ function _declared_input_domain(obj, input, domain, values)
     # per-object label/help/disabled records before static_domain normalizes
     # that collection; otherwise generated controls rebuild default labels
     # from the values and discard the application's declared presentation.
-    normalized = isdefined(DynamicObjects, :option_records) ?
-        Base.invokelatest(getproperty(DynamicObjects, :option_records), declared) :
-        declared
+    normalized = _declared_param_records(declared)
     # Not a list: a range of numbers (`number_domain`, an interval) is its
     # own domain kind, `:interval`; any other domain stays unrestricted.
     normalized === nothing && return _interval_input_domain(declared, domain)
-    resolved = Base.invokelatest(getproperty(DynamicObjects, :static_domain), normalized;
+    resolved = Base.invokelatest(DynamicObjects.static_domain, normalized;
         multiple=get(domain, :multiple, false),
         allow_custom=get(domain, :allow_custom, false))
     merge(resolved, _option_table_settings(declared))
@@ -17711,12 +17429,9 @@ function _validate_input_domain!(@nospecialize(obj), @nospecialize(T), @nospecia
         end
         return
     end
-    options = get(domain, :options, NamedTuple[])
-    allowed = [option.value for option in options if !get(option, :disabled, false)]
-    for submitted in _submitted_domain_values(value, get(domain, :multiple, false))
-        any(candidate -> isequal(candidate, submitted), allowed) ||
-            throw(InvalidDomainValue(input.name, submitted, allowed))
-    end
+    _check_option_values(input.name,
+        _submitted_domain_values(value, get(domain, :multiple, false)),
+        get(domain, :options, NamedTuple[]))
 end
 
 function _validate_operation_domains!(@nospecialize(obj), @nospecialize(T), name::Symbol, verb::Symbol,
@@ -17751,7 +17466,10 @@ end
 # through GETs of its own URL. The four mutation verbs poll through GET resumes
 # of their token (`_execute_mutation_resume`), which never re-run the body.
 # WebSocket and SSE upgrades are protocol-direct: the stream IS the response.
-const _MutationVerb = Union{Verb{:POST},Verb{:PUT},Verb{:PATCH},Verb{:DELETE}}
+const _MUTATION_VERBS = ("POST", "PUT", "PATCH", "DELETE")
+const _MutationVerb = Union{(Verb{Symbol(verb)} for verb in _MUTATION_VERBS)...}
+_verb_mutation(verb::AbstractString) = verb in _MUTATION_VERBS
+_verb_mutation(verb::Symbol) = _verb_mutation(String(verb))
 
 _operation_verb_transport(::Verb) = :direct
 _operation_verb_transport(::Verb{:GET}) = :read
@@ -17935,8 +17653,7 @@ _operation_mark_poll_verb(target, verb_inst::_MutationVerb) =
     _operation_marker_url(target, "__htmxo_verb", String(_verb_symbol(verb_inst)))
 
 const _MUTATION_POLL_VERBS = Dict{String,Verb}(
-    "POST" => Verb{:POST}(), "PUT" => Verb{:PUT}(),
-    "PATCH" => Verb{:PATCH}(), "DELETE" => Verb{:DELETE}())
+    verb => Verb{Symbol(verb)}() for verb in _MUTATION_VERBS)
 
 # The mutation verb a GET poll resumes, or `nothing` for an ordinary GET. Any
 # other value is a malformed poll URL — a caller fault (400), never a GET.
@@ -18287,16 +18004,7 @@ end
 
 (e::_PoolExecutor)(d) = (_spawn_operation(() -> DynamicObjects.run!(d), e.pool); nothing)
 
-function _pool_fetch(pool::Symbol)
-    if !isdefined(DynamicObjects, :Deferred)
-        pool === :interactive &&
-            @warn("This DynamicObjects has no `Deferred`, so memoized " *
-                  "operations start on :default; upgrade DynamicObjects to " *
-                  "keep them on the request's :interactive pool.", maxlog=1)
-        return identity
-    end
-    getproperty(DynamicObjects, :Deferred)(_PoolExecutor(pool))
-end
+_pool_fetch(pool::Symbol) = DynamicObjects.Deferred(_PoolExecutor(pool))
 
 # --- Worker-bound computations: the HTMXObjects half of the process split ----
 #
@@ -18309,10 +18017,9 @@ end
 # replica, so the operation's poller shows it unchanged), and carries requester
 # messages (`send_ahead` parts) and log records back. HTMXObjects' part is
 # `configure_job_queue!`, the `send_ahead` message, the runtime panel's worker
-# line and the stall watchdog (`src/runtime.jl`). The page language and
-# audience a worker-bound body renders under are DynamicObjects snag
-# `worker-scoped-va-a98632cc` (carried scoped values); until it lands, a body
-# in the worker renders as outside a request does.
+# line, the stall watchdog (`src/runtime.jl`) and the page language, audience
+# and report flag a worker-bound body renders under (`carry_to_worker!` in
+# `__init__`).
 
 # Every background start goes through here: a memoized compute (through
 # `_PoolExecutor`), a fresh invocation, and a preload. The task inherits the
@@ -18529,7 +18236,6 @@ function _send_ahead_content(content)
         # result. Anywhere else without an operation, DynamicObjects calls the
         # handler at once in this scope, which has no list either, so the part
         # is dropped as before.
-        _has_requester_messages() || return nothing
         DynamicObjects.send_to_requester(:htmxo_sent_ahead,
             String(_message_body_bytes(to_response(content))))
         return nothing
@@ -18537,9 +18243,6 @@ function _send_ahead_content(content)
     _add_part!(sink, String(_message_body_bytes(to_response(content))))
     nothing
 end
-
-_has_requester_messages() = isdefined(DynamicObjects, :send_to_requester) &&
-    isdefined(DynamicObjects, :on_requester_message!)
 
 struct _SentAheadRefused <: Exception
     parts::Int
@@ -18881,7 +18584,7 @@ end
 const _mutation_terminals = Dict{String,_MutationTerminal}()
 
 _mutation_poll_entry(entry::_OperationPollEntry) =
-    get(entry.signature, :verb, nothing) in (:POST, :PUT, :PATCH, :DELETE)
+    _verb_mutation(get(entry.signature, :verb, :none))
 
 # Never hand the same mutable HTTP response to two requests. The cache owns
 # copied bytes and headers; each replay gets its own response object.
@@ -19615,16 +19318,14 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
             start.tracker, nothing, fetch !== Base.fetch)
     end
     context = get(target, :context, nothing)
-    governed = get(target, :governed, false) && context isa OperationContext &&
-        isdefined(DynamicObjects, :execute_materialization)
+    governed = get(target, :governed, false) && context isa OperationContext
     prop = getproperty(target.leaf, name)
     framework_context = governed ? (;
         scope=context.scope,
         key=context.key,
         retention=get(target, :retention, nothing),
     ) : nothing
-    executor = governed ?
-        getproperty(DynamicObjects, :execute_materialization) : nothing
+    executor = governed ? DynamicObjects.execute_materialization : nothing
 
     # The declaration-site `@fresh` trait in DO is property-name-wide, while a
     # route's effective descriptor is verb-specific. Call the explicit fresh
@@ -19643,9 +19344,6 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
         compute_fresh = _UntypedCall(_compute_fresh_route,
                                      (prop, verb_inst, idx_vals, kw_pairs))
         compute = if governed
-            applicable(executor, () -> nothing, framework_context, target.root) ||
-                error("DynamicObjects' governed callback executor is required " *
-                      "for fresh routes; upgrade DynamicObjects")
             progress -> Base.invokelatest(executor,
                 () -> compute_fresh(progress), framework_context, target.root)
         else
@@ -19878,6 +19576,42 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
     )
 end
 
+# Start a route's computation in the background, placed as `start` says.
+Base.@nospecializeinfer _start_background_operation(@nospecialize(descriptor),
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs,
+        start::_OperationStart, @nospecialize(parent_progress)) =
+    _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
+                             fetch=_operation_background_fetch(start), start,
+                             parent_progress,
+                             declared_fresh=_operation_declared_fresh(descriptor))
+
+# The entry that polls of the started operation resume, under a token of its
+# own. Its `prop`, `keys` and `call_kwargs` are where the operation's progress
+# is read (`_operation_poll_source`).
+Base.@nospecializeinfer function _new_operation_poll_entry(policy::OperationPolicy,
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req,
+        @nospecialize(started), @nospecialize(prop), @nospecialize(keys),
+        @nospecialize(call_kwargs), @nospecialize(error_obj), queued::Bool,
+        @nospecialize(job))
+    now = _operation_poll_now()
+    signature = _operation_poll_signature(
+        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
+    entry = _OperationPollEntry(
+        _new_operation_poll_token(), signature,
+        _operation_poll_source(started, prop, keys, call_kwargs)..., started,
+        error_obj, req, now, now, job)
+    entry.stall_after = _operation_stall_after(policy, queued)
+    entry
+end
+
+# The answer that polls `entry`'s operation through `transport`.
+function _operation_poll_answer(req, entry::_OperationPollEntry, transport)
+    entry.poll_url = transport.poll_url
+    _operation_page_runtime(req, _operation_polling(
+        Base.Fix1(_finish_operation_poll, entry.token),
+        entry.started, entry.prop, entry.keys, entry.call_kwargs, transport))
+end
+
 Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPolicy,
         @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
         idx_vals, kw_pairs, req, prefix, token, entry)
@@ -19915,10 +19649,7 @@ Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPoli
         stalled=_operation_stall(entry, age, descriptor, name, verb_inst, req,
                                  prefix),
     )
-    entry.poll_url = transport.poll_url
-    _operation_page_runtime(req, _operation_polling(
-        Base.Fix1(_finish_operation_poll, token),
-        entry.started, entry.prop, entry.keys, entry.call_kwargs, transport))
+    _operation_poll_answer(req, entry, transport)
 end
 
 # A Markdown or `?error` read of a retained operation's poll URL
@@ -19977,23 +19708,11 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
         idx_vals, kw_pairs, req, prefix, @nospecialize(prop), @nospecialize(keys),
         @nospecialize(call_kwargs), @nospecialize(parent_progress), queued::Bool,
         @nospecialize(job))
-    start = _operation_start(req, queued)
-    started = _execute_materialization(target, name, verb_inst, idx_vals,
-                                       kw_pairs;
-                                       fetch=_operation_background_fetch(start),
-                                       start, parent_progress=parent_progress,
-                                       declared_fresh=
-                                           _operation_declared_fresh(descriptor))
-    prop, keys, call_kwargs =
-        _operation_poll_source(started, prop, keys, call_kwargs)
-    token = _new_operation_poll_token()
-    now = _operation_poll_now()
-    signature = _operation_poll_signature(
-        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-    entry = _OperationPollEntry(
-        token, signature, prop, keys, call_kwargs, started,
-        target.leaf, req, now, now, job)
-    entry.stall_after = _operation_stall_after(policy, queued)
+    started = _start_background_operation(descriptor, target, name, verb_inst,
+        idx_vals, kw_pairs, _operation_start(req, queued), parent_progress)
+    entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
+        kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
+    token = entry.token
     page_load_id = _operation_page_load_id(req)
     replace_page_load =
         !_operation_treebars_keep(policy) && !isnothing(page_load_id)
@@ -20008,10 +19727,7 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
                  replace_page_load,
                  grace_period=0.0,
                  retain=true, queued)
-    entry.poll_url = transport.poll_url
-    _operation_page_runtime(req, _operation_polling(
-        Base.Fix1(_finish_operation_poll, token),
-        started, prop, keys, call_kwargs, transport))
+    _operation_poll_answer(req, entry, transport)
 end
 
 Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
@@ -20116,30 +19832,19 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         # starting a second compute. The shell therefore never waits for a
         # slow operation, but the operation always starts at most once.
         started = isnothing(preloaded) ?
-            _execute_materialization(target, name, verb_inst, idx_vals,
-                                     kw_pairs;
-                                     fetch=_operation_background_fetch(start),
-                                     start, parent_progress=parent_progress,
-                                     declared_fresh=
-                                         _operation_declared_fresh(descriptor)) :
+            _start_background_operation(descriptor, target, name, verb_inst,
+                idx_vals, kw_pairs, start, parent_progress) :
             preloaded.started
         fast = _operation_grace_fetch(_resolve_operation_value, started,
                                       _operation_grace_period(policy, req))
         fast.ready && return fast.value
-        prop, keys, call_kwargs =
-            _operation_poll_source(started, prop, keys, call_kwargs)
-        token = _new_operation_poll_token()
-        now = _operation_poll_now()
-        signature = _operation_poll_signature(
-            target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-        entry = _OperationPollEntry(
-            token, signature, prop, keys, call_kwargs, started,
-            error_obj, req, now, now, job)
-        entry.stall_after = _operation_stall_after(policy, queued)
+        entry = _new_operation_poll_entry(policy, target, name, verb_inst,
+            idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
+            queued, job)
         _retain_operation!(entry, descriptor, name; track=queued)
         return _operation_page_load(
             req, prefix; replace_terminal=!_operation_treebars_keep(policy),
-            poll_token=token)
+            poll_token=entry.token)
     end
 
     # Decide the transport BEFORE starting the work, and start it the way that
@@ -20153,15 +19858,12 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
     # queue, however the request is answered: a blocking transport starts it
     # there too and waits for it on the request's task.
     started = if isnothing(preloaded)
-        background = mode === :polling || queued
-        value = _execute_materialization(target, name, verb_inst, idx_vals,
-                                 kw_pairs;
-                                 fetch=background ?
-                                       _operation_background_fetch(start) :
-                                       Base.fetch,
-                                 start, parent_progress=parent_progress,
-                                 declared_fresh=
-                                     _operation_declared_fresh(descriptor))
+        value = mode === :polling || queued ?
+            _start_background_operation(descriptor, target, name, verb_inst,
+                idx_vals, kw_pairs, start, parent_progress) :
+            _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
+                start, parent_progress,
+                declared_fresh=_operation_declared_fresh(descriptor))
         mode === :polling ? value : _resolve_operation_value(value)
     else
         # A blocking transport answers the value, as a blocking start would.
@@ -20169,29 +19871,19 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             _resolve_operation_value(preloaded.started)
     end
     if mode === :polling
-        prop, keys, call_kwargs =
-            _operation_poll_source(started, prop, keys, call_kwargs)
-        token = _new_operation_poll_token()
-        now = _operation_poll_now()
-        signature = _operation_poll_signature(
-            target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-        entry = _OperationPollEntry(
-            token, signature, prop, keys, call_kwargs, started,
-            error_obj, req, now, now, job)
-        entry.stall_after = _operation_stall_after(policy, queued)
+        entry = _new_operation_poll_entry(policy, target, name, verb_inst,
+            idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
+            queued, job)
         page_load_id = _operation_page_load_id(req)
         transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                     poll_url=_operation_poll_url(req, token, prefix, verb_inst),
+                     poll_url=_operation_poll_url(req, entry.token, prefix, verb_inst),
                      settle_bare=true,
                      page_load_id,
                      replace_page_load=false,
                      grace_period=_operation_grace_period(policy, req),
                      retain=true, queued)
-        entry.poll_url = transport.poll_url
-        value = _operation_page_runtime(req, _operation_polling(
-            Base.Fix1(_finish_operation_poll, token),
-            started, prop, keys, call_kwargs, transport))
-        return _cache_mutation_terminal!(entry, value)
+        return _cache_mutation_terminal!(entry,
+            _operation_poll_answer(req, entry, transport))
     end
     if _operation_poll_request(req) && !_operation_blocking_override(req)
         # A poll-marked request that landed on `:blocking` (the descriptor
@@ -20240,23 +19932,13 @@ Base.@nospecializeinfer function _prestart_execution(policy::OperationPolicy,
         idx_vals, kw_pairs, req, slot::Base.RefValue, @nospecialize(prop),
         @nospecialize(keys), @nospecialize(call_kwargs), queued::Bool,
         @nospecialize(job))
-    start = _operation_start(req, queued)
-    started = _execute_materialization(target, name, verb_inst, idx_vals,
-        kw_pairs; fetch=_operation_background_fetch(start), start,
-        declared_fresh=_operation_declared_fresh(descriptor))
-    prop, keys, call_kwargs =
-        _operation_poll_source(started, prop, keys, call_kwargs)
-    token = _new_operation_poll_token()
-    now = _operation_poll_now()
-    signature = _operation_poll_signature(
-        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-    entry = _OperationPollEntry(
-        token, signature, prop, keys, call_kwargs, started,
-        target.leaf, req, now, now, job)
-    entry.stall_after = _operation_stall_after(policy, queued)
+    started = _start_background_operation(descriptor, target, name, verb_inst,
+        idx_vals, kw_pairs, _operation_start(req, queued), nothing)
+    entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
+        kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
     entry.prestarted = true
     _retain_operation!(entry, descriptor, name; track=queued)
-    slot[] = token
+    slot[] = entry.token
     nothing
 end
 
@@ -20320,8 +20002,6 @@ Base.@nospecializeinfer function _run_operation(@nospecialize(target), @nospecia
     (; context=target.context, root=target.root, leaf=target.leaf,
        idx_vals, kw_pairs, value)
 end
-
-_verb_mutation(method::AbstractString) = method in ("POST", "PUT", "PATCH", "DELETE")
 
 # Queue the resume-only GET for a mutation path on the active registration
 # pass (see `_with_route_registration_pass`); `register(allow)` installs it
@@ -20453,13 +20133,11 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # A result a numbered document fetched renders as it asked
             # (`_with_result_numbers`).
             page_chain = is_included ?
-                _collect_page_chain(root, chain, req, root_segs) : nothing
+                _collect_page_chain(root, chain, req, root_segs) : Any[leaf]
             answer(@nospecialize(value)) = _stamp_operation_headers(req, _with_page_meta(page_meta) do
                     _with_result_numbers(req) do
-                        is_included ?
-                            _resolve_response_nested(page_chain, req, value;
-                                                     root, record_dir, save_path, record_base) :
-                            _resolve_response(leaf, req, value; record_dir, save_path, record_base)
+                        _resolve_response(page_chain, req, value;
+                                          root, record_dir, save_path, record_base)
                     end
                 end, running)
             # The parts already went out: the returned value's answer follows them.
@@ -20503,7 +20181,7 @@ function _route_path(prefix::AbstractString, name::Symbol, param_strs::AbstractV
     isempty(segs) ? "/" : "/" * join(segs, "/")
 end
 
-# Compute the URL prefix and the chain step (`(name, types)`) for a nested
+# Compute the URL prefix and the chain step (`(name, types, param_names)`) for a nested
 # include. For non-indexed includes the prefix gains one segment (`/<name>`)
 # and the step has empty `types`. For indexed includes (`@include sub(x::T) = …`)
 # the prefix also gains a `{x}` placeholder per index_param, and `types` lists
@@ -20544,13 +20222,10 @@ function _nested_prefix_and_step(OwnerT, name::Symbol, info, prefix::AbstractStr
         nested_prefix = isempty(nested_prefix) ? "{" * nm * "}" :
                                                  nested_prefix * "/{" * nm * "}"
     end
-    # `url_name` is kept on the step for backwards compatibility with
-    # `_chain_steps` consumers that read it — always equal to `name`.
     # `param_names` carries the INDEX PARAMETER names, which is what an
     # `@options` declaration is keyed by: `@include compilation(stage::Stage)`
     # declares its domain as `@options(stage)`, not `@options(compilation)`.
-    step = (name=name, types=types, url_name=name,
-            param_names=Symbol.(pos_idx_names))
+    step = (name=name, types=types, param_names=Symbol.(pos_idx_names))
     (nested_prefix, step)
 end
 
@@ -20577,18 +20252,7 @@ end
 # non-indexed / zero-arg indexed / kwargs-only / general-with-trailing-default
 # shortening) in one place. Both `_register_routes` (top-level) and
 # `_register_included_routes` (nested @include) funnel here.
-function _register_one_route(OwnerT::Type, RouteT::Type, chain::Vector, prefix::AbstractString,
-                              mount_prefix::AbstractString, name::Symbol, @nospecialize(info),
-                              method::AbstractString, record_dir, record_base::AbstractString,
-                              root_provider::RootProvider,
-                              operation_policy::OperationPolicy;
-                              selection=nothing)
-    _register_one_route_impl(OwnerT, RouteT, chain, String(prefix), String(mount_prefix),
-                             name, info, String(method), record_dir, String(record_base),
-                             root_provider, operation_policy, selection)
-end
-
-function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, prefix::String,
+function _register_one_route(OwnerT::Type, RouteT::Type, chain::Vector, prefix::String,
                                   mount_prefix::String, name::Symbol, @nospecialize(info),
                                   method::String, record_dir, record_base::String,
                                   root_provider::RootProvider,
@@ -20625,9 +20289,6 @@ function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, pre
             "through the job queue, but $(RouteT).$(name) is a $(method) route, " *
             "whose body runs on its connection's own task; drop `@queued`"))
     end
-    queued && !_has_job_queue() && throw(ArgumentError("`@queued` on " *
-        "$(RouteT).$(name) needs a DynamicObjects with its job queue " *
-        "(pre-inference ≥ 64aba0c); upgrade DynamicObjects"))
 
     let name=name, chain=chain, param_strs=param_strs, n_params=n_params, path=path,
         record_dir=record_dir, method=method, default_positions=default_positions,
@@ -20769,7 +20430,7 @@ function _register_routes(T::Type; prefix="", record_dir=nothing, record_base::S
                                           root_prefix=mount_prefix, record_base, root_provider,
                                           operation_policy, selection)
             end,
-            (name, info, method) -> _register_one_route_impl(T, T, Any[], pstr,
+            (name, info, method) -> _register_one_route(T, T, Any[], pstr,
                 mount_prefix, name, info, String(method), record_dir, record_base,
                 root_provider, operation_policy, selection),
         )
@@ -20825,13 +20486,8 @@ for navigation is never called with it and its behaviour is byte-unchanged.
 
 A `navigation` keyword declared BY NAME counts, and so does a `; kwargs...`
 slurp — a slurp provably cannot error on an extra keyword, so passing one is
-safe and lets a wrapper forward navigation on to its own children. Telling the
-two apart needs DynamicObjects to mark a splat, which it does via the `vararg`
-field on each signature argument; `get(kw, :vararg, false)` keeps this correct
-against a DynamicObjects that predates that field, where a slurp is
-indistinguishable from an ordinary defaulted keyword and is therefore NOT
-counted (the conservative direction: never push an unexpected argument into a
-page wrapper that might reject it).
+safe and lets a wrapper forward navigation on to its own children.
+DynamicObjects marks a splat with the `vararg` field on each signature argument.
 """
 function _page_accepts_navigation(obj)
     _page_navigation_declaration(obj) === :yes
@@ -20856,21 +20512,27 @@ wrapper silently render `nothing` in place of its chrome. `:unknown` sends the
 question to the callable instead ([`_wrapper_accepts_navigation`](@ref)).
 """
 function _page_navigation_declaration(obj)
+    declared = _page_declaration(obj)
+    declared === nothing && return :unknown
+    any(kw -> kw.name === :navigation || kw.vararg, declared.kwargs) ? :yes : :no
+end
+
+# The page property `obj`'s struct declares as a call, and that call's keywords;
+# `nothing` when it declares none or declares a value, which has no parameters.
+function _page_declaration(obj)
     T = typeof(obj)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return :unknown
+    _has_property_table(T) || return nothing
     for prop in (:__page__, :page)
         hasproperty(obj, prop) || continue
         info = Base.invokelatest(DynamicObjects.metafirst, T, prop)
         info === nothing && continue
         sig = Base.invokelatest(DynamicObjects.property_signature, info, parentmodule(T))
-        sig === nothing && return :unknown
+        sig === nothing && return nothing
         kwargs = get(sig, :kwargs, ())
-        # No parameters of any kind is the value form, not a refusal.
-        isempty(get(sig, :positional, ())) && isempty(kwargs) && return :unknown
-        return any(kw -> kw.name === :navigation || get(kw, :vararg, false), kwargs) ?
-               :yes : :no
+        isempty(get(sig, :positional, ())) && isempty(kwargs) && return nothing
+        return (; prop, kwargs)
     end
-    :unknown
+    nothing
 end
 
 """
@@ -20895,30 +20557,22 @@ receives navigation, so the depth is simply never consulted for it.
 """
 function _page_navigation_depth(obj)
     T = typeof(obj)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return 1
-    for prop in (:__page__, :page)
-        hasproperty(obj, prop) || continue
-        info = Base.invokelatest(DynamicObjects.metafirst, T, prop)
-        info === nothing && continue
-        sig = Base.invokelatest(DynamicObjects.property_signature, info, parentmodule(T))
-        sig === nothing && return 1
-        isempty(get(sig, :positional, ())) && isempty(get(sig, :kwargs, ())) && return 1
-        for kw in get(sig, :kwargs, ())
-            get(kw, :name, nothing) === :navigation_depth || continue
-            default = get(kw, :default, nothing)
-            (default isa Integer && default >= 0) && return Int(default)
-            value = try
-                Base.invokelatest(Core.eval, parentmodule(T), default)
-            catch
-                nothing
-            end
-            value isa Integer && value >= 0 && return Int(value)
-            throw(ArgumentError(
-                "`$prop(…; navigation_depth=$(repr(default)))` on $(nameof(T)) " *
-                "does not evaluate to a nonnegative Integer — navigation depth " *
-                "must be 0, 1, 2, …"))
+    declared = _page_declaration(obj)
+    declared === nothing && return 1
+    for kw in declared.kwargs
+        get(kw, :name, nothing) === :navigation_depth || continue
+        default = get(kw, :default, nothing)
+        (default isa Integer && default >= 0) && return Int(default)
+        value = try
+            Base.invokelatest(Core.eval, parentmodule(T), default)
+        catch
+            nothing
         end
-        return 1
+        value isa Integer && value >= 0 && return Int(value)
+        throw(ArgumentError(
+            "`$(declared.prop)(…; navigation_depth=$(repr(default)))` on $(nameof(T)) " *
+            "does not evaluate to a nonnegative Integer — navigation depth " *
+            "must be 0, 1, 2, …"))
     end
     1
 end
@@ -20980,23 +20634,6 @@ Look up the framework-managed request on `obj`. `@htmx` always injects
 _req_of(obj) = hasproperty(obj, :__req__) ? getproperty(obj, :__req__) : nothing
 
 """
-    _collect_page_chain(root, chain) -> Vector
-
-Walk the property chain from `root` and collect objects that define a
-`__page__` (or legacy `page`) property. Deduplicates inherited pages: if a
-nested struct's page property is inherited from its parent (inline struct),
-it is skipped.
-
-Never use `DynamicObjects.meta` to inspect properties — use `hasproperty` and type checks.
-"""
-# Walk `chain` from `root`, yielding each intermediate object so callers can
-# both construct the leaf and inspect intermediate page-bearing structs in a
-# single pass. Each step is either a `Symbol` (legacy non-indexed shape) or a
-# `NamedTuple{(:name, :types), …}` (indexed-aware shape: `types` lists the
-# URL-segment Type per index_param, with `nothing` for untyped). For indexed
-# steps the corresponding URL segments after the name segment are extracted
-# and converted via `_convert_param`, then threaded into the property call.
-"""
     _index_candidates(parent, param, T) -> collection or nothing
 
 The admissible values for one index parameter of a mount, or `nothing` when
@@ -21016,10 +20653,9 @@ is what sends a scalar parameter down the ordinary parse path. A declared but
 genuinely empty domain admits nothing, and is not the same answer.
 """
 function _index_candidates(parent, param, T)
-    if param isa Symbol && isdefined(DynamicObjects, :property_options)
+    if param isa Symbol
         declared = try
-            Base.invokelatest(getproperty(DynamicObjects, :property_options),
-                              parent, param)
+            Base.invokelatest(DynamicObjects.property_options, parent, param)
         catch
             # No declaration, or a domain expression that cannot be evaluated
             # in this state. Neither is an error here — it only means the
@@ -21078,30 +20714,26 @@ function _resolve_index_arg(parent, param, raw, T)
     throw(InvalidDomainValue(name, target, map(_option_wire_string, collect(candidates))))
 end
 
+# Walk `chain` from `root`, yielding each intermediate object so callers can
+# both construct the leaf and inspect intermediate page-bearing structs in a
+# single pass. Each step is what `_nested_prefix_and_step` returns: `types`
+# lists the URL-segment Type per index parameter (`nothing` for untyped, empty
+# for a plain mount) and `param_names` those parameters' names. For indexed
+# steps the corresponding URL segments after the name segment are extracted
+# and converted via `_convert_param`, then threaded into the property call.
 function _chain_steps(root, chain::AbstractVector, req::HTTP.Request, root_segs::Int)
     parts = split(split(req.target, "?")[1], "/", keepempty=false)
     cursor = root_segs
     objs = Any[root]
     obj = root
     for step in chain
-        name     = step isa Symbol ? step : step.name
-        types    = step isa Symbol ? Any[] : step.types
-        # `url_name` defaults to `name` for legacy step shapes; new steps
-        # (built by `_nested_prefix_and_step`) carry it explicitly. When
-        # `url_name === :index`, the URL has no name segment for this step
-        # (`_route_path` / `_nested_prefix_and_step` collapse it), so we
-        # don't advance the cursor.
-        url_name = step isa Symbol ? name :
-                   (hasproperty(step, :url_name) ? step.url_name : name)
-        url_name === :index || (cursor += 1)
-        param_names = step isa Symbol ? Symbol[] :
-                      (hasproperty(step, :param_names) ? step.param_names : Symbol[])
+        (; name, types, param_names) = step
+        cursor += _step_name_segments(step)
         obj = if isempty(types)
             getproperty(obj, name)
         else
-            args = Any[_resolve_index_arg(obj, get(param_names, j, nothing),
-                                          parts[cursor + j], types[j])
-                       for j in 1:length(types)]
+            args = Any[_resolve_index_arg(obj, param_names[j], parts[cursor + j], types[j])
+                       for j in eachindex(types)]
             cursor += length(types)
             getproperty(obj, name)(args...)
         end
@@ -21112,6 +20744,16 @@ end
 
 _walk_chain(root, chain, req, root_segs) = last(_chain_steps(root, chain, req, root_segs))
 
+"""
+    _collect_page_chain(root, chain, req, root_segs) -> Vector
+
+Walk the property chain from `root` and collect objects that define a
+`__page__` (or legacy `page`) property. Deduplicates inherited pages: if a
+nested struct's page property is inherited from its parent (inline struct),
+it is skipped.
+
+Never use `DynamicObjects.meta` to inspect properties — use `hasproperty` and type checks.
+"""
 function _collect_page_chain(root, chain, req::HTTP.Request, root_segs::Int)
     pages = Any[]
     objs = _chain_steps(root, chain, req, root_segs)
@@ -21272,24 +20914,40 @@ end
 _page_chain_to_apply(page_chain, req::HTTP.Request; root=nothing) =
     page_chain[(_page_chain_skip(page_chain, req; root) + 1):end]
 
-"""Like `_resolve_response`, but applies nested page wrappers (innermost first, then outward)."""
-function _resolve_response_nested(page_chain, req, val; root=nothing,
+"""
+    _resolve_response(page_chain, req, val; root, record_dir=nothing, save_path=nothing)
+
+Convert a route handler's return value to an HTTP response, automatically
+handling markdown, HTMX fragment, and full-page modes.
+
+`page_chain` holds the objects that wrap the answer in a page, outermost first
+([`_collect_page_chain`](@ref)); for a route of the root itself, the root.
+Convention-based properties on them:
+- `__page__(content)` — wraps fragment in full page (for direct browser requests). Legacy name `page` still works with a deprecation warning.
+- `to_markdown(val)` — custom markdown serializer, read from the innermost.
+
+If the route returns an `HTTP.Response` directly, it passes through unchanged.
+"""
+function _resolve_response(page_chain, req, val; root=nothing,
         record_dir=nothing, save_path=nothing, record_base::String="")
-    # Kept parts, as in `_resolve_response`.
+    # Parts the route kept (`send_ahead(…; keep=true)`), then its value: in
+    # Markdown as blocks, each part and then the value's own answer, which is
+    # what a streamed read gets; otherwise as the vector they are.
     if val isa _KeptAnswer
         _kept_markdown_read(req) &&
             return _kept_markdown_answer(req, _checked_kept(val), record_dir, save_path) do value
-                _resolve_response_nested(page_chain, req, value; root, record_base)
+                _resolve_response(page_chain, req, value; root, record_base)
             end
         val = Any[_checked_kept(val)...]
     end
     _private_page(req, val) && return _private_page_response()
     val = _glossary_answer(_built_answer(req, val))
-    # Same finalized-value passthrough as `_resolve_response`. Routes
-    # inside `@include`d substructs (e.g. `PipelineRoutes.aov_runtime_js`
-    # returning `MIMEResponse("application/javascript", …)`) land here,
-    # not in the top-level resolver — without this dispatch the raw body
-    # would get wrapped in `__page__` and served with text/html.
+    # Pre-finalized values (a route handler returning an `HTTP.Response`
+    # or a `MIMEResponse` escape hatch for non-HTML bodies) bypass the
+    # `__page__` wrap entirely — adding `<html>…</html>` around raw JS
+    # / JSON / CSS bytes would break the Content-Type contract. Dispatch
+    # on `_finalized_response`: the method on bare values returns
+    # `nothing` so we fall through to the regular pipeline.
     let finalized = _finalized_response(val)
         if !isnothing(finalized)
             # A static export has no value to transform here; refuse rather
@@ -21304,49 +20962,49 @@ function _resolve_response_nested(page_chain, req, val; root=nothing,
             return finalized
         end
     end
-    if wants_errors(req)
-        val = filter_errors(val)
-        isnothing(val) && return markdown_response("(no errors)")
-    end
-    # Same recording policy as `_resolve_response`: markdown / HX-fragment /
-    # full-page-wrapped, picked by the request header alone.
+
+    # Recording for the regular HTML pipeline. Mirrors the runtime branches
+    # below (markdown / HX-fragment / wrapped page) so the on-disk shape
+    # matches what a live request would produce. It comes before the error
+    # filter: an `?error` read is saved under the page's own path.
     _record_public(record_dir, save_path, val) do
         if wants_markdown(req)
             _save_markdown_recording(record_dir, save_path, val)
         elseif _hx_partial_swap(req)
             _save_recording(record_dir, "/hx" * save_path, to_response(static_transform(val; record_base)))
         else
-            wrapped = _html_value(val)
-            for obj in reverse(page_chain)
-                wrapper = _page_wrapper(obj)
-                isnothing(wrapper) || (wrapped = _apply_page(obj, wrapper, wrapped))
-            end
-            _save_recording(record_dir, save_path, to_response(static_transform(wrapped; record_base)))
+            _save_recording(record_dir, save_path, to_response(static_transform(_apply_pages(page_chain, val); record_base)))
         end
     end
+
+    # Error filter: keep only data-error nodes (applied before markdown/rich)
+    if wants_errors(req)
+        val = filter_errors(val)
+        isnothing(val) && return markdown_response("(no errors)")
+    end
+
     if wants_markdown(req)
-        # Use the innermost (last) struct for markdown, if any
         obj = isempty(page_chain) ? nothing : last(page_chain)
-        if !isnothing(obj) && hasproperty(obj, :to_markdown)
-            return to_response(getproperty(obj, :to_markdown)(val))
-        else
-            return markdown_response(to_markdown_string(_numbered_from(req, val)))
-        end
+        return hasproperty(obj, :to_markdown) ? to_response(getproperty(obj, :to_markdown)(val)) :
+            markdown_response(to_markdown_string(_numbered_from(req, val)))
     end
+
     # Which wrappers this response owes — the whole chain for a direct visit,
     # only the levels below the swap target for a partial swap, none when the
     # target's position cannot be established (`_page_chain_skip`).
     chain = _page_chain_to_apply(page_chain, req; root)
-    isempty(chain) && return to_response(_prepared_response_value(req, val))
-    # Apply page wrappers: innermost (last) wraps first, then each outer one.
-    # Normalized first, so a plain value renders the same structurally in
-    # full-page mode as the bare-fragment branch above already returns.
-    val = _html_value(val)
-    for obj in reverse(chain)
-        wrapper = _page_wrapper(obj)
-        isnothing(wrapper) || (val = _apply_page(obj, wrapper, val))
-    end
-    to_response(_prepared_response_value(req, val))
+    to_response(_prepared_response_value(req, _apply_pages(chain, val)))
+end
+
+# `val` in the page wrappers of `chain`, innermost (last) first; `val` itself
+# when none has one. Normalized before the first wrapper, so `__page__` gets the
+# renderable a bare fragment answers: a plain value would reach it as a Node
+# child and render as `show(::MIME"text/plain")` text.
+function _apply_pages(chain, val)
+    pages = [(obj, wrapper) for (obj, wrapper) in ((obj, _page_wrapper(obj)) for obj in reverse(chain))
+             if !isnothing(wrapper)]
+    isempty(pages) && return val
+    foldl((content, (obj, wrapper)) -> _apply_page(obj, wrapper, content), pages; init=_html_value(val))
 end
 
 # Register routes from a nested @include struct with chained property access through the parent.
@@ -21366,7 +21024,7 @@ function _register_included_routes(ParentT::Type, NestedT::Type, chain::Vector, 
                 nested_prefix, record_dir; root_prefix, record_base, root_provider,
                 operation_policy, selection)
         end,
-        (name, info, method) -> _register_one_route_impl(ParentT, NestedT, chain,
+        (name, info, method) -> _register_one_route(ParentT, NestedT, chain,
             prefix, root_prefix, name, info, String(method), record_dir, record_base,
             root_provider, operation_policy, selection),
     )
@@ -21522,9 +21180,8 @@ function _reflect_resolve_type(mod, ty)
     try DynamicObjects.resolve_annotation(mod, ty) catch; nothing end
 end
 
-# Source bucket for request-parsed params by HTTP method — mirrors the
-# query-vs-body split in `_generate_extract_args` / `_kwargs_source`.
-_reflect_kw_source(method) = method in ("GET", "DELETE", "WEBSOCKET", "SSE") ? :query : :body
+# Where a route's request parameters are read, as reflection names it.
+_reflect_kw_source(verb) = _reads_query_only(verb) ? :query : :body
 
 # Split a route's call signature into (path_params, kwargs) via DO's
 # `property_signature(info, mod)` — the canonical AST→structured parser
@@ -21557,7 +21214,7 @@ function _reflect_call_params(OwnerT, info, method, arg_docs=Dict{Symbol,String}
         push!(path_params, mk(p, :path))
     end
     for p in sig.kwargs
-        get(p, :vararg, false) === true && (rest = p.name; continue)
+        p.vararg && (rest = p.name; continue)
         push!(kwargs, mk(p, kwsrc))
     end
     (path_params, kwargs, rest)
@@ -21732,7 +21389,7 @@ ergonomic entry point for schema-autogen
 match what `route!` registers.
 """
 function reflect(T::Type)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return NamedTuple[]
+    _has_property_table(T) || return NamedTuple[]
     acc = NamedTuple[]
     _reflect_walk!(acc, T, "")
     acc
@@ -21839,7 +21496,7 @@ _select_patterns(ps) = Regex[ps...]
 # the handler method is keyed on the leaf struct that declares the route.
 function _route_inventory(T::Type)
     inv = Tuple{Type,NamedTuple}[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return inv
+    _has_property_table(T) || return inv
     _reflect_walk!(inv, T, ""; enrich=(owner, route, _parents) -> (owner, route))
     inv
 end
@@ -22021,17 +21678,12 @@ function _precompile_route_render_types(result, declared)
     length(types) <= 4 ? types : Type[]
 end
 
-# These are the two branches of answer(value) in _register_route_handler.
-# The common case is a live request with recording disabled.
-function _precompile_route_render(root, owner, request, result)
+# answer(value) in _register_route_handler. The common case is a live request
+# with recording disabled.
+function _precompile_route_render(root, request, result)
     isconcretetype(result) || return false
-    if owner === root
-        K = @NamedTuple{record_dir::Nothing, save_path::Nothing, record_base::String}
-        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), owner, request, result})
-    else
-        K = @NamedTuple{root::root, record_dir::Nothing, save_path::Nothing, record_base::String}
-        Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response_nested), Vector{Any}, request, result})
-    end
+    K = @NamedTuple{root::root, record_dir::Nothing, save_path::Nothing, record_base::String}
+    Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), Vector{Any}, request, result})
 end
 
 # DynamicObjects compiles the property call that _materialize_route makes; the
@@ -22054,8 +21706,8 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     render_types = _precompile_route_render_types(call.result_type, declared)
     requests = @static if isdefined(HTTP, :EmptyBody)
         empty = HTTP.Request{HTTP.EmptyBody}
-        route.verb in (:POST, :PUT, :PATCH) ?
-            (empty, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}) : (empty,)
+        _reads_query_only(route.verb) ? (empty,) :
+            (empty, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}})
     else
         (HTTP.Request,)
     end
@@ -22067,7 +21719,7 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     for request in requests
         ok |= Base.precompile(Tuple{typeof(_extract_args), Type{owner}, Val{nm}, V, request, Int, Int})
         for R in render_types
-            ok |= _precompile_route_render(root, owner, request, R)
+            ok |= _precompile_route_render(root, request, R)
         end
     end
     ok
@@ -22728,7 +22380,7 @@ function _semantic_context_param(@nospecialize(input), verb::Symbol)
     description = source_descriptor === nothing ? nothing :
                   get(source_descriptor, :description, nothing)
     (name=input.name,
-     source=_reflect_kw_source(string(verb)),
+     source=_reflect_kw_source(verb),
      type=get(input, :type, nothing),
      required=get(input, :required, true),
      default=get(input, :default, nothing),
@@ -22800,7 +22452,8 @@ _nav_path(prefix::AbstractString) = isempty(prefix) ? "/" : String(prefix)
 _nav_prefix_arg(path::AbstractString) = String(strip(path, '/'))
 
 _nav_prefix(obj) = hasproperty(obj, :__prefix__) ? string(getproperty(obj, :__prefix__)) : ""
-_nav_parent(obj) = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
+# The object `obj` is mounted on, `nothing` at the root.
+_mount_parent(obj) = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
 
 # `:prediction_grid` -> "Prediction Grid". A deterministic fallback label, not a
 # guess at intent: a node's real prose is its docstring, carried as `doc`.
@@ -22820,16 +22473,11 @@ This deliberately does NOT read Julia's doc system directly. An earlier version
 did, and reported the property-list docstring `@dynamicstruct` installs as a
 `?T` fallback — reference text, not a human label — as if the author had written
 it. DynamicObjects knows which docstring is the author's and which is generated;
-HTMXObjects does not, and a wrong label is worse than no label.
-
-`nothing` against a DynamicObjects predating `type_descriptor`, which degrades
-the graph's `doc`/`options` fields to empty rather than to guessed text.
+HTMXObjects does not, and a wrong label is worse than no label. `nothing` for a
+node that is no type.
 """
-function _node_type_descriptor(T)
-    T isa Type || return nothing
-    isdefined(DynamicObjects, :type_descriptor) || return nothing
-    Base.invokelatest(getproperty(DynamicObjects, :type_descriptor), T)
-end
+_node_type_descriptor(T) =
+    T isa Type ? Base.invokelatest(DynamicObjects.type_descriptor, T) : nothing
 
 # Where a node's routes come from. HTMXObjects has exactly one structural
 # distinction available here and this is it: a bundle whose type is defined by
@@ -22873,7 +22521,7 @@ end
 function _nav_routes(T, path::AbstractString, parent_stack=Any[];
                      enrich=(owner, route, parents) -> route, cache=_ReflectCache())
     out = NamedTuple[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return out
+    _has_property_table(T) || return out
     prefix = _nav_prefix_arg(path)
     origin = _node_origin(T)
     _walk_route_meta(T,
@@ -22934,7 +22582,7 @@ function _semantic_graph(T::Type, name::Symbol=nameof(T), prefix::AbstractString
     path = _nav_path(isempty(pstr) ? "" : "/" * pstr)
     route_prefix = _nav_prefix_arg(path)
     origin = _node_origin(T)
-    is_dynamic = hasmethod(DynamicObjects.meta, Tuple{Type{T}})
+    is_dynamic = _has_property_table(T)
     properties = is_dynamic ? _property_descriptors(T) : NamedTuple[]
     children = NamedTuple[]
     routes = NamedTuple[]
@@ -22995,7 +22643,7 @@ function _build_semantic_descriptor(T)
     # an empty node on its own, so the non-`@htmx` case only has to skip the walk
     # — it must NOT hand back a differently-shaped hand-built graph, or a consumer
     # that handles the root uniformly breaks on exactly the degenerate input.
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) &&
+    _has_property_table(T) &&
         _reflect_walk!(routes, T, ""; cache,
             enrich=(owner, route, parents) -> _semantic_route(owner, route, parents, cache))
     (type=T, graph=_semantic_graph(T; cache), routes=routes)
@@ -23009,10 +22657,10 @@ end
 # does.
 function _nav_identity(obj)
     T = typeof(obj)
-    parent = _nav_parent(obj)
+    parent = _mount_parent(obj)
     parent === nothing && return (; name=nameof(T), selection=NamedTuple[])
     ParentT = typeof(parent)
-    hasmethod(DynamicObjects.meta, Tuple{Type{ParentT}}) ||
+    _has_property_table(ParentT) ||
         return (; name=nameof(T), selection=NamedTuple[])
     found_name = nothing
     found_selection = NamedTuple[]
@@ -23036,10 +22684,10 @@ end
 
 function _nav_ancestors(obj)
     out = NamedTuple[]
-    node = _nav_parent(obj)
+    node = _mount_parent(obj)
     while node !== nothing
         pushfirst!(out, _nav_self(node))
-        node = _nav_parent(node)
+        node = _mount_parent(node)
     end
     out
 end
@@ -23057,20 +22705,14 @@ invalidates the result — evaluating here re-derives nothing and needs no cache
 its own.
 
 `nothing` means "not answered here", which is deliberately distinct from an empty
-option list meaning "no valid values". It is returned when DynamicObjects predates
-`property_options`, when no declaration governs `name`, and when evaluation
-throws — a dependent domain may legitimately fail on a node whose dependencies
-are not yet satisfied, and navigation is page chrome: it must not be able to take
-a working page down to decorate a link.
+option list meaning "no valid values". It is returned when no declaration
+governs `name` and when evaluation throws — a dependent domain may legitimately
+fail on a node whose dependencies are not yet satisfied, and navigation is page
+chrome: it must not be able to take a working page down to decorate a link.
 """
 function _nav_options(obj, name::Symbol)
-    isdefined(DynamicObjects, :property_options) || return nothing
-    isdefined(DynamicObjects, :has_option_declaration) || return nothing
-    declared = Base.invokelatest(
-        getproperty(DynamicObjects, :has_option_declaration), typeof(obj), name)
-    declared === nothing && return nothing
     try
-        Base.invokelatest(getproperty(DynamicObjects, :property_options), obj, name)
+        Base.invokelatest(DynamicObjects.property_options, obj, name)
     catch
         nothing
     end
@@ -23084,7 +22726,7 @@ end
 function _nav_children(T, path::AbstractString, depth::Integer, obj=nothing)
     out = NamedTuple[]
     depth <= 0 && return out
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return out
+    _has_property_table(T) || return out
     prefix = _nav_prefix_arg(path)
     _walk_route_meta(T,
         (name, info, nested_type) -> begin
@@ -23188,6 +22830,43 @@ Mutation routes (`@post`, `@put`, `@patch`, `@delete`) execute their route body
 fresh for every request, even when a managed `root_provider` retains the root
 and the submitted arguments are identical. GET/WS/SSE routes and any child
 properties a mutation reads keep their own DynamicObjects cache semantics.
+
+How a declaration becomes a route:
+
+- Non-indexed properties map to `METHOD /name` (e.g. `obj.about` → `GET /about`)
+- Indexed properties map to `METHOD /name/{p1}/{p2}/...`
+- Type annotations auto-parse URL strings: `@get item(id::Int)` parses `id` to `Int`
+- Trailing defaults register shortened routes: `@get filter(a, b=1)` registers
+  both `GET /filter/{a}/{b}` and `GET /filter/{a}` (with `b=1` filled in)
+- Kwargs (via call syntax) auto-extract from query params or form data:
+  `@get search(; q="", page::Int=1)` extracts `q` and `page` from the query string
+  (`GET` / `DELETE` → `queryparams`; `POST` / `PUT` / `PATCH` → `bodyparams`, a
+  urlencoded, multipart or JSON body, then the query string).
+  Both preserve multi-value keys, so a `Vector`-typed kwarg receives
+  every repeated value (`?tag=a&tag=b` or repeated `image=a&image=b` body fields).
+- A submitted value its declared type rejects — `?page=abc` for `page::Int`, a
+  path segment, `@param`, `@header` or indexed-mount key that does not parse, a
+  repeated value for a scalar — is the caller's fault: a `400` (`200` under
+  HTMX) naming the parameter, the value and the expected type (for `Bool` or an
+  `Enum`, the allowed values), recorded like every error answer with its
+  status. A declared type with no `parse` method is the declaration's fault
+  and stays a `500`.
+- Freshness is cache policy, not transport: under the default
+  [`OperationPolicy`](@ref) a slow `@fresh` read or HTMX mutation (one whose
+  response swaps into a target) is answered by a poller like any other slow
+  route. A mutation path also answers the GET resumes of its pollers (a plain
+  GET there is still `405`).
+- `@direct` (alongside the verb marker, e.g. `@fresh @direct @get rows()`) pins a
+  route to direct transport: it always answers inline on the request's own task.
+- `@queued` (e.g. `@queued @get results(id::String)`) declares heavy computation.
+  An ordinary route's background operation starts on the pool of the request that
+  started it; a `@queued` route's computation runs on `:default` instead, admitted
+  through [`configure_job_queue!`](@ref), however the request is answered (a
+  blocking or `@direct` request waits for it). It is an `ArgumentError` on a `@ws`
+  or `@sse` route, whose body runs on its connection's task.
+- The `:index` property (with empty prefix) maps to `GET /`
+
+Keywords:
 
 - `prefix` — mount the entire app under a URL prefix (e.g. `prefix="api"` puts
   the root route at `/api/`; `"/api"` and `"/api/"` mean the same). Default:
@@ -23415,14 +23094,14 @@ _dispatch_body(::Nothing) = UInt8[]
 _dispatch_body(b::Vector{UInt8}) = b
 _dispatch_body(b::AbstractVector{UInt8}) = Vector{UInt8}(b)
 _dispatch_body(b::AbstractString) = Vector{UInt8}(codeunits(b))
-@static if isdefined(HTTP, :BytesBody)
-    # HTTP 2 serve! handlers receive buffered body objects. Conversion copies
-    # their unread bytes without advancing the caller's cursor.
-    _dispatch_body(b::Union{HTTP.EmptyBody,HTTP.BytesBody}) = Vector{UInt8}(b)
+# HTTP 2 serve! handlers receive buffered body objects.
+function _dispatch_body(b)
+    bytes = _unwrapped_body(b)
+    bytes === b && throw(ArgumentError(
+        "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
+        "got $(repr(typeof(b)))"))
+    bytes
 end
-_dispatch_body(other) = throw(ArgumentError(
-    "dispatch takes the body as a String, a Vector{UInt8}, or a buffered HTTP body; " *
-    "got $(repr(typeof(other)))"))
 
 # The request `dispatch` runs, of the type `serve` hands the router for the
 # same request. HTTP.jl 2 reads a request without a body as
@@ -24196,12 +23875,13 @@ _md_has_text(m::MarkdownOnly) = _md_has_text(m.text)
 _md_has_text(::HtmlOnly) = false
 _md_has_text(x) = true  # a caption number, a semantic value: they write their own text
 
+const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
+
 """
     markdown_response(text) -> HTTP.Response
 
 Create a `text/markdown` HTTP response from a string.
 """
-const _MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8"
 markdown_response(text) = HTTP.Response(200, ["Content-Type" => _MARKDOWN_CONTENT_TYPE], body=text)
 
 # --- Accessible PDF export ---
@@ -24515,20 +24195,31 @@ end
 # override the front matter `pdf_report` writes above it.
 function _markdown_metadata_block(markdown)
     lines = split(markdown, '\n')
+    fenced = _fenced_lines(lines)
+    for (i, line) in enumerate(lines)
+        !fenced[i] && rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
+            i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
+            any(j -> rstrip(lines[j]) in ("---", "..."), i+2:length(lines)) &&
+            return i
+    end
+    nothing
+end
+
+# Which of a Markdown document's `lines` are fenced code, the fences included.
+function _fenced_lines(lines)
+    fenced = falses(length(lines))
     fence = nothing
     for (i, line) in enumerate(lines)
         m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        if !isnothing(fence)
-            !isnothing(m) && startswith(m.captures[1], fence) && (fence = nothing)
-        elseif !isnothing(m)
+        fenced[i] = !isnothing(fence) || !isnothing(m)
+        isnothing(m) && continue
+        if isnothing(fence)
             fence = m.captures[1]
-        elseif rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
-               i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
-               any(j -> rstrip(lines[j]) in ("---", "..."), i+2:length(lines))
-            return i
+        elseif startswith(m.captures[1], fence)
+            fence = nothing
         end
     end
-    nothing
+    fenced
 end
 
 # An absolute URL with a scheme and a host: what a `/` path joins onto.
@@ -36625,6 +36316,8 @@ function hidden_inputs(obj; skip=(), overrides...)
     hidden_inputs(; kws...)
 end
 
+_is_form_attr(k) = startswith(String(k), "hx_") || k in (:id, :class, :style, :enctype)
+
 """
     _form(method, url, children...; obj=nothing, skip=(), label="Submit", btn_class="btn", confirm="", form_class="", kwargs...)
 
@@ -36652,9 +36345,6 @@ semantics), it does not insert before it. To place visible widgets before the
 button, pass them positionally — collect them first and splat
 (`post_form(url, rows...; …)`) when they are built conditionally.
 """
-const _FORM_KEYS = Set([:label, :btn_class, :confirm, :form_class])
-_is_form_attr(k) = startswith(String(k), "hx_") || k in (:id, :class, :style, :enctype)
-
 function _form(method, url, children...; obj=nothing, skip=(), label="Submit", btn_class="btn", confirm="", form_class="", kwargs...)
     form_kw = filter(((k, _),) -> _is_form_attr(k), pairs(kwargs))
     hidden_kw = filter(((k, _),) -> !_is_form_attr(k), pairs(kwargs))
@@ -36749,6 +36439,14 @@ lazy(url, content...; tag=h.div, swap="outerHTML", kwargs...) =
         (isempty(content) ? (h.progress(),) : content)...
     )
 
+# Append URL-encoded query-param entries: `Vector` values produce repeated keys,
+# everything else produces one `key=value` pair.
+function _push_qparam!(parts, k, v)
+    for (key, value) in _param_wire_pairs(k, v)
+        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
+    end
+end
+
 """
     query_url(path; kwargs...) -> String
 
@@ -36762,14 +36460,6 @@ are preserved as-is (no deduplication or override).
     query_url("/search"; q="hello world", page=2)  # → "/search?q=hello%20world&page=2"
     query_url("/search?q=hello"; page=2)            # → "/search?q=hello&page=2"
 """
-# Append URL-encoded query-param entries: `Vector` values produce repeated keys,
-# everything else produces one `key=value` pair.
-function _push_qparam!(parts, k, v)
-    for (key, value) in _param_wire_pairs(k, v)
-        push!(parts, HTTP.URIs.escapeuri(key) * "=" * HTTP.URIs.escapeuri(value))
-    end
-end
-
 query_url(path; kwargs...) = begin
     filtered = filter(p -> !isnothing(p.second), pairs(kwargs))
     isempty(filtered) && return path
@@ -36869,8 +36559,7 @@ function _route_link_parents(self)
     parents = Any[]
     node = self
     for _ in 1:32
-        hasproperty(node, :__parent__) || break
-        node = getproperty(node, :__parent__)
+        node = _mount_parent(node)
         node === nothing && break
         pushfirst!(parents, typeof(node))
     end
@@ -37071,7 +36760,7 @@ All extra `kwargs` (e.g. `hx_get`, `hx_target`) are passed to the `<input>`.
 matches (see [`show_when_script`](@ref)).
 """
 linput(nv, placeholder=Long(nv); label=Long(nv), show_when=nothing, kwargs...) = begin
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         ainput(nv; placeholder, kwargs...);
@@ -37103,7 +36792,7 @@ one among many as [`choice_list`](@ref)'s searchable list.
 """
 sinput(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         h.select(_option_nodes(_option_records(options), value)...;
@@ -37123,7 +36812,7 @@ for [`sinput`](@ref). Extra `kwargs` go on the `<select>`.
 """
 sinput_custom(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, placeholder="Add custom…", kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     uid = string(hash(name), base=16)
     sel_id = "sinput_custom_sel_$(uid)"
     inp_id = "sinput_custom_inp_$(uid)"
@@ -37240,7 +36929,7 @@ A float `value` shows as its shortest round-trip text, as in [`ninput`](@ref).
 Extra `kwargs` go on the `<input>`.
 """
 rinput(nv; label=Long(nv), value=_avalue(nv, 50), min=0, max=100, step=1, show_when=nothing, kwargs...) = begin
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     value = _number_control_value(value)
     h.label(
         label,
@@ -37284,7 +36973,7 @@ ninput(nv; label=Long(nv), value=_avalue(nv, 0), min=nothing, max=nothing, step=
             "ninput: the domain gives the bounds and step; set them in number_domain(…) instead of min, max or step beside domain="))
         return _number_control(_aname(nv), label, number, value; show_when, kwargs...)
     end
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     num_attrs = filter(((_, v),) -> !isnothing(v), pairs((; min, max, step)))
     h.label(
         label,
@@ -37519,7 +37208,7 @@ function _number_control(name, label, domain::NumberDomain, value;
     else
         ()
     end
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     entry = h.span(field, unit...; class="htmxo-number-entry")
     h.label(label, h.span(entry, slider...; class="htmxo-number");
             data_htmxo_number=JSON.json(record), show_attrs...)
@@ -37554,7 +37243,7 @@ sends, or as the input's `@control` line says ([`semantic_app`](@ref)). Extra
 """
 cinput(nv; label=Long(nv), checked=_avalue(nv, false), switch=false, show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     check_attrs = checked ? (; checked="true") : (;)
     role_attrs = switch ? (; role="switch") : (;)
     h.label(
@@ -37571,7 +37260,7 @@ A labeled `<textarea>`. Extra `kwargs` go on the `<textarea>`.
 """
 tinput(nv; label=Long(nv), value=_avalue(nv, ""), placeholder=Long(nv), rows=3, show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     h.label(
         label,
         h.textarea(value; name, placeholder, rows, kwargs...);
@@ -37596,7 +37285,7 @@ keyboard chooses with the arrow keys.
 """
 radio_group(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing, kwargs...) = begin
     name = _aname(nv)
-    show_attrs = isnothing(show_when) ? (;) : _show_when_attrs(show_when)
+    show_attrs = _show_when_attrs(show_when)
     chosen = _option_wire_string(value)
     h.fieldset(
         h.legend(label),
@@ -37682,7 +37371,7 @@ choice_list(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing,
     entries = _choice_entries(_option_records(options))
     selected = isnothing(value) ? nothing : multiple ? _option_wire_string.(value) : _option_wire_string(value)
     _choice_list(_aname(nv), label, entries, selected; required, multiple, texts,
-                 attrs=isnothing(show_when) ? (;) : _show_when_attrs(show_when))
+                 attrs=_show_when_attrs(show_when))
 end
 
 _choice_entries(records) = [merge(option, (; value=_option_wire_string(option.value))) for option in records]
@@ -37735,7 +37424,7 @@ choice_list(nv, url::AbstractString; label=Long(nv), value=_avalue(nv), show_whe
         required::Bool=false, multiple::Bool=false, texts::ErrorTexts=_EN_ERROR_TEXTS) = begin
     chosen = _choice_entries(_chosen_records(value, multiple))
     _choice_list(_aname(nv), label, chosen, [option.value for option in chosen]; required, multiple,
-                 texts, url, attrs=isnothing(show_when) ? (;) : _show_when_attrs(show_when))
+                 texts, url, attrs=_show_when_attrs(show_when))
 end
 
 # The options `value` chooses, spelled as options are: none for `nothing` or
@@ -37785,24 +37474,20 @@ function _semantic_lookup_value(src, fallback, param)
     _lookup_param(src, fallback, param.name, param.type)
 end
 
-function _semantic_request_value(obj, param)
-    req = _req_of(obj)
+function _semantic_request_value(submitted::_LazyParamSources, param)
+    sources = _param_sources(submitted)
     # `operation_form` is also called outside a request (docs, gallery, a
     # hand-built object in a test). With no request there is simply nothing to
     # prefill here; `_semantic_form_values` next resolves mounted object context
     # and then falls through to the descriptor default.
-    req === nothing && return _NO_DEFAULT
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    _semantic_lookup_value(src, fallback, param)
+    sources === nothing ? _NO_DEFAULT : _semantic_lookup_value(sources..., param)
 end
 
 function _semantic_object_value(obj, param)
     current = obj
     while current !== nothing
         hasproperty(current, param.name) && return getproperty(current, param.name)
-        current = hasproperty(current, :__parent__) ?
-                  getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     _NO_DEFAULT
 end
@@ -37816,8 +37501,7 @@ function _semantic_source_object(obj, source)
                 property_name isa Symbol && hasproperty(current, property_name)
             return current
         end
-        current = hasproperty(current, :__parent__) ?
-                  getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     throw(ArgumentError(string(
         "semantic context source $(repr(source)) is not the mounted operation node ",
@@ -37915,24 +37599,23 @@ end
 # A list of records is not a value of its own (`Records`).
 _computed_default(param) = !param.required && param.default isa Union{Expr,Symbol,GlobalRef} &&
     !get(param, :literal_default, false) &&
-    param.source !== :path && !(param.type isa Type && param.type <: Records)
+    param.source !== :path && !_is_records_type(param.type)
 
 # Whether the request names this input. An explicit empty collection counts as
 # supplied, while a scalar blank takes its default, as `_lookup_param` reads it.
-function _semantic_request_names(obj, name, T)
-    req = _req_of(obj)
-    req isa HTTP.Request || return false
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    _submitted_raw(src, fallback, name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
+function _semantic_request_names(submitted::_LazyParamSources, name, T)
+    sources = _param_sources(submitted)
+    sources !== nothing &&
+        _submitted_raw(sources..., name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
 # Whether `param`'s control follows its computed default: a request `@param`
 # (an operation argument's default is no property) the request does not name.
-_semantic_follows_default(obj, param) = (_computed_default(param) || haskey(param, :resets)) &&
+_semantic_follows_default(obj, param, submitted::_LazyParamSources) =
+    (_computed_default(param) || haskey(param, :resets)) &&
     !_semantic_fixed_context(param) &&
     _param_declaring_object(obj, param.name) !== nothing &&
-    !_semantic_request_names(obj, param.name, param.type)
+    !_semantic_request_names(submitted, param.name, param.type)
 
 function _with_resets(obj, param)
     source = _param_declaring_object(obj, param.name)
@@ -37977,8 +37660,7 @@ _expression_names!(names, _) = names
 # expression names. Where DynamicObjects gives no direct reads for the
 # parameter, it is the parameter's own closure, which holds every such read.
 function _default_closure(T::Type, name::Symbol, default)
-    info = isdefined(DynamicObjects, :metafirst) ?
-        Base.invokelatest(getproperty(DynamicObjects, :metafirst), T, name) : nothing
+    info = Base.invokelatest(DynamicObjects.metafirst, T, name)
     direct = info === nothing ? nothing : get(info, :dependson, nothing)
     direct === nothing && return _dependency_closure(T, name)
     named = _expression_names!(Set{Symbol}(), default)
@@ -38175,9 +37857,10 @@ function _semantic_form_values(obj, route, provided)
     values = _semantic_values(provided)
     follows = Set{Symbol}()
     values[_SEMANTIC_FOLLOWS] = follows
+    submitted = _held_param_sources(obj, _req_of(obj))
     for param in route.params
         haskey(values, param.name) && continue
-        if _semantic_follows_default(obj, param)
+        if _semantic_follows_default(obj, param, submitted)
             push!(follows, param.name)
             value = _computed_default_value(obj, param)
             value === _NO_DEFAULT || (values[param.name] = value)
@@ -38191,7 +37874,7 @@ function _semantic_form_values(obj, route, provided)
             end
         end
         if get(param, :kind, nothing) === nothing && param.source !== :path
-            request_value = _semantic_request_value(obj, param)
+            request_value = _semantic_request_value(submitted, param)
             if request_value !== _NO_DEFAULT
                 values[param.name] = request_value
                 continue
@@ -38211,15 +37894,6 @@ function _semantic_form_values(obj, route, provided)
         end
     end
     _semantic_normalize_choices!(obj, route, values)
-end
-
-function _semantic_select(name, label, domain, selected; required=false)
-    nodes = _option_nodes(get(domain, :options, NamedTuple[]), selected)
-    required_attrs = required ? (; required="true") : (;)
-    multiple_attrs = get(domain, :multiple, false) ? (; multiple="true") : (;)
-    h.label(label,
-        h.select(nodes...; name=string(name), aria_label=label,
-                 required_attrs..., multiple_attrs...))
 end
 
 # How many options a generated choice shows as radio or checkbox pills;
@@ -38399,11 +38073,11 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
     # differ between cards. On the default page the browser snapshots the
     # cards already present. A page opened from a link carries an inert copy.
     templates = ()
-    params = _request_param_pairs(_request_input_of(obj))
+    params = _request_param_pairs(obj)
     submitted = any(p -> startswith(first(p), name * "."), params)
     preset_attrs = (;)
     if _has_record_presets(records)
-        bare = isempty(params) ? obj : DynamicObjects.remount(obj; __req__=nothing, __param_request__=nothing)
+        bare = isempty(params) ? obj : _without_request(obj)
         base = Dict{String,Any}()
         if !submitted
             # A static copy can open older links that omit fields. Those
@@ -38972,7 +38646,7 @@ end
 
 function _semantic_default_control(control_obj, ControlT, param, label, value, values;
         radio_max::Int=_RADIO_MAX, presentation::Symbol=:auto, live::Bool=false)
-    param.type isa Type && param.type <: Records &&
+    _is_records_type(param.type) &&
         return _records_control(control_obj, ControlT, param, label, value; radio_max, live)
     input = (name=param.name, domain=get(param, :domain, nothing))
     # Keep the resolved domain's actual option objects alongside its selected
@@ -39087,7 +38761,7 @@ function _relevance_source(obj, name::Symbol)
     while current !== nothing
         condition = get(Base.invokelatest(_param_relevance, typeof(current)), name, nothing)
         condition === nothing || return (; object=current, condition)
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     nothing
 end
@@ -39263,9 +38937,8 @@ end
 
 # The properties of `T` that hand `__self__` to other code, whose reads no
 # static scan follows.
-_opaque_properties(T::Type) = isdefined(DynamicObjects, :_remount_opaque_properties) ?
-    something(Base.invokelatest(getproperty(DynamicObjects, :_remount_opaque_properties), T), ()) :
-    nothing
+_opaque_properties(T::Type) =
+    something(Base.invokelatest(DynamicObjects._remount_opaque_properties, T), ())
 
 """
     _operation_reads(T, name) -> (; names, complete)
@@ -39281,8 +38954,7 @@ nothing else.
 """
 function _operation_reads(T::Type, name::Symbol)
     closure = _dependency_closure(T, name)
-    (isnothing(closure) || isnothing(_opaque_properties(T))) &&
-        return (; names=Set{Symbol}(), complete=false)
+    isnothing(closure) && return (; names=Set{Symbol}(), complete=false)
     (; names=Set{Symbol}(closure), complete=_closure_complete(T, closure))
 end
 
@@ -39290,7 +38962,6 @@ end
 # none hands `__self__` to other code or reads through `__parent__`.
 function _closure_complete(T::Type, closure)
     opaque = _opaque_properties(T)
-    isnothing(opaque) && return false
     params = Set{Symbol}(Base.invokelatest(_param_names, T))
     all(closure) do n
         # The parameter's wire input inherits through the mount chain, but
@@ -39317,7 +38988,7 @@ function _param_declaring_object(obj, name::Symbol)
     current = obj
     while current !== nothing
         _reflect_local_param(typeof(current), name) === nothing || return current
-        current = hasproperty(current, :__parent__) ? getproperty(current, :__parent__) : nothing
+        current = _mount_parent(current)
     end
     nothing
 end
@@ -39406,6 +39077,9 @@ _typed_control(::Type{<:AbstractVector{Upload}}, name, label, value, required_at
 _is_upload_type(T) = false
 _is_upload_type(::Type{Upload}) = true
 _is_upload_type(::Type{<:AbstractVector{Upload}}) = true
+
+# Whether a declared type is a list of records (`@param name::Records`).
+_is_records_type(T) = T isa Type && T <: Records
 
 _upload_param_names(route) = Symbol[param.name for param in route.params
     if param.source !== :path && _is_upload_type(param.type)]
@@ -39502,7 +39176,7 @@ end
 function _semantic_runtime_route(obj, route, param_cache=nothing)
     params = Any[route.params...]
     resolved_sources = Set{Symbol}()
-    parent = hasproperty(obj, :__parent__) ? getproperty(obj, :__parent__) : nothing
+    parent = _mount_parent(obj)
     while parent !== nothing
         ParentT = typeof(parent)
         for name in Base.invokelatest(_param_names, ParentT)
@@ -39531,11 +39205,11 @@ function _semantic_runtime_route(obj, route, param_cache=nothing)
                 continue
             end
             if local_info === nothing
-                push!(params, (name=name, source=_reflect_kw_source(string(route.verb)),
+                push!(params, (name=name, source=_reflect_kw_source(route.verb),
                                type=nothing, required=false, default=nothing,
                                doc=nothing, inherited=true, kind=nothing, domain=nothing))
             else
-                param = (name=name, source=_reflect_kw_source(string(route.verb)),
+                param = (name=name, source=_reflect_kw_source(route.verb),
                          type=local_info.type, required=local_info.required,
                          default=local_info.default, doc=local_info.doc,
                          inherited=true, kind=nothing, domain=nothing)
@@ -39544,7 +39218,7 @@ function _semantic_runtime_route(obj, route, param_cache=nothing)
                 push!(resolved_sources, name)
             end
         end
-        parent = hasproperty(parent, :__parent__) ? getproperty(parent, :__parent__) : nothing
+        parent = _mount_parent(parent)
     end
     runtime = Vector{_SemanticParam}(undef, length(params))
     for i in eachindex(params)
@@ -39703,8 +39377,11 @@ function _semantic_domain_reads(param, inputs)
     sort!(Symbol[name for name in closure if name in inputs])
 end
 
+# The htmx attribute that sends a request with `verb` (`:hx_get`).
+_hx_verb_attr(verb) = Symbol("hx_", lowercase(string(verb)))
+
 function _semantic_refresh_attrs(route, action, settings=(;); context_selector=nothing)
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     refresh_url = _operation_marker_url(string(action), "__htmxo_form")
     refresh_url = query_url(refresh_url; settings...)
     method_attrs = NamedTuple{(method_key,)}((refresh_url,))
@@ -39725,7 +39402,7 @@ _semantic_names_attr(names, separator=' ') = join(sort!(string.(collect(names)))
 # group re-resolves a control through an operation that carries it, and a
 # stream route (`@ws`, `@sse`) cannot answer a refresh.
 _semantic_refresh_carrier_rank(verb::Symbol) =
-    verb === :GET ? 0 : verb in (:POST, :PUT, :PATCH, :DELETE) ? 1 : nothing
+    verb === :GET ? 0 : _verb_mutation(verb) ? 1 : nothing
 
 """
     _semantic_context_control(obj, route, param, current, action, shared_names)
@@ -39750,7 +39427,7 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
     refresh_url = _semantic_context_refreshable(route, param) ?
         _semantic_context_refresh_url(route, param, current, action, shared_names; radio_max, placed, heading, live) :
         nothing
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     # The help text under the control is drawn again alone when only it reads
     # the input that changed: the field, and the reader's place in it, stay.
     # Only the note's contents change, so its description id stays too. The
@@ -39758,7 +39435,7 @@ function _semantic_context_control(obj, route, param, current, action, shared_na
     help = _semantic_help_dependencies(param)
     # A Records editor already refreshes its cards together on a check.
     explains = isnothing(refresh_url) || isnothing(help) ||
-               (param.type isa Type && param.type <: Records) ? Set{Symbol}() : help
+               _is_records_type(param.type) ? Set{Symbol}() : help
     # The group deliberately skips the control containing the edit, so the
     # note listens there directly when its text reads its own input.
     own = param.name in explains
@@ -39850,11 +39527,8 @@ _semantic_context_refreshable(route, param) =
     !isnothing(_semantic_param_dependencies(param)) &&
     !isnothing(_semantic_refresh_carrier_rank(route.verb))
 
-function _operation_form_setting(req, name, default=nothing)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    value = _lookup_param(src, fallback, name, String)
+function _operation_form_setting(sources::Tuple, name, default=nothing)
+    value = _lookup_param(sources..., name, String)
     value === _NO_DEFAULT ? default : value
 end
 
@@ -39862,14 +39536,12 @@ _semantic_context_names(value::AbstractString) =
     Set(Symbol(name) for name in split(value, ',') if !isempty(name))
 _semantic_context_names(values) = Set(Symbol.(collect(values)))
 
-function _operation_refresh_values(req, route, base::Int, n_params::Int)
+function _operation_refresh_values(req, route, base::Int, n_params::Int,
+        sources=_param_sources(req))
     values = Dict{Symbol,Any}()
     idx_vals = Any[]
     parts = split(split(req.target, "?")[1], "/", keepempty=false)
     path_index = 0
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     for param in route.params
         if param.source === :path
             path_index += 1
@@ -39879,7 +39551,7 @@ function _operation_refresh_values(req, route, base::Int, n_params::Int)
             values[param.name] = value
             push!(idx_vals, value)
         else
-            value = _semantic_lookup_value(src, fallback, param)
+            value = _semantic_lookup_value(sources..., param)
             if value !== _NO_DEFAULT
                 values[param.name] = value
             elseif !param.required && !_computed_default(param) && !haskey(param, :resets)
@@ -39896,30 +39568,33 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         req::HTTP.Request, base::Int, n_params::Int)
     route = _operation_route(LeafT, name, _verb_symbol(verb_inst))
     route = _semantic_runtime_route(target.leaf, route)
-    shared_context = _semantic_context_names(
-        _operation_form_setting(req, :__htmxo_shared_context, ""))
-    lifted_setting = _operation_form_setting(req, :__htmxo_lifted)
+    sources = _param_sources(_held_param_sources(target.leaf, req))
+    setting(name, default=nothing) = _operation_form_setting(sources, name, default)
+    query = something(last(sources), first(sources))
+    marked(name) = _operation_poll_marker(get(query, name, nothing))
+    shared_context = _semantic_context_names(setting(:__htmxo_shared_context, ""))
+    lifted_setting = setting(:__htmxo_lifted)
     lifted = isnothing(lifted_setting) ? nothing : _semantic_context_names(lifted_setting)
     # The page lifted these `@param`s into visible controls; so does the
     # refresh, so it re-renders the controls the page showed.
     route = _semantic_lift_params(target.leaf, route, shared_context)
     isnothing(lifted) || (route = _semantic_tabs_route(target.leaf,
         _without_record_fields(target.leaf, route), shared_context, lifted))
-    extracted = _operation_refresh_values(req, route, base, n_params)
+    extracted = _operation_refresh_values(req, route, base, n_params, sources)
     # The operation context retains the external path through stripping proxies.
     request_path = target.context.route
-    target_id = _operation_form_setting(req, :__htmxo_target_id)
-    swap = _operation_form_setting(req, :__htmxo_swap, "innerHTML")
-    submit = _operation_form_setting(req, :__htmxo_submit, "Run")
-    form_class = _operation_form_setting(req, :__htmxo_form_class, "")
-    radio_max = parse(Int, _operation_form_setting(req, :__htmxo_radio_max, string(_RADIO_MAX)))
-    navigate = _operation_form_setting(req, :__htmxo_navigate, "false") == "true"
-    presentation = Symbol(_operation_form_setting(req, :__htmxo_presentation, "auto"))
-    live = _operation_form_setting(req, :__htmxo_live, "0") == "1"
-    context_selector = _operation_form_setting(req, :__htmxo_context_selector)
-    sections = _input_sections_unwire(_operation_form_setting(req, :__htmxo_sections))
-    controls_only = _operation_poll_marker(get(queryparams(req), "__htmxo_controls", nothing))
-    context_control = _operation_form_setting(req, :__htmxo_context_control)
+    target_id = setting(:__htmxo_target_id)
+    swap = setting(:__htmxo_swap, "innerHTML")
+    submit = setting(:__htmxo_submit, "Run")
+    form_class = setting(:__htmxo_form_class, "")
+    radio_max = parse(Int, setting(:__htmxo_radio_max, string(_RADIO_MAX)))
+    navigate = setting(:__htmxo_navigate, "false") == "true"
+    presentation = Symbol(setting(:__htmxo_presentation, "auto"))
+    live = setting(:__htmxo_live, "0") == "1"
+    context_selector = setting(:__htmxo_context_selector)
+    sections = _input_sections_unwire(setting(:__htmxo_sections))
+    controls_only = marked("__htmxo_controls")
+    context_control = setting(:__htmxo_context_control)
     value = if !isnothing(context_control)
         # One control of a `semantic_app` shared context group, re-resolved
         # through this operation, which carries it (`_semantic_context_control`).
@@ -39929,15 +39604,15 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         isnothing(index) && throw(ArgumentError(
             "$(LeafT).$(name) carries no shared context input $(repr(name)) to refresh"))
         param = route.params[index]
-        if _operation_poll_marker(get(queryparams(req), "__htmxo_help", nothing))
+        if marked("__htmxo_help")
             _, doc_help = _doc_label_help(param.doc)
             h.span(_help_nodes(_param_help(target.leaf, param, doc_help))...)
         else
             current = _semantic_form_values(target.leaf, route, extracted.values)
             _semantic_context_control(target.leaf, route, param, current,
                                       request_path, shared_context; radio_max, live,
-                                      placed=_operation_form_setting(req, :__htmxo_placed),
-                                      heading=_operation_form_setting(req, :__htmxo_heading))
+                                      placed=setting(:__htmxo_placed),
+                                      heading=setting(:__htmxo_heading))
         end
     elseif controls_only
         current = _semantic_form_values(target.leaf, route, extracted.values)
@@ -40226,7 +39901,7 @@ function operation_form(obj, route::NamedTuple; values=(;),
     presentation in (:auto, :cards) || throw(ArgumentError(
         "operation_form presentation must be :auto or :cards, got $(repr(presentation))"))
     uploads = _upload_param_names(route)
-    isempty(uploads) || !(string(route.verb) in _queryparams_verbs) || throw(ArgumentError(
+    isempty(uploads) || !_reads_query_only(route.verb) || throw(ArgumentError(
         "operation_form cannot submit file argument(s) " *
         "$(join(map(repr, uploads), ", ")) of $(route.verb) $(route.path): " *
         "a $(route.verb) request carries its arguments in the URL, and a file " *
@@ -40255,7 +39930,7 @@ function operation_form(obj, route::NamedTuple; values=(;),
     form_attrs = if navigate
         merge((; class=form_class), (; kwargs...), (; method="get", action))
     else
-        method_key = Symbol("hx_" * lowercase(string(route.verb)))
+        method_key = _hx_verb_attr(route.verb)
         method_attrs = NamedTuple{(method_key,)}((action,))
         target_attrs = isnothing(target_id) ? (;) : (; hx_target=target_id)
         swap_attrs = isnothing(target_id) ? (;) : (; hx_swap=swap)
@@ -40414,7 +40089,7 @@ function _semantic_action(spec, content, wiring, own_result, result_attrs=(;))
     _check_mounted_include_child(spec.mounted, route)
     action = _operation_form_action(route, spec.current,
                                     _operation_form_target(spec.mounted, route))
-    method_key = Symbol("hx_" * lowercase(string(route.verb)))
+    method_key = _hx_verb_attr(route.verb)
     attrs = merge(_operation_submit_attributes(spec.operation_submit_attrs),
                   (; type="button"), NamedTuple{(method_key,)}((action,)), wiring)
     entry = spec.base_entry
@@ -40693,27 +40368,20 @@ end
 
 function _semantic_context_identity(obj, param)
     source_obj = _semantic_source_object(obj, param.context_source)
-    prefix = hasproperty(source_obj, :__prefix__) ?
-             _normalize_semantic_prefix(getproperty(source_obj, :__prefix__)) : ""
+    prefix = _normalize_semantic_prefix(_nav_prefix(source_obj))
     (param.context_source.type, prefix, param.context_source.property)
 end
 
 function _semantic_context_panel_id(obj)
-    prefix = hasproperty(obj, :__prefix__) ?
-             _normalize_semantic_prefix(getproperty(obj, :__prefix__)) : ""
+    prefix = _normalize_semantic_prefix(_nav_prefix(obj))
     token = lowercase(string(nameof(typeof(obj))) * "-" * prefix)
     token = strip(replace(token, r"[^a-z0-9]+" => "-"), '-')
     "htmxo-semantic-context-" * (isempty(token) ? "root" : token)
 end
 
 function _semantic_root(obj)
-    root = obj
-    while hasproperty(root, :__parent__)
-        parent = getproperty(root, :__parent__)
-        parent === nothing && break
-        root = parent
-    end
-    root
+    parent = _mount_parent(obj)
+    parent === nothing ? obj : _semantic_root(parent)
 end
 
 function _seed_semantic_root!(provider::RootProvider, root)
@@ -40724,10 +40392,8 @@ function _seed_semantic_root!(provider::RootProvider, root)
         registration = get(_registered_types, RootT, nothing)
         registration_prefix = isnothing(registration) ? "" : registration.prefix
         _request_prefix(req, registration_prefix)
-    elseif hasproperty(root, :__prefix__)
-        _normalize_semantic_prefix(getproperty(root, :__prefix__))
     else
-        ""
+        _normalize_semantic_prefix(_nav_prefix(root))
     end
     now = Float64(provider.factory.clock())
     _with_managed_root_releases(provider.factory) do released
@@ -41019,7 +40685,7 @@ function _semantic_follow_query(obj, route, current, names)
     for param in route.params
         param.source === :path && continue
         param.name in names || continue
-        if param.type isa Type && param.type <: Records
+        if _is_records_type(param.type)
             records = get(current, param.name, nothing)
             records isa Records || (records = _editor_records(
                 something(_param_declaring_object(obj, param.name), obj), param.name))
@@ -41059,8 +40725,7 @@ _semantic_address_input(param) = param.source !== :path &&
 # inputs and open tab under it (`first.rate`, `first.tab`): the browser decides,
 # since only it sees the whole page (`semantic_follow_script`, `tabset_script`).
 function _semantic_url_scope(obj)
-    prefix = hasproperty(obj, :__prefix__) ? getproperty(obj, :__prefix__) : ""
-    join(filter(!isempty, split(string(prefix), '/')), '.')
+    join(filter(!isempty, split(_nav_prefix(obj), '/')), '.')
 end
 
 # The query `target` with each parameter named under `scope` (`first.rate`)
@@ -41072,12 +40737,11 @@ end
 function _semantic_scoped_target(target::AbstractString, scope::AbstractString)
     at = findfirst('?', target)
     at === nothing && return nothing
-    unescape(t) = _percent_decode_lenient(replace(t, '+' => ' '))
     prefix = scope * "."
     parts = split(target[nextind(target, at):end], '&'; keepempty=false)
     fields = [split(part, '='; limit=2) for part in parts]
-    markers = [unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
-    names = [unescape(marker && length(field) == 2 ? field[2] : first(field))
+    markers = [_form_unescape(first(field)) == _EMPTY_VECTOR_PARAM for field in fields]
+    names = [_form_unescape(marker && length(field) == 2 ? field[2] : first(field))
              for (field, marker) in zip(fields, markers)]
     own = Set{String}(first(split(name[ncodeunits(prefix)+1:end], '.'; limit=2))
                       for name in names if startswith(name, prefix))
@@ -41161,25 +40825,15 @@ end
 # The value the page's address gives the input `param` of `obj`'s route, or
 # `_NO_DEFAULT` when the address names none. A request context input reads it
 # as its property does; an operation argument through its declared options.
-function _semantic_address_value(obj, param)
-    req = _req_of(obj)
-    req isa HTTP.Request || return _NO_DEFAULT
-    query = _binding_queryparams(req)
+# `query` is the address's parameters, `submitted` the whole request's.
+function _semantic_address_value(obj, param, query, submitted::_LazyParamSources)
     _submitted_raw(query, nothing, param.name; keep_empty=_vector_param(param.type)) === _NO_DEFAULT &&
         return _NO_DEFAULT
     get(param, :context_source, nothing) isa NamedTuple &&
         return _semantic_context_value(obj, param)
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : query
-    _semantic_single_choice(param) && return _semantic_lookup_value(src, fallback, param)
-    if isdefined(DynamicObjects, :has_option_declaration) &&
-            Base.invokelatest(getproperty(DynamicObjects, :has_option_declaration),
-                              typeof(obj), param.name)
-        _lookup_option_param(getproperty(obj, :__options__), src, fallback,
-                             param.name, param.type)
-    else
-        _lookup_param(src, fallback, param.name, param.type)
-    end
+    sources = _param_sources(submitted)
+    _semantic_single_choice(param) ? _semantic_lookup_value(sources..., param) :
+        _lookup_declared_param(obj, sources..., param.name, param.type)
 end
 
 # `current` with the values the page's address names for the inputs of
@@ -41189,11 +40843,15 @@ function _semantic_address_current(obj, route, current, names)
     current = copy(current)
     current[_SEMANTIC_FOLLOWS] = Set{Symbol}(_semantic_follows(current))
     current[_SEMANTIC_ADDRESS_RECOVERIES] = Set{Symbol}(get(current, _SEMANTIC_ADDRESS_RECOVERIES, ()))
-    for param in route.params
-        _semantic_address_input(param) || continue
-        isnothing(names) || param.name in names || continue
-        value = _semantic_address_value(obj, param)
-        value === _NO_DEFAULT || (current[param.name] = value)
+    req = _req_of(obj)
+    params = req isa HTTP.Request ? [param for param in route.params
+        if _semantic_address_input(param) && (isnothing(names) || param.name in names)] : ()
+    if !isempty(params)
+        query, submitted = _binding_queryparams(req), _held_param_sources(obj, req)
+        for param in params
+            value = _semantic_address_value(obj, param, query, submitted)
+            value === _NO_DEFAULT || (current[param.name] = value)
+        end
     end
     _semantic_normalize_choices!(obj, route, current)
 end
@@ -41255,11 +40913,8 @@ end
 function _semantic_input_default(obj, param, bare)
     isnothing(get(param, :default_reads, nothing)) || return _NO_DEFAULT
     source = _param_declaring_object(obj, param.name)
-    if source !== nothing && isdefined(DynamicObjects, :remount)
-        unbound = get!(bare, source) do
-            Base.invokelatest(getproperty(DynamicObjects, :remount), source;
-                __req__=nothing, __param_request__=nothing)
-        end
+    if source !== nothing
+        unbound = get!(() -> _without_request(source), bare, source)
         return param.type === Records ? _editor_records(unbound, param.name) : getproperty(unbound, param.name)
     end
     param.default isa Expr ? _NO_DEFAULT : param.default
@@ -41392,7 +41047,7 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
     # a list of records are inputs of its cards, not of the page.
     record_fields = Set{Symbol}()
     for spec in specs, param in spec.runtime_route.params
-        param.type isa Type && param.type <: Records || continue
+        _is_records_type(param.type) || continue
         union!(record_fields, _records_declared_fields(spec.mounted, param.name))
     end
     placed = Symbol[]
@@ -42137,6 +41792,7 @@ const _SHOW_WHEN_OPS = Dict{Function,String}(
 # so a layered class could never hide a labeled widget on a Pico page. Pico's
 # own `[hidden] { display: none !important }` and, without Pico, the browser's
 # `[hidden]` rule hide it on every shell.
+_show_when_attrs(::Nothing) = (;)
 function _show_when_attrs((field, op, value))
     op_name = get(_SHOW_WHEN_OPS, op, nothing)
     isnothing(op_name) && error("show_when: unsupported predicate $op; use ==, !=, startswith, or endswith")
@@ -52751,6 +52407,17 @@ _rename_over!(src, dst) = Sys.iswindows() ?
           delays=ExponentialBackOff(; n=12, first_delay=0.005, max_delay=0.5, factor=2.0))() :
     Base.Filesystem.rename(src, dst)
 
+# Commit `relpath` as it stands in the working tree of the repository at `path`.
+function _commit_file(path, relpath, message, signature)
+    repo = LibGit2.GitRepo(path)
+    try
+        LibGit2.add!(repo, relpath)
+        string(LibGit2.commit(repo, message; author=signature, committer=signature))
+    finally
+        close(repo)
+    end
+end
+
 """
     GitRepo(path; author="HTMXObjects <noreply@localhost>")
 
@@ -52913,15 +52580,7 @@ content, never a partial one. No lock is needed to read.
                 current = current_version()
                 current == version || return (:conflict, current)
                 _replace_file!(abs_path, content)
-                repo = LibGit2.GitRepo(path)
-                try
-                    LibGit2.add!(repo, relpath)
-                    sig = _signature()
-                    oid = LibGit2.commit(repo, message; author=sig, committer=sig)
-                    (:ok, string(oid))
-                finally
-                    close(repo)
-                end
+                (:ok, _commit_file(path, relpath, message, _signature()))
             end
         end
 
@@ -52940,15 +52599,7 @@ content, never a partial one. No lock is needed to read.
                     return (:nochange, current_version())
                 end
                 _replace_file!(abs_path, new_content)
-                repo = LibGit2.GitRepo(path)
-                try
-                    LibGit2.add!(repo, relpath)
-                    sig = _signature()
-                    oid = LibGit2.commit(repo, message; author=sig, committer=sig)
-                    (:ok, string(oid))
-                finally
-                    close(repo)
-                end
+                (:ok, _commit_file(path, relpath, message, _signature()))
             end
         end
     end
@@ -52973,30 +52624,26 @@ function __init__()
     isassigned(_managed_root_release_handler) ||
         (_managed_root_release_handler[] = nothing)
     # Record DynamicObjects' queued computations in the runtime ledger.
-    _has_job_queue() && _dynamicobjects_queue(:observe_queue!)(_observe_queued!)
+    DynamicObjects.observe_queue!(_observe_queued!)
     # A part a worker-bound body sends ahead comes back as a requester message.
-    _has_requester_messages() &&
-        DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
+    DynamicObjects.on_requester_message!(_receive_sent_ahead!, :htmxo_sent_ahead)
     # So does a part it keeps (`send_ahead(…; keep=true)`).
-    _has_requester_messages() &&
-        DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
+    DynamicObjects.on_requester_message!(_receive_kept_part!, :htmxo_kept_part)
     # The answer's page language, audience and report flag reach a
     # worker-bound body: the worker binds these scopes to the requester's
-    # values around its computation (DynamicObjects 0.5.8, `carry_to_worker!`).
+    # values around its computation.
     # Both processes register, since the worker loads this package too. The
     # page meta travels as its plain fields; the glossary stays with the page
     # shell here.
-    if isdefined(DynamicObjects, :carry_to_worker!)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_PAGE_META;
-            wire=_wire_page_meta, unwire=_unwire_page_meta)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
-        # A worker-bound computation keeps parts for the route here, and
-        # streams them to this request's reader.
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
-        DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
-    end
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_PAGE_META;
+        wire=_wire_page_meta, unwire=_unwire_page_meta)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_PREVIEW_READER; wire=_wire_preview_reader)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_AUDIENCE)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_REPORT)
+    # A worker-bound computation keeps parts for the route here, and
+    # streams them to this request's reader.
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_PARTS; wire=_wire_kept)
+    DynamicObjects.carry_to_worker!(@__MODULE__, :_KEPT_STREAM; wire=_wire_kept)
 end
 
 _wire_page_meta(meta) = (; lang=meta.lang, title=meta.title, progress_pause=meta.progress_pause,

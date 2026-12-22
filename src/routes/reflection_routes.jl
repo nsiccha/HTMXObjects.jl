@@ -262,20 +262,14 @@ function _architecture_edge(kind, from_id, to_id; metadata=(;))
        fragment="htmxobjects")
 end
 
-function _do_declaration_graph(root::Type; contributions=())
-    isdefined(DynamicObjects, :declaration_graph) || throw(ArgumentError(
-        "application_descriptor requires DynamicObjects.declaration_graph"))
-    Base.invokelatest(getproperty(DynamicObjects, :declaration_graph), root;
-                      contributions)
-end
+_do_declaration_graph(root::Type; contributions=()) =
+    Base.invokelatest(DynamicObjects.declaration_graph, root; contributions)
 
 function _do_declaration_node_id(graph, T::Type, property=nothing;
                                  declaration::Integer=1)
-    isdefined(DynamicObjects, :declaration_node_id) || throw(ArgumentError(
-        "application_descriptor requires DynamicObjects.declaration_node_id"))
-    lookup = getproperty(DynamicObjects, :declaration_node_id)
-    property === nothing && return Base.invokelatest(lookup, graph, T)
-    Base.invokelatest(lookup, graph, T, property; declaration)
+    property === nothing &&
+        return Base.invokelatest(DynamicObjects.declaration_node_id, graph, T)
+    Base.invokelatest(DynamicObjects.declaration_node_id, graph, T, property; declaration)
 end
 
 _contribution_tuple(::Nothing) = ()
@@ -518,11 +512,9 @@ work merely for display.
 """
 function application_observations(object,
         descriptor=application_descriptor(object); calls=())
-    isdefined(DynamicObjects, :declaration_observations) || throw(ArgumentError(
-        "application_observations requires DynamicObjects.declaration_observations"))
     graph = _declaration_graph_from_application(descriptor)
     observed = Base.invokelatest(
-        getproperty(DynamicObjects, :declaration_observations), object, graph; calls)
+        DynamicObjects.declaration_observations, object, graph; calls)
     (
         schema=_APPLICATION_OBSERVATIONS_SCHEMA,
         graph=descriptor.root,

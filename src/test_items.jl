@@ -81,22 +81,6 @@ function _stable_test_id(key::AbstractString)
     string(value; base=16, pad=16)
 end
 
-_macro_symbol(x::Symbol) = x
-_macro_symbol(x::GlobalRef) = x.name
-_macro_symbol(x::QuoteNode) = _macro_symbol(x.value)
-function _macro_symbol(x::Expr)
-    x.head == :. || return nothing
-    isempty(x.args) && return nothing
-    _macro_symbol(last(x.args))
-end
-_macro_symbol(_) = nothing
-
-function _is_macrocall(ex, name::Symbol)
-    ex isa Expr || return false
-    ex.head == :macrocall || return false
-    !isempty(ex.args) && _macro_symbol(first(ex.args)) == name
-end
-
 function _testitem_tags(ex::Expr)
     tags = Symbol[]
     for arg in ex.args[4:end-1]

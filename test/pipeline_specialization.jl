@@ -87,7 +87,8 @@ end
               HTMXObjects._execute_operation_fresh, HTMXObjects._with_runtime_job,
               HTMXObjects._bind_operation_context, HTMXObjects._execute_materialization,
               HTMXObjects._materialize_route, HTMXObjects._check_undeclared_params,
-              HTMXObjects._operation_poll_signature, HTMXObjects._operation_grace_fetch)
+              HTMXObjects._operation_poll_signature, HTMXObjects._operation_grace_fetch,
+              HTMXObjects._start_background_operation, HTMXObjects._new_operation_poll_entry)
         sigs = instances(f)
         @test !isempty(sigs)
         @test !any(routed, sigs)

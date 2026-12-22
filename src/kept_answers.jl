@@ -113,7 +113,7 @@ function _keep_part(content)
     sink = _KEPT_PARTS[]
     if sink isa _KeptParts
         _add_kept_part!(sink, content)
-    elseif sink === :requester && _has_requester_messages()
+    elseif sink === :requester
         DynamicObjects.send_to_requester(:htmxo_kept_part, (content, false))
     else
         throw(ArgumentError(_KEPT_OUTSIDE_ROUTE))
@@ -133,7 +133,7 @@ function _add_kept_part!(sink::_KeptParts, content)
         push!(sink.parts, content)
         if stream isa _KeptStream
             _write_kept_block!(stream, text)
-        elseif stream === :requester && _has_requester_messages()
+        elseif stream === :requester
             DynamicObjects.send_to_requester(:htmxo_kept_part, (content, true))
         end
     end

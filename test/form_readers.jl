@@ -107,3 +107,75 @@ end
     @test urlencoded.status == 200
     @test body(urlencoded) == "note=hi fields=bogus_field,note"
 end
+
+# Each `@param` used to parse the whole query and body again: 12 of them read
+# from a request with an 8 MiB upload took 89 ms and 96 MiB (todo `0ksmao2`).
+@testitem "a request is parsed once for all its @params" tags=[:unit] begin
+    using HTMXObjects
+    using HTMXObjects: HTTP, _param_request
+    using HTMXObjects.DynamicObjects: remount
+
+    @htmx struct OnceApp
+        @param a::Int = 0
+        @param b::Int = 0
+        @param tags::Vector{String} = String[]
+        @param untyped = nothing
+        @options pick = (:x, :y)
+        @param pick::Symbol = :x
+        @relevant(extra) = a > 0
+        @param extra::Int = 0
+        @include child = begin
+            @param c::Int = 0
+            @param tags::Vector{String} = String[]
+            @param untyped = nothing
+            @get show() = h.p(c)
+        end
+        @get show() = h.p(a, b)
+    end
+    form(body; target="/show") = HTTP.Request("POST", target,
+        ["Content-Type" => "application/x-www-form-urlencoded"], Vector{UInt8}(body))
+    bound(req) = OnceApp(; __req__=req, __param_request__=_param_request(req))
+    parsed(obj) = getfield(obj.__param_sources__, :parsed)
+
+    app = bound(form("a=1&tags=p&tags=q&pick=y&extra=4&c=7"; target="/show?b=2"))
+    @test parsed(app) === nothing # nothing read yet, so nothing parsed
+    @test app.a == 1
+    first_parse = parsed(app)
+    @test first_parse !== nothing
+    @test (app.b, app.tags, app.untyped, app.pick, app.extra) == (2, ["p", "q"], nothing, :y, 4)
+    @test app.child.c == 7
+    @test parsed(app) === first_parse
+    @test app.child.__param_sources__ === app.__param_sources__
+
+    # The readers share one parse, and none can change what another reads.
+    push!(app.tags, "changed")
+    @test app.child.tags == ["p", "q"]
+
+    json = bound(HTTP.Request("POST", "/show", ["Content-Type" => "application/json"],
+                              Vector{UInt8}("""{"a": 2, "untyped": {"k": [1]}}""")))
+    @test json.a == 2 && json.untyped["k"] == [1]
+    push!(json.untyped["k"], 2)
+    @test json.child.untyped["k"] == [1]
+
+    # A view on another request reads that request, with or without a snapshot.
+    next = form("a=5&tags=z&c=8")
+    for view in (remount(app; __req__=next, __param_request__=_param_request(next)),
+                 remount(app; __req__=next))
+        @test (view.a, view.b, view.tags, view.child.c) == (5, 0, ["z"], 8)
+    end
+    @test (app.a, app.child.c) == (1, 7)
+    bare = remount(app; __req__=nothing, __param_request__=nothing)
+    @test (bare.a, bare.tags, bare.child.c) == (0, String[], 0)
+
+    # A worker has only the snapshot.
+    snapshot = OnceApp(; __param_request__=_param_request(form("a=3&c=9")))
+    @test (snapshot.a, snapshot.child.c) == (3, 9)
+    @test snapshot.child.__param_sources__ === snapshot.__param_sources__
+
+    # A body that nothing reads cannot fail the request.
+    broken = bound(HTTP.Request("POST", "/show", ["Content-Type" => "application/json"],
+                                Vector{UInt8}("not json")))
+    @test broken.child isa Any
+    @test parsed(broken) === nothing
+    @test_throws "Unreadable request body" broken.a
+end

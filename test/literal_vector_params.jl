@@ -61,7 +61,7 @@ end
         """))
         page = h.html(h.head(), h.body(
             h.script(Raw("export function echo(x, n) { return {x, n}; }");
-                id="literal-module", type="application/x-htmxo-module"),
+                id="literal-module", type="text/plain", data_htmxo_browser_module=""),
             h.script(Raw(JSON.json(binding)); id="literal-binding", type="application/json"),
             h.div(h.div(; class="htmxo-browser-view", data_htmxo_variant="{}");
                 id="literal-region", data_htmxo_browser="literal-binding"),

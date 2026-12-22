@@ -71,13 +71,13 @@ end
     using HTMXObjects, HTTP
     import HTMXObjects as O
 
-    for (resolve, obj) in ((O._resolve_response, (;)), (O._resolve_response_nested, Any[]))
+    for page_chain in (Any[(;)], Any[])
         mktempdir() do record_dir
             function recorded(name, value)
                 path = "/" * name
                 req = HTTP.Request("GET", path, ["Accept" => "text/markdown"])
                 response = O.with_audience(:private) do
-                    resolve(obj, req, value; record_dir, save_path=path)
+                    O._resolve_response(page_chain, req, value; record_dir, save_path=path)
                 end
                 @test response.status == 200
                 body = String(O._response_bytes(response))
@@ -88,6 +88,29 @@ end
             @test recorded("data", [1 2; 3 4]) == ("[1 2; 3 4]", "[1 2; 3 4]")
             mixed = Any["lead ", O.private("secret"; public="safe", mark=false), h.form("hidden")]
             @test recorded("mixed", mixed) == ("lead secret", "lead safe")
+        end
+    end
+end
+
+# An `?error` read is saved under the page's own path. An included object's
+# route used to save the filtered answer there, or nothing without errors.
+@testitem "an ?error read records the whole page, at the root and in an include" tags=[:unit] begin
+    using HTMXObjects, HTTP
+
+    @htmx struct ErrorRecordingApp
+        __page__(content) = h.main(content)
+        @get top() = h.p("whole top page")
+        @include part = begin
+            @get nested() = h.p("whole nested page")
+        end
+    end
+    mktempdir() do record_dir
+        route!(ErrorRecordingApp(); record_dir)
+        for (path, text) in ("/top" => "whole top page", "/part/nested" => "whole nested page")
+            response = dispatch(:GET, path * "?error")
+            @test String(HTMXObjects._response_bytes(response)) == "(no errors)"
+            saved = read(joinpath(record_dir, lstrip(path, '/') * ".html"), String)
+            @test contains(saved, "<main>") && contains(saved, text)
         end
     end
 end

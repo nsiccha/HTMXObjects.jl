@@ -3332,6 +3332,19 @@ end
         RootT(; __req__=HTTP.Request("GET", "/?fit_key=stale")))
     @test_throws ArgumentError _provide_root(stale, JobScopedApp, unbound_context)
 
+    # A scoped root DynamicObjects cannot remount is refused with that reason.
+    foreign = RootProvider((_RootT, _context) -> Ref(1); scope=:job, key=job_key)
+    err = try
+        _provide_root(foreign, Base.RefValue{Int},
+                      _operation_context(foreign, unbound_req, "", :http))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test contains(err.msg, "does not carry the current request")
+    @test contains(err.msg, "could not remount it: remount:")
+
 end
 
 @testitem "a detached @include child refuses to render a form it cannot fill" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit, :semantic] begin
@@ -5859,15 +5872,11 @@ end
         @test lenient(s) == String(HTTP.URIs.unescapeuri(s))
     end
     # A `%` that is not a valid escape is the literal character, not a throw.
-    # `unescapeuri` raises on every one of these — `ArgumentError` on a non-hex
-    # digit, `EOFError` on a truncated escape at the end of the string.
-    for s in ("%zz", "%2z", "50%off", "x = y % I + 1")
+    # `unescapeuri` raises on every one of these; for a truncated escape at the
+    # end of the string, `EOFError` in older URIs releases, `ArgumentError` since.
+    for s in ("%zz", "%2z", "50%off", "x = y % I + 1", "100%", "%", "%2", "%%", "a%")
         @test lenient(s) == s
-        @test_throws ArgumentError HTTP.URIs.unescapeuri(s)
-    end
-    for s in ("100%", "%", "%2", "%%", "a%")
-        @test lenient(s) == s
-        @test_throws EOFError HTTP.URIs.unescapeuri(s)
+        @test_throws Union{ArgumentError,EOFError} HTTP.URIs.unescapeuri(s)
     end
     # …and that reaches the parameter sources, so a bare `%` is a value.
     @test queryparams(HTTP.Request("GET", "/s?q=50%&n=1"))["q"] == "50%"
@@ -6889,6 +6898,33 @@ end
     app = ParamBlockApp(; __req__=req)
     @test app.a == 1
     @test app.b == "x"
+end
+
+# Both used to drop such a line without a word: the property did not exist.
+@testitem "@param and @header — a documented block line declares, an unreadable one is refused" tags=[:unit] begin
+    using HTMXObjects, HTTP
+    @htmx struct DocumentedBlockApp
+        @param begin
+            "How many rows the table shows."
+            rows::Int = 10
+            order = "name"
+        end
+        @header begin
+            "Who asks."
+            x_agent::String = "nobody"
+        end
+        @get index() = "$rows $order $x_agent"
+    end
+    app = DocumentedBlockApp(; __req__=HTTP.Request("GET", "/?rows=3", ["X-Agent" => "a"]))
+    @test (app.rows, app.order, app.x_agent) == (3, "name", "a")
+    @test HTMXObjects._param_names(DocumentedBlockApp) == (:rows, :order)
+    doc(name) = string(HTMXObjects.DynamicObjects.metafirst(DocumentedBlockApp, name).doc)
+    @test occursin("How many rows the table shows.", doc(:rows))
+    @test occursin("Who asks.", doc(:x_agent))
+    @test_throws "`@param` cannot read `x[1] = 2`" HTMXObjects._convert_params!(
+        Meta.parse("struct A; @param x[1] = 2; end"))
+    @test_throws "`@header` cannot read `(a, b::Int)`" HTMXObjects._convert_headers!(
+        Meta.parse("struct A; @header a, b::Int; end"))
 end
 
 @testitem "@param — required throws on miss" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
