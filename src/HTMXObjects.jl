@@ -19691,6 +19691,42 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
     )
 end
 
+# Start a route's computation in the background, placed as `start` says.
+Base.@nospecializeinfer _start_background_operation(@nospecialize(descriptor),
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs,
+        start::_OperationStart, @nospecialize(parent_progress)) =
+    _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
+                             fetch=_operation_background_fetch(start), start,
+                             parent_progress,
+                             declared_fresh=_operation_declared_fresh(descriptor))
+
+# The entry that polls of the started operation resume, under a token of its
+# own. Its `prop`, `keys` and `call_kwargs` are where the operation's progress
+# is read (`_operation_poll_source`).
+Base.@nospecializeinfer function _new_operation_poll_entry(policy::OperationPolicy,
+        @nospecialize(target), name, @nospecialize(verb_inst), idx_vals, kw_pairs, req,
+        @nospecialize(started), @nospecialize(prop), @nospecialize(keys),
+        @nospecialize(call_kwargs), @nospecialize(error_obj), queued::Bool,
+        @nospecialize(job))
+    now = _operation_poll_now()
+    signature = _operation_poll_signature(
+        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
+    entry = _OperationPollEntry(
+        _new_operation_poll_token(), signature,
+        _operation_poll_source(started, prop, keys, call_kwargs)..., started,
+        error_obj, req, now, now, job)
+    entry.stall_after = _operation_stall_after(policy, queued)
+    entry
+end
+
+# The answer that polls `entry`'s operation through `transport`.
+function _operation_poll_answer(req, entry::_OperationPollEntry, transport)
+    entry.poll_url = transport.poll_url
+    _operation_page_runtime(req, _operation_polling(
+        Base.Fix1(_finish_operation_poll, entry.token),
+        entry.started, entry.prop, entry.keys, entry.call_kwargs, transport))
+end
+
 Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPolicy,
         @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
         idx_vals, kw_pairs, req, prefix, token, entry)
@@ -19728,10 +19764,7 @@ Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPoli
         stalled=_operation_stall(entry, age, descriptor, name, verb_inst, req,
                                  prefix),
     )
-    entry.poll_url = transport.poll_url
-    _operation_page_runtime(req, _operation_polling(
-        Base.Fix1(_finish_operation_poll, token),
-        entry.started, entry.prop, entry.keys, entry.call_kwargs, transport))
+    _operation_poll_answer(req, entry, transport)
 end
 
 # A Markdown or `?error` read of a retained operation's poll URL
@@ -19790,23 +19823,11 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
         idx_vals, kw_pairs, req, prefix, @nospecialize(prop), @nospecialize(keys),
         @nospecialize(call_kwargs), @nospecialize(parent_progress), queued::Bool,
         @nospecialize(job))
-    start = _operation_start(req, queued)
-    started = _execute_materialization(target, name, verb_inst, idx_vals,
-                                       kw_pairs;
-                                       fetch=_operation_background_fetch(start),
-                                       start, parent_progress=parent_progress,
-                                       declared_fresh=
-                                           _operation_declared_fresh(descriptor))
-    prop, keys, call_kwargs =
-        _operation_poll_source(started, prop, keys, call_kwargs)
-    token = _new_operation_poll_token()
-    now = _operation_poll_now()
-    signature = _operation_poll_signature(
-        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-    entry = _OperationPollEntry(
-        token, signature, prop, keys, call_kwargs, started,
-        target.leaf, req, now, now, job)
-    entry.stall_after = _operation_stall_after(policy, queued)
+    started = _start_background_operation(descriptor, target, name, verb_inst,
+        idx_vals, kw_pairs, _operation_start(req, queued), parent_progress)
+    entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
+        kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
+    token = entry.token
     page_load_id = _operation_page_load_id(req)
     replace_page_load =
         !_operation_treebars_keep(policy) && !isnothing(page_load_id)
@@ -19821,10 +19842,7 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
                  replace_page_load,
                  grace_period=0.0,
                  retain=true, queued)
-    entry.poll_url = transport.poll_url
-    _operation_page_runtime(req, _operation_polling(
-        Base.Fix1(_finish_operation_poll, token),
-        started, prop, keys, call_kwargs, transport))
+    _operation_poll_answer(req, entry, transport)
 end
 
 Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
@@ -19929,30 +19947,19 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         # starting a second compute. The shell therefore never waits for a
         # slow operation, but the operation always starts at most once.
         started = isnothing(preloaded) ?
-            _execute_materialization(target, name, verb_inst, idx_vals,
-                                     kw_pairs;
-                                     fetch=_operation_background_fetch(start),
-                                     start, parent_progress=parent_progress,
-                                     declared_fresh=
-                                         _operation_declared_fresh(descriptor)) :
+            _start_background_operation(descriptor, target, name, verb_inst,
+                idx_vals, kw_pairs, start, parent_progress) :
             preloaded.started
         fast = _operation_grace_fetch(_resolve_operation_value, started,
                                       _operation_grace_period(policy, req))
         fast.ready && return fast.value
-        prop, keys, call_kwargs =
-            _operation_poll_source(started, prop, keys, call_kwargs)
-        token = _new_operation_poll_token()
-        now = _operation_poll_now()
-        signature = _operation_poll_signature(
-            target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-        entry = _OperationPollEntry(
-            token, signature, prop, keys, call_kwargs, started,
-            error_obj, req, now, now, job)
-        entry.stall_after = _operation_stall_after(policy, queued)
+        entry = _new_operation_poll_entry(policy, target, name, verb_inst,
+            idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
+            queued, job)
         _retain_operation!(entry, descriptor, name; track=queued)
         return _operation_page_load(
             req, prefix; replace_terminal=!_operation_treebars_keep(policy),
-            poll_token=token)
+            poll_token=entry.token)
     end
 
     # Decide the transport BEFORE starting the work, and start it the way that
@@ -19966,15 +19973,12 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
     # queue, however the request is answered: a blocking transport starts it
     # there too and waits for it on the request's task.
     started = if isnothing(preloaded)
-        background = mode === :polling || queued
-        value = _execute_materialization(target, name, verb_inst, idx_vals,
-                                 kw_pairs;
-                                 fetch=background ?
-                                       _operation_background_fetch(start) :
-                                       Base.fetch,
-                                 start, parent_progress=parent_progress,
-                                 declared_fresh=
-                                     _operation_declared_fresh(descriptor))
+        value = mode === :polling || queued ?
+            _start_background_operation(descriptor, target, name, verb_inst,
+                idx_vals, kw_pairs, start, parent_progress) :
+            _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
+                start, parent_progress,
+                declared_fresh=_operation_declared_fresh(descriptor))
         mode === :polling ? value : _resolve_operation_value(value)
     else
         # A blocking transport answers the value, as a blocking start would.
@@ -19982,29 +19986,19 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             _resolve_operation_value(preloaded.started)
     end
     if mode === :polling
-        prop, keys, call_kwargs =
-            _operation_poll_source(started, prop, keys, call_kwargs)
-        token = _new_operation_poll_token()
-        now = _operation_poll_now()
-        signature = _operation_poll_signature(
-            target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-        entry = _OperationPollEntry(
-            token, signature, prop, keys, call_kwargs, started,
-            error_obj, req, now, now, job)
-        entry.stall_after = _operation_stall_after(policy, queued)
+        entry = _new_operation_poll_entry(policy, target, name, verb_inst,
+            idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
+            queued, job)
         page_load_id = _operation_page_load_id(req)
         transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                     poll_url=_operation_poll_url(req, token, prefix, verb_inst),
+                     poll_url=_operation_poll_url(req, entry.token, prefix, verb_inst),
                      settle_bare=true,
                      page_load_id,
                      replace_page_load=false,
                      grace_period=_operation_grace_period(policy, req),
                      retain=true, queued)
-        entry.poll_url = transport.poll_url
-        value = _operation_page_runtime(req, _operation_polling(
-            Base.Fix1(_finish_operation_poll, token),
-            started, prop, keys, call_kwargs, transport))
-        return _cache_mutation_terminal!(entry, value)
+        return _cache_mutation_terminal!(entry,
+            _operation_poll_answer(req, entry, transport))
     end
     if _operation_poll_request(req) && !_operation_blocking_override(req)
         # A poll-marked request that landed on `:blocking` (the descriptor
@@ -20053,23 +20047,13 @@ Base.@nospecializeinfer function _prestart_execution(policy::OperationPolicy,
         idx_vals, kw_pairs, req, slot::Base.RefValue, @nospecialize(prop),
         @nospecialize(keys), @nospecialize(call_kwargs), queued::Bool,
         @nospecialize(job))
-    start = _operation_start(req, queued)
-    started = _execute_materialization(target, name, verb_inst, idx_vals,
-        kw_pairs; fetch=_operation_background_fetch(start), start,
-        declared_fresh=_operation_declared_fresh(descriptor))
-    prop, keys, call_kwargs =
-        _operation_poll_source(started, prop, keys, call_kwargs)
-    token = _new_operation_poll_token()
-    now = _operation_poll_now()
-    signature = _operation_poll_signature(
-        target, typeof(target.leaf), name, verb_inst, idx_vals, kw_pairs)
-    entry = _OperationPollEntry(
-        token, signature, prop, keys, call_kwargs, started,
-        target.leaf, req, now, now, job)
-    entry.stall_after = _operation_stall_after(policy, queued)
+    started = _start_background_operation(descriptor, target, name, verb_inst,
+        idx_vals, kw_pairs, _operation_start(req, queued), nothing)
+    entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
+        kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
     entry.prestarted = true
     _retain_operation!(entry, descriptor, name; track=queued)
-    slot[] = token
+    slot[] = entry.token
     nothing
 end
 
