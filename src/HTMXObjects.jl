@@ -1833,7 +1833,7 @@ end
 _param_request(::Nothing) = nothing
 function _param_request(req::HTTP.Request)
     ct = HTTP.header(req, "Content-Type", "")
-    has_params = !(req.method in _queryparams_verbs) &&
+    has_params = !_reads_query_only(req.method) &&
         (isempty(ct) || occursin("application/x-www-form-urlencoded", lowercase(ct)) ||
          occursin("multipart/form-data", lowercase(ct)) || _json_content_type(ct))
     _ParamRequest(req.method, HTTP.URI(req.target).query, ct,
@@ -3542,13 +3542,12 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
                                                    $(QuoteNode(bound)))))
     end
 
-    # Source selection is fixed at codegen time: GET/DELETE/WEBSOCKET/SSE pull
-    # from queryparams, the rest from bodyparams (with queryparams fallback).
+    # Source selection is fixed at codegen time (`_reads_query_only`), so the
+    # generated method infers its verb's sources concretely.
     # bodyparams routes by Content-Type: urlencoded → formparams (multi-value
     # preserved, repeated `image=a&image=b` → `Vector{String}`), multipart →
     # multipartparams (file fields → `Upload`, text fields → `String`).
-    _is_query_verb = verb_short in (:GET, :DELETE, :WEBSOCKET, :SSE)
-
+    #
     # …and the sources are computed ONLY when the route declares kwargs to bind.
     # A route with no kwargs (`@post stalecheck()`) has nothing to look them up
     # for, so reading and parsing the request body for it is pure waste — and,
@@ -3560,16 +3559,9 @@ function _generate_extract_args(type_name, prop_name, verb, pos_params, kw_param
     # omitting these assignments is unobservable for every other route shape.
     _src_expr = if isempty(kw_stmts)
         quote end
-    elseif _is_query_verb
-        quote
-            __src__ = $(_binding_queryparams)(__req__)
-            __fallback__ = nothing
-        end
     else
-        quote
-            __src__ = $(_binding_params)($(bodyparams)(__req__))
-            __fallback__ = $(_binding_queryparams)(__req__)
-        end
+        _sources = _reads_query_only(verb_short) ? _query_param_sources : _body_param_sources
+        :((__src__, __fallback__) = $(_sources)(__req__))
     end
 
     _M = @__MODULE__
@@ -12283,8 +12275,15 @@ function _convert_json_param(raw, T)
     end
 end
 
-# Determine whether kwargs come from queryparams (GET/DELETE) or bodyparams (POST/PUT/PATCH).
-const _queryparams_verbs = Set(["GET", "DELETE"])
+# GET, DELETE and the stream upgrades carry their parameters in the query
+# string; every other verb carries them in its body, with the query string
+# behind it. The generated extractors, `@param`, reflection and the generated
+# forms all ask here.
+const _QUERY_ONLY_VERBS = ("GET", "DELETE", "WEBSOCKET", "SSE")
+_reads_query_only(verb::AbstractString) = verb in _QUERY_ONLY_VERBS
+_reads_query_only(verb::Symbol) = _reads_query_only(String(verb))
+_reads_query_only(::Verb{V}) where {V} = _reads_query_only(V)
+
 # Decode the explicit collection protocol only when binding parameters. Raw
 # readers keep their wire values, and speculative form parsing stays lenient.
 const _EMPTY_VECTOR_PARAM = "__htmxo_empty"
@@ -12305,9 +12304,26 @@ function _binding_params(src::AbstractDict)
     result
 end
 _binding_queryparams(req) = _binding_params(queryparams(req))
-function _kwargs_source(req, method)
-    method in _queryparams_verbs && return _binding_queryparams(req)
-    _binding_params(bodyparams(req))
+
+# `(source, fallback)`: where a request's route looks a parameter up, and what
+# stands behind it (`nothing` when nothing does). Every call parses the
+# request, so a caller that reads several names asks once.
+_query_param_sources(req) = (_binding_queryparams(req), nothing)
+_body_param_sources(req) = (_binding_params(bodyparams(req)), _binding_queryparams(req))
+_param_sources(req) =
+    _reads_query_only(req.method) ? _query_param_sources(req) : _body_param_sources(req)
+
+# The same for a caller that may read no name at all: parsed at the first read,
+# so a body nothing reads cannot fail the request. `nothing` without a request.
+mutable struct _LazyParamSources
+    const request::Union{Nothing,HTTP.Request}
+    parsed::Any
+end
+_LazyParamSources(request) = _LazyParamSources(request, nothing)
+function _param_sources(lazy::_LazyParamSources)
+    lazy.request === nothing && return nothing
+    lazy.parsed === nothing && (lazy.parsed = _param_sources(lazy.request))
+    lazy.parsed
 end
 
 # Sentinel for "no default provided" / "key was absent". Distinguishes required
@@ -12459,9 +12475,6 @@ _framework_param_name(key::AbstractString) = _reserved_param_name(key) || key ==
 _page_load_request(req::HTTP.Request) =
     req.method == "GET" && _operation_rich_page_request(req)
 
-_reads_query_only(::Union{Verb{:GET},Verb{:DELETE},Verb{:WEBSOCKET},Verb{:SSE}}) = true
-_reads_query_only(::Verb) = false
-
 # The parameter names a request submits where its route reads them: the query
 # string, and for POST/PUT/PATCH also the body when it is a form or JSON object.
 # A body says so with its Content-Type; a body without one is a
@@ -12586,12 +12599,27 @@ function _check_number_domain(declared, value, name)
     value
 end
 
+# The values a list of option records admits: each it does not disable.
+_enabled_option_values(options) =
+    Any[option.value for option in options if !get(option, :disabled, false)]
+
+# Refuse the first of `values` the option records do not admit. The set answers
+# an admitted value without scanning the options for each of a multiple
+# selection; the scan decides for a value type with `==` but no `hash`.
+function _check_option_values(name, values, options)
+    allowed = _enabled_option_values(options)
+    admitted = Set(allowed)
+    for value in values
+        value in admitted || any(isequal(value), allowed) ||
+            throw(InvalidDomainValue(Symbol(name), value, allowed))
+    end
+end
+
 function _convert_option_param(options, val::Union{AbstractString,AbstractVector}, name, T)
     declared = _declared_param_domain(options, name)
     records = _declared_param_records(declared)
     records === nothing && return _check_number_domain(declared, _convert_submitted(val, T, name), name)
-    allowed = Any[option.value for option in records
-                  if !get(option, :disabled, false)]
+    allowed = _enabled_option_values(records)
     by_wire = Dict{String,Any}()
     for candidate in allowed
         # Preserve the first match, as the scalar lookup does, and build the
@@ -12653,19 +12681,22 @@ function _lookup_option_param(options, src::_JSONParams, fallback, name, T)
     end
     converted = _lookup_param(src, nothing, name, T)
     if records !== nothing
-        allowed = Any[option.value for option in records if !get(option, :disabled, false)]
         # A vector declaration selects each of its elements from the domain.
         selected = _json_vector_type(T) !== nothing && converted isa AbstractVector ?
             converted : (converted,)
-        for x in selected
-            any(candidate -> isequal(candidate, x), allowed) ||
-                throw(InvalidDomainValue(Symbol(name), x, allowed))
-        end
+        _check_option_values(name, selected, records)
     else
         _check_number_domain(declared, converted, name)
     end
     converted
 end
+
+# `name` looked up as `obj` declares it: in its `@options` domain when it has
+# one, else by its type alone.
+_lookup_declared_param(obj, src, fallback, name, T) =
+    Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), name) ?
+        _lookup_option_param(getproperty(obj, :__options__), src, fallback, name, T) :
+        _lookup_param(src, fallback, name, T)
 
 """
     _extract_param(req, name, T, default=_NO_DEFAULT) -> value
@@ -12680,17 +12711,13 @@ Throws `MissingRequiredParam(name)` if no default was supplied.
 `T` may be `nothing` for untyped params, retaining the parsed value.
 """
 function _extract_param(req, name, T, default=_NO_DEFAULT)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
+    src, fallback = _param_sources(req)
     v = _lookup_param(src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
 function _extract_option_param(options, req::Union{HTTP.Request,_ParamRequest}, name, T,
         default=_NO_DEFAULT)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
+    src, fallback = _param_sources(req)
     v = _lookup_option_param(options, src, fallback, name, T)
     _resolve_extracted(v, default, name)
 end
@@ -12884,9 +12911,7 @@ end
 # as it answers each, or the declaration's defaults.
 function _extract_records_param(obj, req, name::Symbol, _T, declared::Records)
     req === nothing && return _default_records(obj, name, declared)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
+    src, fallback = _param_sources(req)
     vector_fields = Set{String}()
     for field in declared.fields
         info = _reflect_local_param(typeof(obj), field)
@@ -13024,10 +13049,8 @@ end
 _request_param_pairs(::Nothing) = Pair{String,String}[]
 function _request_param_pairs(req::Union{HTTP.Request,_ParamRequest})
     pairs = Pair{String,String}[]
-    source = Dict{String,Any}(_binding_queryparams(req))
-    if !(req.method in _queryparams_verbs)
-        merge!(source, _binding_params(bodyparams(req)))
-    end
+    src, fallback = _param_sources(req)
+    source = fallback === nothing ? src : merge!(Dict{String,Any}(fallback), src)
     for (key, value) in source
         if value isa AbstractString ||
                 (value isa AbstractVector && all(v -> v isa AbstractString, value))
@@ -16574,7 +16597,7 @@ function _print_req_meta(io, req::HTTP.Request)
             (:swap_target, hx_target(req)))
         isempty(value) || _print_log_field(io, key, value)
     end
-    req.method in _queryparams_verbs || _print_log_field(io, :body_params, _body_param_names(req))
+    _reads_query_only(req.method) || _print_log_field(io, :body_params, _body_param_names(req))
 end
 _print_req_meta(args...) = nothing
 
@@ -17445,18 +17468,9 @@ _operation_context_inputs(descriptor) = descriptor === nothing ? NamedTuple[] :
     [input for input in get(descriptor, :inputs, NamedTuple[])
      if get(input, :kind, nothing) === :context && !_execution_configuration(input)]
 
-function _operation_context_value(obj, req::HTTP.Request, input, fallback_value)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    name = input.name
-    T = get(input, :type, nothing)
-    submitted = if Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), name)
-        _lookup_option_param(getproperty(obj, :__options__), src, fallback,
-                             name, T)
-    else
-        _lookup_param(src, fallback, name, T)
-    end
+function _operation_context_value(obj, sources::_LazyParamSources, input, fallback_value)
+    submitted = _lookup_declared_param(obj, _param_sources(sources)..., input.name,
+                                       get(input, :type, nothing))
     submitted === _NO_DEFAULT ? fallback_value : submitted
 end
 
@@ -17508,6 +17522,7 @@ Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
     overrides = Dict{Int,Vector{Pair{Symbol,Any}}}()
     values = Dict{Symbol,Any}()
     sources = Dict{Symbol,Tuple{Int,Any,Any}}()
+    submitted = _LazyParamSources(req)
     for input in inputs
         source = get(input, :source, nothing)
         source isa NamedTuple || throw(ArgumentError(
@@ -17515,7 +17530,7 @@ Base.@nospecializeinfer function _bind_operation_context(@nospecialize(target),
         index = _operation_source_index(objects, source)
         source_obj = objects[index]
         current = getproperty(source_obj, source.property)
-        value = _operation_context_value(source_obj, req, input, current)
+        value = _operation_context_value(source_obj, submitted, input, current)
         values[input.name] = value
         sources[input.name] = (index, source_obj, input)
         isequal(value, current) && continue
@@ -17662,12 +17677,9 @@ function _validate_input_domain!(@nospecialize(obj), @nospecialize(T), @nospecia
         end
         return
     end
-    options = get(domain, :options, NamedTuple[])
-    allowed = [option.value for option in options if !get(option, :disabled, false)]
-    for submitted in _submitted_domain_values(value, get(domain, :multiple, false))
-        any(candidate -> isequal(candidate, submitted), allowed) ||
-            throw(InvalidDomainValue(input.name, submitted, allowed))
-    end
+    _check_option_values(input.name,
+        _submitted_domain_values(value, get(domain, :multiple, false)),
+        get(domain, :options, NamedTuple[]))
 end
 
 function _validate_operation_domains!(@nospecialize(obj), @nospecialize(T), name::Symbol, verb::Symbol,
@@ -21445,9 +21457,8 @@ function _reflect_resolve_type(mod, ty)
     try DynamicObjects.resolve_annotation(mod, ty) catch; nothing end
 end
 
-# Source bucket for request-parsed params by HTTP method — mirrors the
-# query-vs-body split in `_generate_extract_args` / `_kwargs_source`.
-_reflect_kw_source(method) = method in ("GET", "DELETE", "WEBSOCKET", "SSE") ? :query : :body
+# Where a route's request parameters are read, as reflection names it.
+_reflect_kw_source(verb) = _reads_query_only(verb) ? :query : :body
 
 # Split a route's call signature into (path_params, kwargs) via DO's
 # `property_signature(info, mod)` — the canonical AST→structured parser
@@ -22651,7 +22662,7 @@ function _semantic_context_param(@nospecialize(input), verb::Symbol)
     description = source_descriptor === nothing ? nothing :
                   get(source_descriptor, :description, nothing)
     (name=input.name,
-     source=_reflect_kw_source(string(verb)),
+     source=_reflect_kw_source(verb),
      type=get(input, :type, nothing),
      required=get(input, :required, true),
      default=get(input, :default, nothing),
@@ -37697,16 +37708,13 @@ function _semantic_lookup_value(src, fallback, param)
     _lookup_param(src, fallback, param.name, param.type)
 end
 
-function _semantic_request_value(obj, param)
-    req = _req_of(obj)
+function _semantic_request_value(submitted::_LazyParamSources, param)
+    sources = _param_sources(submitted)
     # `operation_form` is also called outside a request (docs, gallery, a
     # hand-built object in a test). With no request there is simply nothing to
     # prefill here; `_semantic_form_values` next resolves mounted object context
     # and then falls through to the descriptor default.
-    req === nothing && return _NO_DEFAULT
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    _semantic_lookup_value(src, fallback, param)
+    sources === nothing ? _NO_DEFAULT : _semantic_lookup_value(sources..., param)
 end
 
 function _semantic_object_value(obj, param)
@@ -37831,20 +37839,19 @@ _computed_default(param) = !param.required && param.default isa Union{Expr,Symbo
 
 # Whether the request names this input. An explicit empty collection counts as
 # supplied, while a scalar blank takes its default, as `_lookup_param` reads it.
-function _semantic_request_names(obj, name, T)
-    req = _req_of(obj)
-    req isa HTTP.Request || return false
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    _submitted_raw(src, fallback, name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
+function _semantic_request_names(submitted::_LazyParamSources, name, T)
+    sources = _param_sources(submitted)
+    sources !== nothing &&
+        _submitted_raw(sources..., name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
 # Whether `param`'s control follows its computed default: a request `@param`
 # (an operation argument's default is no property) the request does not name.
-_semantic_follows_default(obj, param) = (_computed_default(param) || haskey(param, :resets)) &&
+_semantic_follows_default(obj, param, submitted::_LazyParamSources) =
+    (_computed_default(param) || haskey(param, :resets)) &&
     !_semantic_fixed_context(param) &&
     _param_declaring_object(obj, param.name) !== nothing &&
-    !_semantic_request_names(obj, param.name, param.type)
+    !_semantic_request_names(submitted, param.name, param.type)
 
 function _with_resets(obj, param)
     source = _param_declaring_object(obj, param.name)
@@ -38086,9 +38093,10 @@ function _semantic_form_values(obj, route, provided)
     values = _semantic_values(provided)
     follows = Set{Symbol}()
     values[_SEMANTIC_FOLLOWS] = follows
+    submitted = _LazyParamSources(_req_of(obj))
     for param in route.params
         haskey(values, param.name) && continue
-        if _semantic_follows_default(obj, param)
+        if _semantic_follows_default(obj, param, submitted)
             push!(follows, param.name)
             value = _computed_default_value(obj, param)
             value === _NO_DEFAULT || (values[param.name] = value)
@@ -38102,7 +38110,7 @@ function _semantic_form_values(obj, route, provided)
             end
         end
         if get(param, :kind, nothing) === nothing && param.source !== :path
-            request_value = _semantic_request_value(obj, param)
+            request_value = _semantic_request_value(submitted, param)
             if request_value !== _NO_DEFAULT
                 values[param.name] = request_value
                 continue
@@ -39439,11 +39447,11 @@ function _semantic_runtime_route(obj, route, param_cache=nothing)
                 continue
             end
             if local_info === nothing
-                push!(params, (name=name, source=_reflect_kw_source(string(route.verb)),
+                push!(params, (name=name, source=_reflect_kw_source(route.verb),
                                type=nothing, required=false, default=nothing,
                                doc=nothing, inherited=true, kind=nothing, domain=nothing))
             else
-                param = (name=name, source=_reflect_kw_source(string(route.verb)),
+                param = (name=name, source=_reflect_kw_source(route.verb),
                          type=local_info.type, required=local_info.required,
                          default=local_info.default, doc=local_info.doc,
                          inherited=true, kind=nothing, domain=nothing)
@@ -39758,11 +39766,8 @@ _semantic_context_refreshable(route, param) =
     !isnothing(_semantic_param_dependencies(param)) &&
     !isnothing(_semantic_refresh_carrier_rank(route.verb))
 
-function _operation_form_setting(req, name, default=nothing)
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
-    value = _lookup_param(src, fallback, name, String)
+function _operation_form_setting(sources::Tuple, name, default=nothing)
+    value = _lookup_param(sources..., name, String)
     value === _NO_DEFAULT ? default : value
 end
 
@@ -39770,14 +39775,12 @@ _semantic_context_names(value::AbstractString) =
     Set(Symbol(name) for name in split(value, ',') if !isempty(name))
 _semantic_context_names(values) = Set(Symbol.(collect(values)))
 
-function _operation_refresh_values(req, route, base::Int, n_params::Int)
+function _operation_refresh_values(req, route, base::Int, n_params::Int,
+        sources=_param_sources(req))
     values = Dict{Symbol,Any}()
     idx_vals = Any[]
     parts = split(split(req.target, "?")[1], "/", keepempty=false)
     path_index = 0
-    method = req.method
-    src = _kwargs_source(req, method)
-    fallback = method in _queryparams_verbs ? nothing : _binding_queryparams(req)
     for param in route.params
         if param.source === :path
             path_index += 1
@@ -39787,7 +39790,7 @@ function _operation_refresh_values(req, route, base::Int, n_params::Int)
             values[param.name] = value
             push!(idx_vals, value)
         else
-            value = _semantic_lookup_value(src, fallback, param)
+            value = _semantic_lookup_value(sources..., param)
             if value !== _NO_DEFAULT
                 values[param.name] = value
             elseif !param.required && !_computed_default(param) && !haskey(param, :resets)
@@ -39804,30 +39807,33 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         req::HTTP.Request, base::Int, n_params::Int)
     route = _operation_route(LeafT, name, _verb_symbol(verb_inst))
     route = _semantic_runtime_route(target.leaf, route)
-    shared_context = _semantic_context_names(
-        _operation_form_setting(req, :__htmxo_shared_context, ""))
-    lifted_setting = _operation_form_setting(req, :__htmxo_lifted)
+    sources = _param_sources(req)
+    setting(name, default=nothing) = _operation_form_setting(sources, name, default)
+    query = something(last(sources), first(sources))
+    marked(name) = _operation_poll_marker(get(query, name, nothing))
+    shared_context = _semantic_context_names(setting(:__htmxo_shared_context, ""))
+    lifted_setting = setting(:__htmxo_lifted)
     lifted = isnothing(lifted_setting) ? nothing : _semantic_context_names(lifted_setting)
     # The page lifted these `@param`s into visible controls; so does the
     # refresh, so it re-renders the controls the page showed.
     route = _semantic_lift_params(target.leaf, route, shared_context)
     isnothing(lifted) || (route = _semantic_tabs_route(target.leaf,
         _without_record_fields(target.leaf, route), shared_context, lifted))
-    extracted = _operation_refresh_values(req, route, base, n_params)
+    extracted = _operation_refresh_values(req, route, base, n_params, sources)
     # The operation context retains the external path through stripping proxies.
     request_path = target.context.route
-    target_id = _operation_form_setting(req, :__htmxo_target_id)
-    swap = _operation_form_setting(req, :__htmxo_swap, "innerHTML")
-    submit = _operation_form_setting(req, :__htmxo_submit, "Run")
-    form_class = _operation_form_setting(req, :__htmxo_form_class, "")
-    radio_max = parse(Int, _operation_form_setting(req, :__htmxo_radio_max, string(_RADIO_MAX)))
-    navigate = _operation_form_setting(req, :__htmxo_navigate, "false") == "true"
-    presentation = Symbol(_operation_form_setting(req, :__htmxo_presentation, "auto"))
-    live = _operation_form_setting(req, :__htmxo_live, "0") == "1"
-    context_selector = _operation_form_setting(req, :__htmxo_context_selector)
-    sections = _input_sections_unwire(_operation_form_setting(req, :__htmxo_sections))
-    controls_only = _operation_poll_marker(get(queryparams(req), "__htmxo_controls", nothing))
-    context_control = _operation_form_setting(req, :__htmxo_context_control)
+    target_id = setting(:__htmxo_target_id)
+    swap = setting(:__htmxo_swap, "innerHTML")
+    submit = setting(:__htmxo_submit, "Run")
+    form_class = setting(:__htmxo_form_class, "")
+    radio_max = parse(Int, setting(:__htmxo_radio_max, string(_RADIO_MAX)))
+    navigate = setting(:__htmxo_navigate, "false") == "true"
+    presentation = Symbol(setting(:__htmxo_presentation, "auto"))
+    live = setting(:__htmxo_live, "0") == "1"
+    context_selector = setting(:__htmxo_context_selector)
+    sections = _input_sections_unwire(setting(:__htmxo_sections))
+    controls_only = marked("__htmxo_controls")
+    context_control = setting(:__htmxo_context_control)
     value = if !isnothing(context_control)
         # One control of a `semantic_app` shared context group, re-resolved
         # through this operation, which carries it (`_semantic_context_control`).
@@ -39837,15 +39843,15 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         isnothing(index) && throw(ArgumentError(
             "$(LeafT).$(name) carries no shared context input $(repr(name)) to refresh"))
         param = route.params[index]
-        if _operation_poll_marker(get(queryparams(req), "__htmxo_help", nothing))
+        if marked("__htmxo_help")
             _, doc_help = _doc_label_help(param.doc)
             h.span(_help_nodes(_param_help(target.leaf, param, doc_help))...)
         else
             current = _semantic_form_values(target.leaf, route, extracted.values)
             _semantic_context_control(target.leaf, route, param, current,
                                       request_path, shared_context; radio_max, live,
-                                      placed=_operation_form_setting(req, :__htmxo_placed),
-                                      heading=_operation_form_setting(req, :__htmxo_heading))
+                                      placed=setting(:__htmxo_placed),
+                                      heading=setting(:__htmxo_heading))
         end
     elseif controls_only
         current = _semantic_form_values(target.leaf, route, extracted.values)
@@ -40134,7 +40140,7 @@ function operation_form(obj, route::NamedTuple; values=(;),
     presentation in (:auto, :cards) || throw(ArgumentError(
         "operation_form presentation must be :auto or :cards, got $(repr(presentation))"))
     uploads = _upload_param_names(route)
-    isempty(uploads) || !(string(route.verb) in _queryparams_verbs) || throw(ArgumentError(
+    isempty(uploads) || !_reads_query_only(route.verb) || throw(ArgumentError(
         "operation_form cannot submit file argument(s) " *
         "$(join(map(repr, uploads), ", ")) of $(route.verb) $(route.path): " *
         "a $(route.verb) request carries its arguments in the URL, and a file " *
@@ -41069,23 +41075,15 @@ end
 # The value the page's address gives the input `param` of `obj`'s route, or
 # `_NO_DEFAULT` when the address names none. A request context input reads it
 # as its property does; an operation argument through its declared options.
-function _semantic_address_value(obj, param)
-    req = _req_of(obj)
-    req isa HTTP.Request || return _NO_DEFAULT
-    query = _binding_queryparams(req)
+# `query` is the address's parameters, `submitted` the whole request's.
+function _semantic_address_value(obj, param, query, submitted::_LazyParamSources)
     _submitted_raw(query, nothing, param.name; keep_empty=_vector_param(param.type)) === _NO_DEFAULT &&
         return _NO_DEFAULT
     get(param, :context_source, nothing) isa NamedTuple &&
         return _semantic_context_value(obj, param)
-    src = _kwargs_source(req, req.method)
-    fallback = req.method in _queryparams_verbs ? nothing : query
-    _semantic_single_choice(param) && return _semantic_lookup_value(src, fallback, param)
-    if Base.invokelatest(DynamicObjects.has_option_declaration, typeof(obj), param.name)
-        _lookup_option_param(getproperty(obj, :__options__), src, fallback,
-                             param.name, param.type)
-    else
-        _lookup_param(src, fallback, param.name, param.type)
-    end
+    sources = _param_sources(submitted)
+    _semantic_single_choice(param) ? _semantic_lookup_value(sources..., param) :
+        _lookup_declared_param(obj, sources..., param.name, param.type)
 end
 
 # `current` with the values the page's address names for the inputs of
@@ -41095,11 +41093,15 @@ function _semantic_address_current(obj, route, current, names)
     current = copy(current)
     current[_SEMANTIC_FOLLOWS] = Set{Symbol}(_semantic_follows(current))
     current[_SEMANTIC_ADDRESS_RECOVERIES] = Set{Symbol}(get(current, _SEMANTIC_ADDRESS_RECOVERIES, ()))
-    for param in route.params
-        _semantic_address_input(param) || continue
-        isnothing(names) || param.name in names || continue
-        value = _semantic_address_value(obj, param)
-        value === _NO_DEFAULT || (current[param.name] = value)
+    req = _req_of(obj)
+    params = req isa HTTP.Request ? [param for param in route.params
+        if _semantic_address_input(param) && (isnothing(names) || param.name in names)] : ()
+    if !isempty(params)
+        query, submitted = _binding_queryparams(req), _LazyParamSources(req)
+        for param in params
+            value = _semantic_address_value(obj, param, query, submitted)
+            value === _NO_DEFAULT || (current[param.name] = value)
+        end
     end
     _semantic_normalize_choices!(obj, route, current)
 end
