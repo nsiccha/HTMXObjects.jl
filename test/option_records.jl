@@ -31,7 +31,6 @@ using TestItemRunner
     @test contains(select, "<option value=\"v2\" disabled=\"true\" title=\"Its files are not on this host\">Bundle 2</option>")
     @test contains(select, "<optgroup label=\"Archived\"><option value=\"v3\">Bundle 3</option></optgroup>")
     @test contains(select, "<option value=\"v1\" selected=\"true\">Bundle 1</option>")
-    @test select == html(HTMXObjects._semantic_select(:bundle, "Bundle", domain, "v1"))
     @test html(soption(records[2])) == "<option value=\"v2\" disabled=\"true\" title=\"Its files are not on this host\">Bundle 2</option>"
     @test html(soption((; value="v1"); selected_value="v1")) == "<option value=\"v1\" selected=\"true\">v1</option>"
 

@@ -31,13 +31,6 @@ _runtime_timestamp(t::Real) = Libc.strftime("%Y-%m-%d %H:%M:%S", t)
 
 _runtime_duration(t::Real) = isfinite(t) ? fmt_time(t) : "—"
 
-function _runtime_state_badge(state::Symbol)
-    state === :running && return status_badge(:running)
-    state === :done && return status_badge(:done)
-    state === :failed && return status_badge(:failed)
-    status_badge(state)
-end
-
 function _runtime_status_cell(row)
     row.running && return h.span("…"; class="u-text-muted")
     failed = row.status >= 500 || !isempty(row.error)

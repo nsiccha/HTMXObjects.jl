@@ -575,7 +575,7 @@ function terminate()
 end
 
 # Marks a request as one `serve` received, which is the only kind whose
-# response prestarts its fragments (`_prestart_wanted`).
+# response prestarts its fragments (`_response_walk_wanted`).
 struct _ServedHandler{F} <: Function
     handler::F
 end
@@ -10623,9 +10623,6 @@ function _response_walk_wanted(req::HTTP.Request)
     is_htmx(req) || _operation_rich_page_request(req)
 end
 
-_prestart_wanted(req::HTTP.Request) =
-    _PRESTART_APP[] !== nothing && _response_walk_wanted(req)
-
 struct _PrestartWalk
     req::HTTP.Request
     current_url::String
@@ -20367,18 +20364,7 @@ end
 # non-indexed / zero-arg indexed / kwargs-only / general-with-trailing-default
 # shortening) in one place. Both `_register_routes` (top-level) and
 # `_register_included_routes` (nested @include) funnel here.
-function _register_one_route(OwnerT::Type, RouteT::Type, chain::Vector, prefix::AbstractString,
-                              mount_prefix::AbstractString, name::Symbol, @nospecialize(info),
-                              method::AbstractString, record_dir, record_base::AbstractString,
-                              root_provider::RootProvider,
-                              operation_policy::OperationPolicy;
-                              selection=nothing)
-    _register_one_route_impl(OwnerT, RouteT, chain, String(prefix), String(mount_prefix),
-                             name, info, String(method), record_dir, String(record_base),
-                             root_provider, operation_policy, selection)
-end
-
-function _register_one_route_impl(OwnerT::Type, RouteT::Type, chain::Vector, prefix::String,
+function _register_one_route(OwnerT::Type, RouteT::Type, chain::Vector, prefix::String,
                                   mount_prefix::String, name::Symbol, @nospecialize(info),
                                   method::String, record_dir, record_base::String,
                                   root_provider::RootProvider,
@@ -20556,7 +20542,7 @@ function _register_routes(T::Type; prefix="", record_dir=nothing, record_base::S
                                           root_prefix=mount_prefix, record_base, root_provider,
                                           operation_policy, selection)
             end,
-            (name, info, method) -> _register_one_route_impl(T, T, Any[], pstr,
+            (name, info, method) -> _register_one_route(T, T, Any[], pstr,
                 mount_prefix, name, info, String(method), record_dir, record_base,
                 root_provider, operation_policy, selection),
         )
@@ -21152,7 +21138,7 @@ function _register_included_routes(ParentT::Type, NestedT::Type, chain::Vector, 
                 nested_prefix, record_dir; root_prefix, record_base, root_provider,
                 operation_policy, selection)
         end,
-        (name, info, method) -> _register_one_route_impl(ParentT, NestedT, chain,
+        (name, info, method) -> _register_one_route(ParentT, NestedT, chain,
             prefix, root_prefix, name, info, String(method), record_dir, record_base,
             root_provider, operation_policy, selection),
     )
@@ -36421,7 +36407,6 @@ semantics), it does not insert before it. To place visible widgets before the
 button, pass them positionally — collect them first and splat
 (`post_form(url, rows...; …)`) when they are built conditionally.
 """
-const _FORM_KEYS = Set([:label, :btn_class, :confirm, :form_class])
 _is_form_attr(k) = startswith(String(k), "hx_") || k in (:id, :class, :style, :enctype)
 
 function _form(method, url, children...; obj=nothing, skip=(), label="Submit", btn_class="btn", confirm="", form_class="", kwargs...)
@@ -37976,15 +37961,6 @@ function _semantic_form_values(obj, route, provided)
         end
     end
     _semantic_normalize_choices!(obj, route, values)
-end
-
-function _semantic_select(name, label, domain, selected; required=false)
-    nodes = _option_nodes(get(domain, :options, NamedTuple[]), selected)
-    required_attrs = required ? (; required="true") : (;)
-    multiple_attrs = get(domain, :multiple, false) ? (; multiple="true") : (;)
-    h.label(label,
-        h.select(nodes...; name=string(name), aria_label=label,
-                 required_attrs..., multiple_attrs...))
 end
 
 # How many options a generated choice shows as radio or checkbox pills;
