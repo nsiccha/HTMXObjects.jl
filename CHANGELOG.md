@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.315
+
+- `htmx(body; kb_ask=true)` loads the Knowledge Base Ask script once in the
+  page head. Ask and the overlay bar are independent and both default to off.
+  `@htmx` and `serve` now recognize the exact `src` addresses `/overlay/ask.js`
+  and `/overlay/bar.js` as belonging to the KB. Other attributes still get
+  the usual mount checks (snag `kb-ask-runtime-a-760728ee`).
+
 ## 0.1.314
 
 - `SemanticDisclosure("Model", tabs; mount=:on_open)` lets a reader open a
