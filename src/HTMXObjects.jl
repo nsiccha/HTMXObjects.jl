@@ -2955,6 +2955,10 @@ function _bound_path(ex::Expr)
     nothing
 end
 
+# Whether DynamicObjects holds a property table for `T`: `T` is an `@htmx` (or
+# `@dynamicstruct`) type, not a plain value some page or route returned.
+_has_property_table(@nospecialize(T::Type)) = hasmethod(DynamicObjects.meta, Tuple{Type{T}})
+
 # Default: no `@relevant` declarations.
 _param_relevance(::Type) = (;)
 
@@ -16731,7 +16735,7 @@ end
 # (`__error__ = f`) declares none, and the callable answers for itself.
 function _error_hook_takes_id(obj, hook, err, uid)
     T = typeof(obj)
-    sig = hasmethod(DynamicObjects.meta, Tuple{Type{T}}) ?
+    sig = _has_property_table(T) ?
         Base.invokelatest(DynamicObjects.property_signature, T, :__error__) : nothing
     positional = sig === nothing ? () : sig.positional
     isempty(positional) && return applicable(hook, err, uid)
@@ -20488,21 +20492,27 @@ wrapper silently render `nothing` in place of its chrome. `:unknown` sends the
 question to the callable instead ([`_wrapper_accepts_navigation`](@ref)).
 """
 function _page_navigation_declaration(obj)
+    declared = _page_declaration(obj)
+    declared === nothing && return :unknown
+    any(kw -> kw.name === :navigation || kw.vararg, declared.kwargs) ? :yes : :no
+end
+
+# The page property `obj`'s struct declares as a call, and that call's keywords;
+# `nothing` when it declares none or declares a value, which has no parameters.
+function _page_declaration(obj)
     T = typeof(obj)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return :unknown
+    _has_property_table(T) || return nothing
     for prop in (:__page__, :page)
         hasproperty(obj, prop) || continue
         info = Base.invokelatest(DynamicObjects.metafirst, T, prop)
         info === nothing && continue
         sig = Base.invokelatest(DynamicObjects.property_signature, info, parentmodule(T))
-        sig === nothing && return :unknown
+        sig === nothing && return nothing
         kwargs = get(sig, :kwargs, ())
-        # No parameters of any kind is the value form, not a refusal.
-        isempty(get(sig, :positional, ())) && isempty(kwargs) && return :unknown
-        return any(kw -> kw.name === :navigation || kw.vararg, kwargs) ?
-               :yes : :no
+        isempty(get(sig, :positional, ())) && isempty(kwargs) && return nothing
+        return (; prop, kwargs)
     end
-    :unknown
+    nothing
 end
 
 """
@@ -20527,30 +20537,22 @@ receives navigation, so the depth is simply never consulted for it.
 """
 function _page_navigation_depth(obj)
     T = typeof(obj)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return 1
-    for prop in (:__page__, :page)
-        hasproperty(obj, prop) || continue
-        info = Base.invokelatest(DynamicObjects.metafirst, T, prop)
-        info === nothing && continue
-        sig = Base.invokelatest(DynamicObjects.property_signature, info, parentmodule(T))
-        sig === nothing && return 1
-        isempty(get(sig, :positional, ())) && isempty(get(sig, :kwargs, ())) && return 1
-        for kw in get(sig, :kwargs, ())
-            get(kw, :name, nothing) === :navigation_depth || continue
-            default = get(kw, :default, nothing)
-            (default isa Integer && default >= 0) && return Int(default)
-            value = try
-                Base.invokelatest(Core.eval, parentmodule(T), default)
-            catch
-                nothing
-            end
-            value isa Integer && value >= 0 && return Int(value)
-            throw(ArgumentError(
-                "`$prop(…; navigation_depth=$(repr(default)))` on $(nameof(T)) " *
-                "does not evaluate to a nonnegative Integer — navigation depth " *
-                "must be 0, 1, 2, …"))
+    declared = _page_declaration(obj)
+    declared === nothing && return 1
+    for kw in declared.kwargs
+        get(kw, :name, nothing) === :navigation_depth || continue
+        default = get(kw, :default, nothing)
+        (default isa Integer && default >= 0) && return Int(default)
+        value = try
+            Base.invokelatest(Core.eval, parentmodule(T), default)
+        catch
+            nothing
         end
-        return 1
+        value isa Integer && value >= 0 && return Int(value)
+        throw(ArgumentError(
+            "`$(declared.prop)(…; navigation_depth=$(repr(default)))` on $(nameof(T)) " *
+            "does not evaluate to a nonnegative Integer — navigation depth " *
+            "must be 0, 1, 2, …"))
     end
     1
 end
@@ -21367,7 +21369,7 @@ ergonomic entry point for schema-autogen
 match what `route!` registers.
 """
 function reflect(T::Type)
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return NamedTuple[]
+    _has_property_table(T) || return NamedTuple[]
     acc = NamedTuple[]
     _reflect_walk!(acc, T, "")
     acc
@@ -21474,7 +21476,7 @@ _select_patterns(ps) = Regex[ps...]
 # the handler method is keyed on the leaf struct that declares the route.
 function _route_inventory(T::Type)
     inv = Tuple{Type,NamedTuple}[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return inv
+    _has_property_table(T) || return inv
     _reflect_walk!(inv, T, ""; enrich=(owner, route, _parents) -> (owner, route))
     inv
 end
@@ -22498,7 +22500,7 @@ end
 function _nav_routes(T, path::AbstractString, parent_stack=Any[];
                      enrich=(owner, route, parents) -> route, cache=_ReflectCache())
     out = NamedTuple[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return out
+    _has_property_table(T) || return out
     prefix = _nav_prefix_arg(path)
     origin = _node_origin(T)
     _walk_route_meta(T,
@@ -22559,7 +22561,7 @@ function _semantic_graph(T::Type, name::Symbol=nameof(T), prefix::AbstractString
     path = _nav_path(isempty(pstr) ? "" : "/" * pstr)
     route_prefix = _nav_prefix_arg(path)
     origin = _node_origin(T)
-    is_dynamic = hasmethod(DynamicObjects.meta, Tuple{Type{T}})
+    is_dynamic = _has_property_table(T)
     properties = is_dynamic ? _property_descriptors(T) : NamedTuple[]
     children = NamedTuple[]
     routes = NamedTuple[]
@@ -22620,7 +22622,7 @@ function _build_semantic_descriptor(T)
     # an empty node on its own, so the non-`@htmx` case only has to skip the walk
     # — it must NOT hand back a differently-shaped hand-built graph, or a consumer
     # that handles the root uniformly breaks on exactly the degenerate input.
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) &&
+    _has_property_table(T) &&
         _reflect_walk!(routes, T, ""; cache,
             enrich=(owner, route, parents) -> _semantic_route(owner, route, parents, cache))
     (type=T, graph=_semantic_graph(T; cache), routes=routes)
@@ -22637,7 +22639,7 @@ function _nav_identity(obj)
     parent = _nav_parent(obj)
     parent === nothing && return (; name=nameof(T), selection=NamedTuple[])
     ParentT = typeof(parent)
-    hasmethod(DynamicObjects.meta, Tuple{Type{ParentT}}) ||
+    _has_property_table(ParentT) ||
         return (; name=nameof(T), selection=NamedTuple[])
     found_name = nothing
     found_selection = NamedTuple[]
@@ -22703,7 +22705,7 @@ end
 function _nav_children(T, path::AbstractString, depth::Integer, obj=nothing)
     out = NamedTuple[]
     depth <= 0 && return out
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return out
+    _has_property_table(T) || return out
     prefix = _nav_prefix_arg(path)
     _walk_route_meta(T,
         (name, info, nested_type) -> begin

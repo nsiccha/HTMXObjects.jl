@@ -49,7 +49,7 @@ function _schema_document(::Type{T}) where {T}
     contexts = Dict{String,Vector{String}}()
     context_ids = Dict{Vector{String},String}()
     routes = NamedTuple[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return (; routes, contexts, params)
+    _has_property_table(T) || return (; routes, contexts, params)
     cache = _ReflectCache()
     _reflect_walk!(routes, T, ""; cache, enrich=(owner, route, parents) -> begin
         method = String(route.verb)

@@ -270,7 +270,7 @@ end
 # own route shape is unchanged.
 function _openapi_routes(::Type{T}) where {T}
     acc = Any[]
-    hasmethod(DynamicObjects.meta, Tuple{Type{T}}) || return acc
+    _has_property_table(T) || return acc
     _reflect_walk!(acc, T, ""; enrich=(owner, route, _parents) -> (; route,
         returns=_declared_output_type(_property_descriptor(owner, route.name, route.verb))))
     acc
