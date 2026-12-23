@@ -143,6 +143,8 @@ end
     code(edit...) = replace("""
         module QuickPage
         using HTMXObjects
+        using QuickText: ending
+        include_dependency("note.txt")
         using PrecompileTools: @compile_workload
         struct Held
             f::Function
@@ -155,7 +157,7 @@ end
         steps(xs) = join(map(x -> x + 1, xs), "-")
         @htmx struct Site
             @fresh @get greeting() = h.p(heading("page"), " ", HELD.f("held"), " ", string(totals([1, 2, 3])), " ",
-                steps([1, 2]), " ", LABELS[1])
+                steps([1, 2]), " ", LABELS[1], ending())
         end
         manifest() = service_manifest(Site; name=:site)
         @compile_workload precompile_service(Site, manifest())
@@ -172,10 +174,17 @@ end
             [deps]
             HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
             PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+            QuickText = "5d1f0c38-2b7e-4c60-8f1a-9e64b0d7a215"
             """)
         write(joinpath(package, "src", "QuickPage.jl"), text)
+        write(joinpath(package, "src", "note.txt"), "read when the package is built")
         package
     end
+    dependency = joinpath(root, "QuickText")
+    write(joinpath(mkpath(dependency), "Project.toml"),
+        "name = \"QuickText\"\nuuid = \"5d1f0c38-2b7e-4c60-8f1a-9e64b0d7a215\"\nversion = \"0.1.0\"\n")
+    text_source = joinpath(mkpath(joinpath(dependency, "src")), "QuickText.jl")
+    write(text_source, "module QuickText\nending() = \".\"\nend\n")
     first_release = release("first", code())
     token = Random.randstring(32)
     entry = joinpath(root, "site.jl")
@@ -198,7 +207,7 @@ end
         open(io -> success(pipeline(cmd; stdout=io, stderr=io)), log, "w") || error(read(log, String))
     end
     # The copied manifest may name this checkout by a relative path.
-    develop(pkgdir(HTMXObjects), first_release)
+    develop(pkgdir(HTMXObjects), dependency, first_release)
     logs = joinpath(root, "logs")
     manifest = joinpath(root, "site.json")
     launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, dir=logs)
@@ -233,8 +242,28 @@ end
         # the process that serves is left alone.
         write(joinpath(first_release, "src", "QuickPage.jl"), code("\"label \"" => "\"name \""))
         quick = quick_start()
-        @test quick.refused == ["changed function label (QuickPage.jl:7), which ran while the package was built"]
+        @test quick.refused == ["changed function label (QuickPage.jl:9), which ran while the package was built"]
         @test_throws ArgumentError replace_service!(front, :site; launch=quick)
+        @test occursin("label 1", page(current[].origin))
+
+        # So are a new name that already means something, and a change to what
+        # else the image was built from.
+        page_source = joinpath(first_release, "src", "QuickPage.jl")
+        function refused(file, text)
+            # Moved back afterwards: Julia 1.10 compares a file's time.
+            mv(file, file * ".before")
+            write(file, text)
+            try
+                only(quick_start().refused)
+            finally
+                mv(file * ".before", file; force=true)
+            end
+        end
+        @test refused(page_source, code("heading(name) =" => "titlecase(x) = x\nheading(name) =")) ==
+            "added titlecase (QuickPage.jl:11), a name that already means something in QuickPage"
+        note = joinpath(first_release, "src", "note.txt")
+        @test occursin("note.txt when it is built, and that file changed", refused(note, "read again"))
+        @test occursin(r"a package it depends on changed.*QuickText"s, refused(text_source, "module QuickText\nending() = \"!\"\nend\n"))
         @test occursin("label 1", page(current[].origin))
 
         # An error while the changes are loaded fails the start.
@@ -252,11 +281,13 @@ end
         write(joinpath(first_release, "src", "QuickPage.jl"), code())
         edits = ("\"Hello \"" => "GREETING", "heading(name) =" => "const GREETING = \"Welcome \"\nheading(name) =",
             "x -> x * by" => "x -> x * by + 1")
-        develop(release("second", code(edits...)))
+        develop(release("second", code(edits..., "struct Held" => "const HERE = @__DIR__\nstruct Held")))
+        @test startswith(only(quick_start(; built=first_release).refused), "HERE (QuickPage.jl:6) names its own directory")
+        release("second", code(edits...))
         quick = quick_start(; built=first_release)
         @test isempty(quick.refused)
-        @test quick.changes == ["added GREETING (QuickPage.jl:9)", "changed heading (QuickPage.jl:10)",
-            "changed totals (QuickPage.jl:12)"]
+        @test quick.changes == ["added GREETING (QuickPage.jl:11)", "changed heading (QuickPage.jl:12)",
+            "changed totals (QuickPage.jl:14)"]
         receipt = replaced(quick)
         @test receipt.quick == (; package="QuickPage", quick.changes)
         @test receipt.phases.build === nothing && receipt.standby.prepare > 0
