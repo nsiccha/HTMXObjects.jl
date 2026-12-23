@@ -12068,9 +12068,13 @@ end
 
     _clear_operation_polls!()
     hx = ["HX-Request" => "true"]
-    # Warm first-call compilation so timing reflects runtime execution only.
+    # Warm first-call compilation so timing reflects runtime execution only. An
+    # operation in the background has code of its own, which compiles on another
+    # thread than this one: the grace period runs on meanwhile.
     route!(GracePolicyApp(); operation_policy=:blocking)
     @test String(dispatch(:GET, "/timed?delay=0.0"; headers=hx).body) == "<p>timed:0.0</p>"
+    route!(GracePolicyApp(); operation_policy=OperationPolicy(:auto; grace_period=60.0))
+    @test String(dispatch(:GET, "/timed?delay=0.01"; headers=hx).body) == "<p>timed:0.01</p>"
 
     # A 0.12 s operation crosses a 0.03 s grace (answers poller), but answers
     # inline under the default 0.25 s grace — and wakes promptly instead of
