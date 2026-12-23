@@ -269,6 +269,9 @@ end
         @test receipt.quick === nothing && receipt.phases.build > 0
         @test receipt.methods.compiled > 0 && receipt.methods.rejected == 0
         @test page(current[].origin) == answered
+        # The comparison's own methods are not recorded as the service's.
+        list = read(joinpath(root, "second", "service_methods", "site.jl"), String)
+        @test occursin("precompile(", list) && !occursin("LineNumberNode", list)
         println("Quick start: ready after ", round(quick.standby.prepare; digits=1), " s, serving ",
             round(quick_total; digits=1), " s later. The full build took ",
             round(receipt.phases.build; digits=1), " s. ", receipt.methods)

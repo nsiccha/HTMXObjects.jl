@@ -373,15 +373,16 @@ end
 
 # The list a replacement should be built from: what this process's image
 # compiled, and what the process compiled since according to its `trace`.
-# `changed` is false when the image was already built from all of it.
-function _methods_answer(methods::_ServiceMethods, trace)
+# `changed` is false when the image was already built from all of it. The first
+# `start` bytes of the trace are not the service's.
+function _methods_answer(methods::_ServiceMethods, trace; start=0)
     known = Set(methods.compiled)
     failed = Set(methods.skipped)
     numbered = Set((s.mod, s.name) for s in methods.sites)
     packages = Set(s.mod for s in methods.sites)
     recorded = String[]
     changed = false
-    for line in (isfile(trace) ? eachline(trace) : ())
+    for line in (isfile(trace) ? open(io -> readlines(seek(io, start)), trace) : ())
         ex = _methods_statement(line)
         ex === nothing && continue
         # The entry script's own functions, and names made while the process

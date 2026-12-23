@@ -97,6 +97,11 @@ using TestItemRunner
     # A list cut off anywhere keeps the positions of the closures it still names.
     @test _methods_read(grown.list[1:end-20]).sites == stored.sites
     @test !_methods_answer(built, joinpath(tempdir(), "no-such-trace")).changed
+    # What a process compiled before it became the service is not in its list.
+    first_line = "precompile(Tuple{typeof(Base.sin), Float64})\n"
+    write(trace, first_line, "precompile(Tuple{typeof(Base.cos), Float64})\n")
+    later = _methods_answer(built, trace; start=ncodeunits(first_line)).list
+    @test contains(later, "Base.cos") && !contains(later, "Base.sin")
 end
 
 @testitem "a replacement is built with the methods the old process compiled, also after an edit" setup=[HTMXOTestImports] tags=[:integration, :server] begin

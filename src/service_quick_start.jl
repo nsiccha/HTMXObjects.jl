@@ -17,6 +17,11 @@ refusing(ANNOUNCE) do
     (; refused=[check_ran(CHANGE.old, CHANGE, PKG.__service_ran); check_names(PKG, CHANGE)])
 end
 evaluate(PKG, CHANGE)
+# The methods compiled so far are not the service's: the next build skips them.
+let HTMXObjects = Base.root_module(Base.PkgId(Base.UUID("b12ef442-5798-4353-80f3-9562b03a0cb6"), "HTMXObjects")),
+        trace = HTMXObjects._service_trace()
+    isfile(trace) && (HTMXObjects._SERVICE_TRACE_START[] = filesize(trace))
+end
 println(stderr, "Quick start: loaded ", length(CHANGE.load), " changed definitions into the image of ", PACKAGE)
 answer(ANNOUNCE, CHANGE.changes, String[])
 touch(ANNOUNCE * ".ready")

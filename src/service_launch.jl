@@ -67,7 +67,7 @@ function _service_control(service::ServiceRuntime, req)
             methods === nothing && return _service_text_response(409,
                 "Service $(service.name)'s package keeps no list of methods.\n")
             # Parsing a long trace must not hold a request thread.
-            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace()))
+            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace(); start=_SERVICE_TRACE_START[]))
             _service_json((; package=_service_package_name(service), answer...))
         elseif action == "exit"
             timeout = _front_number(form, "timeout", 30.0)
@@ -104,6 +104,10 @@ function _service_methods(service::ServiceRuntime)
     end
     nothing
 end
+
+# Where the service's own methods start in that file: `service_quick_start.jl`
+# compiles others before it.
+const _SERVICE_TRACE_START = Ref(0)
 
 # The file `--trace-compile` of this process writes to, or "".
 function _service_trace()
