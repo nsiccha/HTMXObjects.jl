@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- On Windows, `replace_service!` sees that a process it did not launch has
+  exited. Windows takes about two seconds to refuse a connection to it, and the
+  check gave up before that. The replacement succeeded, but its receipt said the
+  old process had not stopped, after waiting the whole `stop_timeout`.
+
 ## 0.1.323
 
 - On Julia 1.14, time that Julia spends compiling no longer counts as time a

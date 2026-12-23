@@ -59,7 +59,7 @@ using TestItemRunner
                 timeout=60, kwargs...)
             serving() = body(call(url * "/status"))["pid"]
             counted_by() = match(r"counted by process (\d+)", String(call(url * "/report").body))[1]
-            report(receipt) = receipt.outcome === :replaced ||
+            report(receipt) = receipt.outcome === :replaced && receipt.error === nothing ||
                 @error "the replacement did not succeed" receipt.failed_phase receipt.error receipt.targets
 
             # Another process takes over under constant requests.
@@ -248,7 +248,7 @@ end
             end
             @test timedwait(() -> answered[] >= 10, 60) === :ok
             receipt = replace([front, peer], "added")
-            receipt.outcome === :replaced || @error "not replaced" receipt.failed_phase receipt.error receipt.targets
+            receipt.outcome === :replaced && receipt.error === nothing || @error "not replaced" receipt.failed_phase receipt.error receipt.targets
             reached = answered[]
             @test timedwait(() -> answered[] >= reached + 10, 60) === :ok
             running[] = false
