@@ -452,7 +452,8 @@ end
         configure_job_queue!(; max_running=1, abandon_after=60)
         blocker = body_text(hx_get("/heavy_read?n=11"))
         @test timedwait(() -> pool_started(:heavy_read11), 10.0; pollint=0.01) === :ok
-        # One joins the computation of a page that does not come back.
+        # A page that does not come back: its computation is its own, since every
+        # request has a root of its own here, and is dropped as before.
         @test running(body_text(hx_get("/heavy_read?n=12")))
         waiting = (
             "heavy_read12" => Threads.@spawn(dispatch(:GET, "/heavy_read?n=12"; headers=md)),
@@ -461,9 +462,10 @@ end
             "heavy_read14" => Threads.@spawn(dispatch(:GET, "/heavy_read?n=14";
                 headers=["HX-Request" => "true"], operation_policy=:blocking)),
         )
-        @test timedwait(() -> awaited() == 4 && configure_job_queue!().queued == 4, 20.0;
+        @test timedwait(() -> awaited() == 4 && configure_job_queue!().queued == 5, 20.0;
                         pollint=0.01) === :ok
         configure_job_queue!(; abandon_after=0.15)
+        @test timedwait(() -> configure_job_queue!().queued == 4, 10.0; pollint=0.02) === :ok
         sleep(1.0)
         @test configure_job_queue!().queued == 4
         @test !any(istaskdone ∘ last, waiting)
