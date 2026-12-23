@@ -495,8 +495,11 @@ all of those, it starts on a request thread, so pages keep answering; with two o
 more request threads, operations leave one of them free. With one interactive
 thread (`julia -t 8,1`, or plain `julia -t 8` from Julia 1.12) or none, an
 operation that finds no `:default` thread may start on thread 1 and hold every
-timer; it first waits for operations that hold the others. Work that a request
-does itself, like a `@direct` route's, still holds its request thread. A `@queued`
+timer; it first waits for operations that hold the others. A request that gets no
+poller, such as one from curl or a Markdown read, waits for its whole answer,
+which is also computed on a free `:default` thread. When there is none, the
+request computes it on its own thread, and so does a `@direct`, `@sse` or `@ws`
+route always: slow work there holds up the requests on that thread. A `@queued`
 route declares heavy computation and always runs it on `:default`, through
 [`configure_job_queue!`](@ref).
 
@@ -951,6 +954,10 @@ end
 # bodies holds the `:default` threads. While bodies hold them it waits: for as
 # long as they hold all of them, else for `_FIRST_CLAIM_LIMIT` at most.
 #
+# A request that waits for its whole answer (curl, a Markdown read) has its body
+# offered to the `:default` threads too, and computes it itself when none takes it
+# (`_compute_inline`).
+#
 # Work is offered to the `:default` threads through one queue; each has a
 # dispatcher pinned to it. If there are several, first bodies leave one of them
 # free for answers, and so do later ones that have request threads to go to
@@ -1238,6 +1245,40 @@ function _spawn_later(f, pool::Symbol)
     return start.task
 end
 
+# Run `f()`, the body of `req`, which waits for the finished answer, and return
+# its value. A free `:default` thread takes the body, as above, and the request
+# waits without holding its thread. When none takes it, the body runs here: the
+# request may be a quick one, and must not wait for slow bodies to end. So it
+# does for a caller `serve` did not send, and on a thread for first work.
+function _compute_inline(f, req::HTTP.Request)
+    (_served(req) && !isempty(_FIRST_THREADS) &&
+        !haskey(req.context, :htmxo_first_answer)) || return f()
+    pool = _request_pool(req)
+    ran = Channel{Bool}(1)      # `false`: no thread took the body
+    start = _first_start(_UntypedCall(_run_inline, (f, ran)), pool; later=true)
+    # As in `_answer_first`: what a middleware keeps there still reaches the body.
+    start.task.storage = task_local_storage()
+    task_local_storage(:htmxo_request_pool, pool)
+    _offer!(start) || return f()
+    # Not a `Timer` with a callback: that pins the task which creates it to its
+    # thread, and with it the later requests of this connection.
+    _follow(_UntypedCall(_keep_inline, (start, ran)), pool)
+    elsewhere = take!(ran)
+    return elsewhere ? fetch(_FreshOperation(start.task, nothing)) : f()
+end
+function _run_inline(f, ran::Channel{Bool})
+    try
+        f()
+    finally
+        put!(ran, true)
+    end
+end
+function _keep_inline(start::_FirstStart, ran::Channel{Bool})
+    sleep(_LATER_CLAIM_DELAY[])
+    _claim!(start) && put!(ran, false)
+    return nothing
+end
+
 # Whether bodies of requests on `pool` may use request threads and leave one free.
 _spares_request_thread(pool::Symbol) =
     pool === :interactive && length(_REQUEST_THREADS) > 1
@@ -1431,6 +1472,7 @@ precompile(_dispatch_requests, (_RequestQueue, Int))
 precompile(_dispatch_first, (Channel{_FirstStart}, Int))
 precompile(_follow_offer, (_FirstStart, Bool))
 precompile(_follow_later, (_FirstStart, Bool))
+precompile(_keep_inline, (_FirstStart, Channel{Bool}))
 precompile(_await_claim, (_FirstStart, Bool))
 precompile(_settle_compile_clock_elsewhere, ())
 precompile(_start_placed, (Task, Symbol))
@@ -12040,6 +12082,11 @@ and SSE route lambdas, [`record!`](@ref)'s static export (it forces
 `:blocking`), and routes marked `@direct` — the per-route opt-out for a
 fragment that must answer inline on the request's own task.
 
+A request answered inline waits for its whole answer. Unless its route is
+`@direct`, that is computed on a free `:default` thread meanwhile, so that several
+slow ones at once do not hold the threads other requests need; when there is
+none, it is computed on the request's own task.
+
 A background operation starts on a free `:default` thread. While application
 compute saturates `:default`, it starts on the threadpool of its request instead
 (`:interactive` under HTTP.jl 2 or `serve(; parallel=:interactive)`), so a page
@@ -20274,6 +20321,17 @@ Base.@nospecializeinfer _start_background_operation(@nospecialize(descriptor),
                              parent_progress,
                              declared_fresh=_operation_declared_fresh(descriptor))
 
+# Compute a route's value here.
+Base.@nospecializeinfer _execute_inline(@nospecialize(target), name,
+        @nospecialize(verb_inst), idx_vals, kw_pairs, start::_OperationStart,
+        @nospecialize(parent_progress), declared_fresh::Bool) =
+    _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
+                             start, parent_progress, declared_fresh)
+
+# As at `_dispatch_requests`: another route may be compiling meanwhile.
+precompile(_compute_inline, (_UntypedCall, HTTP.Request))
+precompile(_run_inline, (_UntypedCall, Channel{Bool}))
+
 # The entry that polls of the started operation resume, under a token of its
 # own. Its `prop`, `keys` and `call_kwargs` are where the operation's progress
 # is read (`_operation_poll_source`).
@@ -20510,9 +20568,11 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
     # from its start; the ledger shows it once it outlives the grace period.
     # Ordinary operations are not jobs: the ledger records them as requests.
     start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
+    # A `@direct`, `@sse` or `@ws` route runs on its request's own task.
+    own_task = direct || _operation_verb_transport(verb_inst) === :direct
     fresh = _UntypedCall(_execute_operation_fresh, (policy, descriptor, target,
         name, verb_inst, idx_vals, kw_pairs, req, mode, prefix, prop, keys,
-        call_kwargs, parent_progress, preloaded, error_obj, queued, start))
+        call_kwargs, parent_progress, preloaded, error_obj, queued, own_task, start))
     # `_rehearse_poller` releases a held first run; the `finally` is for an
     # answer that fails before that.
     mode === :blocking ? _first_answered!(req) : _hold_first!(start, _served(req))
@@ -20530,7 +20590,7 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         idx_vals, kw_pairs, req, mode::Symbol, prefix, @nospecialize(prop),
         @nospecialize(keys), @nospecialize(call_kwargs), @nospecialize(parent_progress),
         @nospecialize(preloaded), @nospecialize(error_obj), queued::Bool,
-        start::_OperationStart, @nospecialize(job))
+        own_task::Bool, start::_OperationStart, @nospecialize(job))
     if mode === :page_load
         # A direct rich-page visit spends the same grace budget an HTMX request
         # would: a fast operation renders inline in the shell — one response,
@@ -20572,14 +20632,18 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
     #
     # A `@queued` route's computation belongs on `:default`, behind the job
     # queue, however the request is answered: a blocking transport starts it
-    # there too and waits for it on the request's task.
+    # there too and waits for it on the request's task. Any other blocking
+    # transport computes the value, on a free `:default` thread if it may.
     started = if isnothing(preloaded)
-        value = mode === :polling || queued ?
+        value = if mode === :polling || queued
             _start_background_operation(descriptor, target, name, verb_inst,
-                idx_vals, kw_pairs, start, parent_progress) :
-            _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
-                start, parent_progress,
-                declared_fresh=_operation_declared_fresh(descriptor))
+                idx_vals, kw_pairs, start, parent_progress)
+        else
+            compute = _UntypedCall(_execute_inline, (target, name, verb_inst,
+                idx_vals, kw_pairs, start, parent_progress,
+                _operation_declared_fresh(descriptor)))
+            own_task ? compute() : _compute_inline(compute, req)
+        end
         mode === :polling ? value : _await_operation_value(value)
     else
         # A blocking transport answers the value, as a blocking start would.
