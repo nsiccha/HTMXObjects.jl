@@ -1176,6 +1176,30 @@ _polled_queue_scope(f, label, req) =
 _leave_queue_scope(f) = task_local_storage(f, _ROUTE_QUEUE_SCOPE, nothing)
 _in_queue_scope() = get(task_local_storage(), _ROUTE_QUEUE_SCOPE, nothing) !== nothing
 
+# The computations requests are waiting for, by ledger key, with how many wait.
+# The reaper leaves these alone: a request waits for its first answer before its
+# job is in the ledger, and a reader without a poller for the result itself.
+# Guarded by `_QUEUE_ITEMS`' lock. No closures: a key's type is the route's.
+const _QUEUE_AWAITED = Dict{Any,Int}()
+
+function _hold_queued!(@nospecialize(handle))
+    handle isa _OperationHandle || return nothing
+    key = _runtime_handle_key(handle)
+    Base.@lock _QUEUE_ITEMS begin
+        _QUEUE_AWAITED[key] = get(_QUEUE_AWAITED, key, 0) + 1
+    end
+    key
+end
+
+function _release_queued!(@nospecialize(key))
+    key === nothing && return nothing
+    Base.@lock _QUEUE_ITEMS begin
+        waiting = get(_QUEUE_AWAITED, key, 0) - 1
+        waiting > 0 ? (_QUEUE_AWAITED[key] = waiting) : delete!(_QUEUE_AWAITED, key)
+    end
+    nothing
+end
+
 # The queue observer (installed in `__init__`).
 function _observe_queued!(item)
     route = get(task_local_storage(), _ROUTE_QUEUE_SCOPE, nothing)
@@ -1273,15 +1297,19 @@ function _job_queue_reap!(now_ns::UInt64=time_ns())
     # Read before the queue: an item is in the queue once its scope has closed.
     starting = _QUEUE_STARTING[] > 0
     waiting = DynamicObjects.queued_items()
-    routes = lock(_QUEUE_ITEMS) do
+    routes, awaited = lock(_QUEUE_ITEMS) do
         [(item, _QUEUE_ITEMS[item]) for item in waiting
-         if haskey(_QUEUE_ITEMS, item) && _QUEUE_ITEMS[item][3]]
+         if haskey(_QUEUE_ITEMS, item) && _QUEUE_ITEMS[item][3]],
+        Set{Any}(keys(_QUEUE_AWAITED))
     end
     isempty(routes) && return starting ? :watching : :idle
     limit = _QUEUE_ABANDON_AFTER[]
     isfinite(limit) || return :watching
+    # `awaited` was read before when each was last seen: a request that has let go
+    # of one since has recorded that.
     stale = [item for (item, (tracker, key, _)) in routes
-             if _runtime_elapsed(_runtime_last_seen(tracker, _queued_key(key),
+             if !(_queued_key(key) in awaited) &&
+                _runtime_elapsed(_runtime_last_seen(tracker, _queued_key(key),
                                                     item.enqueued_ns), now_ns) >= limit]
     isempty(stale) || DynamicObjects.abandon_queued!(DynamicObjects.job_queue(), stale,
         "abandoned: unwatched for $(fmt_time(limit))")

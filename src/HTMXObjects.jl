@@ -20097,12 +20097,15 @@ function _operation_await_resume(entry::_OperationPollEntry, token,
     bound = entry.stall_after
     budget = bound === nothing ? Inf :
         max(bound - (_operation_poll_now() - entry.created_at), 0.1)
+    held = _hold_queued!(entry.started)
     awaited = try
         _operation_grace_fetch(Base.Fix1(_finish_operation_poll, token),
                                entry.started, budget)
     catch
         _end_operation_poll!(token, :failed)
         rethrow()
+    finally
+        _release_queued!(held)
     end
     awaited.ready && return awaited.value
     _end_operation_poll!(token, :stalled)
@@ -20285,13 +20288,18 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,
             idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
             queued, job)
-        _rehearse_poller(start, req, entry, _operation_poll_transport(
-            policy, descriptor, name, req, entry;
-            poll_url=_operation_poll_url(req, entry.token, prefix), queued))
-        fast = _operation_grace_fetch(_resolve_operation_value, started,
-                                      _answer_grace(start, policy, req, started))
-        fast.ready && return fast.value
-        _retain_operation!(entry, descriptor, name, queued)
+        awaited = queued ? _hold_queued!(started) : nothing
+        try
+            _rehearse_poller(start, req, entry, _operation_poll_transport(
+                policy, descriptor, name, req, entry;
+                poll_url=_operation_poll_url(req, entry.token, prefix), queued))
+            fast = _operation_grace_fetch(_resolve_operation_value, started,
+                                          _answer_grace(start, policy, req, started))
+            fast.ready && return fast.value
+            _retain_operation!(entry, descriptor, name, queued)
+        finally
+            _release_queued!(awaited)
+        end
         return _operation_page_load(
             req, prefix; replace_terminal=!_operation_treebars_keep(policy),
             poll_token=entry.token)
@@ -20326,18 +20334,23 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             queued, job)
         page_load_id = _operation_page_load_id(req)
         poll_url = _operation_poll_url(req, entry.token, prefix, verb_inst)
-        _rehearse_poller(start, req, entry, _operation_poll_transport(
-            policy, descriptor, name, req, entry;
-            poll_url, settle_bare=true, page_load_id, queued))
-        transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                     poll_url,
-                     settle_bare=true,
-                     page_load_id,
-                     replace_page_load=false,
-                     grace_period=_answer_grace(start, policy, req, started),
-                     retain=true, queued)
-        return _cache_mutation_terminal!(entry,
-            _operation_poll_answer(req, entry, transport))
+        awaited = queued ? _hold_queued!(started) : nothing
+        try
+            _rehearse_poller(start, req, entry, _operation_poll_transport(
+                policy, descriptor, name, req, entry;
+                poll_url, settle_bare=true, page_load_id, queued))
+            transport = _operation_poll_transport(policy, descriptor, name, req, entry;
+                         poll_url,
+                         settle_bare=true,
+                         page_load_id,
+                         replace_page_load=false,
+                         grace_period=_answer_grace(start, policy, req, started),
+                         retain=true, queued)
+            return _cache_mutation_terminal!(entry,
+                _operation_poll_answer(req, entry, transport))
+        finally
+            _release_queued!(awaited)
+        end
     end
     if _operation_poll_request(req) && !_operation_blocking_override(req)
         # A poll-marked request that landed on `:blocking` (the descriptor

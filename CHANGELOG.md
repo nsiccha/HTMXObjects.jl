@@ -5,10 +5,12 @@
 - A `@queued` route's computation that nobody watches is dropped after
   `abandon_after` in two cases where it stayed in the queue for good. One is a
   computation that reached the queue late: the task that drops them had stopped
-  by then. The other is a dropped one that its page asked for again, with a late
-  poll or while its first request was still waiting: it was queued again as
-  work that is never dropped. It is now that page's job again, which its polls
-  keep and which is dropped without them.
+  by then. The other is a dropped one that its page asked for again: it was
+  queued again as work that is never dropped. It is now that page's job again,
+  which its polls keep and which is dropped without them.
+- A `@queued` route's computation is not dropped while a request waits for it:
+  one still waiting for its first answer, or a Markdown read of its poll URL,
+  which waits for the result however long that takes.
 
 ## 0.1.323
 

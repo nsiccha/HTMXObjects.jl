@@ -351,11 +351,11 @@ end
     end
 end
 
-# A page asks for a dropped computation again: with a poll that comes late, or
-# with the request that started it, still in its grace period. That read starts
-# it afresh. It used to be taken for a property's then, whose job is never
-# dropped, so it stayed in the queue however long nobody watched.
-@testitem "a dropped computation its page starts again is that page's job" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:integration, :semantic] begin
+# A poll that comes after its computation was dropped starts it afresh. It used
+# to be taken for a property's then, whose job is never dropped, so it stayed in
+# the queue however long nobody watched. A request still waiting for its
+# computation keeps it: dropped then, it was started afresh the same way.
+@testitem "a dropped computation its page starts again is that page's job; an awaited one is kept" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:integration, :semantic] begin
     using HTMXObjects, HTTP, Treebars
     import HTMXObjects: _clear_operation_polls!, DynamicObjects
 
@@ -394,21 +394,32 @@ end
         @test dropped()
         @test timedwait(() -> length(jobs(target, :failed)) == 2, 10.0; pollint=0.02) === :ok
 
-        # Dropped while its own request waits for a quick answer.
+        # Its own request waits longer for a quick answer than the limit.
         configure_job_queue!(; abandon_after=0.05)
         DynamicObjects.observe_queue!(count_start)
         @test running(body_text(hx_get("/heavy_read?n=10")))
-        @test starts[] == 2
         @test dropped()
+        @test starts[] == 1
 
         # A page that comes back gets its result all the same.
         configure_job_queue!(; abandon_after=60)
         @test !pool_started(:heavy_read9) && !pool_started(:heavy_read10)
         @test running(body_text(hx_get(poll_url(page))))
+        @test starts[] == 2 && isempty(HTMXObjects._QUEUE_AWAITED)
+        # So does a reader without a poller, whose request waits for it.
+        reader = Threads.@spawn body_text(dispatch(:GET, poll_url(page);
+                                                   headers=["Accept" => "text/markdown"]))
+        @test timedwait(() -> !isempty(HTMXObjects._QUEUE_AWAITED), 10.0;
+                        pollint=0.01) === :ok
+        configure_job_queue!(; abandon_after=0.15)
+        sleep(1.0)
+        @test queued() == 1 && starts[] == 2
+        configure_job_queue!(; abandon_after=60)
         pool_release!(:heavy_read8)
         pool_release!(:heavy_read9)
-        @test contains(settle(poll_url(page)), "pool:heavy_read9")
+        @test contains(fetch(reader), "pool:heavy")
         @test contains(settle(poll_url(blocker)), "pool:heavy_read8")
+        @test isempty(HTMXObjects._QUEUE_AWAITED)
 
         # What a poller's answer renders queues work of its own.
         in_scope = HTMXObjects._in_queue_scope
