@@ -19,7 +19,7 @@
   quick route rather than a poller.
 
 - The way to a poller is compiled once for all routes, Treebars' part of it
-  included. Up to 0.1.317 every route's first poller compiled it again, and what
+  included. Before, every route's first poller compiled it again, and what
   watches a running operation compiled on a request thread.
 
 - A route parameter named like one of Treebars' poller options (`label`,
