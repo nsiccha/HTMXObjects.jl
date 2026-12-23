@@ -149,6 +149,28 @@ function _methods_submodules!(out, m::Module)
     out
 end
 
+# The file of a method relative to its package's directory `dir`.
+function _methods_file(m::Method, dir)
+    file, prefix = string(m.file), joinpath(dir, "")
+    String(startswith(file, prefix) ? file[nextind(file, lastindex(prefix)):end] :
+        something(match(r"[\\/](src[\\/].*)$", file), (; captures=[file])).captures[1])
+end
+
+# Calls `f` with each method of every loaded package.
+function _methods_visit(f)
+    for table in (:methodtable, :GlobalMethods)
+        isdefined(Core, table) && return Base.visit(f, getglobal(Core, table))
+    end
+    tables = Base.IdSet{Any}([DataType.name.mt])
+    for pkg in Base.loaded_modules_array(), mod in _methods_submodules!(Module[], pkg), name in names(mod; all=true)
+        isdefined(mod, name) && !Base.isdeprecated(mod, name) || continue
+        value = getglobal(mod, name)
+        T = value isa Type ? Base.unwrap_unionall(value) : typeof(value)
+        T isa DataType && isdefined(T.name, :mt) && push!(tables, T.name.mt)
+    end
+    foreach(mt -> Base.visit(f, mt), tables)
+end
+
 # Where the method of a numbered name is defined, with its file relative to the
 # package so that two checkouts agree, and a hash of its code without numbers.
 # The position orders closures; the code identifies one after an edit.
@@ -170,11 +192,7 @@ function _methods_site(mod::Module, name::Symbol, dir)
     end
     best === nothing && return nothing
     code = isdefined(best, :source) ? Base.uncompressed_ast(best) : nothing
-    file = string(best.file)
-    prefix = joinpath(dir, "")
-    file = startswith(file, prefix) ? file[nextind(file, lastindex(prefix)):end] :
-        something(match(r"[\\/](src[\\/].*)$", file), (; captures=[file])).captures[1]
-    _methods_site(mod, name, fields, String(file), Int(best.line),
+    _methods_site(mod, name, fields, _methods_file(best, dir), Int(best.line),
         code === nothing ? "" : string((best.nargs, code.slotnames, code.code)))
 end
 
@@ -355,15 +373,16 @@ end
 
 # The list a replacement should be built from: what this process's image
 # compiled, and what the process compiled since according to its `trace`.
-# `changed` is false when the image was already built from all of it.
-function _methods_answer(methods::_ServiceMethods, trace)
+# `changed` is false when the image was already built from all of it. The first
+# `start` bytes of the trace are not the service's.
+function _methods_answer(methods::_ServiceMethods, trace; start=0)
     known = Set(methods.compiled)
     failed = Set(methods.skipped)
     numbered = Set((s.mod, s.name) for s in methods.sites)
     packages = Set(s.mod for s in methods.sites)
     recorded = String[]
     changed = false
-    for line in (isfile(trace) ? eachline(trace) : ())
+    for line in (isfile(trace) ? open(io -> readlines(seek(io, start)), trace) : ())
         ex = _methods_statement(line)
         ex === nothing && continue
         # The entry script's own functions, and names made while the process

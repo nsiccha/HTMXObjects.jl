@@ -58,9 +58,10 @@ launch = ServiceLaunch(pkgdir(HTMXObjects), joinpath(example, "service.jl"), "co
     julia_args=`--threads=2,1`, build=false)
 ```
 
-With `build=true`, the default, the project is precompiled in its own process
-first, so a compile error fails the `build` phase and its time is measured
-apart from the start.
+With `build=true`, the default, a separate process precompiles the project
+first, so a compile error fails the `build` phase. A
+[quick start](service-quick-start.md) skips the build when only functions
+changed.
 
 ## Building with the methods the old process compiled
 

@@ -18,6 +18,7 @@ names = [
     "ServiceLaunch",
     "ServiceLaunchError",
     "ServiceStandby",
+    "ServiceQuickStart",
     "ServiceSlice",
     "ServiceManifest",
     "ServicePlan",

@@ -67,7 +67,7 @@ function _service_control(service::ServiceRuntime, req)
             methods === nothing && return _service_text_response(409,
                 "Service $(service.name)'s package keeps no list of methods.\n")
             # Parsing a long trace must not hold a request thread.
-            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace()))
+            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace(); start=_SERVICE_TRACE_START[]))
             _service_json((; package=_service_package_name(service), answer...))
         elseif action == "exit"
             timeout = _front_number(form, "timeout", 30.0)
@@ -104,6 +104,10 @@ function _service_methods(service::ServiceRuntime)
     end
     nothing
 end
+
+# Where the service's own methods start in that file: `service_quick_start.jl`
+# compiles others before it.
+const _SERVICE_TRACE_START = Ref(0)
 
 # The file `--trace-compile` of this process writes to, or "".
 function _service_trace()
@@ -350,9 +354,9 @@ function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false, stand
     if standby !== nothing
         open(announce * ".preload", "w") do io
             println(io, standby.idle_timeout)
-            foreach(name -> println(io, name), standby.packages)
+            foreach(line -> println(io, line), standby.config)
         end
-        before = `-L $(joinpath(@__DIR__, "service_standby.jl"))`
+        before = `-L $(joinpath(@__DIR__, standby.script))`
     end
     trace = nothing
     if launch.record && !any(startswith("--trace-compile"), launch.julia_args.exec)
@@ -395,26 +399,34 @@ end
 
 Base.show(io::IO, standby::ServiceStandby) = print(io, "ServiceStandby(", standby.launch, ")")
 
-function ServiceStandby(launch::ServiceLaunch; preload=[], timeout::Real=600, idle_timeout::Real=600)
+_service_standby_times(timeout, idle_timeout) =
     for (name, value) in (("timeout", timeout), ("idle_timeout", idle_timeout))
         isfinite(Float64(value)) && Float64(value) > 0 ||
             throw(ArgumentError("$name must be finite and positive"))
     end
+
+function ServiceStandby(launch::ServiceLaunch; preload=[], timeout::Real=600, idle_timeout::Real=600)
+    _service_standby_times(timeout, idle_timeout)
     preload isa Union{Symbol,AbstractString} && throw(ArgumentError("preload must list package names"))
     packages = String[string(p) for p in preload]
     all(Base.isidentifier, packages) || throw(ArgumentError("preload must list package names"))
+    _service_standby(launch, "service_standby.jl", packages, timeout, idle_timeout)
+end
+
+# Start `launch` with `script` loaded before its entry script, and wait until
+# that says it is ready or exits.
+function _service_standby(launch, script, config, timeout, idle_timeout)
     # Keep the build command paired with the arguments and environment
     # passed to this child, even if the original launch is edited later.
     spec = deepcopy(launch)
     started = time()
     spawned = _service_spawn(spec, _service_launch_dir(spec); candidate=true,
-        standby=(; packages, idle_timeout=Float64(idle_timeout)))
+        standby=(; script, config, idle_timeout=Float64(idle_timeout)))
     try
         ready = spawned.announce * ".ready"
         timedwait(() -> isfile(ready) || process_exited(spawned.process), timeout; pollint=0.02)
-        process_exited(spawned.process) && throw(ServiceLaunchError(:start,
-            "the standby exited before preparation finished", spawned.log))
-        isfile(ready) || throw(ServiceLaunchError(:start,
+        isfile(ready) || isfile(spawned.announce * ".quick") || throw(ServiceLaunchError(:start,
+            process_exited(spawned.process) ? "the standby exited before preparation finished" :
             "preparing the standby took longer than $timeout s", spawned.log))
         ServiceStandby(spec, spawned, time() - started, ReentrantLock(), false)
     catch
@@ -446,6 +458,63 @@ function _service_activate(standby::ServiceStandby)
         # Split the child's start/bind clock at activation, excluding idle time.
         (; spawned..., spawned_at=time())
     end
+end
+
+"""
+    ServiceQuickStart(launch::ServiceLaunch, package; built=nothing, timeout=600, idle_timeout=600)
+
+Prepare a process that serves an edited `package` without building it: Julia
+loads the image the package already has, then the functions that changed since,
+and waits up to `idle_timeout` seconds. Pass the handle once as `launch` to
+[`replace_service!`](@ref), which skips `build` and runs the entry script.
+
+    quick = ServiceQuickStart(launch, :ReaderService)
+    receipt = replace_service!(front, :reader; launch=isempty(quick.refused) ? quick : launch)
+
+`changes` lists what was loaded. `refused` lists the reasons why only a full
+build will do; the process has then exited. The source the image was built from
+is compared with the package's present source, which may be in another
+directory: `built` names the one the image was built in.
+
+Changed and added functions are loaded, and added constants and types.
+Everything else is refused: a changed or removed route or property, constant,
+type or macro, a removed method (also one that an edit to a function's
+arguments removes), a changed import or other expression, a new method for
+another module's function, and other versions of the packages it depends on. A
+changed function is refused too if it ran while the image was built, for example
+to compute a constant, or if `__init__` can reach it by name. The package must
+call [`precompile_service`](@ref), which records what ran.
+
+An error while the changes are loaded throws a [`ServiceLaunchError`](@ref), and
+nothing was replaced. The receipt's `quick` says that the process runs changed
+functions on an earlier build: replace it again with `launch` for the full build.
+Call `close(quick)` in a `finally` block to stop an unused process.
+"""
+struct ServiceQuickStart
+    standby::ServiceStandby
+    package::String
+    changes::Vector{String}
+    refused::Vector{String}
+end
+
+Base.show(io::IO, quick::ServiceQuickStart) = print(io, "ServiceQuickStart(", quick.standby.launch, ", ",
+    repr(quick.package), "; ", isempty(quick.refused) ? "$(length(quick.changes)) changes" : "refused", ")")
+Base.close(quick::ServiceQuickStart) = close(quick.standby)
+
+function ServiceQuickStart(launch::ServiceLaunch, package::Union{Symbol,AbstractString}; built=nothing,
+        timeout::Real=600, idle_timeout::Real=600)
+    _service_standby_times(timeout, idle_timeout)
+    package = String(package)
+    Base.isidentifier(package) || throw(ArgumentError("package must be a package's name"))
+    built = built === nothing ? "" : abspath(String(built))
+    standby = _service_standby(launch, "service_quick_start.jl", [package, built], timeout, idle_timeout)
+    changes, refused = String[], String[]
+    for line in eachline(standby.spawned.announce * ".quick")
+        kind, text = split(line, ' '; limit=2)
+        push!(kind == "change" ? changes : refused, unescape_string(text))
+    end
+    isempty(refused) || close(standby)
+    ServiceQuickStart(standby, package, changes, refused)
 end
 
 const _SERVICE_ANNOUNCEMENT_KEYS = ("schema", "service", "origin", "generation", "contract",
@@ -909,6 +978,11 @@ is `nothing` for a fresh launch, otherwise `prepare` seconds before the call
 and `activate` seconds from activation to `run_service` (the `start` phase,
 or `nothing` if the child never announced itself).
 
+Pass a [`ServiceQuickStart`](@ref) to serve changed functions from the image an
+earlier build left. It skips `build`, and the receipt's `quick` holds the
+`package` and its `changes` (`nothing` for any other launch): the process
+answers as the full build would, which should then replace it.
+
 Pass a [`RunningService`](@ref) to switch to a process something else started.
 It skips `build`, `start` and `bind`. If it serves at the address the targets
 already use, the old process is gone: `handover` only starts tasks that wait,
@@ -969,7 +1043,7 @@ this build, `:unavailable` when the old process answered none, or `nothing`
 without a build.
 Arguments are checked before anything starts; an invalid one throws.
 """
-function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby,RunningService},
+function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby,ServiceQuickStart,RunningService},
         token=nothing, contract=nothing,
         headers=[], warm=[], ready=nothing, timeout::Real=10, launch_timeout::Real=600,
         task_timeout::Real=30, drain_timeout::Real=30, stream_grace::Real=min(5, drain_timeout),
@@ -1003,7 +1077,10 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         _service_slice(t.plan, ctx.name)
     end
 
-    standby = launch isa ServiceStandby ? launch : nothing
+    quick = launch isa ServiceQuickStart ? launch : nothing
+    quick === nothing || isempty(quick.refused) || throw(ArgumentError(
+        "$(quick.package) needs a full build: $(join(quick.refused, "; "))"))
+    standby = quick !== nothing ? quick.standby : launch isa ServiceStandby ? launch : nothing
     running = launch isa RunningService ? launch : nothing
     spec = standby === nothing ? launch : standby.launch
     started = time()
@@ -1044,7 +1121,7 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         if running === nothing
             dir = standby === nothing ? _service_launch_dir(spec) : dirname(standby.spawned.log)
             deadline = time() + launch_timeout
-            if spec.build
+            if spec.build && quick === nothing
                 listed = phase(:build) do
                     methods = _replace_methods(ctx, old_origin)
                     # A process that compiled nothing leaves nothing to store.
@@ -1214,6 +1291,7 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         failed_phase, error=message, old, new=candidate,
         standby=standby === nothing ? nothing :
             (; prepare=standby.prepare, activate=candidate === nothing ? nothing : phases[:start]),
+        quick=quick === nothing ? nothing : (; quick.package, quick.changes),
         phases=NamedTuple{(_REPLACE_PHASES..., :total)}((
             (get(phases, key, nothing) for key in _REPLACE_PHASES)..., time() - started)),
         targets=[(; target=_replace_label(t), switched=any(s -> first(s) === t, switched),

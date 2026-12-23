@@ -18,6 +18,7 @@ pages = [
         "Service events" => "guides/service-events.md",
         "Service front" => "guides/service-front.md",
         "Replacing a service process" => "guides/service-replace.md",
+        "Quick start after an edit" => "guides/service-quick-start.md",
         "Service mounts and raw handlers" => "guides/service-mounts.md",
         "Testing" => "guides/testing.md",
     ],
