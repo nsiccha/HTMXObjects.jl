@@ -62,6 +62,22 @@ With `build=true`, the default, the project is precompiled in its own process
 first, so a compile error fails the `build` phase and its time is measured
 apart from the start.
 
+## Building with the methods the old process compiled
+
+Most of a new process's first minute is Julia compiling each method at its first
+use. From HTMXObjects 0.1.319 on, a launched process records the methods it
+compiles (`trace` of its [`LaunchedService`](@ref)). A replacement with
+`build=true` asks the old process for them, stores the list in
+`service_methods/<service>.jl` in the service's package, and builds the package
+with it. The package takes part by calling
+[`precompile_service`](@ref) in its [workload](service-packages.md).
+
+`receipt.methods` counts the statements that were `compiled`, `renamed` (a
+closure an edit renumbered), `skipped` (gone from this version) and `rejected`
+(no `precompile` statement). A list with nothing new is left alone, so the
+package is not rebuilt for it. `record=false` starts a process that records
+nothing.
+
 ## Preparing a standby before an edit
 
 With HTMXObjects 0.1.291 or newer, [`ServiceStandby`](@ref) can load Julia,
@@ -108,7 +124,7 @@ them must send `name` to the same process; that process is replaced. The
 phases, in order:
 
 1. `targets`: read where each target sends the service.
-2. `build`, `start`, `bind`: precompile, start the candidate, and wait for
+2. `build`, `start`, `bind`: precompile with the old process's methods, start the candidate, and wait for
    its announcement. `start` ends when the script reaches `run_service`;
    `bind` covers the bind and the announcement.
 3. `warm`: send the `warm` requests to the candidate alone. A refused

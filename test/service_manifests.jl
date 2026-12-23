@@ -426,7 +426,8 @@ end
         ok || error("$name failed:\n" * read(log, String))
         log
     end
-    packages = [joinpath(example, p) for p in ("SharedCore", "WriterService", "ReaderService")]
+    # The copied manifest may name this checkout by a relative path.
+    packages = [pkgdir(HTMXObjects); [joinpath(example, p) for p in ("SharedCore", "WriterService", "ReaderService")]]
     run_logged(julia("-e", "using Pkg; Pkg.offline(true); Pkg.develop([PackageSpec(path=p) for p in ARGS])",
                      packages...), "develop")
     script = joinpath(example, "serve.jl")

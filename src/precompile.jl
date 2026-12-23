@@ -190,6 +190,7 @@ function _precompile_service_requests(reader, writer)
                 switched.switched || error("service workload switch failed: $(switched.status)")
                 _replace_drain(target, ctx, switched, ctx.timeout) || error("peer did not drain")
             end
+            _replace_methods(ctx, origin) === nothing || error("the workload's package keeps no methods")
             for action in ("start_tasks", "stop_tasks", "exit")
                 response = _replace_control(ctx, origin, ["action" => action])
                 response.status == (action == "exit" ? 202 : 200) ||
@@ -241,6 +242,17 @@ function _precompile_service_paths(served=nothing)
         own = service_manifest(_PrecompileServiceApp; name=:whole, owns=[:state],
             resources=[:state => [:update]], tasks=[:sweeper => :state])
         precompile_service(_PrecompileServiceApp, own)
+        # A service package's build reads a list, and its process answers one.
+        methods = _methods_build(ScopedValues, """
+            precompile(Tuple{typeof(Base.identity), Array{T, 1} where T<:Integer})
+            precompile(Tuple{typeof(ScopedValues.missing_name), Base.Val{(:a, 1)}})
+            """; packages=[ScopedValues])
+        methods = _methods_build(ScopedValues, _methods_answer(methods, "").list; packages=[ScopedValues])
+        mktemp() do path, io
+            write(io, "precompile(Tuple{typeof(Base.sin), Float64})\n")
+            close(io)
+            _service_json((; package="ScopedValues", _methods_answer(methods, path)...))
+        end
         service_warm_routes(_PrecompileServiceApp, own)
         drain_service!(composed_runtime; timeout=1) || error("composed service workload did not drain")
         # Deeper `@include` chains hit `Dict{Tuple{Type,Symbol,Tuple},_ReflectParamEntry}`

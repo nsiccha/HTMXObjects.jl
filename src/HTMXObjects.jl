@@ -27832,40 +27832,71 @@ if (document.body) htmxoSearchRestore(document.body);
 // observer, which measures after the browser's own layout.
 window.htmxoStickyTracked = window.htmxoStickyTracked || new Set();
 window.htmxoStickyHeld = window.htmxoStickyHeld || new WeakMap();
-function htmxoStickyMeasure(el) {
-    if (!el.isConnected) return;
-    if (el.classList.contains('htmxo-table-toolbar')) {
+// Sets a custom property only where it changes (none removes it): writing even
+// the same value can make the browser style the page again.
+function htmxoStickyPut(el, name, value) {
+    if (el.style.getPropertyValue(name) === (value || '')) return;
+    if (value) el.style.setProperty(name, value); else el.style.removeProperty(name);
+}
+// Measure these toolbars, tables and wrappers together. After a write the next
+// read lays the whole page out again, so each step reads every table before it
+// writes any: a page of many tables is laid out a few times, not once or more
+// per table. Tables inside a cell come after the ones around them, a level at a
+// time, since an outer table's box sets the width of its details.
+function htmxoStickyMeasure(els) {
+    const seen = new Set(), levels = [];
+    els.forEach(el => {
+        if (!el.isConnected) return;
+        // A wrapper and its table are one measurement.
+        const target = el.tagName === 'TABLE' || el.classList.contains('htmxo-table-toolbar') ? el : el.querySelector(':scope > table');
+        if (!target || seen.has(target)) return;
+        seen.add(target);
+        let level = 0;
+        for (let outer = target.parentElement.closest('table'); outer; outer = outer.parentElement.closest('table')) level++;
+        (levels[level] || (levels[level] = [])).push(target);
+    });
+    // A nested table that became a box is taller, which moves the boxes below
+    // it: place them once every table has its size.
+    htmxoStickyBoxPlace(levels.flatMap(htmxoStickyMeasureLevel));
+}
+// Answers the wrappers whose header takes its box's top.
+function htmxoStickyMeasureLevel(targets) {
+    const bars = [], tables = [];
+    targets.forEach(el => {
         // Keep subpixel heights: rounding up leaves a seam above the stuck header.
-        const height = el.getBoundingClientRect().height + 'px';
-        window.htmxoStickyHeld.set(el, height);
-        el.parentElement.style.setProperty('--htmxo-table-toolbar-h', height);
-        return;
-    }
-    const table = el.tagName === 'TABLE' ? el : el.querySelector(':scope > table');
-    if (!table) return;
-    const held = {};
-    if (!table.parentElement.closest('td, th')) {
-        held.head = (table.tHead ? table.tHead.getBoundingClientRect().height : 0) + 'px';
-        table.style.setProperty('--htmxo-table-head-h', held.head);
-    }
-    const wrap = table.parentElement;
-    if (wrap.classList.contains('table-wrap')) {
+        if (el.tagName !== 'TABLE') { bars.push({el, height: el.getBoundingClientRect().height + 'px'}); return; }
+        const wrap = el.parentElement, held = {}, outermost = !wrap.closest('td, th');
+        if (outermost) held.head = (el.tHead ? el.tHead.getBoundingClientRect().height : 0) + 'px';
         // The table's own width, not `wrap.scrollWidth`, which also counts anything
         // poking out of a cell: a few pixels in one open row would box the whole
         // table, shortening the page and moving the row just clicked off screen.
-        held.width = table.offsetWidth > wrap.clientWidth + 1 ? 'wide' : 'fits';
-        if (wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
-        held.detail = held.width === 'wide' ? htmxoDetailBox(table, wrap) : null;
+        if (wrap.classList.contains('table-wrap')) held.width = el.offsetWidth > wrap.clientWidth + 1 ? 'wide' : 'fits';
+        tables.push({el, wrap, held, outermost});
+    });
+    bars.forEach(({el, height}) => {
+        window.htmxoStickyHeld.set(el, height);
+        htmxoStickyPut(el.parentElement, '--htmxo-table-toolbar-h', height);
+    });
+    tables.forEach(({el, wrap, held}) => {
+        window.htmxoStickyHeld.set(el, held);
+        if (held.head) htmxoStickyPut(el, '--htmxo-table-head-h', held.head);
+        if (held.width && wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
+    });
+    // The box a wide table just became can have a scrollbar, which narrows it.
+    const wrapped = tables.filter(t => t.held.width);
+    wrapped.forEach(t => {
+        const wide = t.held.width === 'wide';
+        t.held.detail = wide ? htmxoDetailBox(t.el, t.wrap) : null;
+        t.boxed = wide && t.outermost;
+        t.scroller = t.boxed ? htmxoStickyScroller(t.wrap) : null;
+    });
+    wrapped.forEach(({el, wrap, held, boxed, scroller}) => {
         htmxoDetailBoxSet(wrap, held.detail);
-        if (held.width === 'wide' && !wrap.parentElement.closest('td, th')) {
-            window.htmxoStickyBoxes.set(wrap, htmxoStickyScroller(wrap));
-            held.boxTop = htmxoStickyBoxPlace([wrap])[0];
-        } else {
-            window.htmxoStickyBoxes.delete(wrap);
-            if (table.tHead && table.tHead.style.getPropertyValue('--htmxo-box-top')) table.tHead.style.removeProperty('--htmxo-box-top');
-        }
-    }
-    window.htmxoStickyHeld.set(table, held);
+        if (boxed) { window.htmxoStickyBoxes.set(wrap, scroller); return; }
+        window.htmxoStickyBoxes.delete(wrap);
+        if (el.tHead) htmxoStickyPut(el.tHead, '--htmxo-box-top', null);
+    });
+    return wrapped.filter(t => t.boxed).map(t => t.wrap);
 }
 // A wide table's header sticks at its box's top, and the box scrolls with the
 // page: a page scrolled past the box's top (a reader's fling, `scrollIntoView`)
@@ -27894,12 +27925,11 @@ function htmxoStickyBoxPlace(wraps) {
             (parseFloat(getComputedStyle(scroller).paddingTop) || 0) : 0;
         return {table, top: wrap.getBoundingClientRect().top - edge + 'px'};
     });
-    return read.map(r => {
-        if (!r) return null;
-        const head = r.table.tHead, held = window.htmxoStickyHeld.get(r.table);
-        if (head.style.getPropertyValue('--htmxo-box-top') !== r.top) head.style.setProperty('--htmxo-box-top', r.top);
+    read.forEach(r => {
+        if (!r) return;
+        const held = window.htmxoStickyHeld.get(r.table);
+        htmxoStickyPut(r.table.tHead, '--htmxo-box-top', r.top);
         if (held) held.boxTop = r.top;
-        return r.top;
     });
 }
 function htmxoStickyBoxScroll(e) {
@@ -27921,10 +27951,8 @@ function htmxoDetailBox(table, wrap) {
     return {w: Math.max(0, wrap.clientWidth - start - end) + 'px', start: start + 'px'};
 }
 function htmxoDetailBoxSet(wrap, box) {
-    [['--htmxo-detail-box-w', box && box.w], ['--htmxo-detail-box-start', box && box.start]].forEach(([name, value]) => {
-        if (!value) { if (wrap.style.getPropertyValue(name)) wrap.style.removeProperty(name); }
-        else if (wrap.style.getPropertyValue(name) !== value) wrap.style.setProperty(name, value);
-    });
+    htmxoStickyPut(wrap, '--htmxo-detail-box-w', box && box.w);
+    htmxoStickyPut(wrap, '--htmxo-detail-box-start', box && box.start);
 }
 // Put back what a swap dropped from a measured element; an element not
 // measured yet is measured.
@@ -27933,21 +27961,18 @@ function htmxoStickyRestore(el) {
     if (el.classList.contains('htmxo-table-toolbar')) {
         const height = window.htmxoStickyHeld.get(el);
         if (!height) return htmxoStickyQueue(el);
-        if (el.parentElement.style.getPropertyValue('--htmxo-table-toolbar-h') !== height)
-            el.parentElement.style.setProperty('--htmxo-table-toolbar-h', height);
+        htmxoStickyPut(el.parentElement, '--htmxo-table-toolbar-h', height);
         return;
     }
     const table = el.tagName === 'TABLE' ? el : el.querySelector(':scope > table');
     if (!table) return;
     const held = window.htmxoStickyHeld.get(table);
     if (!held) return htmxoStickyQueue(el);
-    if (held.head && table.style.getPropertyValue('--htmxo-table-head-h') !== held.head)
-        table.style.setProperty('--htmxo-table-head-h', held.head);
+    if (held.head) htmxoStickyPut(table, '--htmxo-table-head-h', held.head);
     const wrap = table.parentElement;
     if (held.width && wrap.dataset.htmxoWidth !== held.width) wrap.dataset.htmxoWidth = held.width;
     if (held.width) htmxoDetailBoxSet(wrap, held.detail);
-    const head = held.boxTop && held.width === 'wide' && table.tHead;
-    if (head && head.style.getPropertyValue('--htmxo-box-top') !== held.boxTop) head.style.setProperty('--htmxo-box-top', held.boxTop);
+    if (held.boxTop && held.width === 'wide' && table.tHead) htmxoStickyPut(table.tHead, '--htmxo-box-top', held.boxTop);
 }
 function htmxoStickyQueue(el) {
     (window.htmxoStickyPending || (window.htmxoStickyPending = new Set())).add(el);
@@ -27956,7 +27981,7 @@ function htmxoStickyQueue(el) {
         window.htmxoStickyFrame = 0;
         const pending = Array.from(window.htmxoStickyPending);
         window.htmxoStickyPending.clear();
-        pending.forEach(htmxoStickyMeasure);
+        htmxoStickyMeasure(pending);
     }, 0);
 }
 // Observe the sticky toolbars and tables in `elt` (and the table wrappers,
@@ -27987,7 +28012,7 @@ function htmxoStickyTrack(elt) {
             ro.observe(t, {box: t === wrap ? 'content-box' : 'border-box'});
         });
     });
-    if (fresh.length) queueMicrotask(() => fresh.forEach(htmxoStickyMeasure));
+    if (fresh.length) queueMicrotask(() => htmxoStickyMeasure(fresh));
 }
 function htmxoStickyRestoreAll() {
     window.htmxoStickyTracked.forEach(htmxoStickyRestore);
@@ -53123,6 +53148,7 @@ end
 
 include("routes/editor_routes.jl")
 include("services.jl")
+include("service_methods.jl")
 include("service_manifests.jl")
 include("service_settings.jl")
 include("service_tasks.jl")
