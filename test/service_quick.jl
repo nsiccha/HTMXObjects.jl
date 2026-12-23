@@ -261,6 +261,7 @@ end
         @test receipt.quick == (; package="QuickPage", quick.changes)
         @test receipt.phases.build === nothing && receipt.standby.prepare > 0
         quick_total = receipt.phases.total
+        trace = receipt.new.trace
         answered = page(current[].origin)
         @test occursin("Welcome page Welcome held 12 2-3 label 1", answered)
 
@@ -271,7 +272,9 @@ end
         @test page(current[].origin) == answered
         # The comparison's own methods are not recorded as the service's.
         list = read(joinpath(root, "second", "service_methods", "site.jl"), String)
-        @test occursin("precompile(", list) && !occursin("LineNumberNode", list)
+        early = first(Iterators.filter(line -> startswith(line, "precompile(") && !occursin("Main", line), readlines(trace)))
+        @test occursin("precompile(", list)
+        @test !occursin(HTMXObjects._methods_text(HTMXObjects._methods_statement(early)), list)
         println("Quick start: ready after ", round(quick.standby.prepare; digits=1), " s, serving ",
             round(quick_total; digits=1), " s later. The full build took ",
             round(receipt.phases.build; digits=1), " s. ", receipt.methods)
