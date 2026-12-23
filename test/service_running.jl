@@ -70,12 +70,14 @@ using TestItemRunner
             function load(path, method)
                 while running[]
                     sleep(0.05)
+                    # The seconds tell a time limit from a lost connection.
+                    began = time()
                     try
                         response = call(url * path, method)
                         response.status == 200 ? (answered[] += 1) :
-                            push!(failed, (response.status, String(response.body)))
+                            push!(failed, (path, response.status, String(response.body), time() - began))
                     catch err
-                        push!(failed, sprint(showerror, err))
+                        push!(failed, (path, sprint(showerror, err), time() - began))
                     end
                 end
             end
@@ -238,11 +240,13 @@ end
             loops = map(("/left", "/right")) do path
                 @async while running[]
                     sleep(0.02)
+                    began = time()
                     try
                         response = call(url * path)
-                        response.status == 200 ? (answered[] += 1) : push!(failed, (path, response.status, text(response)))
+                        response.status == 200 ? (answered[] += 1) :
+                            push!(failed, (path, response.status, text(response), time() - began))
                     catch err
-                        push!(failed, (path, sprint(showerror, err)))
+                        push!(failed, (path, sprint(showerror, err), time() - began))
                     end
                 end
             end
