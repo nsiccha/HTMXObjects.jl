@@ -154,7 +154,7 @@ end
         totals(xs; by=2) = sum(map(x -> x * by, filter(x -> x > 1, xs)))
         steps(xs) = join(map(x -> x + 1, xs), "-")
         @htmx struct Site
-            @fresh @get page() = h.p(heading("page"), " ", HELD.f("held"), " ", string(totals([1, 2, 3])), " ",
+            @fresh @get greeting() = h.p(heading("page"), " ", HELD.f("held"), " ", string(totals([1, 2, 3])), " ",
                 steps([1, 2]), " ", LABELS[1])
         end
         manifest() = service_manifest(Site; name=:site)
@@ -203,7 +203,7 @@ end
     manifest = joinpath(root, "site.json")
     launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, dir=logs)
     timeout = pkgversion(HTTP) >= v"2" ? (; request_timeout=300) : (; readtimeout=300)
-    page(origin) = replace(String(HTTP.get(origin * "/page"; retry=false, timeout...).body), r"\s+" => " ")
+    page(origin) = replace(String(HTTP.get(origin * "/greeting"; retry=false, timeout...).body), r"\s+" => " ")
     shown(err) = (err isa ServiceLaunchError && err.log !== nothing && println(stderr, read(err.log, String)); rethrow())
     quick_start(; kwargs...) = try
         ServiceQuickStart(launch, :QuickPage; kwargs...)
