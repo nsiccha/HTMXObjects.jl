@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.324
 
+- A `@queued` route's computation that nobody watches is dropped after
+  `abandon_after` in two cases where it stayed in the queue for good. One is a
+  computation that reached the queue late: the task that drops them had stopped
+  by then. The other is a dropped one that its page asked for again: it was
+  queued again as work that is never dropped. It is now that page's job again,
+  which its polls keep and which is dropped without them.
+- A `@queued` route's computation is not dropped while a request waits for it:
+  one still waiting for its first answer, or one that waits for the result (a
+  Markdown read of the route or of its poll URL, or a blocking `dispatch`),
+  however long that takes. The latter answered an error once the wait in the
+  queue passed `abandon_after`, or never.
+- A Markdown read of an operation's poll URL answers the failure when the
+  operation fails. It kept waiting: for `stall_after` (600 s by default), and
+  without end on a `@queued` route.
 - On Windows, `replace_service!` sees that a process it did not launch has
   exited. Windows takes about two seconds to refuse a connection to it, and the
   check gave up before that. The replacement succeeded, but its receipt said the

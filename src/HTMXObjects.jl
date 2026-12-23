@@ -18866,9 +18866,10 @@ end
 # an inline read of a retained operation (`_operation_await_resume`, up to
 # `Inf`): short waits (and the first second of a long wait) poll at 2 ms so a
 # finished operation answers promptly even with a raised `grace_period`, then
-# long waits drop to 50 ms.
+# long waits drop to 50 ms. `ended` says when to fetch a handle: by default once
+# it has a value, since `isready` stays false for a computation that failed.
 Base.@nospecializeinfer function _operation_grace_fetch(@nospecialize(render_result),
-        @nospecialize(started), grace_period::Real)
+        @nospecialize(started), grace_period::Real, ended::Function=isready)
     rv = started
     grace_started = time_ns()
     while rv isa _OperationHandle
@@ -18876,17 +18877,17 @@ Base.@nospecializeinfer function _operation_grace_fetch(@nospecialize(render_res
         remaining = grace_period - elapsed
         remaining > 0 || return (ready=false, value=nothing)
         if grace_period <= 1.0
-            outcome = timedwait(() -> isready(rv), remaining; pollint=2.0e-3)
+            outcome = timedwait(() -> ended(rv), remaining; pollint=2.0e-3)
         else
             fast_remaining = min(remaining, 1.0 - elapsed)
             outcome = fast_remaining > 0 ?
-                timedwait(() -> isready(rv), fast_remaining; pollint=2.0e-3) :
+                timedwait(() -> ended(rv), fast_remaining; pollint=2.0e-3) :
                 :timed_out
             if outcome !== :ok
                 elapsed = (time_ns() - grace_started) / 1.0e9
                 remaining = grace_period - elapsed
                 remaining > 0 || return (ready=false, value=nothing)
-                outcome = timedwait(() -> isready(rv), remaining; pollint=0.05)
+                outcome = timedwait(() -> ended(rv), remaining; pollint=0.05)
             end
         end
         outcome === :ok || return (ready=false, value=nothing)
@@ -19338,6 +19339,17 @@ end
 _resolve_operation_value(value) =
     _answer_value(value isa _OperationHandle ? fetch(value) : value)
 
+# The same for a request that waits here for the computation, which the job
+# queue then keeps however long that takes (`_hold_queued!`).
+Base.@nospecializeinfer function _await_operation_value(@nospecialize(value))
+    held = _hold_queued!(value)
+    try
+        _resolve_operation_value(value)
+    finally
+        _release_queued!(held)
+    end
+end
+
 # Speculative preloads (`@preload`). htmx's `preload` extension issues the GET
 # a link WOULD issue — early, on hover or mousedown — marked `HX-Preloaded:
 # true`, and discards the response: the click that follows is an ordinary
@@ -19714,8 +19726,7 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
     # A `@queued` route's computation is enqueued from here: mark it as the
     # route's, so the ledger records it as this operation's job (and the reaper
     # may abandon it once nobody polls it — never one a request waits on inline).
-    if _operation_start_queued(start) &&
-            !haskey(task_local_storage(), _ROUTE_QUEUE_SCOPE)
+    if _operation_start_queued(start) && !_in_queue_scope()
         return _route_queue_scope(
             _UntypedCall(_materialize_route, (target, name, verb_inst, idx_vals,
                 kw_pairs, fetch, start, parent_progress, declared_fresh)),
@@ -19976,6 +19987,7 @@ struct _PollTransport
     stalled::Any
     stream::Bool
     sent_ahead::Any         # () -> the parts it sent ahead
+    job_label::String       # what the ledger calls it
 end
 Base.get(transport::_PollTransport, name::Symbol, _default) = getfield(transport, name)
 
@@ -20005,6 +20017,7 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
         stalled,
         _operation_stream_wanted(req),
         () -> _sent_ahead_carriers(req, entry),
+        _runtime_operation_label(descriptor, name),
     )
 end
 
@@ -20096,12 +20109,17 @@ function _operation_await_resume(entry::_OperationPollEntry, token,
     bound = entry.stall_after
     budget = bound === nothing ? Inf :
         max(bound - (_operation_poll_now() - entry.created_at), 0.1)
+    held = _hold_queued!(entry.started)
+    # A failure ends the wait too: the entry's watcher records either end.
+    ended = handle -> isready(handle) || !isnan(entry.finished_at[])
     awaited = try
         _operation_grace_fetch(Base.Fix1(_finish_operation_poll, token),
-                               entry.started, budget)
+                               entry.started, budget, ended)
     catch
         _end_operation_poll!(token, :failed)
         rethrow()
+    finally
+        _release_queued!(held)
     end
     awaited.ready && return awaited.value
     _end_operation_poll!(token, :stalled)
@@ -20284,13 +20302,18 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,
             idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
             queued, job)
-        _rehearse_poller(start, req, entry, _operation_poll_transport(
-            policy, descriptor, name, req, entry;
-            poll_url=_operation_poll_url(req, entry.token, prefix), queued))
-        fast = _operation_grace_fetch(_resolve_operation_value, started,
-                                      _answer_grace(start, policy, req, started))
-        fast.ready && return fast.value
-        _retain_operation!(entry, descriptor, name, queued)
+        awaited = queued ? _hold_queued!(started) : nothing
+        try
+            _rehearse_poller(start, req, entry, _operation_poll_transport(
+                policy, descriptor, name, req, entry;
+                poll_url=_operation_poll_url(req, entry.token, prefix), queued))
+            fast = _operation_grace_fetch(_resolve_operation_value, started,
+                                          _answer_grace(start, policy, req, started))
+            fast.ready && return fast.value
+            _retain_operation!(entry, descriptor, name, queued)
+        finally
+            _release_queued!(awaited)
+        end
         return _operation_page_load(
             req, prefix; replace_terminal=!_operation_treebars_keep(policy),
             poll_token=entry.token)
@@ -20313,11 +20336,11 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
                 start, parent_progress,
                 declared_fresh=_operation_declared_fresh(descriptor))
-        mode === :polling ? value : _resolve_operation_value(value)
+        mode === :polling ? value : _await_operation_value(value)
     else
         # A blocking transport answers the value, as a blocking start would.
         mode === :polling ? preloaded.started :
-            _resolve_operation_value(preloaded.started)
+            _await_operation_value(preloaded.started)
     end
     if mode === :polling
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,
@@ -20325,18 +20348,23 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             queued, job)
         page_load_id = _operation_page_load_id(req)
         poll_url = _operation_poll_url(req, entry.token, prefix, verb_inst)
-        _rehearse_poller(start, req, entry, _operation_poll_transport(
-            policy, descriptor, name, req, entry;
-            poll_url, settle_bare=true, page_load_id, queued))
-        transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                     poll_url,
-                     settle_bare=true,
-                     page_load_id,
-                     replace_page_load=false,
-                     grace_period=_answer_grace(start, policy, req, started),
-                     retain=true, queued)
-        return _cache_mutation_terminal!(entry,
-            _operation_poll_answer(req, entry, transport))
+        awaited = queued ? _hold_queued!(started) : nothing
+        try
+            _rehearse_poller(start, req, entry, _operation_poll_transport(
+                policy, descriptor, name, req, entry;
+                poll_url, settle_bare=true, page_load_id, queued))
+            transport = _operation_poll_transport(policy, descriptor, name, req, entry;
+                         poll_url,
+                         settle_bare=true,
+                         page_load_id,
+                         replace_page_load=false,
+                         grace_period=_answer_grace(start, policy, req, started),
+                         retain=true, queued)
+            return _cache_mutation_terminal!(entry,
+                _operation_poll_answer(req, entry, transport))
+        finally
+            _release_queued!(awaited)
+        end
     end
     if _operation_poll_request(req) && !_operation_blocking_override(req)
         # A poll-marked request that landed on `:blocking` (the descriptor
