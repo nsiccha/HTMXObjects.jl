@@ -243,6 +243,36 @@ end
     _clear_operation_polls!()
 end
 
+@testitem "the compile clock waits for a compile that is still running, not for a computation" tags=[:unit] begin
+    const H = HTMXObjects
+    @test (H._COMPILE_FLAG > 0) == (VERSION >= v"1.14-")
+    # Before Julia 1.14 a method compiled later waits for the running compile.
+    if H._COMPILE_FLAG > 0 && Threads.nthreads(:interactive) + Threads.nthreads(:default) > 1
+        chunk = Expr(:block, (:(x = muladd(x, 1.0001, $(Float64(i))) +
+                                    (x > $(Float64(i)) ? sin(x) : cos(x))) for i in 1:800)...)
+        @eval clock_cold(x) = ($chunk; x)
+        stop = Threads.Atomic{Bool}(false)
+        spin() = (while !stop[]; GC.safepoint(); end)
+        H._with_compile_clock() do
+            before = H._compile_clock_ns()
+            compiling = Threads.@spawn Base.invokelatest(clock_cold, 1.0)
+            @test timedwait(() -> H._is_compiling(compiling), 30; pollint=0.001) === :ok
+            while H._settle_compile_clock() end
+            @test !H._is_compiling(compiling)
+            @test H._compile_clock_ns() > before
+            wait(compiling)
+
+            # Control: a task that computes holds its thread as well.
+            computing = Threads.@spawn spin()
+            @test timedwait(() -> istaskstarted(computing), 30) === :ok
+            sleep(0.2)
+            @test !H._is_compiling(computing) && !istaskdone(computing)
+            stop[] = true
+            wait(computing)
+        end
+    end
+end
+
 @testitem "a route's first dispatch does not count compiling against the grace period" setup=[DispatchPolicyFixtures] tags=[:unit] begin
     using HTMXObjects, Treebars
     import HTMXObjects: h

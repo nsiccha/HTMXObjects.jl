@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.322
+
+- On Julia 1.14, time that Julia spends compiling no longer counts as time a
+  route spends working. Julia adds a compile to its clock only when that compile
+  ends, and 1.14 runs compiles side by side, so one that was still running
+  looked like a hang. The first `dispatch` of a route in the same process could
+  then answer with its poller instead of its result, `prewarm_workload!` could
+  report a timeout during one long compile, and a route's first body could start
+  on a request thread. Earlier Julia versions are unchanged.
+
 ## 0.1.321
 
 - `ServiceQuickStart(launch, :Package)` prepares a process that serves an edited
