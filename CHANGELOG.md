@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.327
+
+- The pages of a `pdf_panel` always fit the panel. They were laid out again only
+  when the window was resized. A panel that something else narrowed (a table
+  sizing its columns, a sidebar, the page's own scrollbar) scrolled sideways,
+  and one in a table row hidden during a resize came back with pages 200 px
+  wide. The pages now follow every change of the panel's width, and a hidden
+  panel waits until it is shown again.
+
+- An open PDF no longer keeps a table wider than a narrower window. In a column
+  sized by its content, a panel now takes its width from its title line and
+  controls (at least 200 px), not from the pages drawn in it.
+
+- A `pdf_beside` or `pdf_overlay` panel hidden during a window resize keeps the
+  size the reader gave it, and a new width while the file is still loading no
+  longer ends in "The file could not be shown".
+
 ## 0.1.326
 
 - Several slow requests at once no longer block the app when they get no poller:

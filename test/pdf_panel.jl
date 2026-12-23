@@ -1719,7 +1719,9 @@ end
     # Snag pdf-panel-width-56126eb3: the pages were laid out again only when the
     # window was resized, at whatever width the panel had then, 200 px in a
     # hidden table row. Each case is a page of its own, in a frame the driver
-    # sizes as a window.
+    # sizes as a window. It runs in real time: under Chrome's virtual time the
+    # frames' own timers hardly advance. An image that arrives once the checks
+    # are done holds the load event, at which Chrome writes the page out.
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h
     if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
@@ -1740,14 +1742,13 @@ end
             "/flow" => frame(h.div(; style="--htmxo-pdf-height: none")(panel())),
             "/beside" => frame(h.div(; id="row")(pdf_beside(h.p("Text"), panel()))))
         driver = raw"""
-        <!DOCTYPE html><html><body><script>
-        window.addEventListener('load', async function () {
+        <!DOCTYPE html><html><body><img src="/hold" alt=""><script>
+        (async function () {
             const checks = [];
             const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
-            // as in the floating item: real time for PDF.js, then virtual time for frames and timers
-            const tick = () => fetch('/tick').then(r => r.text()).then(() => new Promise(ok => setTimeout(ok, 20)));
-            const wait = async (cond, n = 200) => { for (let i = 0; i < n && !cond(); i++) await tick(); return cond(); };
-            const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };   // three times the 200 ms a new width waits
+            const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+            const wait = async (cond, n = 400) => { for (let i = 0; i < n && !cond(); i++) await sleep(25); return cond(); };
+            const settle = () => sleep(600);   // three times what a new width waits
             // The page `name` in a frame, its reference clicked and the passage's page drawn.
             async function open(name, width, height) {
                 const f = document.createElement('iframe');
@@ -1798,7 +1799,7 @@ end
                 // a row hidden while the window is resized is laid out once it is shown again, never at 200 px
                 p.layouts.length = 0;
                 p.row.hidden = true;
-                await tick();
+                await sleep(50);
                 p.size(900);
                 await settle();
                 check('hidden-row-waits', p.layouts.length === 0, p.seen());
@@ -1812,7 +1813,7 @@ end
                 await p.show();
                 const kept = () => p.doc.querySelector('.htmxo-pdf-beside').style.getPropertyValue('--htmxo-pdf-reader-width');
                 p.row.hidden = true;
-                await tick();
+                await sleep(50);
                 p.size(900);
                 await settle();
                 p.row.hidden = false;
@@ -1837,6 +1838,7 @@ end
                 await p.show();
                 p.layouts.length = 0;
                 p.size(800, Math.ceil(p.doc.querySelector('main').getBoundingClientRect().height) - 8);
+                await wait(() => p.layouts.length > 0);
                 await settle();
                 const settled = p.layouts.length;
                 await settle();
@@ -1850,21 +1852,24 @@ end
             result.id = 'checks';
             result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
             document.body.appendChild(result);
-        });
+            fetch('/done');
+        })();
         </script></body></html>
         """
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2]); close(socket)
+        done = Base.Event()
         server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
             path = HTTP.URI(req.target).path
             page = path == "/" ? driver : get(frames, path, nothing)
             page !== nothing ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) :
             path == "/doc.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf) :
-            path == "/tick" ? (sleep(0.05); HTTP.Response(200, "ok")) : HTTP.Response(404)
+            path == "/hold" ? (wait(done); HTTP.Response(204)) :
+            path == "/done" ? (notify(done); HTTP.Response(204)) : HTTP.Response(404)
         end
         try
             dom = mktempdir() do profile
-                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1200 --virtual-time-budget=180000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=180)
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1200 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
             end
             checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
             @test !isnothing(checks)
@@ -1876,6 +1881,7 @@ end
                 @test count(==('\n'), checks[1]) + 1 == 11
             end
         finally
+            notify(done)
             close(server)
         end
     end
