@@ -2065,7 +2065,7 @@ end
 # `lock`, `peers`, `endpoints` and `accepting`.
 function _switch_peer!(owner, peer::Symbol, origin; expected_generation=nothing,
         expected_origin=nothing, candidate_generation=nothing, ready=nothing, headers=[],
-        timeout::Real, drain_timeout::Union{Nothing,Real}=nothing)
+        timeout::Real, drain_timeout::Union{Nothing,Real}=nothing, prepare=nothing)
     origin = _service_origin(peer, origin)
     isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
     drain_timeout === nothing || (isfinite(drain_timeout) && drain_timeout >= 0) ||
@@ -2115,6 +2115,10 @@ function _switch_peer!(owner, peer::Symbol, origin; expected_generation=nothing,
         ok isa Bool || throw(ArgumentError("ready callback must return a Bool, got $(typeof(ok))"))
         ok || return refusal(:not_ready, observation)
     end
+    # What the owner changes with its target: a function run in the step that
+    # switches, or the status that refuses it.
+    change = prepare === nothing ? nothing : prepare(origin, header_pairs, snapshot)
+    change isa Symbol && return refusal(change, observation)
 
     committed = lock(owner.lock) do
         owner.accepting || return (:caller_draining, nothing, nothing)
@@ -2127,6 +2131,7 @@ function _switch_peer!(owner, peer::Symbol, origin; expected_generation=nothing,
                 (state === nothing || state.current.origin != expected_origin)
             return (:conflict, nothing, nothing)
         end
+        change === nothing || change() || return (:conflict, nothing, nothing)
         if state === nothing
             new_target = _ServicePeerTarget(1, origin, observed_generation, 0)
             owner.peers[peer] = _ServicePeerState(new_target, _ServicePeerTarget[], 2)

@@ -158,6 +158,8 @@ mutable struct ServiceFront
     next_stream::Int
     ending_streams::Bool
     server::Any
+    # The routes the front answers itself.
+    mounted::Vector{Tuple{String,String}}
 end
 
 # A claim names the service a matched route belongs to, and whether the route
@@ -168,6 +170,16 @@ struct _FrontClaim
 end
 _FrontClaim(service::Symbol) = _FrontClaim(service, false)
 (c::_FrontClaim)(_) = c
+
+# A request's route and the process it goes to. A target that was switched out
+# drains until its leases are released.
+mutable struct _FrontLease
+    const claim::_FrontClaim
+    const route::String
+    const target::Union{Nothing,_ServicePeerTarget}
+    leased::Bool
+end
+
 struct _FrontLocal
     handler::Any
 end
@@ -244,24 +256,9 @@ function _front_register_get!(router::HTTP.Router, path::String, claim::_FrontCl
     nothing
 end
 
-function ServiceFront(plan::ServicePlan; default, targets, token, contract,
-        connect_timeout::Real=10, read_bounds=nothing, admit=nothing, refusal=nothing,
-        forwarded_defaults::Bool=true, buffer_body_bytes::Integer=1 << 20,
-        identity_headers=["Authorization", "Cookie", "X-Request-ID"])
-    pkgversion(HTTP) >= v"2" || throw(ArgumentError("ServiceFront requires HTTP.jl 2"))
-    isempty(token) && throw(ArgumentError("a service deployment token must not be empty"))
-    isempty(contract) && throw(ArgumentError("an explicit service contract version is required"))
-    isfinite(connect_timeout) && connect_timeout > 0 ||
-        throw(ArgumentError("connect_timeout must be finite and positive"))
-    buffer_body_bytes >= 0 || throw(ArgumentError("buffer_body_bytes must be nonnegative"))
-    any(_service_header, identity_headers) && throw(ArgumentError(
-        "identity_headers must not contain reserved service headers"))
-    default = _front_plan_service(plan, default)
-    addresses = Dict{Symbol,String}()
-    for (name, url) in targets
-        name = _front_plan_service(plan, name)
-        addresses[name] = _service_origin(name, url)
-    end
+# How a front routes `plan`: the routers and routes it holds, and the services
+# they name. A front replaces them as a whole.
+function _front_routing(plan::ServicePlan, default::Symbol)
     public = Dict(s.name => _service_keys(s.public) for s in plan.slices)
     routes = _front_routes(plan)
     all_mounts = sort!(unique!(String[m for s in plan.slices for m in s.mounts]);
@@ -318,6 +315,28 @@ function ServiceFront(plan::ServicePlan; default, targets, token, contract,
         HTTP.register!(paths, "*", key[2], claim)
         push!(claimed, owner)
     end
+    (; plan, claims, routes, claimed)
+end
+
+function ServiceFront(plan::ServicePlan; default, targets, token, contract,
+        connect_timeout::Real=10, read_bounds=nothing, admit=nothing, refusal=nothing,
+        forwarded_defaults::Bool=true, buffer_body_bytes::Integer=1 << 20,
+        identity_headers=["Authorization", "Cookie", "X-Request-ID"])
+    pkgversion(HTTP) >= v"2" || throw(ArgumentError("ServiceFront requires HTTP.jl 2"))
+    isempty(token) && throw(ArgumentError("a service deployment token must not be empty"))
+    isempty(contract) && throw(ArgumentError("an explicit service contract version is required"))
+    isfinite(connect_timeout) && connect_timeout > 0 ||
+        throw(ArgumentError("connect_timeout must be finite and positive"))
+    buffer_body_bytes >= 0 || throw(ArgumentError("buffer_body_bytes must be nonnegative"))
+    any(_service_header, identity_headers) && throw(ArgumentError(
+        "identity_headers must not contain reserved service headers"))
+    default = _front_plan_service(plan, default)
+    addresses = Dict{Symbol,String}()
+    for (name, url) in targets
+        name = _front_plan_service(plan, name)
+        addresses[name] = _service_origin(name, url)
+    end
+    (; claims, routes, claimed) = _front_routing(plan, default)
     for name in claimed
         haskey(addresses, name) || throw(ArgumentError("missing target for service $name"))
     end
@@ -338,7 +357,7 @@ function ServiceFront(plan::ServicePlan; default, targets, token, contract,
         read_bounds, admit, refusal, pooled, fresh,
         Dict{Int,_FrontWait}(), 0, 0.0, 0.0, Tuple{Float64,Float64,Bool}[],
         Tuple{Float64,String}[], Dict{String,Int}(), NamedTuple[], Dict{Int,Any}(), 0, false,
-        nothing)
+        nothing, Tuple{String,String}[])
 end
 
 function Base.show(io::IO, front::ServiceFront)
@@ -825,8 +844,8 @@ end
 
 const _FRONT_ATTEMPTS = 3
 
-function _front_forward(front::ServiceFront, stream, req, service::Symbol, route, started;
-        events::Bool=false)
+function _front_forward(front::ServiceFront, stream, req, service::Symbol, route, started,
+        first_lease::_FrontLease; events::Bool=false)
     body = _front_request_body(front, stream, req)
     headers = _front_request_headers(front, stream, req)
     # The front compresses an event stream itself, so that when it ends one
@@ -844,11 +863,13 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
         attempt_number = 0
         while true
             attempt_number += 1
-            target, leased, _ = _service_acquire_peer(front, service)
+            # A repeated attempt is routed again: a switch may have moved it.
+            lease = attempt_number == 1 ? first_lease : _front_lease!(front, req)
+            owner, target = lease.claim.service, lease.target
             if target === nothing
                 outcome = "backend_unavailable"
                 _front_mark_transport!()
-                return _front_refuse!(front, stream, req, service, outcome, :known_clean)
+                return _front_refuse!(front, stream, req, owner, outcome, :known_clean)
             end
             attempt = _FrontAttempt(HTTP.RequestContext(); coding)
             client = safe && body === nothing ? front.pooled : front.fresh
@@ -857,7 +878,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 _front_watch_bounds!(front, attempt, bounds, started)
                 response = HTTP.request(req.method, target.origin * req.target, sent, body;
                     client, context=attempt.ctx, response_stream=_FrontSink(front, stream, attempt),
-                    trace=_FrontTrace(front, stream, service, target, attempt, wait_id),
+                    trace=_FrontTrace(front, stream, owner, target, attempt, wait_id),
                     status_exception=false, retry=false, redirect=false, decompress=false,
                     cookies=false, connect_timeout=front.connect_timeout)
                 _front_settle!(attempt)
@@ -878,7 +899,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                         outcome = "answered"
                         return (; status=stream.response.status)
                     end
-                    lock(() -> (front.counts[service].cut += 1), front.lock)
+                    lock(() -> (front.counts[owner].cut += 1), front.lock)
                     _front_mark_transport!()
                     rethrow()
                 end
@@ -886,31 +907,31 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 _front_mark_transport!()
                 if attempt.fired !== nothing
                     outcome = attempt.fired.status
-                    return _front_refuse!(front, stream, req, service, outcome,
+                    return _front_refuse!(front, stream, req, owner, outcome,
                         safe ? :known_clean : :unknown)
                 elseif attempt.mismatch
                     outcome = "generation_mismatch"
-                    return _front_refuse!(front, stream, req, service, outcome,
+                    return _front_refuse!(front, stream, req, owner, outcome,
                         safe ? :known_clean : :unknown; code=502)
                 elseif _front_not_sent(err)
                     replayable = !(body isa _FrontBody) || body.consumed == 0
-                    switched = lock(() -> front.peers[service].current !== target, front.lock)
+                    switched = lock(() -> front.peers[owner].current !== target, front.lock)
                     if replayable && switched && attempt_number < _FRONT_ATTEMPTS
-                        lock(() -> (front.counts[service].retried += 1), front.lock)
+                        lock(() -> (front.counts[owner].retried += 1), front.lock)
                         continue
                     end
                     outcome = "backend_unavailable"
-                    return _front_refuse!(front, stream, req, service, outcome, :known_clean)
+                    return _front_refuse!(front, stream, req, owner, outcome, :known_clean)
                 else
                     outcome = "backend_gone"
-                    return _front_refuse!(front, stream, req, service, outcome,
+                    return _front_refuse!(front, stream, req, owner, outcome,
                         safe ? :known_clean : :unknown)
                 end
             finally
                 # A stream cut by its backend stops without that end.
                 _front_end_compression!(attempt, stream; finish=false)
                 attempt.stream_id == 0 || _front_stream_close!(front, attempt.stream_id)
-                leased && _service_release_peer!(front, service, target)
+                _front_release!(front, lease)
             end
         end
     finally
@@ -961,8 +982,9 @@ _front_ws_status(err) = let m = match(r"status (\d{3})", sprint(showerror, err))
     m === nothing ? nothing : parse(Int, m.captures[1])
 end
 
-function _front_websocket(front::ServiceFront, stream, req, service::Symbol, route, started)
-    target, leased, _ = _service_acquire_peer(front, service)
+function _front_websocket(front::ServiceFront, stream, req, service::Symbol, route, started,
+        lease::_FrontLease)
+    target = lease.target
     target === nothing && return _front_refuse!(front, stream, req, service, "backend_unavailable", :known_clean)
     wait_id = _front_wait_begin!(front, started, req, service, route, false)
     outcome = "error"
@@ -1013,7 +1035,7 @@ function _front_websocket(front::ServiceFront, stream, req, service::Symbol, rou
         (; status=101)
     finally
         _front_wait_end!(front, wait_id, outcome)
-        leased && _service_release_peer!(front, service, target)
+        _front_release!(front, lease)
     end
 end
 
@@ -1038,11 +1060,33 @@ function _front_local!(front::ServiceFront, stream, req, handler)
     nothing
 end
 
+# A request's lease comes from one state of the front: when a switch changes the routes in
+# between, the request is routed again.
+function _front_lease!(front::ServiceFront, req)
+    while true
+        claims = front.claims
+        claim, route = _front_claim(front, claims, req)
+        lease = lock(front.lock) do
+            front.claims === claims || return nothing
+            target, leased, _ = _service_acquire_peer(front, claim.service)
+            _FrontLease(claim, route, target, leased)
+        end
+        lease === nothing || return lease
+    end
+end
+
+function _front_release!(front::ServiceFront, lease::_FrontLease)
+    lease.leased || return
+    lease.leased = false
+    _service_release_peer!(front, lease.claim.service, lease.target)
+    nothing
+end
+
 # The service a request's route belongs to, and that route's template.
-function _front_claim(front::ServiceFront, req)
+function _front_claim(front::ServiceFront, claims, req)
     startswith(req.target, "/") || return _FrontClaim(front.default), "(unmatched)"
     probe = HTTP.Request(req.method, req.target)
-    claim = front.claims(probe)
+    claim = claims(probe)
     claim, String(get(probe.context, :route, "(unmatched)"))
 end
 
@@ -1064,8 +1108,10 @@ function (front::ServiceFront)(stream::HTTP.Stream)
     end
     admitted || return _front_refuse!(front, stream, req, nothing, "front_restarting",
         :known_clean; close=true)
+    lease = nothing
     try
-        claim, route = _front_claim(front, req)
+        lease = _front_lease!(front, req)
+        claim, route = lease.claim, lease.route
         service = claim.service
         if front.admit !== nothing
             status = front.admit(req, front_activity(front))
@@ -1077,12 +1123,13 @@ function (front::ServiceFront)(stream::HTTP.Stream)
         end
         websocket = HTTP.WebSockets.isupgrade(req)
         _service_measure(front, service, req) do
-            websocket ? _front_websocket(front, stream, req, service, route, started) :
-                _front_forward(front, stream, req, service, route, started;
+            websocket ? _front_websocket(front, stream, req, service, route, started, lease) :
+                _front_forward(front, stream, req, service, route, started, lease;
                     events=claim.events && req.method == "GET")
         end
         nothing
     finally
+        lease === nothing || _front_release!(front, lease)
         lock(() -> (front.active -= 1), front.lock)
     end
 end
@@ -1099,7 +1146,8 @@ front_target(front::ServiceFront, service) = _peer_snapshot(front, _front_target
 """
     switch_front_target!(front, service, origin; expected_generation=nothing,
                          expected_origin=nothing, candidate_generation=nothing,
-                         ready=nothing, headers=[], timeout=10, drain_timeout=nothing)
+                         ready=nothing, headers=[], timeout=10, drain_timeout=nothing,
+                         adopt_routes=false)
 
 Check a candidate process for `service` at `origin` and switch a
 [`ServiceFront`](@ref) to it, with the checks, refusals, generation pinning and
@@ -1109,12 +1157,80 @@ may send `candidate(method, target; headers, body)` public requests straight to
 the candidate, outside live traffic. Requests already forwarded finish on the
 old target; pass `drain_timeout` or call [`drain_front_target!`](@ref) to wait
 for them.
+
+The front keeps routing by its plan, also when the candidate serves other
+routes. With `adopt_routes=true` it reads the candidate's manifest and, in the
+same step as the switch, routes by the plan composed from it and the other
+services' manifests. It throws an `ArgumentError` and switches nothing when they
+do not compose (see [`service_plan`](@ref)), a service without a target would
+get routes, or a route the front answers itself would hide one of them.
 """
 function switch_front_target!(front::ServiceFront, service, origin; expected_generation=nothing,
         expected_origin=nothing, candidate_generation=nothing, ready=nothing, headers=[],
-        timeout::Real=10, drain_timeout::Union{Nothing,Real}=nothing)
-    _switch_peer!(front, _front_target_name(front, service), origin; expected_generation,
-        expected_origin, candidate_generation, ready, headers, timeout, drain_timeout)
+        timeout::Real=10, drain_timeout::Union{Nothing,Real}=nothing, adopt_routes::Bool=false)
+    name = _front_target_name(front, service)
+    # Composed before the switch and stored with it.
+    prepare = !adopt_routes ? nothing : function (origin, headers, snapshot)
+        read = _service_read_manifest_origin(front, name, origin; headers, timeout)
+        read.status === :ok || return read.status
+        read.manifest.contract == snapshot["manifest"] || return :generation_mismatch
+        adopted = _front_adopted(front, name, read.manifest)
+        adopted === nothing && return () -> true
+        function ()
+            front.plan === adopted.base || return false
+            front.plan, front.claims, front.routes = adopted.plan, adopted.claims, adopted.routes
+            true
+        end
+    end
+    _switch_peer!(front, name, origin; expected_generation,
+        expected_origin, candidate_generation, ready, headers, timeout, drain_timeout, prepare)
+end
+
+# What a manifest serves, a line each.
+_manifest_lines(m::ServiceManifest) = Set{String}([
+    [string(r.verb, " ", r.path) for r in m.routes];
+    [string(x.verb, " ", x.path) for x in m.handlers];
+    [string("mount ", path) for path in m.mounts]])
+
+# How the front routes once `service` serves `manifest`, or `nothing` when that
+# changes nothing.
+function _front_adopted(front::ServiceFront, service::Symbol, manifest::ServiceManifest)
+    base = front.plan
+    old = _service_slice(base, service).manifest
+    old.contract == manifest.contract && return nothing
+    plan = service_plan(ServiceManifest[s.name === service ? manifest : s.manifest for s in base.slices];
+        resources=[r.name for r in base.resources])
+    (; claims, routes, claimed) = _front_routing(plan, front.default)
+    for name in claimed
+        haskey(front.peers, name) || throw(ArgumentError("missing target for service $name"))
+    end
+    _front_check_shadows(plan, routes, front.mounted)
+    before, after = _manifest_lines(old), _manifest_lines(manifest)
+    (; base, plan, claims, routes, added=sort!(collect(setdiff(after, before))),
+        removed=sort!(collect(setdiff(before, after))))
+end
+
+# Whether a target can take the process at `origin` for `service`, asked before
+# any target switches: `changed` says that it must adopt other routes for it.
+_routes_refused(message) = (; ok=false, error=message, changed=false, added=String[], removed=String[])
+function _check_routes(f, target, service::Symbol, origin; headers, timeout)
+    read = _service_read_manifest_origin(target, service, _service_origin(service, origin); headers, timeout)
+    read.status === :ok || return _routes_refused("the candidate's manifest reads $(read.status)")
+    try
+        f(read.manifest)
+    catch err
+        err isa ArgumentError || rethrow()
+        _routes_refused(err.msg)
+    end
+end
+
+function _check_routes(front::ServiceFront, service, origin; headers, timeout)
+    name = _front_target_name(front, service)
+    _check_routes(front, name, origin; headers, timeout) do manifest
+        adopted = _front_adopted(front, name, manifest)
+        adopted === nothing ? (; ok=true, error=nothing, changed=false, added=String[], removed=String[]) :
+            (; ok=true, error=nothing, changed=true, adopted.added, adopted.removed)
+    end
 end
 
 """
@@ -1181,6 +1297,23 @@ function _front_literal_path(path)
     path
 end
 
+# A route the front answers itself must not hide one of the application's.
+function _front_check_shadows(plan::ServicePlan, routes, mounted)
+    isempty(mounted) && return
+    probe = HTTP.Router(_ -> false, _ -> false)
+    _service_register!(probe, routes, _ -> true)
+    for prefix in unique!(String[m for s in plan.slices for m in s.mounts if m != "/"])
+        _service_register_mount!(probe, prefix, _ -> true)
+    end
+    for (verb, path) in unique!(Tuple{Symbol,String}[(h.verb, h.path) for s in plan.slices for h in s.handlers])
+        HTTP.register!(probe, string(verb), path, _ -> true)
+    end
+    for (verb, path) in mounted
+        (probe(HTTP.Request(verb, path)) || (verb == "HEAD" && probe(HTTP.Request("GET", path)))) &&
+            throw(ArgumentError("front route $verb $path shadows an application route"))
+    end
+end
+
 """
     mount_front_route!(front, verb, path, handler)
 
@@ -1194,19 +1327,11 @@ function mount_front_route!(front::ServiceFront, verb, path, handler)
     verb in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS") ||
         throw(ArgumentError("unsupported front route verb $verb"))
     path = _front_literal_path(path)
-    probe = HTTP.Router(_ -> false, _ -> false)
-    _service_register!(probe, front.routes, _ -> true)
-    for prefix in unique!(String[m for s in front.plan.slices for m in s.mounts if m != "/"])
-        _service_register_mount!(probe, prefix, _ -> true)
-    end
-    for (hverb, hpath) in unique!(Tuple{Symbol,String}[(h.verb, h.path) for s in front.plan.slices for h in s.handlers])
-        HTTP.register!(probe, string(hverb), hpath, _ -> true)
-    end
-    (probe(HTTP.Request(verb, path)) || (verb == "HEAD" && probe(HTTP.Request("GET", path)))) &&
-        throw(ArgumentError("front route $verb $path shadows an application route"))
+    _front_check_shadows(front.plan, front.routes, [(verb, path)])
     front.local_routes(HTTP.Request(verb, path)) isa _FrontLocal &&
         throw(ArgumentError("front route $verb $path is already mounted"))
     HTTP.register!(front.local_routes, verb, path, _FrontLocal(handler))
+    push!(front.mounted, (verb, path))
     front
 end
 
@@ -1285,12 +1410,21 @@ wraps the three handlers, as for [`serve`](@ref); use it to protect them.
 function mount_front_monitor!(front::ServiceFront; path="/services", middleware=[], timeout::Real=2)
     path = _front_literal_path(path)
     isfinite(timeout) && timeout > 0 || throw(ArgumentError("timeout must be finite and positive"))
-    topology = service_topology(front.plan)
+    drawn = Ref((front.plan, service_topology(front.plan)))
+    # A switch can replace the plan; the topology is drawn from the current one.
+    function topology()
+        plan, view = drawn[]
+        plan === front.plan && return view
+        plan = front.plan
+        view = service_topology(plan)
+        drawn[] = (plan, view)
+        view
+    end
     page = function (req)
         observations = _front_service_observations(front, timeout; headers=_front_identity(front, req))
         refresh = _request_prefix(req, "") * path
         html = pico_page(h.div(_front_view(front_observations(front)),
-            service_topology_view(topology; observations, refresh)); title="Services")
+            service_topology_view(topology(); observations, refresh)); title="Services")
         HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8", "Cache-Control" => "no-store"],
             sprint(show, MIME"text/html"(), html))
     end
@@ -1321,7 +1455,9 @@ Mount authenticated target operations on a [`ServiceFront`](@ref), for scripts:
 `GET path` lists every service's [`front_target`](@ref); `POST path/switch`
 calls [`switch_front_target!`](@ref) with the form fields `service`, `origin`
 and optionally `expected_generation`, `expected_origin`, `candidate_generation`,
-`timeout` and `drain_timeout`; `POST path/drain` calls
+`timeout`, `drain_timeout` and `adopt_routes`; `POST path/check` says whether
+the front can route to the process at `origin`, and which routes that adds and
+removes; `POST path/drain` calls
 [`drain_front_target!`](@ref) with `service`, `generation` and `timeout`. Each
 answers JSON. Requests must carry the deployment token and contract as
 `X-HTMXO-Service-Token` and `X-HTMXO-Service-Contract`, and the identity
@@ -1353,8 +1489,13 @@ function mount_front_admin!(front::ServiceFront; path="/__htmxobjects/front")
             expected_origin=_front_text(f, "expected_origin"),
             candidate_generation=_front_text(f, "candidate_generation"),
             timeout=_front_number(f, "timeout", 10.0),
-            drain_timeout=haskey(f, "drain_timeout") ? _front_number(f, "drain_timeout", 30.0) : nothing)
+            drain_timeout=haskey(f, "drain_timeout") ? _front_number(f, "drain_timeout", 30.0) : nothing,
+            adopt_routes=get(f, "adopt_routes", "") == "true")
         _service_json(result)
+    end)
+    mount_front_route!(front, "POST", path * "/check", guarded("service", "origin") do f, req
+        _service_json(_check_routes(front, f["service"], f["origin"]; headers=_front_identity(front, req),
+            timeout=_front_number(f, "timeout", 10.0)))
     end)
     mount_front_route!(front, "POST", path * "/drain", guarded("service") do f, _
         drained = drain_front_target!(front, f["service"]; generation=_front_text(f, "generation"),

@@ -110,7 +110,9 @@ process as `env`.
 A running service answers authenticated peers at a reserved internal route with
 its manifest; `service_manifest(runtime; peer, origin)` reads it from a peer or a
 candidate process, and the observations snapshot carries its `manifest` contract
-hash. Compare that hash with the plan's before switching callers to a candidate.
+hash. When a candidate's hash differs from the plan's, its routes changed:
+[`replace_service!`](@ref) moves a front to them
+([Replacing a service process](service-replace.md)).
 
 ## Compiling and warming a service package
 

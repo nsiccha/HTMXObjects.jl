@@ -155,8 +155,11 @@ concurrent switch, `ready` may send the candidate requests before traffic
 does, and its process generation is pinned (a WebSocket handshake carries no
 generation, so it is not checked). Requests already forwarded finish
 on the old process; `drain_timeout` or [`drain_front_target!`](@ref) waits for
-them. [`mount_front_admin!`](@ref) offers the same as authenticated routes for
-deployment scripts:
+them. With `adopt_routes=true` (0.1.320) the front also takes over the
+candidate's routes in the same step, or refuses the switch when they conflict
+with another service's. [`mount_front_admin!`](@ref) offers the same as
+authenticated routes for deployment scripts, and `check`, which only says
+whether a switch would be accepted and which routes it changes:
 
 ```sh
 curl -X POST localhost:8080/__htmxobjects/front/switch \

@@ -735,7 +735,7 @@ end
 
 # --- Reading a running service's manifest -----------------------------------------
 
-function _service_read_manifest_origin(service::ServiceRuntime, peer::Symbol, origin::String;
+function _service_read_manifest_origin(service, peer::Symbol, origin::String;
         headers=[], timeout::Real=2)
     envelope(status, manifest=nothing; http_status=nothing) =
         (; service=peer, status, http_status, origin, manifest)

@@ -31,7 +31,7 @@ function _service_control(service::ServiceRuntime, req)
     form = _service_form(req)
     action = get(form, "action", "")
     required = action in ("peer", "drain_peer") ? ("peer",) :
-        action == "switch_peer" ? ("peer", "origin") : ()
+        action in ("switch_peer", "check_peer") ? ("peer", "origin") : ()
     missing = [k for k in required if isempty(get(form, k, ""))]
     isempty(missing) || return _service_text_response(400,
         string("Missing form field", length(missing) == 1 ? " " : "s ", join(missing, ", "), ".\n"))
@@ -54,6 +54,10 @@ function _service_control(service::ServiceRuntime, req)
                 candidate_generation=_front_text(form, "candidate_generation"),
                 timeout=_front_number(form, "timeout", service.request_timeout),
                 drain_timeout=haskey(form, "drain_timeout") ? _front_number(form, "drain_timeout", 30.0) : nothing))
+        elseif action == "check_peer"
+            _service_json(_check_routes(service, form["peer"], form["origin"];
+                headers=_service_request_identity(service, req),
+                timeout=_front_number(form, "timeout", service.request_timeout)))
         elseif action == "drain_peer"
             drained = drain_service_peer!(service, form["peer"];
                 generation=_front_text(form, "generation"), timeout=_front_number(form, "timeout", 30.0))
@@ -655,12 +659,14 @@ _replace_current(t::RemoteRuntime, ctx) = _replace_remote_current(t, ctx,
 # that follows needs to name the superseded target.
 _replace_switched(result) = (; switched=result.switched, status=result.status, previous=result.previous)
 
-function _replace_switch(t::ServiceFront, ctx, origin; expected_origin, candidate_generation)
+function _replace_switch(t::ServiceFront, ctx, origin; expected_origin, candidate_generation, adopt_routes)
     _replace_switched(switch_front_target!(t, ctx.name, origin; headers=ctx.headers,
-        timeout=ctx.timeout, expected_origin, candidate_generation))
+        timeout=ctx.timeout, expected_origin, candidate_generation, adopt_routes))
 end
 
-function _replace_switch(t::ServiceRuntime, ctx, origin; expected_origin, candidate_generation)
+# A runtime keeps its plan: only the routes it forwards to a peer matter to it,
+# and those are checked before the switch.
+function _replace_switch(t::ServiceRuntime, ctx, origin; expected_origin, candidate_generation, adopt_routes)
     _replace_switched(switch_service_peer!(t, ctx.name, origin; headers=ctx.headers,
         timeout=ctx.timeout, expected_origin, candidate_generation))
 end
@@ -678,13 +684,14 @@ _replace_switch_fields(ctx, origin, expected_origin, candidate_generation) = fil
     "origin" => origin, "expected_origin" => expected_origin,
     "candidate_generation" => something(candidate_generation, ""), "timeout" => string(ctx.timeout)])
 
-function _replace_switch(t::RemoteFront, ctx, origin; expected_origin, candidate_generation)
+function _replace_switch(t::RemoteFront, ctx, origin; expected_origin, candidate_generation, adopt_routes)
     _replace_remote_switched(_replace_request(ctx, "POST", t.origin * t.path * "/switch",
-        vcat(["service" => string(ctx.name)], _replace_switch_fields(ctx, origin, expected_origin, candidate_generation));
-        caller=false, timeout=2ctx.timeout))
+        vcat(["service" => string(ctx.name)], adopt_routes ? ["adopt_routes" => "true"] : Pair{String,String}[],
+            _replace_switch_fields(ctx, origin, expected_origin, candidate_generation));
+        caller=false, timeout=(adopt_routes ? 3 : 2)ctx.timeout))
 end
 
-function _replace_switch(t::RemoteRuntime, ctx, origin; expected_origin, candidate_generation)
+function _replace_switch(t::RemoteRuntime, ctx, origin; expected_origin, candidate_generation, adopt_routes)
     _replace_remote_switched(_replace_control(ctx, t.origin,
         vcat(["action" => "switch_peer", "peer" => string(ctx.name)],
              _replace_switch_fields(ctx, origin, expected_origin, candidate_generation));
@@ -710,9 +717,53 @@ _replace_drain(t::RemoteRuntime, ctx, switched, timeout) = _replace_remote_drain
     ctx, t.origin, vcat(["action" => "drain_peer", "peer" => string(ctx.name)], _replace_drain_fields(switched, timeout));
     timeout=timeout + ctx.timeout))
 
-# The manifest a target's plan expects of the service, if it has a plan here.
-_replace_manifest(t::Union{ServiceFront,ServiceRuntime}, name) = _service_slice(t.plan, name).manifest.contract
-_replace_manifest(::Union{RemoteFront,RemoteRuntime}, _) = nothing
+# What a runtime needs of a peer: the routes the two forward to each other, and
+# the events they exchange.
+function _check_routes(service::ServiceRuntime, peer, origin; headers, timeout)
+    name = _service_peer_name(service, peer)
+    _check_routes(service, name, origin; headers, timeout) do manifest
+        slice, old = _service_slice(service.plan, service.name), _service_slice(service.plan, name).manifest
+        find(m, key) = (i = findfirst(r -> _service_route_key(r) == key, m.routes); i === nothing ? nothing : m.routes[i])
+        for (key, destination) in slice.forwards
+            destination === name || continue
+            route, before = find(manifest, key), find(old, key)
+            route === nothing && throw(ArgumentError(
+                "service $(service.name) forwards $(key[1]) $(key[2]) to $name, and the candidate no longer serves it"))
+            (route.kind, route.params) == (before.kind, before.params) || throw(ArgumentError(
+                "service $(service.name) forwards $(key[1]) $(key[2]) to $name, and the candidate defines it differently"))
+        end
+        # A service answers only the routes its own plan has the caller forward.
+        accepted = _service_slice(service.plan, name).forwards
+        for route in manifest.forwards
+            route.destination === service.name && !haskey(accepted, _service_route_key(route)) && throw(ArgumentError(
+                "the candidate forwards $(route.verb) $(route.path) to $(service.name), whose process does not accept it from $name"))
+        end
+        for r in service.plan.resources
+            r.owner === name && service.name in r.listeners && !(r.name in manifest.owns) && throw(ArgumentError(
+                "service $(service.name) listens to $(r.name), and the candidate no longer owns it"))
+            r.owner === service.name && (name in r.listeners) != (r.name in manifest.subscribes) && throw(ArgumentError(
+                "the candidate changes whether $name listens to $(r.name) of service $(service.name)"))
+        end
+        (; ok=true, error=nothing, changed=false, added=String[], removed=String[])
+    end
+end
+
+# Ask a target whether it can switch to the process at `origin`. One in another
+# process may give no answer, such as an HTMXObjects older than the question:
+# then this is what it said instead.
+_replace_check(t::Union{ServiceFront,ServiceRuntime}, ctx, origin) =
+    _check_routes(t, ctx.name, origin; ctx.headers, ctx.timeout)
+_replace_check(t::RemoteFront, ctx, origin) = _replace_remote_check(_replace_request(ctx, "POST",
+    t.origin * t.path * "/check", ["service" => string(ctx.name), "origin" => origin,
+    "timeout" => string(ctx.timeout)]; caller=false, timeout=2ctx.timeout))
+_replace_check(t::RemoteRuntime, ctx, origin) = _replace_remote_check(_replace_control(ctx, t.origin,
+    ["action" => "check_peer", "peer" => string(ctx.name), "origin" => origin,
+     "timeout" => string(ctx.timeout)]; timeout=2ctx.timeout))
+function _replace_remote_check(r)
+    r.status == 200 && r.value isa AbstractDict && get(r.value, "ok", nothing) isa Bool || return _replace_refused(r)
+    (; ok=r.value["ok"], error=r.value["error"], changed=r.value["changed"] === true,
+        added=String.(r.value["added"]), removed=String.(r.value["removed"]))
+end
 
 _replace_warm(w::AbstractString) = ("GET", String(w), UInt8[])
 _replace_warm(w::Pair) = (uppercase(string(first(w))), String(last(w)), UInt8[])
@@ -764,9 +815,10 @@ end
 # Undo a replacement that failed before its commit: the old process restarts
 # the tasks it stopped, the targets switch back, and the candidate stops. Tasks
 # still stopping get another `task_timeout` to return before they restart;
-# `false` reports tasks that could not be restarted.
+# `false` reports tasks that could not be restarted. A candidate that keeps
+# running stops its tasks first, so no task runs in both processes.
 function _replace_rollback!(ctx, old, candidate, spawned, switched, stopped_old; drain_timeout,
-        task_timeout)
+        task_timeout, running=nothing)
     restarted = nothing
     if stopped_old in (:stopped, :stopping)
         returned = stopped_old === :stopped || begin
@@ -774,22 +826,66 @@ function _replace_rollback!(ctx, old, candidate, spawned, switched, stopped_old;
                 "timeout" => string(task_timeout)]; timeout=task_timeout + ctx.timeout)
             r.status == 200 && r.value isa AbstractDict && r.value["stopped"] === true
         end
+        if returned && running !== nothing
+            r = _replace_control(ctx, candidate.origin, ["action" => "stop_tasks",
+                "timeout" => string(task_timeout)]; timeout=task_timeout + ctx.timeout)
+            returned = r.unreachable || r.status == 200 && r.value isa AbstractDict && r.value["stopped"] === true
+        end
         restarted = returned && _replace_control(ctx, old.origin, ["action" => "start_tasks"]).status == 200
     end
-    switched_back = map(reverse(switched)) do (t, _)
+    switched_back = map(reverse(switched)) do (t, before)
         result = try
             _replace_switch(t, ctx, old.origin; expected_origin=candidate.origin,
-                candidate_generation=old.generation)
+                candidate_generation=old.generation, before.adopt_routes)
         catch err
             err isa ArgumentError || _service_transport_error(err) || rethrow()
             (; switched=false, status=:error)
         end
         (; target=_replace_label(t), switched=result.switched, status=result.status)
     end
-    candidate_stopped = _replace_stop_candidate!(ctx, spawned, candidate === nothing ? nothing : candidate.origin;
-        timeout=min(Float64(drain_timeout), 5.0), wait_timeout=10.0)
+    timeout = min(Float64(drain_timeout), 5.0)
+    candidate_stopped = if running === nothing
+        _replace_stop_candidate!(ctx, spawned, candidate === nothing ? nothing : candidate.origin;
+            timeout, wait_timeout=10.0)
+    else
+        running.stop_on_rollback && _replace_exit(ctx, running.origin; timeout,
+            stream_grace=min(1.0, timeout), wait_timeout=10.0).stopped
+    end
     (; switched_back, candidate_stopped, old_tasks_restarted=restarted)
 end
+
+"""
+    RunningService(origin; stop_on_rollback=false)
+
+A service process something else started, for example a service manager with
+its own limits, as the `launch` of [`replace_service!`](@ref). It serves
+[`run_service`](@ref) at `origin`. Start it with the environment variable
+`HTMXO_SERVICE_TASKS=wait` when the service has tasks, so they wait for the
+handover. A rollback leaves the process running, with its tasks stopped, or
+asks it to exit when `stop_on_rollback=true`.
+
+`origin` may be the address the targets use now: the service was restarted in
+place, and they still expect the generation of the process that is gone.
+"""
+struct RunningService
+    origin::String
+    stop_on_rollback::Bool
+end
+RunningService(origin; stop_on_rollback::Bool=false) =
+    RunningService(_service_origin(:candidate, origin), stop_on_rollback)
+
+# The running process as a candidate, from its own observations.
+function _replace_running(running::RunningService, ctx)
+    observation = _service_observe_origin(ctx, ctx.name, running.origin; ctx.headers, ctx.timeout)
+    observation.status === :ok || throw(_ReplaceFailure(:check,
+        "the process at $(running.origin) reads $(observation.status)"))
+    snapshot = observation.snapshot
+    (; service=ctx.name, running.origin, generation=String(snapshot["generation"]), ctx.contract,
+        manifest=String(snapshot["manifest"]))
+end
+
+_replace_candidate_methods(candidate::LaunchedService) = candidate.methods
+_replace_candidate_methods(_) = nothing
 
 const _REPLACE_PHASES = (:targets, :build, :start, :bind, :warm, :check, :switch, :handover,
     :drain, :stop)
@@ -813,6 +909,11 @@ is `nothing` for a fresh launch, otherwise `prepare` seconds before the call
 and `activate` seconds from activation to `run_service` (the `start` phase,
 or `nothing` if the child never announced itself).
 
+Pass a [`RunningService`](@ref) to switch to a process something else started.
+It skips `build`, `start` and `bind`. If it serves at the address the targets
+already use, the old process is gone: `handover` only starts tasks that wait,
+`drain` and `stop` are skipped, and a target that switched is not switched back.
+
 1. `targets`: read where each target sends `name`.
 2. `build`: when the launch specifies `build=true`, ask the old process which
    methods it had to compile, store that list in the service's package and
@@ -824,12 +925,15 @@ or `nothing` if the child never announced itself).
    or `(verb, path, body)`, with `headers`); a failed connection or a 5xx
    answer fails the phase.
 5. `check`: read the candidate's observations (`token`, `contract`): it must
-   accept requests, report the announced generation, and keep the manifest of
-   the targets' plans (or of the old process). Then `ready(candidate)` must
+   accept requests and report the announced generation. Every target says
+   whether it can switch to it: a front, whether the candidate's routes compose
+   with the other services'; a runtime, whether the routes it exchanges with
+   `name` still fit its plan. Then `ready(candidate)` must
    return `true`; `candidate(method, target; headers, body)` sends a request
    to the candidate alone, as for [`switch_service_peer!`](@ref).
 6. `switch`: switch every target to the candidate, each guarded by the old
-   origin and pinned to the candidate's generation.
+   origin and pinned to the candidate's generation. A front takes over changed
+   routes in the same step; requests already sent finish at the old process.
 7. `handover`: the old process stops the service's tasks, and waits up to
    `task_timeout` for them to return; only then the candidate starts them. An
    old process that refuses connections runs no tasks.
@@ -845,12 +949,16 @@ Tasks that were still stopping get another `task_timeout` to return first;
 After the handover the candidate serves and owns the tasks, so an incomplete
 `drain` or `stop` is reported but not undone.
 
-The receipt has `service`, `outcome` (`:replaced` or `:rolled_back`),
+The receipt has `service`, `outcome` (`:replaced`, `:rolled_back`, or
+`:incomplete` when a process restarted in place was not switched in everywhere
+or could not start its tasks; the call can be repeated),
 `failed_phase`, `error`, `old` (origin and generation), `new` (the
 [`LaunchedService`](@ref) once it announced itself, else `nothing`; after a
-rollback it has been stopped),
+rollback it has been stopped; for a [`RunningService`](@ref) its `service`,
+`origin`, `generation`, `contract` and `manifest`),
 `phases` (seconds per phase, `nothing` when not reached, and `total`),
-`targets` (each target's label and switch status), `tasks` (`stopped_old`,
+`targets` (each target's label and switch status), `routes` (`added` and
+`removed` in the fronts, as `"GET /path"`; `nothing` before `check`), `tasks` (`stopped_old`,
 `started`), `drained`, `stopped`, `methods` and `rollback` (what was restored).
 `methods` is `nothing` unless the candidate's package calls
 [`precompile_service`](@ref). Otherwise it counts the stored list's statements
@@ -861,7 +969,8 @@ this build, `:unavailable` when the old process answered none, or `nothing`
 without a build.
 Arguments are checked before anything starts; an invalid one throws.
 """
-function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby}, token=nothing, contract=nothing,
+function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby,RunningService},
+        token=nothing, contract=nothing,
         headers=[], warm=[], ready=nothing, timeout::Real=10, launch_timeout::Real=600,
         task_timeout::Real=30, drain_timeout::Real=30, stream_grace::Real=min(5, drain_timeout),
         stop_timeout::Real=30)
@@ -895,6 +1004,7 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
     end
 
     standby = launch isa ServiceStandby ? launch : nothing
+    running = launch isa RunningService ? launch : nothing
     spec = standby === nothing ? launch : standby.launch
     started = time()
     phases = Dict{Symbol,Float64}()
@@ -905,7 +1015,7 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         try
             f()
         finally
-            phases[key] = time() - t0
+            phases[key] = get(phases, key, 0.0) + time() - t0
         end
     end
     fail(msg) = throw(_ReplaceFailure(current[], msg))
@@ -918,56 +1028,65 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
     started_tasks = Symbol[]
     drained = stopped = nothing
     rollback = nothing
-    listed = nothing
+    listed = routes = nothing
+    adopts = falses(length(targets))
     failed_phase = message = nothing
-    committed = false
+    committed = in_place = incomplete = false
     try
-        old_origin = phase(:targets) do
+        old_origin, pinned = phase(:targets) do
             currents = [_replace_current(t, ctx) for t in targets]
             origins = unique(c.origin for c in currents)
             length(origins) == 1 || fail(string("the targets send ", ctx.name,
                 " to different processes: ", join(origins, ", ")))
-            only(origins)
+            (only(origins), unique(String[c.generation for c in currents if c.generation !== nothing]))
         end
         old = (; old..., origin=old_origin)
-        dir = standby === nothing ? _service_launch_dir(spec) : dirname(standby.spawned.log)
-        deadline = time() + launch_timeout
-        if spec.build
-            listed = phase(:build) do
-                methods = _replace_methods(ctx, old_origin)
-                # A process that compiled nothing leaves nothing to store.
-                store = methods !== nothing && methods.statements > 0
+        if running === nothing
+            dir = standby === nothing ? _service_launch_dir(spec) : dirname(standby.spawned.log)
+            deadline = time() + launch_timeout
+            if spec.build
+                listed = phase(:build) do
+                    methods = _replace_methods(ctx, old_origin)
+                    # A process that compiled nothing leaves nothing to store.
+                    store = methods !== nothing && methods.statements > 0
+                    try
+                        _service_build(spec, dir, launch_timeout; methods=store ? methods : nothing)
+                    catch err
+                        err isa ServiceLaunchError || rethrow()
+                        fail(sprint(showerror, err))
+                    end
+                    methods === nothing ? :unavailable : methods.changed ? :updated : :unchanged
+                end
+            end
+            spawned = phase(:start) do
                 try
-                    _service_build(spec, dir, launch_timeout; methods=store ? methods : nothing)
+                    standby === nothing ? _service_spawn(spec, dir; candidate=true) : _service_activate(standby)
                 catch err
                     err isa ServiceLaunchError || rethrow()
                     fail(sprint(showerror, err))
                 end
-                methods === nothing ? :unavailable : methods.changed ? :updated : :unchanged
             end
-        end
-        spawned = phase(:start) do
-            try
-                standby === nothing ? _service_spawn(spec, dir; candidate=true) : _service_activate(standby)
-            catch err
-                err isa ServiceLaunchError || rethrow()
-                fail(sprint(showerror, err))
+            record = phase(:bind) do
+                try
+                    _service_await_announcement(spawned, max(1.0, deadline - time()))
+                catch err
+                    err isa ServiceLaunchError || rethrow()
+                    fail(sprint(showerror, err))
+                end
             end
+            candidate = _service_launched(spawned, record, nothing)::LaunchedService
+            # The child's own clock splits the wait: Julia's start and the
+            # packages' load up to `run_service`, then the bind and announcement.
+            phases[:start] += candidate.timings.start
+            phases[:bind] = max(0.0, phases[:bind] - candidate.timings.start)
+            candidate.service === ctx.name || fail("the launched process runs service $(candidate.service), not $(ctx.name)")
+        else
+            # The process at the old address is the candidate: the one it
+            # replaced is gone, and only the targets still know its generation.
+            in_place = running.origin == old_origin
+            in_place && length(pinned) == 1 && (old = (; old..., generation=only(pinned)))
+            candidate = phase(() -> _replace_running(running, ctx), :check)
         end
-        record = phase(:bind) do
-            try
-                _service_await_announcement(spawned, max(1.0, deadline - time()))
-            catch err
-                err isa ServiceLaunchError || rethrow()
-                fail(sprint(showerror, err))
-            end
-        end
-        candidate = _service_launched(spawned, record, nothing)::LaunchedService
-        # The child's own clock splits the wait: Julia's start and the
-        # packages' load up to `run_service`, then the bind and announcement.
-        phases[:start] += candidate.timings.start
-        phases[:bind] = max(0.0, phases[:bind] - candidate.timings.start)
-        candidate.service === ctx.name || fail("the launched process runs service $(candidate.service), not $(ctx.name)")
         probe = _ServicePeerCandidate(ctx, ctx.name, candidate.origin, candidate.generation,
             (; status=:launched), header_pairs, Float64(timeout))
         phase(:warm) do
@@ -990,40 +1109,57 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
             snapshot = observation.snapshot
             snapshot["accepting"] === true || fail("the candidate does not accept requests")
             snapshot["generation"] == candidate.generation || fail("the candidate reports another generation")
-            previous = _service_observe_origin(ctx, ctx.name, old_origin; headers=header_pairs, timeout)
-            old_snapshot = previous.status === :ok ? previous.snapshot : nothing
-            old_snapshot === nothing || (old = (; old..., generation=old_snapshot["generation"]))
-            # Targets in other processes carry no plan here; the old process's
-            # manifest stands in for theirs.
-            expected = unique(String[m for m in (_replace_manifest(t, ctx.name) for t in targets)
-                if m !== nothing])
-            isempty(expected) && old_snapshot !== nothing && push!(expected, String(old_snapshot["manifest"]))
-            for manifest in expected
-                manifest == candidate.manifest || fail(string("the candidate's manifest ",
-                    candidate.manifest, " differs from ", manifest,
-                    " that the targets route by; rebuild the plan and its front"))
+            old_snapshot = if in_place
+                nothing
+            else
+                previous = _service_observe_origin(ctx, ctx.name, old_origin; headers=header_pairs, timeout)
+                previous.status === :ok ? previous.snapshot : nothing
             end
+            tasks = snapshot["tasks"]
+            if running !== nothing && any(t -> t["state"] in ("running", "stopping"), tasks)
+                in_place || fail(
+                    "the candidate already runs the service's tasks; start it with $_SERVICE_TASKS_ENV=wait")
+                tasks = []
+            end
+            old_snapshot === nothing || (old = (; old..., generation=old_snapshot["generation"]))
+            added, removed = String[], String[]
+            for (i, t) in enumerate(targets)
+                checked = _replace_check(t, ctx, candidate.origin)
+                if checked isa AbstractString
+                    # It may not know how to take over other routes, so there must be none.
+                    same = old_snapshot === nothing ? !in_place : old_snapshot["manifest"] == candidate.manifest
+                    same || fail(string(_replace_label(t),
+                        " did not say whether it can take over the candidate's routes, which needs HTMXObjects 0.1.320: ",
+                        checked))
+                    continue
+                end
+                checked.ok || fail(string(_replace_label(t), " cannot switch to the candidate: ", checked.error))
+                adopts[i] = checked.changed
+                union!(added, checked.added)
+                union!(removed, checked.removed)
+            end
+            routes = (; added, removed)
             if ready !== nothing
                 ok = ready(_ServicePeerCandidate(ctx, ctx.name, candidate.origin,
                     candidate.generation, observation, header_pairs, Float64(timeout)))
                 ok isa Bool || fail("ready returned $(repr(ok)), not a Bool")
                 ok || fail("ready(candidate) returned false")
             end
-            (old_snapshot, snapshot["tasks"])
+            (old_snapshot, tasks)
         end
         phase(:switch) do
             for (i, t) in enumerate(targets)
                 result = _replace_switch(t, ctx, candidate.origin; expected_origin=old_origin,
-                    candidate_generation=candidate.generation)
+                    candidate_generation=candidate.generation, adopt_routes=adopts[i])
                 statuses[i] = result.status
                 result.switched || fail(string(_replace_label(t), " refused the switch: ",
                     result.status, hasproperty(result, :message) ? " ($(result.message))" : ""))
-                push!(switched, (t, result))
+                push!(switched, (t, (; result..., adopt_routes=adopts[i])))
             end
         end
         phase(:handover) do
             isempty(candidate_tasks) && return
-            r = _replace_control(ctx, old_origin, ["action" => "stop_tasks",
+            r = in_place ? (; unreachable=true) : _replace_control(ctx, old_origin, ["action" => "stop_tasks",
                 "timeout" => string(task_timeout)]; timeout=task_timeout + timeout)
             if r.unreachable
                 stopped_old = :unreachable
@@ -1046,17 +1182,18 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         # The candidate serves and owns the tasks: what follows is reported,
         # never undone.
         committed = true
-        drained = phase(:drain) do
+        # A process restarted in place left no other one to drain or stop.
+        in_place || (drained = phase(:drain) do
             all(_replace_drain(t, ctx, result, drain_timeout) for (t, result) in switched)
-        end
-        drained || ((failed_phase, message) = (:drain,
+        end)
+        drained === false && ((failed_phase, message) = (:drain,
             "requests to the old process were still running after $(drain_timeout) s"))
-        stopped = phase(:stop) do
+        in_place || (stopped = phase(:stop) do
             ended = _replace_exit(ctx, old_origin; timeout=drain_timeout, stream_grace,
                 wait_timeout=stop_timeout)
             ended.stopped || ((failed_phase, message) = (:stop, "the old process did not stop: $(ended.message)"))
             ended.stopped
-        end
+        end)
     catch err
         if committed
             err isa InterruptException && rethrow()
@@ -1066,12 +1203,14 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         else
             failed_phase = err isa _ReplaceFailure ? err.phase : current[]
             message = err isa _ReplaceFailure ? err.msg : sprint(showerror, err)
-            rollback = _replace_rollback!(ctx, old, candidate, spawned, switched, stopped_old;
-                drain_timeout, task_timeout)
+            # No process is left to switch back to once a target moved on.
+            incomplete = in_place && !isempty(switched)
+            incomplete || (rollback = _replace_rollback!(ctx, old, candidate, spawned, switched, stopped_old;
+                drain_timeout, task_timeout, running))
             err isa InterruptException && rethrow()
         end
     end
-    (; service=ctx.name, outcome=rollback === nothing ? :replaced : :rolled_back,
+    (; service=ctx.name, outcome=incomplete ? :incomplete : rollback === nothing ? :replaced : :rolled_back,
         failed_phase, error=message, old, new=candidate,
         standby=standby === nothing ? nothing :
             (; prepare=standby.prepare, activate=candidate === nothing ? nothing : phases[:start]),
@@ -1079,9 +1218,9 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
             (get(phases, key, nothing) for key in _REPLACE_PHASES)..., time() - started)),
         targets=[(; target=_replace_label(t), switched=any(s -> first(s) === t, switched),
             status=get(statuses, i, nothing)) for (i, t) in enumerate(targets)],
-        tasks=(; stopped_old, started=started_tasks), drained, stopped,
-        methods=candidate === nothing || candidate.methods === nothing ? nothing :
-            (; list=listed, candidate.methods...),
+        routes, tasks=(; stopped_old, started=started_tasks), drained, stopped,
+        methods=(methods = _replace_candidate_methods(candidate)) === nothing ? nothing :
+            (; list=listed, methods...),
         rollback)
 end
 

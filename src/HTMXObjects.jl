@@ -78,7 +78,7 @@ export ServiceManifest, service_manifest, write_service_manifest, read_service_m
 export start_service_tasks!, stop_service_tasks!, service_task_stopping, service_task_sleep,
     default_service_runtime, default_service_runtime!
 export publish_event!, subscribe_events, event_feed, take_events!, EventFeed, EventSubscription
-export ServiceLaunch, ServiceStandby, ServiceLaunchError, LaunchedService, launch_service, run_service,
+export ServiceLaunch, ServiceStandby, RunningService, ServiceLaunchError, LaunchedService, launch_service, run_service,
     replace_service!, stop_service!, RemoteFront, RemoteRuntime
 export service_topology, service_topology_view, service_observations, mount_service_monitor!
 export ReflectionRoutes, semantic_graph_view, application_descriptor,

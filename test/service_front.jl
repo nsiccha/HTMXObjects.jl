@@ -31,7 +31,7 @@ using TestItemRunner
     for plan in (whole, composed)
         front = ServiceFront(plan; default=:writer, token="token", contract="v1",
             targets=Dict(:writer => "http://127.0.0.1:1", :reader => "http://127.0.0.1:2"))
-        claimed(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target)))
+        claimed(method, target) = first(HTMXObjects._front_claim(front, front.claims, HTTP.Request(method, target)))
         claim(method, target) = claimed(method, target).service
         # A route goes to the service listing it, a wrong method to the
         # path's service (its 405), anything else to the default (its 404).
@@ -517,7 +517,7 @@ end
     for plan in (whole, composed)
         front = ServiceFront(plan; default=:control, token="tok", contract="v1",
             targets=Dict(:readfront => "http://127.0.0.1:1", :control => "http://127.0.0.1:2"))
-        claim(method, target) = first(HTMXObjects._front_claim(front, HTTP.Request(method, target))).service
+        claim(method, target) = first(HTMXObjects._front_claim(front, front.claims, HTTP.Request(method, target))).service
 
         # Non-default (:readfront) wins over default (:control) for /vendor.
         @test claim("GET", "/vendor/htmx.min.js") === :readfront
