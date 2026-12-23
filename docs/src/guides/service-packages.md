@@ -125,6 +125,10 @@ and defaults a request fills automatically, the fresh or memoized call
 and, for an inferred result type, its renderer. A service package's module
 defines its manifest and ends with
 `@compile_workload precompile_service(Reader, manifest())` (PrecompileTools).
+From 0.1.319 on the same call also compiles the methods an earlier process of
+the service had to compile, which [`replace_service!`](@ref) stores in the
+package ([replacing a service](service-replace.md)). A service with many routes
+can pass `routes=false` and build with that list alone.
 Once the service listens, `prewarm_routes!(base_url, service_warm_routes(Root,
 manifest))` requests only its public `GET` routes that touch no declared
 resource; mutations and streams are never requested:
