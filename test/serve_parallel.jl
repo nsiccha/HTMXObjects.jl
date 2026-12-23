@@ -11,7 +11,13 @@ using TestItemRunner
     @test pool(false, 32, 32, "2.8.0") == (:interactive, nothing)
     @test pool(false, 2, 8, "2.8.0") == (:interactive, nothing)
     @test pool(false, 1, 8, "2.8.0") == (nothing, nothing)
-    @test pool(false, 0, 8, "2.8.0") == (nothing, nothing)
+    @test pool(false, 0, 1, "2.8.0") == (nothing, nothing)
+
+    # Several threads but no interactive one: requests share thread 1, the I/O
+    # loop's, with application code (snag cold-route-body-09f5f874).
+    p, w = pool(false, 0, 8, "2.8.0")
+    @test p === nothing
+    @test occursin("No interactive threads", w) && occursin("julia -t 8,4", w)
 
     # HTTP.jl 1.x serves every connection on one thread.
     p, w = pool(false, 32, 32, "1.11.0")
@@ -88,6 +94,10 @@ them on thread 1.
 
     for parallel in (:interactive, false)
         server = serve_on(parallel)
+        # A route's first request is answered on a `:default` thread
+        # (`_answer_first`), so it comes before the ones counted here.
+        first_tid = only(get_all(HTTP.port(server), "/where_am_i", 1))
+        parallel === :interactive && report("first_handler", [first_tid])
         tids = parse.(Int, get_all(HTTP.port(server), "/where_am_i", 400))
         report("handlers_$(parallel)", sort(unique(tids)))
         terminate()
@@ -172,6 +182,7 @@ them on thread 1.
             @info "Placement child output" stdout=Text(output) stderr=Text(read(err, String))
 
         @test results["request_threads"] == [2, 3, 4]
+        @test results["first_handler"][1] in 5:7
         @test results["handlers_interactive"] == [2, 3, 4]
         @test results["handlers_false"] == [2, 3, 4]
         @test !isempty(results["operations"]) && issubset(results["operations"], [2, 3, 4])
@@ -182,6 +193,202 @@ them on thread 1.
         @test 1 in results["unpinned_threads"]
         @test results["queue_placement"] == [1]
     end
+end
+
+"""
+A route's first operation compiles its body without yielding the thread, so it
+starts on a `:default` thread other than thread 1 when one is free, and on its
+request's pool when none is (snag cold-route-body-09f5f874). Each shape needs
+its own process.
+"""
+@testitem "a route's first operation starts on a free :default thread other than thread 1" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects, HTTP
+    const H = HTMXObjects
+    interactive, default = Threads.nthreads(:interactive), Threads.nthreads(:default)
+    pool = interactive == 0 ? :default : :interactive      # a request's pool
+    free = [t for t in 2:interactive+default if Threads.threadpool(t) === :default]
+    @assert H._FIRST_THREADS == free && length(H._FIRST_DISPATCHERS) == length(free)
+
+    # Each operation holds its thread a little, so an idle thread 1 would take
+    # some of them if it could.
+    H._FIRST_CLAIM_DELAY[] = 60.0
+    where_am_i() = (Libc.systemsleep(0.01); Threads.threadid())
+    seen = unique(fetch.([H._spawn_first(where_am_i, pool) for _ in 1:32]))
+    @assert isempty(free) ? seen == [1] : issubset(seen, free)
+    # They may wait for one another, and a failure ends neither the dispatcher
+    # nor the next operation.
+    @assert fetch(H._spawn_first(() -> fetch(H._spawn_first(() -> 42, pool)), pool)) == 42
+    failed = H._spawn_first(() -> error("first run"), pool)
+    @assert timedwait(() -> istaskfailed(failed), 30) === :ok
+    @assert fetch(H._spawn_first(() -> :alive, pool)) === :alive
+
+    # Through a route: a run that failed leaves the next one a first run; once
+    # one has ended, operations start on the request's pool. Treebars is not
+    # loaded, so a request answers its operation's own result.
+    const FAIL = Ref(true)
+    @htmx struct FirstRunApp
+        @fresh @get placed() = begin
+            FAIL[] && error("first run")
+            HTTP.Response(200, string(Threads.threadid()))
+        end
+    end
+    route!(FirstRunApp())
+    ran() = H._route_ran((FirstRunApp, :placed, H.Verb{:GET}))
+    ask() = String(H._message_body_bytes(
+        dispatch(:GET, "/placed"; headers=["HX-Request" => "true"])))
+    ask()
+    @assert !ran()
+    FAIL[] = false
+    tid = parse(Int, ask())
+    @assert isempty(free) ? tid == 1 : tid in free
+    @assert ran()
+    @assert Threads.threadpool(parse(Int, ask())) === pool
+
+    # Application compute holds every one of those threads: the operation
+    # starts on its request's pool, before any of them is free again.
+    if !isempty(free)
+        H._FIRST_CLAIM_DELAY[] = 0.05
+        stop, held = Threads.Atomic{Bool}(false), Threads.Atomic{Int}(0)
+        hold() = (Threads.atomic_add!(held, 1); while !stop[]; GC.safepoint(); end)
+        holders = [schedule(H._pin_request_task!(Task(hold), t, :default)) for t in free]
+        @assert timedwait(() -> held[] == length(free), 30) === :ok
+        late = H._spawn_first(Threads.threadid, pool)
+        started = timedwait(() -> istaskdone(late), 30)
+        stop[] = true
+        foreach(wait, holders)
+        @assert started === :ok && fetch(late) ∉ free
+    end
+
+    # Bodies that hold their threads, as compiling does, leave one to answers.
+    # Further bodies wait for their turn there, and start on their request's
+    # pool only after `_FIRST_CLAIM_LIMIT`.
+    if length(free) > 1
+        H._FIRST_CLAIM_DELAY[], H._FIRST_CLAIM_LIMIT[] = 0.05, 60.0
+        places = length(free) - 1
+        stop = Threads.Atomic{Bool}(false)
+        hold() = (while !stop[]; GC.safepoint(); end; Threads.threadid())
+        bodies = [H._spawn_first(hold, pool) for _ in 1:places]
+        @assert timedwait(() -> H._FIRST_HOLDING[] == places, 30) === :ok
+        answer = H._offer_first(H._first_start(Threads.threadid, pool; answers=true))
+        @assert timedwait(() -> istaskdone(answer), 30) === :ok && fetch(answer) in free
+        waiting = H._spawn_first(Threads.threadid, pool)
+        sleep(0.3)
+        @assert !istaskstarted(waiting)
+        stop[] = true
+        @assert fetch(waiting) in free && all(in(free), fetch.(bodies))
+
+        # The limit counts outside compilation, also outside one compile that
+        # outlasts it.
+        H._FIRST_CLAIM_LIMIT[] = 0.5
+        chunk = Expr(:block, (:(x = muladd(x, 1.0001, $(Float64(i))) +
+                                    (x > $(Float64(i)) ? sin(x) : cos(x))) for i in 1:1200)...)
+        @eval long_compile(x) = ($chunk; x)
+        compile() = H._with_compile_clock(() -> @elapsed Base.invokelatest(long_compile, 1.0))
+        bodies = [H._spawn_first(compile, pool) for _ in 1:places]
+        waiting = [H._spawn_first(Threads.threadid, pool) for _ in 1:3]
+        @assert all(in(free), fetch.(waiting))
+        @assert maximum(fetch.(bodies)) > 1.0
+
+        stop[] = false
+        bodies = [H._spawn_first(hold, pool) for _ in 1:places]
+        @assert timedwait(() -> H._FIRST_HOLDING[] == places, 30) === :ok
+        waiting = H._spawn_first(Threads.threadid, pool)
+        started = timedwait(() -> istaskdone(waiting), 30)
+        stop[] = true
+        @assert started === :ok && fetch(waiting) ∉ fetch.(bodies)
+        @assert timedwait(() -> H._FIRST_BODIES[] == H._FIRST_HOLDING[] == 0, 30) === :ok
+    end
+    """
+    # Julia 1.10 accepts a single count for no interactive pool, not "3,0".
+    children = map(("1", "3", "2,1", "2,2")) do threads
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`
+        run(pipeline(cmd; stdout, stderr); wait=false)
+    end
+    @test all(success, children)
+end
+
+"""
+A route's first request renders the poller it may need before the route's body
+starts, because the body's compilation would hold the compile lock the poller
+needs, and it does so off the request threads (snag cold-route-body-09f5f874).
+"""
+@testitem "a route's first request has its poller before its body starts" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: h
+    const H = HTMXObjects
+    const LOG, GATE = Channel{Pair{Symbol,Any}}(Inf), Base.Event()
+    @htmx struct HeldApp
+        @get slow() = (put!(LOG, :body => Threads.threadid()); wait(GATE); h.p("done"))
+        @get other() = h.p("fine")
+    end
+    rehearse = H._operation_rehearsal_impl[]
+    H._operation_rehearsal_impl[] = function (args...)
+        answer = rehearse(args...)
+        put!(LOG, :rehearsed => (H._operation_running_answer(answer), Threads.threadid()))
+        answer
+    end
+    route!(HeldApp())
+    server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing)
+    base = "http://127.0.0.1:$(HTTP.port(server))"
+    ask(path) = String(HTTP.get(base * path, ["HX-Request" => "true"]).body)
+
+    # The retained operation is the only one: the rehearsal leaves no entry.
+    answer = ask("/slow")
+    @assert occursin("treebar-poller", answer)
+    @assert length(H._operation_polls) == 1
+    (kind, (running, tid)) = take!(LOG)
+    @assert kind === :rehearsed && running && tid in H._FIRST_THREADS
+    (kind, tid) = take!(LOG)
+    @assert kind === :body && tid in H._FIRST_THREADS
+    poll = replace(split(split(answer, "hx-get=")[2], '"')[2], "&amp;" => "&")
+    @assert occursin("treebar-poller", ask(poll))
+    notify(GATE)
+    @assert timedwait(() -> occursin("done", ask(poll)), 60; pollint=0.2) === :ok
+    @assert !isready(LOG)
+
+    # The route has run: its next operation neither waits nor moves.
+    ask("/slow")
+    (kind, tid) = take!(LOG)
+    @assert kind === :body && Threads.threadpool(tid) === :interactive && !isready(LOG)
+
+    # A rehearsal that fails holds nothing back.
+    H._operation_rehearsal_impl[] = (_...) -> error("rehearsal")
+    @assert occursin("fine", ask("/other"))
+    @assert timedwait(() -> H._FIRST_ANSWERING[] == H._FIRST_HOLDING[] == 0, 30) === :ok
+    close(server)
+    """
+    # Without interactive threads one thread, 2, takes first work: its body holds
+    # that thread, as compiling does, until the client has its poller.
+    one_thread = raw"""
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: h
+    const ANSWERED, WAITED = Threads.Atomic{Bool}(false), Ref(NaN)
+    @htmx struct HoldingApp
+        @get hold() = begin
+            started = time()
+            while !ANSWERED[] && time() - started < 60
+                GC.safepoint()
+            end
+            WAITED[] = time() - started
+            h.p("done")
+        end
+    end
+    route!(HoldingApp())
+    server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing)
+    answer = String(HTTP.get("http://127.0.0.1:$(HTTP.port(server))/hold", ["HX-Request" => "true"]).body)
+    ANSWERED[] = true
+    @assert occursin("treebar-poller", answer)
+    @assert timedwait(() -> !isnan(WAITED[]), 30) === :ok
+    @assert WAITED[] < 60
+    close(server)
+    """
+    children = map(("2,2" => code, "2" => one_thread)) do (threads, script)
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $script`
+        run(pipeline(cmd; stdout, stderr); wait=false)
+    end
+    @test all(success, children)
 end
 
 @testitem "a request task's failure reaches HTTP.jl as the task's own error" tags=[:unit] begin

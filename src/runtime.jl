@@ -676,7 +676,7 @@ Base.@nospecializeinfer function _with_runtime_job(@nospecialize(f), @nospeciali
 end
 
 """
-    _retain_operation!(entry, descriptor, name)
+    _retain_operation!(entry, descriptor, name, track=true)
 
 Retain a polling operation (see `_retain_operation_poll!`) and record it as a
 long-running job. Every path where an operation crosses the grace boundary —
@@ -685,8 +685,8 @@ through here. The job registered when the execution started (`entry.job`) is
 handed to a watcher, or merged into the job already tracking the same
 computation.
 """
-function _retain_operation!(entry::_OperationPollEntry, descriptor, name::Symbol;
-        track::Bool=true)
+Base.@nospecializeinfer function _retain_operation!(entry::_OperationPollEntry,
+        @nospecialize(descriptor), name::Symbol, track::Bool=true)
     _retain_operation_poll!(entry)
     track || return nothing
     _runtime_guarded("job start") do
@@ -695,6 +695,12 @@ function _retain_operation!(entry::_OperationPollEntry, descriptor, name::Symbol
     end
     nothing
 end
+
+# Compiled into this package's image: an operation is retained after its body
+# was released (`_rehearse_poller`), which may be compiling by then.
+precompile(_retain_operation!, (_OperationPollEntry, Any, Symbol, Bool))
+precompile(_await_operation_finish, (_OperationPollEntry,))
+precompile(Tuple{_UntypedCall})
 
 # The operation's human name: its docstring summary, else the humanized
 # property name — the same rule the poller header follows.
@@ -809,7 +815,7 @@ end
 
 # Wait for a job's work, following nested `Pending`s (a route may finish by
 # returning another one) and tasks. Anything else is waited on once.
-function _runtime_await(handle)
+Base.@nospecializeinfer function _runtime_await(@nospecialize(handle))
     value = handle isa Union{_OperationHandle,Task} ? handle : fetch(handle)
     while value isa Union{_OperationHandle,Task}
         value = fetch(value)
@@ -822,23 +828,26 @@ end
 # `:default` pool — the situation the dashboard exists to diagnose — does not
 # delay the finish timestamp. The watcher never renders or retains the value.
 function _runtime_watch_job!(tracker::RuntimeTracker, job::RuntimeJob, key, handle)
-    watch = function ()
-        state = :done
-        failure = ""
-        try
-            _runtime_await(handle)
-        catch err
-            state = :failed
-            err isa TaskFailedException && (err = err.task.exception)
-            failure = _runtime_error_summary(err)
-        end
-        _runtime_job_finish!(tracker, job, key, state, failure)
-    end
+    watch = _UntypedCall(_await_runtime_job, (tracker, job, key, handle))
     # Literal pool symbols: `@spawn` only accepts a computed pool on newer Julia.
     watcher = Threads.nthreads(:interactive) > 0 ?
         Threads.@spawn(:interactive, watch()) : Threads.@spawn(watch())
     errormonitor(watcher)
     nothing
+end
+
+Base.@nospecializeinfer function _await_runtime_job(tracker::RuntimeTracker,
+        job::RuntimeJob, @nospecialize(key), @nospecialize(handle))
+    state = :done
+    failure = ""
+    try
+        _runtime_await(handle)
+    catch err
+        state = :failed
+        err isa TaskFailedException && (err = err.task.exception)
+        failure = _runtime_error_summary(err)
+    end
+    _runtime_job_finish!(tracker, job, key, state, failure)
 end
 
 function _runtime_job_finish!(tracker::RuntimeTracker, job::RuntimeJob, key,
@@ -918,7 +927,8 @@ end
 # property it marks, route properties included, so each memoized or fresh
 # computation of one is admitted there, on `:default`, whoever starts it.
 # `configure_job_queue!` forwards `max_running` to it. Ordinary (unmarked)
-# operations never queue; they start on their request's pool.
+# operations never queue; they start on their request's pool (`_spawn_first` says
+# where a route's first one does).
 #
 # What HTMXObjects adds is request-aware:
 #

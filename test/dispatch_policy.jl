@@ -242,3 +242,28 @@ end
     @test _operation_policies[DispatchPolicyApp].mode === :auto
     _clear_operation_polls!()
 end
+
+@testitem "a route's first dispatch does not count compiling against the grace period" setup=[DispatchPolicyFixtures] tags=[:unit] begin
+    using HTMXObjects, Treebars
+    import HTMXObjects: h
+    chunk(k) = Expr(:block, (:(x = muladd(x, 1.0001, $(Float64(i + 1000k))) +
+                               (x > $(Float64(i)) ? sin(x) : cos(x))) for i in 1:800)...)
+    dp_cold = Function[(@eval $(Symbol(:dp_cold, k))(x) = ($(chunk(k)); x)) for k in 1:6]
+    dp_release = Base.Event()
+    @htmx struct DispatchColdApp
+        @get compiling() =
+            (foreach(f -> (sleep(0.01); Base.invokelatest(f, 1.0)), dp_cold); h.p("compiled"))
+        @get waiting() = (wait(dp_release); h.p("waited"))
+    end
+    route!(DispatchColdApp())
+    operation_policy = OperationPolicy(:auto; grace_period=0.5)
+    ask(path) = body_text(dispatch(:GET, path; headers=hx, operation_policy))
+
+    started = time()
+    @test contains(ask("/compiling"), "compiled")
+    # Control: the answer took longer than the grace period.
+    @test time() - started > 0.5
+    # A first call that waits for something else still answers a poller.
+    @test running(ask("/waiting"))
+    notify(dp_release)
+end

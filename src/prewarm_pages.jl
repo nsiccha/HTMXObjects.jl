@@ -183,7 +183,7 @@ end
 # Each extra row corresponds to a request attempted by this navigation.
 function _warm_page_get!(rows, row, url, transport, headers, pages, timeout, clock;
         fragment=false, verb::Symbol=:GET, body=UInt8[])
-    spent = _prewarm_elapsed(clock)
+    spent = _work_elapsed(clock, timeout)
     remaining = timeout - spent.busy
     if remaining <= 0
         error = _prewarm_overrun("navigation did not finish", timeout, spent)
@@ -240,7 +240,7 @@ _warm_poll_address(followup) = haskey(HTTP.queryparams(HTTP.URI(first(followup))
 # final answers repeat the follow-ups of the first answer.
 function _warm_navigation!(rows, pages, row, timeout; force::Bool=false)
     url = row.url
-    clock = _prewarm_clock()
+    clock = _work_clock()
     marker = "HTMXO-Warm-Page" => pages.key
     body = _warm_page_get!(rows, row, url, :browser, [marker, "Accept" => "text/html"],
                            pages, timeout, clock)

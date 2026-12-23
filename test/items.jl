@@ -13345,16 +13345,13 @@ end
     extension = Base.get_extension(HTMXObjects, :HTMXObjectsTreebarsExt)
     @test extension !== nothing
 
-    call_kwargs = (; n=1)
     transport = (poll_url="/poll", label=nothing, poll_interval="200ms",
                  keep_progress=true, error_obj=nothing, req=nothing)
-    hooked = extension._operation_treebars_kwargs(call_kwargs, transport, true)
+    hooked = extension._operation_treebars_kwargs(transport, true)
     @test hooked[:track_job] === false
-    @test hooked[:n] == 1
     @test hooked[:poll_url] == "/poll"
-    unhooked = extension._operation_treebars_kwargs(call_kwargs, transport, false)
+    unhooked = extension._operation_treebars_kwargs(transport, false)
     @test !haskey(unhooked, :track_job)
-    @test unhooked[:n] == 1
     @test unhooked[:poll_url] == "/poll"
     # The probe agrees with the loaded Treebars generation on both sides
     # of the hook: it is the board binding, not a version number.

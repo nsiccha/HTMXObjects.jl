@@ -1,6 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.1.318
+
+- The first request `serve` receives for a route gets its poller before the
+  route's body compiles. Julia compiles under one lock, so a slow first
+  compile used to hold back the poller of its own request and every request
+  thread that needed anything compiled. Now a route's first requests are
+  answered on a free `:default` thread other than thread 1, and its first
+  operation starts there once the poller is compiled. When application compute
+  holds every such thread, both start on the request's pool after 0.1 s. Later
+  requests are unchanged. A route first requested while another body is already
+  compiling still waits until the compiler finishes the function at hand, and a
+  `@queued` route's first call is not held for its poller (snag
+  `cold-route-body-09f5f874`).
+
+- An in-process `dispatch` that is a route's first call does not count the time
+  spent compiling against the grace period, so it still answers the result of a
+  quick route rather than a poller.
+
+- The way to a poller is compiled once for all routes, Treebars' part of it
+  included. Up to 0.1.317 every route's first poller compiled it again, and what
+  watches a running operation compiled on a request thread.
+
+- A route parameter named like one of Treebars' poller options (`label`,
+  `chrome`, `pause`, `texts`, `parent`, …) now reaches the route when its
+  operation is polled. It used to set the poller's option instead, and
+  `chrome="wide"` answered an error.
+
+- `serve` warns when it starts with several threads but no interactive one
+  (`julia -t 4` before Julia 1.12): requests then share thread 1 with
+  application code. `julia -t 4,4` gives them threads of their own.
+
+- The `timeout` of `prewarm_routes!` and `prewarm_workload!` no longer counts a
+  compile that is still running. Julia adds a compile to its clock when it ends,
+  so with several threads one that lasted longer than `timeout` was reported as
+  "no answer".
 
 - In a hierarchical `master_detail_table`, the ⓘ of a branch stays inside its
   cell when the branch's label wraps. Before, the label took the cell's whole
