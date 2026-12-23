@@ -423,9 +423,25 @@ end
 
 # --- The image ----------------------------------------------------------------------
 
-flags_match(flags) = isdefined(Base, :_cacheflag_to_uint8) ?
+flags_match(flags::UInt8) = isdefined(Base, :_cacheflag_to_uint8) ?
     ccall(:jl_match_cache_flags, UInt8, (UInt8, UInt8), Base._cacheflag_to_uint8(Base.CacheFlags()), flags) != 0 :
     ccall(:jl_match_cache_flags, UInt8, (UInt8,), flags) != 0
+# Julia 1.14 reads them as `Base.CacheFlags`, with the coverage an image counts.
+flags_match(flags) = flags_match(Base._cacheflag_to_uint8(flags)) &&
+    (!isdefined(Base, :match_cache_coverage) || Base.match_cache_coverage(Base.CacheFlags(), flags))
+
+# What the header of the image `cache` of `id` says. Up to Julia 1.12 it holds
+# the names of the preferences the build read and a hash of their values, from
+# 1.13 on their values as TOML text.
+function read_header(id, cache)
+    fields = Base.parse_cache_header(cache)
+    modules, (includes,), _, _, preferences = fields
+    text = preferences isa String
+    flags = fields[text ? 7 : 8]
+    other_preferences = text ? Base.stale_prefs(preferences) :
+        Base.get_preferences_hash(id.uuid, preferences) != fields[6]
+    (; modules, includes, flags, other_preferences)
+end
 
 # Whether a file the build read, other than source, still is what it read.
 function unchanged(include)
@@ -444,17 +460,17 @@ function image(id, built, now)
     problem = "has no image yet"
     for cache in sort!(Base.find_all_in_cache_path(id); by=mtime, rev=true)
         header = try
-            Base.parse_cache_header(cache)
+            read_header(id, cache)
         catch err
             err isa Union{ArgumentError,SystemError,Base.IOError,EOFError} || rethrow()
             continue
         end
-        modules, (includes,), _, _, preferences, preferences_hash, _, flags = header
-        (isempty(modules) || isempty(includes)) && continue
-        flags_match(flags) || continue
+        includes = header.includes
+        (isempty(header.modules) || isempty(includes)) && continue
+        flags_match(header.flags) || continue
         root = dirname(first(includes).filename)
         same_place(dirname(root), built) || continue
-        if Base.get_preferences_hash(id.uuid, preferences) != preferences_hash
+        if header.other_preferences
             problem = "has an image built with other preferences"
             continue
         end
