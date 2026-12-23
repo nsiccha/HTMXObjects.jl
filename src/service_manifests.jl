@@ -677,7 +677,7 @@ function precompile_service(root::Type, manifest::ServiceManifest; compile=[], r
     append!(selected, _resolve_collection_from_inventory(inventory, compile))
     unique!(e -> _service_route_key(last(e)), selected)
     rows = _precompile_routes(root, selected)
-    _precompile_service_methods(_route_package(root), manifest.name)
+    _precompile_service_methods(_route_package(root), manifest.service)
     rows
 end
 

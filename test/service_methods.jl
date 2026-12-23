@@ -130,7 +130,7 @@ end
         ranked(rows) = map(r -> (r.name, r.score * 2), sort(rows; by=r -> r.score))
         labels(rows; digits=1) = [string(n, " ", round(s; digits)) for (n, s) in ranked(rows) if s > 0]
         @htmx struct Site
-            @fresh @get page() = h.ul((h.li(h.b(l)) for l in labels([Row("b", 2.0), Row("a", 1.0)]))...)
+            @fresh @get ranking() = h.ul((h.li(h.b(l)) for l in labels([Row("b", 2.0), Row("a", 1.0)]))...)
         end
         manifest() = service_manifest(Site; name=:site)
         @compile_workload precompile_service(Site, manifest(); routes=false)
@@ -166,7 +166,7 @@ end
     # The methods the process compiles for its first request to the page.
     function first_page(service)
         before = length(readlines(service.trace))
-        response = HTTP.get(service.origin * "/page"; retry=false, timeout...)
+        response = HTTP.get(service.origin * "/ranking"; retry=false, timeout...)
         @test occursin("<b>a 2.0</b>", replace(String(response.body), r"\s*\n\s*" => ""))
         readlines(service.trace)[before+1:end]
     end
