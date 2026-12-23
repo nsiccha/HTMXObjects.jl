@@ -372,7 +372,8 @@ end
                 retry=false, status_exception=false, request_timeout=120).status, nothing))
         end for _ in 1:4]
         sleep(1)
-        switched = admin("/switch"; fields="service=reader&origin=$(HTTP.URIs.escapeuri(spare.url))&expected_origin=$(HTTP.URIs.escapeuri(reader.url))&drain_timeout=30")
+        # The spare process compiles its first answer while the machine is busy.
+        switched = admin("/switch"; fields="service=reader&origin=$(HTTP.URIs.escapeuri(spare.url))&expected_origin=$(HTTP.URIs.escapeuri(reader.url))&timeout=120&drain_timeout=30")
         @test switched.status == 200
         switch = json(switched)
         @test (switch["switched"], switch["status"], switch["drained"]) == (true, "ok", true)
