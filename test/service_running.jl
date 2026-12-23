@@ -59,7 +59,7 @@ using TestItemRunner
                 timeout=60, kwargs...)
             serving() = body(call(url * "/status"))["pid"]
             counted_by() = match(r"counted by process (\d+)", String(call(url * "/report").body))[1]
-            report(receipt) = receipt.outcome === :replaced ||
+            report(receipt) = receipt.outcome === :replaced && receipt.error === nothing ||
                 @error "the replacement did not succeed" receipt.failed_phase receipt.error receipt.targets
 
             # Another process takes over under constant requests.
@@ -70,12 +70,14 @@ using TestItemRunner
             function load(path, method)
                 while running[]
                     sleep(0.05)
+                    # The seconds tell a time limit from a lost connection.
+                    began = time()
                     try
                         response = call(url * path, method)
                         response.status == 200 ? (answered[] += 1) :
-                            push!(failed, (response.status, String(response.body)))
+                            push!(failed, (path, response.status, String(response.body), time() - began))
                     catch err
-                        push!(failed, sprint(showerror, err))
+                        push!(failed, (path, sprint(showerror, err), time() - began))
                     end
                 end
             end
@@ -238,17 +240,19 @@ end
             loops = map(("/left", "/right")) do path
                 @async while running[]
                     sleep(0.02)
+                    began = time()
                     try
                         response = call(url * path)
-                        response.status == 200 ? (answered[] += 1) : push!(failed, (path, response.status, text(response)))
+                        response.status == 200 ? (answered[] += 1) :
+                            push!(failed, (path, response.status, text(response), time() - began))
                     catch err
-                        push!(failed, (path, sprint(showerror, err)))
+                        push!(failed, (path, sprint(showerror, err), time() - began))
                     end
                 end
             end
             @test timedwait(() -> answered[] >= 10, 60) === :ok
             receipt = replace([front, peer], "added")
-            receipt.outcome === :replaced || @error "not replaced" receipt.failed_phase receipt.error receipt.targets
+            receipt.outcome === :replaced && receipt.error === nothing || @error "not replaced" receipt.failed_phase receipt.error receipt.targets
             reached = answered[]
             @test timedwait(() -> answered[] >= reached + 10, 60) === :ok
             running[] = false

@@ -16,6 +16,10 @@
 - A Markdown read of an operation's poll URL answers the failure when the
   operation fails. It kept waiting: for `stall_after` (600 s by default), and
   without end on a `@queued` route.
+- On Windows, `replace_service!` sees that a process it did not launch has
+  exited. Windows takes about two seconds to refuse a connection to it, and the
+  check gave up before that. The replacement succeeded, but its receipt said the
+  old process had not stopped, after waiting the whole `stop_timeout`.
 
 ## 0.1.323
 
