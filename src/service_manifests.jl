@@ -681,11 +681,21 @@ function precompile_service(root::Type, manifest::ServiceManifest; compile=[], r
     rows
 end
 
+# Whether `pkg` is the package this process builds: Julia refuses to evaluate in
+# any other one, whose image is already written.
+_methods_open(pkg::Module) = try
+    Core.eval(pkg, nothing)
+    true
+catch err
+    err isa ErrorException || rethrow()
+    false
+end
+
 # Compile the package's stored list while its image is written, and keep in the
 # image what its process needs to extend the list (`_ServiceMethods`).
 function _precompile_service_methods(pkg::Module, service)
-    ccall(:jl_generating_output, Cint, ()) == 1 && pkg !== @__MODULE__() &&
-        Base.maybe_root_module(Base.PkgId(pkg)) === nothing || return nothing
+    ccall(:jl_generating_output, Cint, ()) == 1 && pkg !== @__MODULE__() && _methods_open(pkg) ||
+        return nothing
     path = _service_methods_path(pkgdir(pkg), service)
     text = ""
     if isfile(path)
