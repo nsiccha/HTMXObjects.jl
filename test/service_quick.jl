@@ -97,6 +97,7 @@
         before => "show(io::IO, r::Row) = print(io, 1)\n" * before)
     refused("does not parse", "const LIMIT = 3" => "const LIMIT = (3")
     refused("the source of gone.jl is missing", "include(\"more.jl\")" => "include(\"gone.jl\")")
+    refused("includes files from the expression", "include(\"more.jl\")" => "Base.include(Page, \"more.jl\")")
     refused("includes a file by a computed name", "include(\"more.jl\")" => "include(string(LIMIT))")
 
     # What runs after the image has recorded what ran: found by name.
@@ -108,6 +109,9 @@
     refused("changed __init__ (Page.jl:27)", "__init__() = start()" => "__init__() = nothing"; base=starts)
     refused("changed method Base.length (Page.jl:19)", "length(r.name)" => "1"; base=starts)
     allowed(["changed area (Page.jl:14)"], "y=1" => "y=2"; base=starts)
+    pairs = replace(source, before => "const FIRST, SECOND = Ref{Any}(1), Ref{Any}(() -> greet(\"c\"))\n" *
+        "__init__() = SECOND[]()\n" * before)
+    refused("changed function greet", "uppercase(name)" => "lowercase(name)"; base=pairs)
     evals = replace(source, before => "__init__() = @eval greet(1)\n" * before)
     refused("can run any function", "y=1" => "y=2"; base=evals)
     warms = replace(source, "precompile_service(Site, manifest())" => "begin\n    precompile_service(Site, manifest())\n    fast(1)\nend")

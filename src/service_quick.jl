@@ -111,8 +111,9 @@ literal_path(x) = ishead(x, :macrocall) && macro_name(x) === Symbol("@__DIR__") 
     ishead(x, :call) && x.args[1] === :joinpath && all(a -> literal_path(a) !== nothing, x.args[2:end]) ?
         joinpath(map(literal_path, x.args[2:end])...) : nothing
 
-mentions(x, name) = x === name || (x isa Expr && any(a -> mentions(a, name), x.args)) ||
-    (x isa QuoteNode && x.value isa Expr && mentions(x.value, name))
+# Whether `x` names `name`, also as a module's member; `:name` alone does not.
+mentions(x, name) = x === name || (x isa QuoteNode && x.value isa Expr && mentions(x.value, name)) ||
+    (x isa Expr && (x.head === :. && last_name(x) === name || any(a -> mentions(a, name), x.args)))
 
 # The forms of a package in the order Julia evaluates them. `text(file)` returns
 # the source of `file`, a path relative to the entry file's directory. `parsed`
@@ -268,8 +269,10 @@ function later(all::Vector{Form})
     named = Dict{Symbol,Vector{Form}}()
     for f in all
         f.kind in (:import, :expression) && continue
-        name = f.kind === :function ? called(f) : Symbol(f.name)
-        name === nothing || push!(get!(Vector{Form}, named, name), f)
+        # `const A, B = …` is one form.
+        for name in (f.kind === :function ? [called(f)] : Symbol.(split(f.name, ", ")))
+            name === nothing || push!(get!(Vector{Form}, named, name), f)
+        end
     end
     start = something(findfirst(isworkload, all), length(all) + 1)
     roots = Form[f for (i, f) in enumerate(all) if f.kind === :function ? f.name == "__init__" : i >= start]
