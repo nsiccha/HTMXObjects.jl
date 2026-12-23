@@ -157,9 +157,9 @@ function _methods_site(mod::Module, name::Symbol, dir)
     T = value isa Type ? value : typeof(value)
     base = Base.unwrap_unionall(T)
     base isa DataType || return nothing
-    site(file, line, code) = (; mod=join(fullname(mod), '.'), name=String(name), file, line,
-        shape=bytes2hex(SHA.sha256(replace(string(name, fieldnames(base), code), _METHODS_NUMBER => "#")))[1:16])
-    T <: Function || return isconcretetype(base) || value isa Type ? site("", 0, "") : nothing
+    fields = string(fieldnames(base))
+    T <: Function ||
+        return isconcretetype(base) || value isa Type ? _methods_site(mod, name, fields, "", 0, "") : nothing
     best = nothing
     for match in Base._methods_by_ftype(Tuple{T,Vararg{Any}}, -1, Base.get_world_counter())
         m = match.method
@@ -174,8 +174,15 @@ function _methods_site(mod::Module, name::Symbol, dir)
     prefix = joinpath(dir, "")
     file = startswith(file, prefix) ? file[nextind(file, lastindex(prefix)):end] :
         something(match(r"[\\/](src[\\/].*)$", file), (; captures=[file])).captures[1]
-    site(String(file), Int(best.line), code === nothing ? "" : (best.nargs, code.slotnames, code.code))
+    _methods_site(mod, name, fields, String(file), Int(best.line),
+        code === nothing ? "" : string((best.nargs, code.slotnames, code.code)))
 end
+
+# Not a closure in the method above: one that captured `base` would have a type
+# of its own for every name, and Julia 1.12 would compile it for each.
+_methods_site(mod::Module, name::Symbol, fields::String, file::String, line::Int, code::String) =
+    (; mod=join(fullname(mod), '.'), name=String(name), file, line,
+        shape=bytes2hex(SHA.sha256(replace(string(name, fields, code), _METHODS_NUMBER => "#")))[1:16])
 
 function _methods_sites(packages)
     sites = _MethodSite[]

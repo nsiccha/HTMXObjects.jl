@@ -209,7 +209,9 @@ end
         receipt = replaced()
         @test receipt.methods.renamed > 0 && receipt.methods.rejected == 0
         edited = first_page(current[])
-        @info "methods compiled for the first page" cold=length(cold) same edited receipt.methods builds receipt.phases
+        println("First page: ", length(cold), " methods compiled at first, then ", length(same), " and ",
+            length(edited), " after an edit. Builds: ", join(round.(builds; digits=1), ", "), " s. ",
+            receipt.methods, "\n", join(edited, "\n"))
         for compiled in (same, edited)
             # A twentieth of a short list would be no method at all.
             @test length(compiled) <= max(5, length(cold) ÷ 20)
