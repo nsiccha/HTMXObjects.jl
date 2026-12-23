@@ -9,6 +9,10 @@ using PrecompileTools: @compile_workload
 using SharedCore: calibration
 import JSON
 
+# A function, not part of the route: an edit to it starts without a build
+# (`ServiceQuickStart`), while a changed route needs one.
+forecast_total(total, scale) = calibration(total) * scale
+
 @htmx struct Reader
     @param scale::Float64 = 2.0
     @fresh @get status() = JSONResponse((; service="reader", pid=getpid()))
@@ -17,7 +21,7 @@ import JSON
         response.status == 200 || return response
         assessment = JSON.parse(String(response.body))
         JSONResponse((; sequence=assessment["sequence"],
-                        forecast=calibration(Float64(assessment["total"])) * scale))
+                        forecast=forecast_total(Float64(assessment["total"]), scale)))
     end
 end
 

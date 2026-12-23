@@ -1,11 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.1.321
 
-- A route counts as run before anyone can read its first result. Before, a
-  request that arrived just after that result could be placed as the route's
-  first run once more. A memoized route whose first run failed is a first run
-  again the next time, as a `@fresh` one already was.
+- `ServiceQuickStart(launch, :Package)` prepares a process that serves an edited
+  package without building it. The process loads the image the package already
+  has, then the functions that changed since, and waits. Passed as `launch` to
+  `replace_service!`, it skips the build and takes over like any other
+  candidate. `built="old/Package"` names the directory the image was built in
+  when each release has its own.
+
+- An edit that needs a full build is refused before anything is replaced, and
+  `refused` names each definition: a changed or removed route, property,
+  constant, type or macro, a removed method, another version of a dependency,
+  and a function that ran while the package was built or that `__init__` can
+  reach.
+
+- The receipt of `replace_service!` has `quick`, with the package and the loaded
+  `changes`, when the new process runs changed functions on an earlier build. It
+  is `nothing` for a complete build, which should follow.
+
+- `precompile_service` records in the package's image which of its functions ran
+  while it was built. A package built with an older version has no such record
+  and is refused a quick start until it is built again.
 
 ## 0.1.320
 
@@ -29,6 +45,11 @@
   `POST path/check` with whether a switch would be accepted. A front or runtime
   in another process needs this version to take over changed routes; with an
   older one the replacement is refused before it switches.
+
+- A route counts as run before anyone can read its first result. Before, a
+  request that arrived just after that result could be placed as the route's
+  first run once more. A memoized route whose first run failed is a first run
+  again the next time, as a `@fresh` one already was.
 
 ## 0.1.319
 
