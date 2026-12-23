@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.322
+
+- A process `replace_service!` launches without a build, by a
+  `ServiceQuickStart` or with `build=false`, takes over the list of methods the
+  old process had to compile, and answers it to the next build. Until now that
+  list was lost with the old process, so the full build after a quick start
+  compiled only what the image already held and the few methods of the minutes
+  in between. The receipt's `methods.list` is `:kept` then. A process that runs
+  an older version cannot take the list, and `methods.list` is `:unavailable`.
+
+- A quick start no longer takes a function that calls `reflect(Root)` or
+  `select_routes(Root; …)`, for example to choose the manifest's routes, as one
+  that can run every route.
+
 ## 0.1.321
 
 - `ServiceQuickStart(launch, :Package)` prepares a process that serves an edited

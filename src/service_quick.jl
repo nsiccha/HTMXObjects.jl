@@ -214,13 +214,15 @@ function method_keys(f::Form)
 end
 
 # Calls that read a service's routes by reflection: they run nothing of the
-# type named in their first argument.
-const REFLECTING = (:service_manifest, :precompile_service)
+# type named in their first argument, unless the package has its own function of
+# that name.
+const REFLECTING = (:service_manifest, :precompile_service, :reflect, :select_routes)
 # With these a definition can reach any other without naming it.
 const DYNAMIC = (:eval, Symbol("@eval"), :include_string, :getglobal)
 
-# The names `x` could call. `inner` holds the package's own modules.
-function uses!(out, x, inner)
+# The names `x` could call. `inner` holds the package's own modules, `reflecting`
+# the calls that only reflect.
+function uses!(out, x, inner, reflecting)
     if x isa Symbol
         push!(out, x)
     elseif x isa GlobalRef
@@ -228,22 +230,22 @@ function uses!(out, x, inner)
     elseif x isa Expr
         name = x.head === :call ? last_name(x.args[1]) : nothing
         if x.head === :kw
-            uses!(out, x.args[2], inner)
+            uses!(out, x.args[2], inner, reflecting)
         elseif x.head === :. && length(x.args) == 2 && x.args[2] isa QuoteNode
             member = last_name(x.args[2])
             (last_name(x.args[1]) in inner || ishead(x.args[1], :macrocall) || member in DYNAMIC) && push!(out, member)
-            uses!(out, x.args[1], inner)
-        elseif name in REFLECTING
+            uses!(out, x.args[1], inner, reflecting)
+        elseif name in reflecting
             positional = findfirst(a -> !ishead(a, :parameters), x.args[2:end])
             for (i, a) in enumerate(x.args[2:end])
-                i == positional && a isa Symbol || uses!(out, a, inner)
+                i == positional && a isa Symbol || uses!(out, a, inner, reflecting)
             end
         elseif name in (:getfield, :getproperty, :getglobal) && length(x.args) >= 3
             literal = x.args[3] isa QuoteNode && x.args[3].value isa Symbol
             push!(out, literal ? x.args[3].value : :getglobal)
-            foreach(a -> uses!(out, a, inner), x.args[2:end])
+            foreach(a -> uses!(out, a, inner, reflecting), x.args[2:end])
         else
-            foreach(a -> uses!(out, a, inner), x.args)
+            foreach(a -> uses!(out, a, inner, reflecting), x.args)
         end
     end
     out
@@ -281,10 +283,12 @@ function later(all::Vector{Form})
     mark(names, root) = for n in names
         haskey(origin, n) || (origin[n] = root; push!(todo, n))
     end
-    foreach(f -> mark(uses!(Set{Symbol}(), unwrap(f.ex), inner), f), roots)
+    reflecting = filter(n -> !haskey(named, n), REFLECTING)
+    called_in(f) = uses!(Set{Symbol}(), unwrap(f.ex), inner, reflecting)
+    foreach(f -> mark(called_in(f), f), roots)
     while !isempty(todo)
         n = pop!(todo)
-        foreach(f -> mark(uses!(Set{Symbol}(), unwrap(f.ex), inner), origin[n]), get(named, n, ()))
+        foreach(f -> mark(called_in(f), origin[n]), get(named, n, ()))
     end
     unknown = findfirst(f -> !(isworkload(f) && plain_workload(f)) && f.kind !== :import, roots)
     (; origin, unknown=unknown === nothing ? nothing : roots[unknown])

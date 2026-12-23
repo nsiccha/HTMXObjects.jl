@@ -16,7 +16,10 @@ mutable struct _ServiceControl
     tasks::Any
     exit::Channel{Tuple{Float64,Float64}}
     exiting::Bool
+    # What the process this one replaced had compiled, for the next build.
+    inherited::Vector{String}
 end
+_ServiceControl(tasks) = _ServiceControl(tasks, Channel{Tuple{Float64,Float64}}(1), false, String[])
 
 _service_form(req) =
     Dict(String(k) => String(v) for (k, v) in HTTP.URIs.queryparams(String(copy(req.body))))
@@ -31,7 +34,8 @@ function _service_control(service::ServiceRuntime, req)
     form = _service_form(req)
     action = get(form, "action", "")
     required = action in ("peer", "drain_peer") ? ("peer",) :
-        action in ("switch_peer", "check_peer") ? ("peer", "origin") : ()
+        action in ("switch_peer", "check_peer") ? ("peer", "origin") :
+        action == "inherit_methods" ? ("list",) : ()
     missing = [k for k in required if isempty(get(form, k, ""))]
     isempty(missing) || return _service_text_response(400,
         string("Missing form field", length(missing) == 1 ? " " : "s ", join(missing, ", "), ".\n"))
@@ -62,13 +66,21 @@ function _service_control(service::ServiceRuntime, req)
             drained = drain_service_peer!(service, form["peer"];
                 generation=_front_text(form, "generation"), timeout=_front_number(form, "timeout", 30.0))
             _service_json((; peer=form["peer"], drained))
-        elseif action == "methods"
+        elseif action in ("methods", "inherit_methods")
             methods = _service_methods(service)
             methods === nothing && return _service_text_response(409,
                 "Service $(service.name)'s package keeps no list of methods.\n")
-            # Parsing a long trace must not hold a request thread.
-            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace(); start=_SERVICE_TRACE_START[]))
-            _service_json((; package=_service_package_name(service), answer...))
+            # Parsing a long trace or list must not hold a request thread.
+            if action == "methods"
+                inherited = lock(() -> copy(control.inherited), service.lock)
+                answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace();
+                    start=_SERVICE_TRACE_START[], inherited))
+                _service_json((; package=_service_package_name(service), answer...))
+            else
+                taken = fetch(Threads.@spawn :default _methods_translate(form["list"], methods.sites))
+                lock(() -> union!(control.inherited, (s.text for s in taken.statements)), service.lock)
+                _service_json((; inherited=length(taken.statements)))
+            end
         elseif action == "exit"
             timeout = _front_number(form, "timeout", 30.0)
             grace = _front_number(form, "stream_grace", min(5.0, timeout))
@@ -137,8 +149,9 @@ This is the body of a service process's script, and the process a
   identity headers the runtime's middleware needs) start and stop the tasks,
   read, switch and drain a peer (as [`switch_service_peer!`](@ref) and
   [`drain_service_peer!`](@ref) do), answer the methods a replacement should be
-  built with, and request the exit, whose `timeout` and `stream_grace` replace
-  `drain_timeout` and `stream_grace`.
+  built with or add those of the process this one replaced, and request the
+  exit, whose `timeout` and `stream_grace` replace `drain_timeout` and
+  `stream_grace`.
   [`replace_service!`](@ref) and [`RemoteRuntime`](@ref) send them.
 
 Other keywords go to [`serve`](@ref). Returns the origin and whether the drain
@@ -160,7 +173,7 @@ function run_service(service::ServiceRuntime; tasks=nothing, start_tasks::Union{
     start_tasks === nothing && (start_tasks = task_mode == "start" && tasks !== nothing)
     start_tasks && tasks === nothing && throw(ArgumentError("start_tasks=true needs the task implementations"))
     tasks === nothing || _service_task_implementations(service, tasks)
-    control = _ServiceControl(tasks, Channel{Tuple{Float64,Float64}}(1), false)
+    control = _ServiceControl(tasks)
     lock(service.lock) do
         service.control === nothing || throw(ArgumentError("this runtime is already run by run_service"))
         service.control = control
@@ -651,6 +664,16 @@ function _replace_methods(ctx, origin)
         source=String(r.value["source"]), statements=Int(r.value["statements"]), list=String(r.value["list"]))
 end
 
+# Without a build nothing has read the old process's list: the new process keeps
+# it, and answers it to the next build with its own.
+function _replace_hand_methods(ctx, old_origin, origin)
+    methods = _replace_methods(ctx, old_origin)
+    methods === nothing && return :unavailable
+    r = _replace_control(ctx, origin, ["action" => "inherit_methods", "list" => methods.list];
+        timeout=max(60.0, ctx.timeout))
+    r.status == 200 ? :kept : :unavailable
+end
+
 _replace_refused(r) = r.status === nothing ? r.message : string("HTTP ", r.status, ": ", r.message)
 
 """
@@ -1014,7 +1037,9 @@ already use, the old process is gone: `handover` only starts tasks that wait,
 8. `drain`: wait up to `drain_timeout` for requests already sent to the old
    process.
 9. `stop`: ask the old process to drain and exit (`drain_timeout`,
-   `stream_grace`), then wait up to `stop_timeout` more for it to be gone.
+   `stream_grace`), then wait up to `stop_timeout` more for it to be gone. If
+   this replacement launched a process without a build, the new process first
+   takes over the list of methods, for the next build.
 
 A failure up to and including `handover` rolls back: the old process restarts
 the tasks it stopped, the targets switch back, and the candidate is stopped.
@@ -1039,8 +1064,9 @@ rollback it has been stopped; for a [`RunningService`](@ref) its `service`,
 in the candidate's image (`compiled`, of which `renamed` name a closure an edit
 renumbered; `skipped`, which this build could not compile; `rejected`, which
 are no `precompile` statement), and its `list` is `:updated` or `:unchanged` by
-this build, `:unavailable` when the old process answered none, or `nothing`
-without a build.
+this build, `:kept` when there was no build and the new process holds the old
+one's list for the next, `:unavailable` when the old process answered none or the
+new one could not take it, or `nothing` when the replacement ended before that.
 Arguments are checked before anything starts; an invalid one throws.
 """
 function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby,ServiceQuickStart,RunningService},
@@ -1265,6 +1291,8 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         end)
         drained === false && ((failed_phase, message) = (:drain,
             "requests to the old process were still running after $(drain_timeout) s"))
+        in_place || listed !== nothing || _replace_candidate_methods(candidate) === nothing ||
+            (listed = phase(() -> _replace_hand_methods(ctx, old_origin, candidate.origin), :stop))
         in_place || (stopped = phase(:stop) do
             ended = _replace_exit(ctx, old_origin; timeout=drain_timeout, stream_grace,
                 wait_timeout=stop_timeout)

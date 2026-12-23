@@ -6,8 +6,10 @@
 #
 # An image keeps the statements it was built from and where each closure of its
 # packages is defined. Its process adds what it compiled since, and answers the
-# whole list to the launcher (`_service_methods_answer`). A stored list is thus
-# always written in the names of one build, and only a build translates names.
+# whole list to the launcher (`_methods_answer`). A process that was not built from
+# the list of the one it replaces is given that list, and adds it to its own. A
+# list is always written in the names of one build: whoever takes one translates
+# it (`_methods_translate`).
 
 const _METHODS_HEADER = "# HTMXObjects service methods, written by replace_service!"
 const _METHODS_CLOSURE = "# closure"
@@ -327,18 +329,16 @@ function _methods_read(text)
     (; statements, sites)
 end
 
-# Compile the list `text` in the process that builds `pkg`.
-function _methods_build(pkg::Module, text; packages=_methods_packages(pkg))
+# The statements of the list `text` in the names of the build whose closures are
+# `now`, each once. `gone` counts those of a closure it lacks, `rejected` the
+# lines that are no statement.
+function _methods_translate(text, now)
     (; statements, sites) = _methods_read(text)
-    now = _methods_sites(packages)
     names = _methods_names(sites, now)
     listed = Set(s.mod for s in sites)
-    roots = Dict{Symbol,Module}(nameof(m) => m for m in Base.loaded_modules_array())
-    roots[nameof(pkg)] = pkg
-    compiled = String[]
-    skipped = String[]
+    translated = @NamedTuple{ex::Any, text::String, renamed::Bool}[]
     seen = Set{String}()
-    renamed = gone = rejected = 0
+    gone = rejected = 0
     for line in statements
         ex = _methods_statement(line)
         if ex === nothing
@@ -360,11 +360,26 @@ function _methods_build(pkg::Module, text; packages=_methods_packages(pkg))
         s = _methods_text(ex)
         s in seen && continue
         push!(seen, s)
-        if _methods_compile(ex, roots)
-            push!(compiled, s)
-            renamed += moved
+        push!(translated, (; ex, text=s, renamed=moved))
+    end
+    (; statements=translated, gone, rejected)
+end
+
+# Compile the list `text` in the process that builds `pkg`.
+function _methods_build(pkg::Module, text; packages=_methods_packages(pkg))
+    now = _methods_sites(packages)
+    (; statements, gone, rejected) = _methods_translate(text, now)
+    roots = Dict{Symbol,Module}(nameof(m) => m for m in Base.loaded_modules_array())
+    roots[nameof(pkg)] = pkg
+    compiled = String[]
+    skipped = String[]
+    renamed = 0
+    for s in statements
+        if _methods_compile(s.ex, roots)
+            push!(compiled, s.text)
+            renamed += s.renamed
         else
-            push!(skipped, s)
+            push!(skipped, s.text)
         end
     end
     _ServiceMethods(isempty(text) ? "" : bytes2hex(SHA.sha256(text)), compiled, skipped, now,
@@ -372,16 +387,18 @@ function _methods_build(pkg::Module, text; packages=_methods_packages(pkg))
 end
 
 # The list a replacement should be built from: what this process's image
-# compiled, and what the process compiled since according to its `trace`.
+# compiled, what the process `inherited` from the one it replaced (in the names of
+# its own image), and what it compiled since according to its `trace`.
 # `changed` is false when the image was already built from all of it. The first
 # `start` bytes of the trace are not the service's.
-function _methods_answer(methods::_ServiceMethods, trace; start=0)
+function _methods_answer(methods::_ServiceMethods, trace; start=0, inherited=String[])
     known = Set(methods.compiled)
     failed = Set(methods.skipped)
     numbered = Set((s.mod, s.name) for s in methods.sites)
     packages = Set(s.mod for s in methods.sites)
-    recorded = String[]
-    changed = false
+    recorded = filter(!in(known), inherited)
+    union!(known, recorded)
+    changed = any(!in(failed), recorded)
     for line in (isfile(trace) ? open(io -> readlines(seek(io, start)), trace) : ())
         ex = _methods_statement(line)
         ex === nothing && continue
