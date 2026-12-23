@@ -157,7 +157,10 @@ end
                  # The package's images go to a private depot.
                  "JULIA_DEPOT_PATH" => join([joinpath(root, "depot"); DEPOT_PATH], separator),
                  "HTMXO_SERVICE_TOKEN" => token]
-    julia(args...) = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$env $args`, child_env...)
+    # Without code coverage: on Julia 1.10 it turns the compiled code of images
+    # off, and every process then compiles what its image already holds.
+    plain = Cmd(filter(arg -> !startswith(arg, r"--(code-coverage|pkgimages)"), Base.julia_cmd().exec))
+    julia(args...) = addenv(`$plain --startup-file=no --project=$env $args`, child_env...)
     function run_logged(cmd)
         log = tempname()
         open(io -> success(pipeline(cmd; stdout=io, stderr=io)), log, "w") || error(read(log, String))
@@ -166,7 +169,7 @@ end
     # The copied manifest may name this checkout by a relative path.
     run_logged(julia("-e", "using Pkg; Pkg.develop([PackageSpec(path=p) for p in ARGS])",
         pkgdir(HTMXObjects), package))
-    launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, dir=joinpath(root, "logs"))
+    launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, julia=plain, dir=joinpath(root, "logs"))
     timeout = pkgversion(HTTP) >= v"2" ? (; request_timeout=300) : (; readtimeout=300)
     # The methods the process compiles for its first request to the page.
     function first_page(service)
