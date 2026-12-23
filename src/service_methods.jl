@@ -149,6 +149,28 @@ function _methods_submodules!(out, m::Module)
     out
 end
 
+# The file of a method relative to its package's directory `dir`.
+function _methods_file(m::Method, dir)
+    file, prefix = string(m.file), joinpath(dir, "")
+    String(startswith(file, prefix) ? file[nextind(file, lastindex(prefix)):end] :
+        something(match(r"[\\/](src[\\/].*)$", file), (; captures=[file])).captures[1])
+end
+
+# Calls `f` with each method of every loaded package.
+function _methods_visit(f)
+    for table in (:methodtable, :GlobalMethods)
+        isdefined(Core, table) && return Base.visit(f, getglobal(Core, table))
+    end
+    tables = Base.IdSet{Any}([DataType.name.mt])
+    for pkg in Base.loaded_modules_array(), mod in _methods_submodules!(Module[], pkg), name in names(mod; all=true)
+        isdefined(mod, name) && !Base.isdeprecated(mod, name) || continue
+        value = getglobal(mod, name)
+        T = value isa Type ? Base.unwrap_unionall(value) : typeof(value)
+        T isa DataType && isdefined(T.name, :mt) && push!(tables, T.name.mt)
+    end
+    foreach(mt -> Base.visit(f, mt), tables)
+end
+
 # Where the method of a numbered name is defined, with its file relative to the
 # package so that two checkouts agree, and a hash of its code without numbers.
 # The position orders closures; the code identifies one after an edit.
@@ -170,11 +192,7 @@ function _methods_site(mod::Module, name::Symbol, dir)
     end
     best === nothing && return nothing
     code = isdefined(best, :source) ? Base.uncompressed_ast(best) : nothing
-    file = string(best.file)
-    prefix = joinpath(dir, "")
-    file = startswith(file, prefix) ? file[nextind(file, lastindex(prefix)):end] :
-        something(match(r"[\\/](src[\\/].*)$", file), (; captures=[file])).captures[1]
-    _methods_site(mod, name, fields, String(file), Int(best.line),
+    _methods_site(mod, name, fields, _methods_file(best, dir), Int(best.line),
         code === nothing ? "" : string((best.nargs, code.slotnames, code.code)))
 end
 

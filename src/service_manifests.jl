@@ -668,6 +668,7 @@ After the service listens, warm it over HTTP with
 `prewarm_routes!(base_url, service_warm_routes(Root, manifest))`.
 """
 function precompile_service(root::Type, manifest::ServiceManifest; compile=[], routes::Bool=true)
+    _service_record_ran(_route_package(root))
     inventory = _route_inventory(root)
     _service_check_manifest_root(manifest, root, (r for (_, r) in inventory))
     keys = _service_keys(manifest.routes)
@@ -689,6 +690,23 @@ _methods_open(pkg::Module) = try
 catch err
     err isa ErrorException || rethrow()
     false
+end
+
+# Keep in the image which of the package's methods ran while it was built, by
+# file and line: a quick start (`service_quick.jl`) cannot change those. A method
+# that ran has a specialization, and so has one that was only inferred for it.
+# Called before this package's routes are compiled, which gives all of them one.
+function _service_record_ran(pkg::Module)
+    ccall(:jl_generating_output, Cint, ()) == 1 && pkg !== @__MODULE__() && _methods_open(pkg) &&
+        !isdefined(pkg, :__service_ran) || return nothing
+    modules, dir = Set(_methods_submodules!(Module[], pkg)), something(pkgdir(pkg), "")
+    ran = Set{Tuple{String,Int}}()
+    _methods_visit() do m
+        m isa Method && m.module in modules && any(!isnothing, Base.specializations(m)) &&
+            push!(ran, (relpath(_methods_file(m, dir), "src"), Int(m.line)))
+    end
+    Core.eval(pkg, :(const __service_ran = $(sort!(collect(ran)))))
+    nothing
 end
 
 # Compile the package's stored list while its image is written, and keep in the
