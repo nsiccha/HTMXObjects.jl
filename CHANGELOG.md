@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A route counts as run before anyone can read its first result. Before, a
+  request that arrived just after that result could be placed as the route's
+  first run once more. A memoized route whose first run failed is a first run
+  again the next time, as a `@fresh` one already was.
+
 ## 0.1.319
 
 - A replaced service answers its first requests without compiling them.

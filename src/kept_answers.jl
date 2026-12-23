@@ -105,6 +105,15 @@ const _KEPT_FINALIZED =
     isempty(sink.parts) ? value : _KeptAnswer(sink.parts, value)
 end
 
+# As a route method calls it, with the route's object, name and verb: the
+# computation has run to its end, which is recorded before DynamicObjects makes
+# the value visible to anyone.
+@inline function _keeping_parts(body::F, self, name::Symbol, verb) where {F}
+    value = _keeping_parts(body)
+    _route_ran!(_route_key(self, name, verb))
+    value
+end
+
 _claim_kept_stream!(s::_KeptStream) =
     @lock s.lock (s.claimed ? nothing : (s.claimed = true; s))
 
