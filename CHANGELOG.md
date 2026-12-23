@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- On HTTP.jl 2, HTMXObjects needs version 2.11 or newer. The package no longer
+  built on 2.4 to 2.10, which `[compat]` still admitted, so an app that had
+  recorded one of them failed to precompile. Resolving such an app now moves its
+  HTTP.jl. The supported HTTP.jl 1 versions are unchanged.
+
 ## 0.1.318
 
 - The first request `serve` receives for a route gets its poller before the
