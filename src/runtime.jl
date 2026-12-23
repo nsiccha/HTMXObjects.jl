@@ -936,9 +936,9 @@ end
 #   the queue records every other queued computation — a `@queued` property's —
 #   as a job named after the property;
 # - a route's queued computation nobody has started, joined or polled for
-#   `abandon_after` seconds is abandoned (its page is gone): its job fails with
-#   reason "abandoned", and the next request for it starts afresh. A property's
-#   is never abandoned: its callers block on it;
+#   `abandon_after` seconds, and no request waits for, is abandoned (its page is
+#   gone): its job fails with reason "abandoned", and the next request for it
+#   starts afresh. A property's is never abandoned: its callers block on it;
 # - the ledger shows each queued job's position.
 #
 # The observer runs on the enqueuing task. The operation layer marks the tasks
@@ -985,7 +985,8 @@ waiting on it. Ordinary operations start at once on their request's pool.
 A route's queued computation nobody has started, joined or polled for
 `abandon_after` seconds (default 60) is abandoned instead of run — its page is
 gone. Its job is recorded as `:failed` with reason "abandoned", and the next
-request for it starts a fresh compute. `abandon_after=Inf` never abandons.
+request or poll for it starts a fresh compute. `abandon_after=Inf` never
+abandons. One that a request waits for is kept, however long that takes.
 Running computes are never interrupted, and a property's computation is never
 abandoned: its callers are waiting for it.
 
