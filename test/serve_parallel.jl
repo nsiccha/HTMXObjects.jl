@@ -232,14 +232,17 @@ its own process.
             FAIL[] && error("first run")
             HTTP.Response(200, string(Threads.threadid()))
         end
+        # A memoized computation keeps its failure for whoever reads it.
+        @get kept() = FAIL[] ? error("first run") : HTTP.Response(200, "kept")
     end
     route!(FirstRunApp())
-    ran() = H._route_ran((FirstRunApp, :placed, H.Verb{:GET}))
-    ask() = String(H._message_body_bytes(
-        dispatch(:GET, "/placed"; headers=["HX-Request" => "true"])))
-    ask()
-    @assert !ran()
+    ran(name=:placed) = H._route_ran((FirstRunApp, name, H.Verb{:GET}))
+    ask(path="/placed") = String(H._message_body_bytes(
+        dispatch(:GET, path; headers=["HX-Request" => "true"])))
+    ask(), ask("/kept")
+    @assert !ran() && !ran(:kept)
     FAIL[] = false
+    @assert ask("/kept") == "kept" && ran(:kept)
     tid = parse(Int, ask())
     @assert isempty(free) ? tid == 1 : tid in free
     @assert ran()
@@ -319,10 +322,15 @@ needs, and it does so off the request threads (snag cold-route-body-09f5f874).
     import HTMXObjects: h
     const H = HTMXObjects
     const LOG, GATE = Channel{Pair{Symbol,Any}}(Inf), Base.Event()
+    const SETTLE = Base.Event()
     @htmx struct HeldApp
         @get slow() = (put!(LOG, :body => Threads.threadid()); wait(GATE); h.p("done"))
         @get other() = h.p("fine")
     end
+    # Runs on the operation's task once its result can be read: that task does
+    # not end before `SETTLE`.
+    H.DynamicObjects.property_settled(::HeldApp, ::Val{:slow}, _value, _args...; _kw...) =
+        wait(SETTLE)
     rehearse = H._operation_rehearsal_impl[]
     H._operation_rehearsal_impl[] = function (args...)
         answer = rehearse(args...)
@@ -348,10 +356,13 @@ needs, and it does so off the request threads (snag cold-route-body-09f5f874).
     @assert timedwait(() -> occursin("done", ask(poll)), 60; pollint=0.2) === :ok
     @assert !isready(LOG)
 
-    # The route has run: its next operation neither waits nor moves.
+    # The route has run, for whoever has seen its result, although the task of
+    # that operation has not ended: its next one neither waits nor moves.
+    @assert H._route_ran((HeldApp, :slow, H.Verb{:GET}))
     ask("/slow")
     (kind, tid) = take!(LOG)
     @assert kind === :body && Threads.threadpool(tid) === :interactive && !isready(LOG)
+    notify(SETTLE)
 
     # A rehearsal that fails holds nothing back.
     H._operation_rehearsal_impl[] = (_...) -> error("rehearsal")

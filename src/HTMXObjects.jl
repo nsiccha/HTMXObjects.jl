@@ -2160,7 +2160,8 @@ const _ANSWER_VERBS = (:GET, :POST, :PUT, :PATCH, :DELETE)
 Run the body of every route method DynamicObjects lowered for an answering
 verb inside `_keeping_parts`, which returns the parts the computation keeps
 (`send_ahead(content; keep=true)`) together with its value, so a memoized
-route keeps them too. It wraps the method as lowered, outside DynamicObjects'
+route keeps them too, and which records that the route has run
+(`_route_ran!`). It wraps the method as lowered, outside DynamicObjects'
 progress scope: an inline `@progress "phase"` marker must stay a direct
 statement of the body that scope receives. A route method is recognised by
 the `__verb__::Verb{V}` argument `_inject_verb_in_route_lhs!` gave it; a
@@ -2169,14 +2170,15 @@ is left alone.
 """
 function _wrap_route_answers!(ex)
     (ex isa Expr && ex.head !== :quote) || return ex
-    if ex.head in (:(=), :function) && length(ex.args) == 2 &&
-            _answer_route_method(ex.args[1])
+    route = ex.head in (:(=), :function) && length(ex.args) == 2 ?
+        _answer_route_method(ex.args[1]) : nothing
+    if route !== nothing
         body = ex.args[2]
         if !_keeps_parts(body)
             lnn = Meta.isexpr(body, :block) ?
                 findfirst(a -> a isa LineNumberNode, body.args) : nothing
             call = Expr(:call, GlobalRef(@__MODULE__, :_keeping_parts),
-                        Expr(:->, Expr(:tuple), body))
+                        Expr(:->, Expr(:tuple), body), route...)
             ex.args[2] = lnn === nothing ? Expr(:block, call) :
                          Expr(:block, body.args[lnn], call)
         end
@@ -2186,18 +2188,23 @@ function _wrap_route_answers!(ex)
     ex
 end
 
+# The object, name and verb of a lowered route method, as expressions its body
+# can evaluate: from `compute_property(__self__::T, ::Val{:name},
+# __verb__::Verb{V}, …)`. `nothing` for any other method.
 function _answer_route_method(lhs)
     Meta.isexpr(lhs, :where) && return _answer_route_method(lhs.args[1])
-    Meta.isexpr(lhs, :call) || return false
+    Meta.isexpr(lhs, :call) || return nothing
     f = lhs.args[1]
     (f === :compute_property || (f isa GlobalRef && f.name === :compute_property) ||
-     (Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:compute_property))) || return false
+     (Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:compute_property))) || return nothing
     any(lhs.args) do a
         Meta.isexpr(a, :(::), 2) && a.args[1] === :__verb__ || return false
         T = a.args[2]
         Meta.isexpr(T, :curly, 2) && T.args[2] isa QuoteNode &&
             T.args[2].value in _ANSWER_VERBS
-    end
+    end || return nothing
+    self, name = filter(a -> Meta.isexpr(a, :(::)), lhs.args)
+    (self.args[1], name.args[1].args[2], :__verb__)
 end
 
 function _keeps_parts(body)
@@ -18237,16 +18244,19 @@ end
 _OperationStart(pool::Symbol, tracker) = _OperationStart(pool, tracker, nothing)
 _OperationStart() = _OperationStart(:default, nothing)
 
-# The routes whose computation has run to its end in this process, by root
-# type, property and verb. Any other route's next run compiles its body, unless
-# a package image holds it, so that run is placed as a first one.
+# The routes whose computation has run to its end in this process, by the type
+# of the object that has the route, property and verb. Any other route's next
+# run compiles its body, unless a package image holds it, so that run is placed
+# as a first one. The computation itself records its route (`_keeping_parts`),
+# before anyone can read its result: whoever has seen a first run's result finds
+# the route recorded, and a run that failed records nothing.
 const _RouteKey = Tuple{DataType,Symbol,DataType}
 const _RAN_ROUTES = Set{_RouteKey}()
 const _ran_routes_lock = ReentrantLock()
 
-Base.@nospecializeinfer _route_key(@nospecialize(target), name::Symbol,
+Base.@nospecializeinfer _route_key(@nospecialize(leaf), name::Symbol,
                                    @nospecialize(verb_inst)) =
-    (typeof(target.leaf), name, typeof(verb_inst))::_RouteKey
+    (typeof(leaf), name, typeof(verb_inst))::_RouteKey
 _route_ran(key::_RouteKey) = lock(() -> key in _RAN_ROUTES, _ran_routes_lock)
 _route_ran!(key::_RouteKey) =
     (lock(() -> push!(_RAN_ROUTES, key), _ran_routes_lock); nothing)
@@ -18254,12 +18264,11 @@ _route_ran!(key::_RouteKey) =
 # A route's first run. Its operation, once created, stays held in `start` until
 # `_release_first!`; one that is not held is offered at once.
 mutable struct _FirstRun
-    const route::_RouteKey
     const lock::ReentrantLock
     held::Bool
     start::Union{Nothing,_FirstStart}
 end
-_FirstRun(route::_RouteKey) = _FirstRun(route, ReentrantLock(), false, nothing)
+_FirstRun() = _FirstRun(ReentrantLock(), false, nothing)
 
 # The pool of the calling task; a foreign thread counts as `:default`.
 _request_pool() = Threads.threadpool() === :interactive ? :interactive : :default
@@ -18271,7 +18280,7 @@ _request_pool(_req) = _request_pool()
 _operation_start(req, queued::Bool, route=nothing) = queued ?
     _OperationStart(:default, _runtime_tracker_of(req)) :
     _OperationStart(_request_pool(req), nothing,
-                    route === nothing || _route_ran(route) ? nothing : _FirstRun(route))
+                    route === nothing || _route_ran(route) ? nothing : _FirstRun())
 
 # Hold the first run of `start`, if it is one, until `_release_first!(start)`,
 # which whoever holds it must call. Only an operation answered by a poller is
@@ -18295,8 +18304,11 @@ function _release_first!(first::_FirstRun)
     return nothing
 end
 
+# Julia counts a compile only if its clock was on when that began, so the clock
+# is on before the body compiles, for whoever waits meanwhile (`_await_claim`,
+# `_answer_grace`).
 function _spawn_first(f, pool::Symbol, first::_FirstRun)
-    run = _UntypedCall(_run_first, (f, first.route))
+    run = _UntypedCall(_with_compile_clock, (_UntypedCall(f, ()),))
     held = lock(first.lock) do
         first.held && first.start === nothing || return nothing
         first.start = _first_start(run, pool)
@@ -18400,20 +18412,10 @@ _pool_fetch(pool::Symbol, first=nothing) =
 # request contexts of the answer that starts it, so what a route body renders
 # there is for the same reader (`private`) in the same language (`page_lang`).
 # On `:interactive` it stays off thread 1, as requests do (`_spawn_placed`).
-# `first` is the route's first run, if this is it; once that has ended, the
-# route's operations are no longer placed as first ones.
+# `first` is the route's first run, if this is it.
 _spawn_operation(f, pool::Symbol, first=nothing) = first === nothing ?
     _spawn_placed(_traced_operation(f), pool) :
     _spawn_first(_traced_operation(f), pool, first)
-
-# Julia counts a compile only if its clock was on when that began, so the clock
-# is on before the body compiles, for whoever waits meanwhile (`_await_claim`,
-# `_answer_grace`).
-function _run_first(@nospecialize(f), route)
-    value = _with_compile_clock(_UntypedCall(f, ()))
-    _route_ran!(route)
-    return value
-end
 
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
@@ -19448,7 +19450,7 @@ end
 function _start_preload(descriptor, target, name, verb_inst, idx_vals, kw_pairs,
         signature, req::HTTP.Request; queued::Bool=false)
     declared_fresh = _operation_declared_fresh(descriptor)
-    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
+    start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
     fetch = _operation_background_fetch(start)
     # The starter only kicks the computation off, so it stays on the request's
     # pool; `start` places the computation itself.
@@ -19682,10 +19684,8 @@ Base.@nospecializeinfer function _execute_materialization(@nospecialize(target),
     materialize = _UntypedCall(_materialize_route, (target, name, verb_inst,
         idx_vals, kw_pairs, fetch, start, parent_progress, declared_fresh))
     if fetch === Base.fetch
-        value = ScopedValues.with(materialize, _PREVIEW_READER => nothing,
-                                  _KEPT_STREAM => kept)
-        _route_ran!(_route_key(target, name, verb_inst))
-        return value
+        return ScopedValues.with(materialize, _PREVIEW_READER => nothing,
+                                 _KEPT_STREAM => kept)
     end
     _with_sent_ahead() do
         ScopedValues.with(materialize, _KEPT_STREAM => kept)
@@ -20226,7 +20226,7 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
         # needs no heal: the direct execution below computes the same answer
         # without a poller.
         if mode === :polling
-            start = _operation_start(req, queued, _route_key(target, name, verb_inst))
+            start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
             heal = _UntypedCall(_execute_operation_heal, (policy, descriptor,
                 target, name, verb_inst, idx_vals, kw_pairs, req, prefix, prop,
                 keys, call_kwargs, parent_progress, queued, start))
@@ -20244,7 +20244,7 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
     # Every `@queued` execution — blocking ones included — is a runtime job
     # from its start; the ledger shows it once it outlives the grace period.
     # Ordinary operations are not jobs: the ledger records them as requests.
-    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
+    start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
     fresh = _UntypedCall(_execute_operation_fresh, (policy, descriptor, target,
         name, verb_inst, idx_vals, kw_pairs, req, mode, prefix, prop, keys,
         call_kwargs, parent_progress, preloaded, error_obj, queued, start))
@@ -20368,7 +20368,7 @@ Base.@nospecializeinfer function _execute_prestart(policy::OperationPolicy,
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
     call_kwargs = NamedTuple(kw_pairs)
-    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
+    start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
     run = _UntypedCall(_prestart_execution, (policy, descriptor, target, name,
         verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued,
         start))
