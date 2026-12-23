@@ -494,6 +494,20 @@ that handles its request, so with requests on `:interactive` pages keep answerin
 while application compute saturates `:default`. A `@queued` route declares heavy
 computation and runs it on `:default` instead, through [`configure_job_queue!`](@ref).
 
+**A route's first request compiles the route**, and Julia compiles under one lock,
+without yielding the thread. So that request is answered on a `:default` thread
+other than thread 1 when one is free, and its operation starts only once its
+poller is compiled: the reader gets the poller before a slow body compiles, and
+the request threads keep answering other pages. A route first requested while
+another one's body compiles still waits for the compiler to finish the function
+at hand, and on Julia 1.10 a garbage collection stops every thread until then.
+Compile an app's routes in a package image ([`prewarm_workload!`](@ref)) to avoid
+both.
+
+Without interactive threads (`julia -t 4` before Julia 1.12) requests run beside
+application code and can land on thread 1, so `serve` warns when it starts that
+way with several threads.
+
 **Footgun:** `julia -tauto,auto` and `JULIA_NUM_THREADS=auto,auto` both resolve the
 second slot to `1`, not "match default" — `:interactive` stays at 1 thread even
 with `auto`. To size both pools equally, compute shell-side:
@@ -582,6 +596,7 @@ struct _ServedHandler{F} <: Function
     handler::F
 end
 _served_middleware(handler) = _ServedHandler(handler)
+_served(req) = get(req.context, :htmxo_served, false) === true
 function (served::_ServedHandler)(req::HTTP.Request)
     req.context[:htmxo_served] = true
     key = HTTP.header(req, "HTMXO-Warm-Page", "")
@@ -869,6 +884,8 @@ function _request_threadpool(parallel, interactive::Integer, default::Integer, h
     http < v"2" && interactive > 1 && return nothing,
         "HTTP.jl $http handles every request on one thread with `parallel=false`, leaving $interactive interactive threads unused. Pass `parallel=:interactive`, or use HTTP.jl 2, which runs connections across the interactive threadpool."
     http >= v"2" && interactive > 1 && return :interactive, nothing
+    http >= v"2" && interactive == 0 && default > 1 && return nothing,
+        "No interactive threads: requests share $default threads with application code, and one of them, thread 1, also runs Julia's I/O loop. A request or `@queued` job that computes or compiles there delays every other request's timers, progress pollers included. Launch julia with e.g. \"julia -t $default,4\" to handle requests on threads of their own."
     return nothing, nothing
 end
 
@@ -892,6 +909,32 @@ end
 # `:default` is left to Julia's scheduler. Requests there share threads with
 # computations that need not yield, so a pinned request could wait behind one
 # while other threads idle.
+#
+# A route's FIRST request in the process compiles the route: its argument
+# parsing, its poller, and its body, for as long as that takes. Julia compiles
+# under one process-wide lock, and a thread that needs the lock stops running
+# tasks until it gets it. On thread 1 that stops the timers that end every
+# request's grace period; on a request thread it stops the requests there. So:
+#
+# - The first requests of a route run on a `:default` thread other than thread
+#   1 until one has been answered (`_answer_first`). The request's own task
+#   waits for that without holding its thread.
+# - A route's first background operation is held until its request has compiled
+#   and rendered the poller it may need (`_rehearse_poller`). Started at once,
+#   the body would take the lock and the poller would wait for it. It is held
+#   for the other first requests being answered too, so that a page with
+#   several cold fragments gets all their pollers before the first body
+#   compiles, but at most for `_FIRST_HOLD_LIMIT`.
+# - It then runs on such a `:default` thread as well.
+#
+# Work is offered to those threads (`_offer_first`), each with a dispatcher
+# pinned to it. If there are several, bodies leave one of them free for answers.
+# When application compute holds them all, nothing claims the work, and after
+# `_FIRST_CLAIM_DELAY` it starts where a later run would, so pages still answer
+# while `:default` is saturated. While first work holds one of them, the rest
+# waits for its turn until `_FIRST_CLAIM_LIMIT` has passed outside compilation
+# (`_work_elapsed`): started elsewhere while Julia compiles, it would only wait
+# for the same lock, holding a request thread.
 
 # The eligible threads (none: spawn as usual) and their shared queue. Tasks are
 # created by the submitting task, preserving its scoped values and logger.
@@ -900,9 +943,35 @@ const _REQUEST_THREADS = Int[]
 const _REQUEST_QUEUE = Ref{Channel{Task}}()
 const _REQUEST_DISPATCHERS = Task[]
 
-function _pin_request_task!(task::Task, tid::Int)
+# First work: a request's answer (`answers`) or a route's body. Whoever claims
+# it starts its task; `pool` is where it starts when no dispatcher does.
+struct _FirstStart
+    task::Task
+    pool::Symbol
+    answers::Bool
+    claimed::Threads.Atomic{Bool}
+end
+_FirstStart(task::Task, pool::Symbol, answers::Bool) =
+    _FirstStart(task, pool, answers, Threads.Atomic{Bool}(false))
+_claim!(start::_FirstStart) = !Threads.atomic_xchg!(start.claimed, true)
+
+# The `:default` threads first work is offered to, as above.
+const _FIRST_THREADS = Int[]
+const _FIRST_QUEUE = Ref{Channel{_FirstStart}}()
+const _FIRST_DISPATCHERS = Task[]
+const _FIRST_CLAIM_DELAY = Ref(0.1)     # seconds, like the two below
+const _FIRST_CLAIM_LIMIT = Ref(10.0)
+const _FIRST_HOLD_LIMIT = Ref(2.0)
+# How many of those threads run first work that has not yielded yet, how many
+# of the places for bodies are taken (`_offer!`), and how many first requests
+# have not rendered their poller or answer yet.
+const _FIRST_HOLDING = Threads.Atomic{Int}(0)
+const _FIRST_BODIES = Threads.Atomic{Int}(0)
+const _FIRST_ANSWERING = Threads.Atomic{Int}(0)
+
+function _pin_request_task!(task::Task, tid::Int, pool::Symbol=:interactive)
     task.sticky = true
-    Threads._spawn_set_thrpool(task, :interactive)
+    Threads._spawn_set_thrpool(task, pool)
     ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid - 1) == 1 ||
         error("Julia refused to place a request task on thread $tid")
     return task
@@ -922,21 +991,53 @@ function _dispatch_requests(queue::Channel{Task}, tid::Int)
     return nothing
 end
 
+# Starts the first work it claims on the thread this dispatcher is pinned to,
+# one at a time as above. Without interactive threads thread 1 is one of
+# `:default`'s, so the task stays on this thread: resumed on thread 1, its next
+# compile would stop the timers there. An answer leaves it once it has compiled
+# its poller (`_rehearse_poller`), so that its operation can start here.
+function _dispatch_first(queue::Channel{_FirstStart}, tid::Int)
+    for start in queue
+        _claim!(start) || continue
+        Threads.threadpool(1) === :default &&
+            _pin_request_task!(start.task, tid, :default)
+        Threads.atomic_add!(_FIRST_HOLDING, 1)
+        try
+            yield(start.task)
+        finally
+            Threads.atomic_sub!(_FIRST_HOLDING, 1)
+            _leave_place!(start)
+        end
+        yield()
+    end
+    return nothing
+end
+
 function _init_request_threads!()
-    isassigned(_REQUEST_QUEUE) && close(_REQUEST_QUEUE[])
-    empty!(_REQUEST_THREADS)
-    empty!(_REQUEST_DISPATCHERS)
-    Threads.threadpool(1) === :interactive || return nothing
+    _init_dispatchers!(_dispatch_requests, :interactive, _REQUEST_QUEUE,
+                       _REQUEST_THREADS, _REQUEST_DISPATCHERS)
+    _init_dispatchers!(_dispatch_first, :default, _FIRST_QUEUE,
+                       _FIRST_THREADS, _FIRST_DISPATCHERS)
+end
+
+# One dispatcher on each of `pool`'s threads except thread 1, all taking from
+# one new queue; none, and no queue, when `pool` has no other thread. A process
+# that writes a package image serves nothing and gets none either.
+function _init_dispatchers!(dispatch, pool::Symbol, queue_ref::Ref{Channel{T}},
+        tids::Vector{Int}, dispatchers::Vector{Task}) where {T}
+    isassigned(queue_ref) && close(queue_ref[])
+    empty!(tids)
+    empty!(dispatchers)
+    ccall(:jl_generating_output, Cint, ()) == 1 && return nothing
     pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
-    append!(_REQUEST_THREADS,
-        (tid for tid in 2:pools if Threads.threadpool(tid) === :interactive))
-    isempty(_REQUEST_THREADS) && return nothing
+    append!(tids, (tid for tid in 2:pools if Threads.threadpool(tid) === pool))
+    isempty(tids) && return nothing
     # A buffered Channel wakes all waiting takers on put!: an unrelated task
     # holding one dispatcher's thread cannot strand the notification there.
-    queue = _REQUEST_QUEUE[] = Channel{Task}(Inf)
-    for tid in _REQUEST_THREADS
-        dispatcher = _pin_request_task!(Task(() -> _dispatch_requests(queue, tid)), tid)
-        push!(_REQUEST_DISPATCHERS, dispatcher)
+    queue = queue_ref[] = Channel{T}(Inf)
+    for tid in tids
+        dispatcher = _pin_request_task!(Task(() -> dispatch(queue, tid)), tid, pool)
+        push!(dispatchers, dispatcher)
         errormonitor(schedule(dispatcher))
     end
     return nothing
@@ -955,6 +1056,146 @@ function _spawn_placed(f, ::Val{:interactive})
     put!(_REQUEST_QUEUE[], task)
     return task
 end
+
+# `f()` as first work of a request on `pool`, not on offer yet.
+function _first_start(f, pool::Symbol; answers::Bool=false)
+    task = Task(f)
+    task.sticky = false
+    Threads._spawn_set_thrpool(task, :default)
+    return _FirstStart(task, pool, answers)
+end
+
+# Start `f()` as first work of a request on `pool`; without threads for it, as
+# any other work.
+_spawn_first(f, pool::Symbol) = isempty(_FIRST_THREADS) ?
+    _spawn_placed(f, pool) : _offer_first(_first_start(f, pool))
+
+# Offer `start` to the threads for first work, and start it on its own pool when
+# none takes it, as above. `answers_first` waits for the first requests being
+# answered before that.
+function _offer_first(start::_FirstStart; answers_first::Bool=false)
+    offered = !(answers_first && _FIRST_ANSWERING[] > 0) && _offer!(start)
+    offer = _UntypedCall(_follow_offer, (start, offered))
+    errormonitor(start.pool === :interactive ? Threads.@spawn(:interactive, offer()) :
+                                               Threads.@spawn(:default, offer()))
+    return start.task
+end
+
+# Put `start` on offer; `false` when it is a body and the places for bodies are
+# taken: all the threads but one, or the only one. A body leaves its place when
+# it first yields, or when it starts elsewhere.
+function _offer!(start::_FirstStart)
+    if !start.answers &&
+            Threads.atomic_add!(_FIRST_BODIES, 1) >= max(1, length(_FIRST_THREADS) - 1)
+        Threads.atomic_sub!(_FIRST_BODIES, 1)
+        return false
+    end
+    put!(_FIRST_QUEUE[], start)
+    return true
+end
+_leave_place!(start::_FirstStart) =
+    (start.answers || Threads.atomic_sub!(_FIRST_BODIES, 1); nothing)
+
+function _follow_offer(start::_FirstStart, offered::Bool)
+    if !offered
+        until = time() + _FIRST_HOLD_LIMIT[]
+        while _FIRST_ANSWERING[] > 0 && time() < until
+            sleep(0.005)
+        end
+    end
+    offered = _await_claim(start, offered)
+    _claim!(start) || return nothing
+    offered && _leave_place!(start)
+    _start_placed(start.task, start.pool)
+    return nothing
+end
+
+# Wait until `start` is claimed or should start on its own pool, offering it as
+# soon as it can be. Returns whether it was offered.
+function _await_claim(start::_FirstStart, offered::Bool)
+    clock = _work_clock()
+    while !start.claimed[]
+        offered || (offered = _offer!(start))
+        sleep(offered ? _FIRST_CLAIM_DELAY[] : 0.01)
+        start.claimed[] || offered && _FIRST_HOLDING[] == 0 && break
+        overdue() = !start.claimed[] && _work_elapsed(clock).busy >= _FIRST_CLAIM_LIMIT[]
+        overdue() || continue
+        # One at a time: the settled clock answers all that wait.
+        lock(_FIRST_SETTLING) do
+            overdue() && _settle_compile_clock_elsewhere()
+        end
+        overdue() && break
+    end
+    return offered
+end
+
+# `_settle_compile_clock` on a thread for first work, so that no request thread
+# waits for the compiler. Not at all when none becomes free for it, unless a
+# first request is being answered: that one needs the compiler too.
+const _FIRST_SETTLING = ReentrantLock()
+function _settle_compile_clock_elsewhere()
+    probe = _first_start(_settle_compile_clock, :default; answers=true)
+    put!(_FIRST_QUEUE[], probe)
+    until = time() + 1.0
+    while !probe.claimed[] && (time() < until || _FIRST_ANSWERING[] > 0)
+        sleep(0.01)
+    end
+    _claim!(probe) || wait(probe.task)
+    return nothing
+end
+
+# Answer `req` with `answer(req)` on a thread for first work, and wait for it.
+# `answered` tells that a request of this route has been answered here. The
+# task gets this one's storage, which nothing else uses meanwhile, so what a
+# middleware keeps there still reaches the route.
+function _answer_first(@nospecialize(answer), req::HTTP.Request, answered::Threads.Atomic{Bool})
+    pool = _request_pool()
+    req.context[:htmxo_request_pool] = pool
+    pending = req.context[:htmxo_first_answer] = Threads.Atomic{Bool}(true)
+    Threads.atomic_add!(_FIRST_ANSWERING, 1)
+    start = _first_start(_UntypedCall(answer, (req,)), pool; answers=true)
+    start.task.storage = task_local_storage()
+    try
+        response = fetch(_offer_first(start))
+        answered[] = true
+        return response
+    catch err
+        # As in `_PoolStreamHandler`: the route's own error, not the task's.
+        err isa TaskFailedException && throw(err.task.exception)
+        rethrow()
+    finally
+        _first_answered!(pending)
+    end
+end
+
+# A first request has compiled what its answer needs: first operations that wait
+# for it may start.
+_first_answered!(req::HTTP.Request) =
+    _first_answered!(get(req.context, :htmxo_first_answer, nothing))
+_first_answered!(::Nothing) = nothing
+_first_answered!(pending::Threads.Atomic{Bool}) =
+    (Threads.atomic_xchg!(pending, false) && Threads.atomic_sub!(_FIRST_ANSWERING, 1); nothing)
+
+# Whether a route's first requests are answered on the threads for first work: in
+# a server that has them. A dispatch or a prestart runs where its caller does.
+_answers_first_elsewhere(req::HTTP.Request) = !isempty(_FIRST_THREADS) &&
+    _served(req) &&
+    !haskey(req.context, :htmxo_first_answer)
+
+# Start a task made earlier as `_spawn_placed` starts a new one.
+function _start_placed(task::Task, pool::Symbol)
+    Threads._spawn_set_thrpool(task, pool)
+    pool === :interactive && !isempty(_REQUEST_THREADS) ?
+        put!(_REQUEST_QUEUE[], task) : schedule(task)
+    return nothing
+end
+
+# Compiled into this package's image: they run while a route compiles.
+precompile(_dispatch_first, (Channel{_FirstStart}, Int))
+precompile(_follow_offer, (_FirstStart, Bool))
+precompile(_await_claim, (_FirstStart, Bool))
+precompile(_settle_compile_clock_elsewhere, ())
+precompile(_start_placed, (Task, Symbol))
 
 # Handle each request on a task spawned on `pool` (`_spawn_placed`), unless
 # `pool` is `nothing`. `wait` reports the task's failure as a `TaskFailedException`; HTTP.jl gets the
@@ -10557,7 +10798,7 @@ _prestart_slot(_) = nothing
 # prestart's own request and the server's prewarm requests get the response as
 # rendered.
 function _response_walk_wanted(req::HTTP.Request)
-    get(req.context, :htmxo_served, false) === true || return false
+    _served(req) || return false
     _prestart_slot(req) === nothing || return false
     static_export(req) === nothing || return false
     _operation_prewarm_request(req) && return false
@@ -10590,7 +10831,13 @@ function _prestart_fragments(req::HTTP.Request, val)
     value = _html_value(val)
     walk = _PrestartWalk(req, _prestart_current_url(req), Ref(0), start, mount,
                          Pair{Symbol,String}[])
-    walked = _prestart_walk(value, walk, false)
+    # The first runs it starts wait for each other's pollers (`_offer_first`).
+    Threads.atomic_add!(_FIRST_ANSWERING, 1)
+    walked = try
+        _prestart_walk(value, walk, false)
+    finally
+        Threads.atomic_sub!(_FIRST_ANSWERING, 1)
+    end
     _log_mount_escapes(walk)
     walked === nothing ? val : walked
 end
@@ -10873,7 +11120,7 @@ const _OPERATION_STREAM_LIMIT = 32
 # Whether a poller rendered for `req` is marked for the page's stream: only one
 # for a request `serve` received, while it answers streams.
 _operation_stream_wanted(req::HTTP.Request) =
-    _OPERATION_STREAM[] && get(req.context, :htmxo_served, false) === true
+    _OPERATION_STREAM[] && _served(req)
 _operation_stream_wanted(_) = false
 
 _operation_stream_router(router) = function (req::HTTP.Request)
@@ -11555,7 +11802,9 @@ answering while application compute saturates `:default`. Mark heavy computation
 whatever the transport — polled, page-load, preload, or inline (`@direct`,
 non-HTMX, `:blocking`), where the request waits for it. Only `@queued` work is
 queued. Work a route body spawns itself (`Threads.@threads`) runs where it spawns
-it.
+it. A route's first background operation in the process also compiles its body. It
+starts on a free `:default` thread other than thread 1 when there is one, and for
+a request `serve` received once that request's poller is compiled ([`serve`](@ref)).
 
 You never have to write `OperationPolicy` to get non-blocking long routes —
 `route!(app)` alone already does. Reach for it to tune (`grace_period`,
@@ -12995,6 +13244,7 @@ function _register_handler(method, path, handler; resume_only::Bool=false,
         operation::Bool=false)
     http_method = get(_TRANSPORT_HTTP_METHODS, method, method)
     routers = _registration_routers()
+    answered = Threads.Atomic{Bool}(false)      # see `_answer_first`
     wrapped = function(req)
         req.context[:htmxo_get_router] = routers.get
         _runtime_note_route!(req, method, path)
@@ -13006,7 +13256,10 @@ function _register_handler(method, path, handler; resume_only::Bool=false,
         # The whole answer renders for the request's audience (`private`), and
         # for a report when the request is one's (`page_report`).
         _with_report(_request_report(req)) do
-            ScopedValues.with(() -> handler(req), _AUDIENCE => export_audience(req))
+            ScopedValues.with(_AUDIENCE => export_audience(req)) do
+                operation && !answered[] && _answers_first_elsewhere(req) ?
+                    _answer_first(handler, req, answered) : handler(req)
+            end
         end
     end
     operation && (wrapped = _OperationRoute(wrapped))
@@ -17979,15 +18232,127 @@ _fresh_operation_root() = _fresh_operation_root_impl[]()
 struct _OperationStart
     pool::Symbol
     tracker::Any    # `nothing`, or the `RuntimeTracker` of a queued start
+    first::Any      # the `_FirstRun` of a route's first run, else `nothing`
 end
+_OperationStart(pool::Symbol, tracker) = _OperationStart(pool, tracker, nothing)
 _OperationStart() = _OperationStart(:default, nothing)
+
+# The routes whose computation has run to its end in this process, by root
+# type, property and verb. Any other route's next run compiles its body, unless
+# a package image holds it, so that run is placed as a first one.
+const _RouteKey = Tuple{DataType,Symbol,DataType}
+const _RAN_ROUTES = Set{_RouteKey}()
+const _ran_routes_lock = ReentrantLock()
+
+Base.@nospecializeinfer _route_key(@nospecialize(target), name::Symbol,
+                                   @nospecialize(verb_inst)) =
+    (typeof(target.leaf), name, typeof(verb_inst))::_RouteKey
+_route_ran(key::_RouteKey) = lock(() -> key in _RAN_ROUTES, _ran_routes_lock)
+_route_ran!(key::_RouteKey) =
+    (lock(() -> push!(_RAN_ROUTES, key), _ran_routes_lock); nothing)
+
+# A route's first run. Its operation, once created, stays held in `start` until
+# `_release_first!`; one that is not held is offered at once.
+mutable struct _FirstRun
+    const route::_RouteKey
+    const lock::ReentrantLock
+    held::Bool
+    start::Union{Nothing,_FirstStart}
+end
+_FirstRun(route::_RouteKey) = _FirstRun(route, ReentrantLock(), false, nothing)
 
 # The pool of the calling task; a foreign thread counts as `:default`.
 _request_pool() = Threads.threadpool() === :interactive ? :interactive : :default
+# The pool of the task `req` arrived on, wherever it is answered (`_answer_first`).
+_request_pool(req::HTTP.Request) =
+    get(_request_pool, req.context, :htmxo_request_pool)::Symbol
+_request_pool(_req) = _request_pool()
 
-_operation_start(req, queued::Bool) = queued ?
+_operation_start(req, queued::Bool, route=nothing) = queued ?
     _OperationStart(:default, _runtime_tracker_of(req)) :
-    _OperationStart(_request_pool(), nothing)
+    _OperationStart(_request_pool(req), nothing,
+                    route === nothing || _route_ran(route) ? nothing : _FirstRun(route))
+
+# Hold the first run of `start`, if it is one, until `_release_first!(start)`,
+# which whoever holds it must call. Only an operation answered by a poller is
+# held, only where a poller exists and the body has a thread of its own, and only
+# for a request the server received: an in-process `dispatch` has no page that
+# waits for a poller, and its caller usually wants the result.
+_hold_first!(start::_OperationStart, served::Bool) = _hold_first!(start.first, served)
+_hold_first!(::Nothing, ::Bool) = nothing
+_hold_first!(first::_FirstRun, served::Bool) = (first.held =
+    served && !isempty(_FIRST_THREADS) && _operation_rehearsal_impl[] !== nothing; nothing)
+
+_release_first!(start::_OperationStart) = _release_first!(start.first)
+_release_first!(::Nothing) = nothing
+function _release_first!(first::_FirstRun)
+    start = lock(first.lock) do
+        first.held = false
+        held, first.start = first.start, nothing
+        held
+    end
+    start === nothing || _offer_first(start; answers_first=true)
+    return nothing
+end
+
+function _spawn_first(f, pool::Symbol, first::_FirstRun)
+    run = _UntypedCall(_run_first, (f, first.route))
+    held = lock(first.lock) do
+        first.held && first.start === nothing || return nothing
+        first.start = _first_start(run, pool)
+        first.start.task
+    end
+    return held === nothing ? _spawn_first(run, pool) : held
+end
+
+# The Treebars extension's own polling transport, for `_rehearse_poller`;
+# `nothing` without it, when a "poller" is the finished answer.
+const _operation_rehearsal_impl = Ref{Any}(nothing)
+
+# Render the running poller of a held operation once, for what that compiles,
+# and then let the operation start. `transport` has the types of the one that
+# answers the request, but no grace period, and it retains nothing. The answer
+# that follows meets whatever fails here again, and reports it.
+function _rehearse_poller(start::_OperationStart, req, entry, transport)
+    first = start.first
+    # Only a held operation this request created: one it joined is running.
+    if first isa _FirstRun && first.start !== nothing
+        try
+            to_response(_operation_rehearsal_impl[](
+                Base.Fix1(_finish_operation_poll, entry.token), entry.started,
+                entry.prop, entry.keys, entry.call_kwargs, transport))
+            # What waits for the result (`_runtime_await`), on a request thread.
+            precompile(fetch, (typeof(entry.started),))
+        catch err
+            @debug "HTMXObjects: rehearsing a poller failed" exception=(err, catch_backtrace())
+        end
+        # A first answer pinned to its thread (`_dispatch_first`) would wait
+        # for the body, once that starts there. It has compiled what it needs,
+        # so it may go on anywhere.
+        haskey(req.context, :htmxo_first_answer) && (current_task().sticky = false)
+    end
+    _first_answered!(req)
+    _release_first!(start)
+end
+
+# The grace period left to `started`, the operation of `start`. A first run that
+# an in-process `dispatch` asked for is not held, so its body compiles
+# meanwhile. The caller has no page to poll from and usually wants the result:
+# time spent compiling does not count for it, as for a prewarm `timeout`.
+function _answer_grace(start::_OperationStart, policy::OperationPolicy, req,
+                       @nospecialize(started))
+    grace = _operation_grace_period(policy, req)
+    start.first isa _FirstRun && !_served(req) && grace > 0 &&
+        started isa _OperationHandle || return grace
+    clock = _work_clock()
+    while !isready(started)
+        spent = _work_elapsed(clock, grace)
+        spent.busy < grace || return zero(grace)
+        timedwait(() -> isready(started), max(grace - spent.busy, 1.0e-3);
+                  pollint=2.0e-3)
+    end
+    return grace
+end
 
 _operation_start_queued(start::_OperationStart) = start.tracker !== nothing
 
@@ -17996,7 +18361,7 @@ _operation_start_queued(start::_OperationStart) = start.tracker !== nothing
 # `@queued` marker) then admits the compute through the job queue. Any other
 # starts at once on its pool, through a `_PoolExecutor`.
 _operation_background_fetch(start) =
-    _operation_start_queued(start) ? identity : _pool_fetch(start.pool)
+    _operation_start_queued(start) ? identity : _pool_fetch(start.pool, start.first)
 
 # Starts a memoized compute on `pool`. Every pool shares this one executor
 # type, so the DynamicObjects types a compute flows through
@@ -18006,11 +18371,14 @@ _operation_background_fetch(start) =
 # `:interactive`-pool server runs.
 struct _PoolExecutor
     pool::Symbol
+    first::Any      # as in `_OperationStart`
 end
 
-(e::_PoolExecutor)(d) = (_spawn_operation(() -> DynamicObjects.run!(d), e.pool); nothing)
+(e::_PoolExecutor)(d) =
+    (_spawn_operation(() -> DynamicObjects.run!(d), e.pool, e.first); nothing)
 
-_pool_fetch(pool::Symbol) = DynamicObjects.Deferred(_PoolExecutor(pool))
+_pool_fetch(pool::Symbol, first=nothing) =
+    DynamicObjects.Deferred(_PoolExecutor(pool, first))
 
 # --- Worker-bound computations: the HTMXObjects half of the process split ----
 #
@@ -18032,7 +18400,20 @@ _pool_fetch(pool::Symbol) = DynamicObjects.Deferred(_PoolExecutor(pool))
 # request contexts of the answer that starts it, so what a route body renders
 # there is for the same reader (`private`) in the same language (`page_lang`).
 # On `:interactive` it stays off thread 1, as requests do (`_spawn_placed`).
-_spawn_operation(f, pool::Symbol) = _spawn_placed(_traced_operation(f), pool)
+# `first` is the route's first run, if this is it; once that has ended, the
+# route's operations are no longer placed as first ones.
+_spawn_operation(f, pool::Symbol, first=nothing) = first === nothing ?
+    _spawn_placed(_traced_operation(f), pool) :
+    _spawn_first(_traced_operation(f), pool, first)
+
+# Julia counts a compile only if its clock was on when that began, so the clock
+# is on before the body compiles, for whoever waits meanwhile (`_await_claim`,
+# `_answer_grace`).
+function _run_first(@nospecialize(f), route)
+    value = _with_compile_clock(_UntypedCall(f, ()))
+    _route_ran!(route)
+    return value
+end
 
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
@@ -18044,7 +18425,8 @@ function _start_fresh_operation(compute, parent_progress,
     parent_progress === nothing || root === nothing ||
         _progress_attach(parent_progress, root)
     run = () -> Base.invokelatest(compute, root)
-    _operation_start_queued(start) || return _FreshOperation(_spawn_operation(run, start.pool), root)
+    _operation_start_queued(start) ||
+        return _FreshOperation(_spawn_operation(run, start.pool, start.first), root)
     # A queued invocation: DynamicObjects admits it through the job queue and
     # this task waits for its turn and its value. What it enqueues is this
     # operation's, keyed in the ledger by the operation itself.
@@ -18405,35 +18787,39 @@ function _with_sent_ahead(start)
     mine = _SentAhead()
     started = ScopedValues.with(start, _SENT_AHEAD => mine, _PREVIEW_READER => mine)
     started isa _OperationHandle || return started
-    key = _runtime_handle_key(started)
-    lock(_sent_ahead_lock) do
-        filter!(((_, (handle, _)),) -> !isready(handle), _sent_ahead_lists)
-        kept = last(get!(_sent_ahead_lists, key, started => mine))
-        if kept !== mine
-            lock(mine.lock) do
-                foreach(html -> _add_part!(kept, html), mine.parts)
-                empty!(mine.parts)
-                mine.bytes = 0
-                # A racing start may already have carried its own probe to a
-                # worker. Keep that probe in sync with the computation it joined.
-                paths = pop!(_preview_worker_paths, mine, nothing)
-                if paths !== nothing
-                    append!(get!(Vector{String}, _preview_worker_paths, kept), paths)
-                    deadline = _preview_deadline(kept)
-                    foreach(path -> _publish_preview_deadline!(path, deadline), paths)
-                end
-                mine.forward = kept
-            end
-        end
-    end
+    lock(_UntypedCall(_join_sent_ahead!, (started, mine)), _sent_ahead_lock)
     started
 end
 
+# Under `_sent_ahead_lock`: register `mine` as the list of the computation behind
+# `started`, or hand what it holds to the list that computation has.
+Base.@nospecializeinfer function _join_sent_ahead!(@nospecialize(started), mine::_SentAhead)
+    key = _runtime_handle_key(started)
+    filter!(((_, (handle, _)),) -> !isready(handle), _sent_ahead_lists)
+    kept = last(get!(_sent_ahead_lists, key, Pair{Any,_SentAhead}(started, mine)))
+    kept === mine && return nothing
+    lock(mine.lock) do
+        foreach(html -> _add_part!(kept, html), mine.parts)
+        empty!(mine.parts)
+        mine.bytes = 0
+        # A racing start may already have carried its own probe to a
+        # worker. Keep that probe in sync with the computation it joined.
+        paths = pop!(_preview_worker_paths, mine, nothing)
+        if paths !== nothing
+            append!(get!(Vector{String}, _preview_worker_paths, kept), paths)
+            deadline = _preview_deadline(kept)
+            foreach(path -> _publish_preview_deadline!(path, deadline), paths)
+        end
+        mine.forward = kept
+    end
+    nothing
+end
+
 # The parts list of the computation behind `started`, or `nothing`.
-function _sent_ahead_of(started)
+Base.@nospecializeinfer function _sent_ahead_of(@nospecialize(started))
     started isa _OperationHandle || return nothing
-    kept = lock(() -> get(_sent_ahead_lists, _runtime_handle_key(started), nothing),
-                _sent_ahead_lock)
+    key = _runtime_handle_key(started)
+    kept = lock(() -> get(_sent_ahead_lists, key, nothing), _sent_ahead_lock)
     kept === nothing ? nothing : last(kept)
 end
 
@@ -18560,8 +18946,10 @@ mutable struct _OperationPollEntry
     preview_sink::Union{Nothing,_SentAhead}
 end
 
-_OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
-        error_obj, request, created_at, touched_at, job) =
+Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
+        @nospecialize(prop), @nospecialize(keys), @nospecialize(call_kwargs),
+        @nospecialize(started), @nospecialize(error_obj), request, created_at,
+        touched_at, @nospecialize(job)) =
     _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at, job, false, nothing,
         0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing)
@@ -18850,25 +19238,30 @@ end
 # one (the `@queued` job watcher's placement), so a saturated `:default` pool
 # does not delay the stamp or let an escaped task build previews after completion.
 function _watch_operation_finish!(entry::_OperationPollEntry)
-    handle = entry.started
-    finished = entry.finished_at
-    if !(handle isa _OperationHandle)
-        finished[] = _operation_poll_now()
+    if !(entry.started isa _OperationHandle)
+        entry.finished_at[] = _operation_poll_now()
         return nothing
     end
-    watch = function ()
-        try
-            _runtime_await(handle)
-        catch
-            # The poll that reaches this operation answers its failure.
-        end
-        lock(_operation_poll_lock) do
-            finished[] = _operation_poll_now()
-            _close_preview_reader!(entry)
-        end
+    # A task of `_UntypedCall` itself, not of an `@spawn` closure: below, that
+    # is compiled into this package's image.
+    task = Task(_UntypedCall(_await_operation_finish, (entry,)))
+    task.sticky = false
+    Threads._spawn_set_thrpool(task,
+        Threads.nthreads(:interactive) > 0 ? :interactive : :default)
+    schedule(task)
+    nothing
+end
+
+function _await_operation_finish(entry::_OperationPollEntry)
+    try
+        _runtime_await(entry.started)
+    catch
+        # The poll that reaches this operation answers its failure.
     end
-    Threads.nthreads(:interactive) > 0 ?
-        Threads.@spawn(:interactive, watch()) : Threads.@spawn(watch())
+    lock(_operation_poll_lock) do
+        entry.finished_at[] = _operation_poll_now()
+        _close_preview_reader!(entry)
+    end
     nothing
 end
 
@@ -19055,7 +19448,7 @@ end
 function _start_preload(descriptor, target, name, verb_inst, idx_vals, kw_pairs,
         signature, req::HTTP.Request; queued::Bool=false)
     declared_fresh = _operation_declared_fresh(descriptor)
-    start = _operation_start(req, queued)
+    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
     fetch = _operation_background_fetch(start)
     # The starter only kicks the computation off, so it stays on the request's
     # pool; `start` places the computation itself.
@@ -19289,8 +19682,10 @@ Base.@nospecializeinfer function _execute_materialization(@nospecialize(target),
     materialize = _UntypedCall(_materialize_route, (target, name, verb_inst,
         idx_vals, kw_pairs, fetch, start, parent_progress, declared_fresh))
     if fetch === Base.fetch
-        return ScopedValues.with(materialize, _PREVIEW_READER => nothing,
-                                 _KEPT_STREAM => kept)
+        value = ScopedValues.with(materialize, _PREVIEW_READER => nothing,
+                                  _KEPT_STREAM => kept)
+        _route_ran!(_route_key(target, name, verb_inst))
+        return value
     end
     _with_sent_ahead() do
         ScopedValues.with(materialize, _KEPT_STREAM => kept)
@@ -19450,7 +19845,8 @@ end
 # poller's hx-select matches in every select generation (a client-held poller
 # can predate the deployed Treebars, so the marker alone is not matchable),
 # and the marker keys the client finalizer that retires the transport.
-function _operation_ready_terminal_fallback(render_result, started)
+Base.@nospecializeinfer function _operation_ready_terminal_fallback(
+        @nospecialize(render_result), @nospecialize(started))
     value = started
     while value isa _OperationHandle
         isready(value) || return (ready=false, value=nothing)
@@ -19555,30 +19951,57 @@ end
 # Start, attach and poll share the callbacks' definitions and transport shape.
 # A fast warm-up may reach Treebars only on its forced fresh probe; that must
 # compile the same callbacks a slow browser attach and stream will use later.
+# How an answer is polled, and what the polling path (`_operation_polling`)
+# reports back. A struct, not a `NamedTuple`: that would have a type of its own
+# for every route, and compile the path for each.
+struct _PollTransport
+    poll_url::String
+    label::Any
+    poll_interval::Any
+    keep_progress::Bool
+    keep_terminal_tree::Bool
+    settle_bare::Bool
+    page_load_id::Any
+    replace_page_load::Bool
+    error_obj::Any
+    req::Any
+    grace_period::Float64
+    retain::Any             # () -> keeps the operation for the polls to come
+    cleanup::Any            # () -> drops it
+    ended::Any              # outcome -> records its end
+    failed::Any             # (err, uid) -> notes its failure
+    stalled::Any
+    stream::Bool
+    sent_ahead::Any         # () -> the parts it sent ahead
+end
+Base.get(transport::_PollTransport, name::Symbol, _default) = getfield(transport, name)
+
 function _operation_poll_transport(policy, descriptor, name, req, entry;
         poll_url, retain::Bool=false, settle_bare::Bool=false,
         page_load_id=nothing, replace_page_load::Bool=false,
         grace_period=0.0, stalled=nothing, queued::Bool=false)
     token = entry.token
-    (
+    keep = !retain ? () -> nothing :
+        _UntypedCall(_retain_operation!, (entry, descriptor, name, queued))
+    _PollTransport(
         poll_url,
-        label=_operation_poll_label(descriptor, name),
-        poll_interval=policy.poll_interval,
-        keep_progress=_operation_treebars_keep(policy),
-        keep_terminal_tree=policy.keep_terminal_tree,
+        _operation_poll_label(descriptor, name),
+        policy.poll_interval,
+        _operation_treebars_keep(policy),
+        policy.keep_terminal_tree,
         settle_bare,
         page_load_id,
         replace_page_load,
-        error_obj=entry.error_obj,
-        req=entry.request,
+        entry.error_obj,
+        entry.request,
         grace_period,
-        retain=() -> retain && _retain_operation!(entry, descriptor, name; track=queued),
-        cleanup=() -> _delete_operation_poll!(token),
-        ended=outcome -> _record_operation_end!(entry, outcome),
-        failed=(err, uid) -> _note_operation_failure!(req, err, uid),
+        keep,
+        () -> _delete_operation_poll!(token),
+        outcome -> _record_operation_end!(entry, outcome),
+        (err, uid) -> _note_operation_failure!(req, err, uid),
         stalled,
-        stream=_operation_stream_wanted(req),
-        sent_ahead=() -> _sent_ahead_carriers(req, entry),
+        _operation_stream_wanted(req),
+        () -> _sent_ahead_carriers(req, entry),
     )
 end
 
@@ -19713,9 +20136,9 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
         @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
         idx_vals, kw_pairs, req, prefix, @nospecialize(prop), @nospecialize(keys),
         @nospecialize(call_kwargs), @nospecialize(parent_progress), queued::Bool,
-        @nospecialize(job))
+        start::_OperationStart, @nospecialize(job))
     started = _start_background_operation(descriptor, target, name, verb_inst,
-        idx_vals, kw_pairs, _operation_start(req, queued), parent_progress)
+        idx_vals, kw_pairs, start, parent_progress)
     entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
         kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
     token = entry.token
@@ -19803,22 +20226,37 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
         # needs no heal: the direct execution below computes the same answer
         # without a poller.
         if mode === :polling
+            start = _operation_start(req, queued, _route_key(target, name, verb_inst))
             heal = _UntypedCall(_execute_operation_heal, (policy, descriptor,
                 target, name, verb_inst, idx_vals, kw_pairs, req, prefix, prop,
-                keys, call_kwargs, parent_progress, queued))
-            return _with_runtime_job(heal, req, descriptor, name, context, prop,
-                                     keys, call_kwargs, target.leaf, queued)
+                keys, call_kwargs, parent_progress, queued, start))
+            # It answers a poller at once, so a first run is held for that.
+            _hold_first!(start, _served(req))
+            return try
+                _with_runtime_job(heal, req, descriptor, name, context, prop,
+                                  keys, call_kwargs, target.leaf, queued)
+            finally
+                _release_first!(start)
+            end
         end
     end
 
     # Every `@queued` execution — blocking ones included — is a runtime job
     # from its start; the ledger shows it once it outlives the grace period.
     # Ordinary operations are not jobs: the ledger records them as requests.
+    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
     fresh = _UntypedCall(_execute_operation_fresh, (policy, descriptor, target,
         name, verb_inst, idx_vals, kw_pairs, req, mode, prefix, prop, keys,
-        call_kwargs, parent_progress, preloaded, error_obj, queued))
-    _with_runtime_job(fresh, req, descriptor, name, context, prop, keys,
-                      call_kwargs, target.leaf, queued)
+        call_kwargs, parent_progress, preloaded, error_obj, queued, start))
+    # `_rehearse_poller` releases a held first run; the `finally` is for an
+    # answer that fails before that.
+    mode === :blocking ? _first_answered!(req) : _hold_first!(start, _served(req))
+    try
+        _with_runtime_job(fresh, req, descriptor, name, context, prop, keys,
+                          call_kwargs, target.leaf, queued)
+    finally
+        _release_first!(start)
+    end
 end
 
 # The job (`_with_runtime_job`) comes last: `_UntypedCall` appends it.
@@ -19827,8 +20265,7 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         idx_vals, kw_pairs, req, mode::Symbol, prefix, @nospecialize(prop),
         @nospecialize(keys), @nospecialize(call_kwargs), @nospecialize(parent_progress),
         @nospecialize(preloaded), @nospecialize(error_obj), queued::Bool,
-        @nospecialize(job))
-    start = _operation_start(req, queued)
+        start::_OperationStart, @nospecialize(job))
     if mode === :page_load
         # A direct rich-page visit spends the same grace budget an HTMX request
         # would: a fast operation renders inline in the shell — one response,
@@ -19841,13 +20278,16 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             _start_background_operation(descriptor, target, name, verb_inst,
                 idx_vals, kw_pairs, start, parent_progress) :
             preloaded.started
-        fast = _operation_grace_fetch(_resolve_operation_value, started,
-                                      _operation_grace_period(policy, req))
-        fast.ready && return fast.value
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,
             idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
             queued, job)
-        _retain_operation!(entry, descriptor, name; track=queued)
+        _rehearse_poller(start, req, entry, _operation_poll_transport(
+            policy, descriptor, name, req, entry;
+            poll_url=_operation_poll_url(req, entry.token, prefix), queued))
+        fast = _operation_grace_fetch(_resolve_operation_value, started,
+                                      _answer_grace(start, policy, req, started))
+        fast.ready && return fast.value
+        _retain_operation!(entry, descriptor, name, queued)
         return _operation_page_load(
             req, prefix; replace_terminal=!_operation_treebars_keep(policy),
             poll_token=entry.token)
@@ -19881,12 +20321,16 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
             queued, job)
         page_load_id = _operation_page_load_id(req)
+        poll_url = _operation_poll_url(req, entry.token, prefix, verb_inst)
+        _rehearse_poller(start, req, entry, _operation_poll_transport(
+            policy, descriptor, name, req, entry;
+            poll_url, settle_bare=true, page_load_id, queued))
         transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                     poll_url=_operation_poll_url(req, entry.token, prefix, verb_inst),
+                     poll_url,
                      settle_bare=true,
                      page_load_id,
                      replace_page_load=false,
-                     grace_period=_operation_grace_period(policy, req),
+                     grace_period=_answer_grace(start, policy, req, started),
                      retain=true, queued)
         return _cache_mutation_terminal!(entry,
             _operation_poll_answer(req, entry, transport))
@@ -19924,10 +20368,17 @@ Base.@nospecializeinfer function _execute_prestart(policy::OperationPolicy,
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
     call_kwargs = NamedTuple(kw_pairs)
+    start = _operation_start(req, queued, _route_key(target, name, verb_inst))
     run = _UntypedCall(_prestart_execution, (policy, descriptor, target, name,
-        verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued))
-    _with_runtime_job(run, req, descriptor, name, context, prop, keys,
-                      call_kwargs, target.leaf, queued)
+        verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued,
+        start))
+    _hold_first!(start, true)     # only a page the server answers prestarts
+    try
+        _with_runtime_job(run, req, descriptor, name, context, prop, keys,
+                          call_kwargs, target.leaf, queued)
+    finally
+        _release_first!(start)
+    end
     _PRESTARTED
 end
 
@@ -19937,13 +20388,16 @@ Base.@nospecializeinfer function _prestart_execution(policy::OperationPolicy,
         @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
         idx_vals, kw_pairs, req, slot::Base.RefValue, @nospecialize(prop),
         @nospecialize(keys), @nospecialize(call_kwargs), queued::Bool,
-        @nospecialize(job))
+        start::_OperationStart, @nospecialize(job))
     started = _start_background_operation(descriptor, target, name, verb_inst,
-        idx_vals, kw_pairs, _operation_start(req, queued), nothing)
+        idx_vals, kw_pairs, start, nothing)
     entry = _new_operation_poll_entry(policy, target, name, verb_inst, idx_vals,
         kw_pairs, req, started, prop, keys, call_kwargs, target.leaf, queued, job)
     entry.prestarted = true
-    _retain_operation!(entry, descriptor, name; track=queued)
+    _rehearse_poller(start, req, entry, _operation_poll_transport(
+        policy, descriptor, name, req, entry;
+        poll_url=_operation_poll_url(req, entry.token), queued))
+    _retain_operation!(entry, descriptor, name, queued)
     slot[] = entry.token
     nothing
 end
@@ -21855,11 +22309,24 @@ function _with_compile_clock(f)
     end
 end
 
-_prewarm_clock() = (; wall=time_ns(), compile=_compile_clock_ns())
+_work_clock() = (; wall=time_ns(), compile=_compile_clock_ns())
+
+# Julia adds a compile to its clock when that compile ends, and one can last many
+# seconds. Compilation takes turns, so once this new method instance is compiled,
+# the clock has the compile that was running.
+_compile_probe(x) = Base.inferencebarrier(x)
+_settle_compile_clock() = (precompile(_compile_probe, (Val{time_ns()},)); nothing)
 
 # Seconds since `clock`: elapsed, compiling, and `busy`, the elapsed seconds not
-# spent compiling, which is what a prewarm `timeout` limits.
-function _prewarm_elapsed(clock)
+# spent compiling, which is what a prewarm `timeout` limits. With `timeout`, a
+# compile that is still running, on another thread, does not count as `busy`.
+function _work_elapsed(clock, timeout::Real)
+    spent = _work_elapsed(clock)
+    spent.busy < timeout && return spent
+    _settle_compile_clock()
+    _work_elapsed(clock)
+end
+function _work_elapsed(clock)
     wall = (time_ns() - clock.wall) / 1e9
     compile = (_compile_clock_ns() - clock.compile) / 1e9
     (; wall, compile, busy=max(0.0, wall - compile))
@@ -21874,12 +22341,12 @@ _prewarm_overrun(what::AbstractString, timeout::Real, spent) =
     "$(_prewarm_seconds(spent.compile)) s of it compiling)"
 
 # Wait until `task` is done (`nothing`) or has taken `timeout` seconds outside
-# compilation (its `_prewarm_elapsed` times).
+# compilation (its `_work_elapsed` times).
 function _prewarm_await(task::Task, timeout::Float64)
-    clock = _prewarm_clock()
+    clock = _work_clock()
     while !istaskdone(task)
         isfinite(timeout) || (wait(task); break)
-        spent = _prewarm_elapsed(clock)
+        spent = _work_elapsed(clock, timeout)
         remaining = timeout - spent.busy
         remaining > 0 || return spent
         timedwait(() -> istaskdone(task), remaining; pollint=0.01)
@@ -21968,7 +22435,7 @@ _prewarm_ok(r) = r.error === nothing && r.status !== nothing && 200 <= r.status 
 
 function _prewarm_pass(verb::Symbol, url::AbstractString, transport::Symbol,
         timeout::Real, token::String, follow_token)
-    clock = _prewarm_clock()
+    clock = _work_clock()
     r = _prewarm_request(verb, url, timeout;
                          headers=_prewarm_headers(Val(transport), Val(verb), token))
     requests = 1
@@ -21982,7 +22449,7 @@ function _prewarm_pass(verb::Symbol, url::AbstractString, transport::Symbol,
             body = String(r.body)
             next = _prewarm_next(body)
             next === nothing && break
-            spent = _prewarm_elapsed(clock)
+            spent = _work_elapsed(clock, timeout)
             spent.busy < timeout || return (; status=r.status, requests,
                 error=_prewarm_overrun("no final answer after $requests requests",
                                        timeout, spent))
@@ -52667,8 +53134,10 @@ include("service_launch.jl")
 function __init__()
     # Per-process error log dir for caught route exceptions.
     ERROR_DIR[] = get(ENV, "HTMXO_ERROR_DIR", joinpath(tempdir(), "htmxo_errors"))
-    # The interactive threads requests run on, away from thread 1.
+    # The threads that requests and first operations run on, away from thread 1.
     _init_request_threads!()
+    # This package's own precompile workload ran its routes in another process.
+    empty!(_RAN_ROUTES)
     _clear_operation_polls!()
     _RUNTIME_SESSION_SALT[] = rand(Random.RandomDevice(), UInt)
     isassigned(_managed_root_release_handler) ||

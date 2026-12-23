@@ -90,6 +90,10 @@ end
     pool_reset!()
     _clear_operation_polls!()
     route!(PoolApp())
+    for (name, verb) in ((:plain_read, :GET), (:plain_fresh, :GET),
+                         (:plain_post, :POST), (:plain_preload, :GET))
+        HTMXObjects._route_ran!((PoolApp, name, HTMXObjects.Verb{verb}))
+    end
 
     request_pool, bodies = on_request_pool() do
         Dict(:plain_read1 => body_text(hx_get("/plain_read?n=1")),
@@ -110,7 +114,7 @@ end
         @test timedwait(() -> pool_started(key), 10.0; pollint=0.01) === :ok
     end
     # Ordinary operations — memoized, fresh, a mutation, a preload — run where
-    # their request runs.
+    # their request runs, once their route has run before.
     @test pool_of(:plain_read1) === request_pool
     @test pool_of(:plain_fresh1) === request_pool
     @test pool_of(:plain_post1) === request_pool

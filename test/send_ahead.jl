@@ -8,7 +8,7 @@ using TestItemRunner
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h, Raw
 
-    export AheadApp, AheadSharedApp, AheadBrowserApp, AheadRowsApp, reset_ahead!, reset_cells!,
+    export AheadApp, AheadSharedApp, AheadBrowserApp, AheadRowsApp, reset_ahead!, reset_cells!, ran!,
         release!, runs, poll_url, stream_token, open_stream, events_until, frames, carriers,
         BEACONS, beacon, seen, outcome, ahead_frames, aheads_until
 
@@ -57,6 +57,13 @@ using TestItemRunner
         @fresh @get ahead_fast(; key::String) =
             (send_ahead(h.p("fast-part-$key"));
              send_ahead(() -> error("ineligible preview was built")); h.p("fast-$key"))
+    end
+
+    # Run `path`, a `staged` route, to its end before a page asks for it. The
+    # first poller of a route whose body still compiles comes before its parts.
+    function ran!(path)
+        foreach(release!, ("ran-1", "ran-2"))
+        dispatch(:GET, "$path?key=ran"; operation_policy=:blocking)
     end
 
     # A memoized read on a retained root, so several requests follow one
@@ -402,6 +409,7 @@ end
     base = "http://127.0.0.1:$port"
     operation_log = HTMXObjects.OPERATION_LOG[]
     serve(; port, async=true, access_log=nothing, operation_log=nothing)
+    ran!("/ahead_fresh")
     try
         first = String(HTTP.get(base * "/ahead_fresh?key=a", hx; retry=false).body)
         @test contains(first, "treebar-poller-inner")
@@ -542,6 +550,7 @@ end
     base = "http://127.0.0.1:$port"
     operation_log = HTMXObjects.OPERATION_LOG[]
     serve(; port, async=true, access_log=nothing, operation_log=nothing)
+    ran!("/ahead_shared")
     try
         one = String(HTTP.get(base * "/ahead_shared?key=c", hx; retry=false).body)
         two = String(HTTP.get(base * "/ahead_shared?key=c", hx; retry=false).body)

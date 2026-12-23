@@ -58,9 +58,9 @@ _treebars_tracks_jobs() = isdefined(Treebars, :htmx_render_board)
 # This stand-in for the route's error context reports that error to the
 # transport (`_operation_failed`), so the terminal's answer carries its uid,
 # then renders exactly what the route's own context renders.
-struct _OperationErrorContext{O,T}
-    obj::O
-    transport::T
+struct _OperationErrorContext
+    obj::Any
+    transport::Any
 end
 
 function HTMXObjects._invoke_error_handler(ctx::_OperationErrorContext, err,
@@ -70,9 +70,34 @@ function HTMXObjects._invoke_error_handler(ctx::_OperationErrorContext, err,
 end
 HTMXObjects._error_texts(ctx::_OperationErrorContext) = HTMXObjects._error_texts(ctx.obj)
 
-function _operation_treebars_kwargs(call_kwargs, transport,
-        treebars_tracks_jobs::Bool)
-    treebars_transport = (
+# What Treebars gets to poll: an operation without its route's types. Treebars
+# compiles the way to a poller (the call, its callback, the render) for the types
+# of the property and of the running handle it is given. Given a route's own, it
+# compiled all of that again for every route's first poller, which a route whose
+# body is compiling waits for. Given these, once for all routes.
+struct _PolledOperation
+    prop::Any
+    keys::Tuple
+    call_kwargs::NamedTuple
+end
+struct _PolledHandle
+    handle::Any
+end
+Base.isready(polled::_PolledHandle) = isready(polled.handle)::Bool
+Base.fetch(polled::_PolledHandle) = fetch(polled.handle)
+
+HTMXObjects.DynamicObjects.fetchindex(f, polled::_PolledOperation; kwargs...) =
+    HTMXObjects.DynamicObjects.fetchindex(
+        HTMXObjects._UntypedCall(_polled_answer, (f,)), polled.prop, polled.keys...;
+        kwargs..., polled.call_kwargs...)
+HTMXObjects.DynamicObjects.getstatus(polled::_PolledOperation; kwargs...) =
+    HTMXObjects.DynamicObjects.getstatus(polled.prop, polled.keys...;
+                                         kwargs..., polled.call_kwargs...)
+_polled_answer(@nospecialize(f), @nospecialize(value), @nospecialize(status)) =
+    f(value isa HTMXObjects._OperationHandle ? _PolledHandle(value) : value, status)
+
+function _operation_treebars_kwargs(transport, treebars_tracks_jobs::Bool)
+    kwargs = (
         poll_url=transport.poll_url,
         label=transport.label,
         poll_interval=transport.poll_interval,
@@ -80,7 +105,6 @@ function _operation_treebars_kwargs(call_kwargs, transport,
         error_obj=_OperationErrorContext(transport.error_obj, transport),
         req=transport.req,
     )
-    kwargs = merge(call_kwargs, treebars_transport)
     # The operation layer records this job itself (`retain`), so a
     # hook-capable Treebars must not track it again — but only such a
     # Treebars understands `track_job` (see `_treebars_tracks_jobs`).
@@ -183,6 +207,96 @@ function _operation_render_result(render_result, value, transport)
     HTMXObjects.h.div(terminal; class="treebar-poller-inner")
 end
 
+# Answers a polled request or a poll (`HTMXObjects._operation_polling`): the
+# value within the grace period, else a poller or, later, the final answer.
+Base.@nospecializeinfer function _poll_operation(@nospecialize(render_result),
+        @nospecialize(started), @nospecialize(ip), @nospecialize(keys),
+        @nospecialize(call_kwargs), @nospecialize(transport))
+    fast = HTMXObjects._operation_grace_fetch(
+        value -> _operation_render_result(render_result, value, transport),
+        started, transport.grace_period)
+    fast.ready && return fast.value
+    finalized_terminal = Ref{Union{Nothing,HTTP.Response}}(nothing)
+    render_operation_result = value -> begin
+        rendered = _operation_render_result(render_result, value, transport)
+        transport.keep_terminal_tree || return rendered
+        finalized = HTMXObjects._finalized_response(rendered)
+        finalized === nothing && return rendered
+        # Treebars renders a kept terminal as HTML. Give it the
+        # finalized body, then attach the response headers to the
+        # whole terminal after Treebars has built its frozen tree.
+        finalized_terminal[] = finalized
+        HTMXObjects.Raw(HTMXObjects._operation_terminal_body(finalized))
+    end
+    # Only retain operations that actually cross the grace boundary and
+    # emit a poller. Fast values and test seams that replace this
+    # extension never occupy the bounded operation registry.
+    transport.retain()
+    kwargs = _operation_treebars_kwargs(transport, _treebars_tracks_jobs())
+    responded = try
+        Treebars.polling_fetchindex(render_operation_result,
+            _PolledOperation(ip, keys, call_kwargs); kwargs...)
+    catch
+        # keep_progress=true renders failures internally; propagated
+        # failures (including keep_progress=false) have no future poll.
+        HTMXObjects._operation_ended(transport, :failed)
+        transport.cleanup()
+        rethrow()
+    end
+    # Completion-boundary settle: the operation may have resolved
+    # inside the Treebars call above — its fetch re-reads the cache
+    # after this closure's grace check. Without this re-probe that
+    # poll renders Treebars' done terminal, kept tree and all,
+    # instead of `:auto`'s bare terminal, so "resolved polls answer
+    # bare" would hold only outside a microsecond race. Re-probing is
+    # race-free in the other direction: a still-running operation
+    # keeps its running poller and settles on a later poll, and a
+    # failed one never probes ready, so Treebars' failure rendering
+    # (recorded error + open tree) passes through untouched. Skipped
+    # for direct-page OOB replacement (which renders its own terminal
+    # shape) and for `keep_terminal_tree` (whose resolutions render
+    # Treebars' done terminal by design). An initial request has no
+    # live poller, so it settles to the bare value — the same answer
+    # the grace fast path would have given — while resume/heal settle
+    # to the marked terminal their live poller selects.
+    if !transport.replace_page_load && !transport.keep_terminal_tree
+        settled = transport.settle_bare ?
+            HTMXObjects._operation_ready_terminal_fallback(
+                render_operation_result, started) :
+            HTMXObjects._operation_ready_terminal(
+                render_operation_result, started)
+        settled.ready && return settled.value
+    end
+    if finalized_terminal[] !== nothing
+        # An answer its headers send elsewhere (`HX-Retarget`, …)
+        # retires the poller instead of replacing it, so there is no
+        # place for a kept tree: answer the bare terminal.
+        HTMXObjects._operation_redirects_swap(finalized_terminal[]) &&
+            return HTMXObjects._operation_finalized_terminal(
+                finalized_terminal[])
+        html = HTMXObjects.to_response(responded)
+        return HTTP.Response(200,
+            HTMXObjects._operation_terminal_headers(finalized_terminal[]);
+            body=HTMXObjects._message_body_bytes(html))
+    end
+    # Past its stall bound, an operation that would still answer the
+    # running poller answers `OperationStalled` instead.
+    stall = get(transport, :stalled, nothing)
+    stall !== nothing && HTMXObjects._operation_running_answer(responded) &&
+        return _operation_stalled_response(stall, ip, keys,
+                                           call_kwargs, transport)
+    # Any other answer that is not the running poller ends the
+    # operation. A result rendered through `render_operation_result`
+    # has already recorded it; what Treebars rendered without a value
+    # is its failure terminal.
+    if !HTMXObjects._operation_running_answer(responded)
+        HTMXObjects._operation_ended(transport, :failed)
+        return responded
+    end
+    _isolate_polling_inner(responded, get(transport, :stream, false),
+                           get(transport, :sent_ahead, () -> ())())
+end
+
 function __init__()
     HTMXObjects._recording_progress_init_impl[] =
         () -> Treebars.initialize_progress!(:state; description="Recording")
@@ -215,93 +329,10 @@ function __init__()
     isdefined(Treebars, :with_dispatch_parent) &&
         (HTMXObjects._with_dispatch_parent_impl[] = Treebars.with_dispatch_parent)
 
-    HTMXObjects._operation_polling_impl[] =
-        (render_result, started, ip, keys, call_kwargs, transport) -> begin
-            fast = HTMXObjects._operation_grace_fetch(
-                value -> _operation_render_result(render_result, value, transport),
-                started, transport.grace_period)
-            fast.ready && return fast.value
-            finalized_terminal = Ref{Union{Nothing,HTTP.Response}}(nothing)
-            render_operation_result = value -> begin
-                rendered = _operation_render_result(render_result, value, transport)
-                transport.keep_terminal_tree || return rendered
-                finalized = HTMXObjects._finalized_response(rendered)
-                finalized === nothing && return rendered
-                # Treebars renders a kept terminal as HTML. Give it the
-                # finalized body, then attach the response headers to the
-                # whole terminal after Treebars has built its frozen tree.
-                finalized_terminal[] = finalized
-                HTMXObjects.Raw(HTMXObjects._operation_terminal_body(finalized))
-            end
-            # Only retain operations that actually cross the grace boundary and
-            # emit a poller. Fast values and test seams that replace this
-            # extension never occupy the bounded operation registry.
-            transport.retain()
-            kwargs = _operation_treebars_kwargs(
-                call_kwargs, transport, _treebars_tracks_jobs())
-            responded = try
-                Treebars.polling_fetchindex(
-                    render_operation_result, ip, keys...; kwargs...)
-            catch
-                # keep_progress=true renders failures internally; propagated
-                # failures (including keep_progress=false) have no future poll.
-                HTMXObjects._operation_ended(transport, :failed)
-                transport.cleanup()
-                rethrow()
-            end
-            # Completion-boundary settle: the operation may have resolved
-            # inside the Treebars call above — its fetch re-reads the cache
-            # after this closure's grace check. Without this re-probe that
-            # poll renders Treebars' done terminal, kept tree and all,
-            # instead of `:auto`'s bare terminal, so "resolved polls answer
-            # bare" would hold only outside a microsecond race. Re-probing is
-            # race-free in the other direction: a still-running operation
-            # keeps its running poller and settles on a later poll, and a
-            # failed one never probes ready, so Treebars' failure rendering
-            # (recorded error + open tree) passes through untouched. Skipped
-            # for direct-page OOB replacement (which renders its own terminal
-            # shape) and for `keep_terminal_tree` (whose resolutions render
-            # Treebars' done terminal by design). An initial request has no
-            # live poller, so it settles to the bare value — the same answer
-            # the grace fast path would have given — while resume/heal settle
-            # to the marked terminal their live poller selects.
-            if !transport.replace_page_load && !transport.keep_terminal_tree
-                settled = transport.settle_bare ?
-                    HTMXObjects._operation_ready_terminal_fallback(
-                        render_operation_result, started) :
-                    HTMXObjects._operation_ready_terminal(
-                        render_operation_result, started)
-                settled.ready && return settled.value
-            end
-            if finalized_terminal[] !== nothing
-                # An answer its headers send elsewhere (`HX-Retarget`, …)
-                # retires the poller instead of replacing it, so there is no
-                # place for a kept tree: answer the bare terminal.
-                HTMXObjects._operation_redirects_swap(finalized_terminal[]) &&
-                    return HTMXObjects._operation_finalized_terminal(
-                        finalized_terminal[])
-                html = HTMXObjects.to_response(responded)
-                return HTTP.Response(200,
-                    HTMXObjects._operation_terminal_headers(finalized_terminal[]);
-                    body=HTMXObjects._message_body_bytes(html))
-            end
-            # Past its stall bound, an operation that would still answer the
-            # running poller answers `OperationStalled` instead.
-            stall = get(transport, :stalled, nothing)
-            stall !== nothing && HTMXObjects._operation_running_answer(responded) &&
-                return _operation_stalled_response(stall, ip, keys,
-                                                   call_kwargs, transport)
-            # Any other answer that is not the running poller ends the
-            # operation. A result rendered through `render_operation_result`
-            # has already recorded it; what Treebars rendered without a value
-            # is its failure terminal.
-            if !HTMXObjects._operation_running_answer(responded)
-                HTMXObjects._operation_ended(transport, :failed)
-                return responded
-            end
-            _isolate_polling_inner(responded, get(transport, :stream, false),
-                                   get(transport, :sent_ahead, () -> ())())
-        end
+    HTMXObjects._operation_polling_impl[] = _poll_operation
+
+    # Tests replace the transport above; what a rehearsal compiles is this one.
+    HTMXObjects._operation_rehearsal_impl[] = _poll_operation
 
     # Job boards (`jobs_board`, the runtime dashboard): a keyed Treebars board,
     # reconciled in place on the client. Guarded like the dispatch-parent
