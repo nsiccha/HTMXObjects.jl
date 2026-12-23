@@ -1260,9 +1260,10 @@ function _compute_inline(f, req::HTTP.Request)
     start.task.storage = task_local_storage()
     task_local_storage(:htmxo_request_pool, pool)
     _offer!(start) || return f()
-    unclaimed = Timer(_UntypedCall(_keep_inline, (start, ran)), _LATER_CLAIM_DELAY[])
+    # Not a `Timer` with a callback: that pins the task which creates it to its
+    # thread, and with it the later requests of this connection.
+    _follow(_UntypedCall(_keep_inline, (start, ran)), pool)
     elsewhere = take!(ran)
-    close(unclaimed)
     return elsewhere ? fetch(_FreshOperation(start.task, nothing)) : f()
 end
 function _run_inline(f, ran::Channel{Bool})
@@ -1272,8 +1273,11 @@ function _run_inline(f, ran::Channel{Bool})
         put!(ran, true)
     end
 end
-_keep_inline(start::_FirstStart, ran::Channel{Bool}, _timer) =
-    (_claim!(start) && put!(ran, false); nothing)
+function _keep_inline(start::_FirstStart, ran::Channel{Bool})
+    sleep(_LATER_CLAIM_DELAY[])
+    _claim!(start) && put!(ran, false)
+    return nothing
+end
 
 # Whether bodies of requests on `pool` may use request threads and leave one free.
 _spares_request_thread(pool::Symbol) =
@@ -1468,7 +1472,7 @@ precompile(_dispatch_requests, (_RequestQueue, Int))
 precompile(_dispatch_first, (Channel{_FirstStart}, Int))
 precompile(_follow_offer, (_FirstStart, Bool))
 precompile(_follow_later, (_FirstStart, Bool))
-precompile(_keep_inline, (_FirstStart, Channel{Bool}, Timer))
+precompile(_keep_inline, (_FirstStart, Channel{Bool}))
 precompile(_await_claim, (_FirstStart, Bool))
 precompile(_settle_compile_clock_elsewhere, ())
 precompile(_start_placed, (Task, Symbol))

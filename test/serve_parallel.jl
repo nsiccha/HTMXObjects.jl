@@ -70,9 +70,10 @@ them on thread 1.
 
     report(key, values) = (println("RESULT ", key, " ", join(values, ' ')); flush(stdout))
 
+    # `@direct`: on the request's own thread, not on one for bodies.
     @htmx struct PlacementApp
-        @get where_am_i() = HTTP.Response(200, string(Threads.threadid()))
-        @get blocked_answer(; seconds::Float64=1.5) =
+        @direct @get where_am_i() = HTTP.Response(200, string(Threads.threadid()))
+        @direct @get blocked_answer(; seconds::Float64=1.5) =
             (Libc.systemsleep(seconds); HTTP.Response(200, string(Threads.threadid())))
     end
     route!(PlacementApp(); operation_policy=:blocking)
@@ -592,7 +593,9 @@ end
 The body of a request that waits for its whole answer runs on a `:default`
 thread and is otherwise the request's own: it sees what a middleware put into the
 task's storage, and its failure is recorded with the place it was thrown. A
-`@direct` body stays on the request's thread.
+`@direct` body stays on the request's thread. Waiting does not pin the request's
+task to its thread: without interactive threads (`-t 3`) a slow body may take that
+thread next, and with it the later requests of the connection.
 """
 @testitem "a body computed for a waiting request belongs to that request" tags=[:integration, :server] begin
     code = raw"""
@@ -609,10 +612,16 @@ task's storage, and its failure is recorded with the place it was thrown. A
         @fresh @direct @get direct(; n::Int) = h.p("$n $(where_am_i())")
         @get fails(; n::Int) = n == 0 ? h.p("fine") : thrown_in_the_body()
     end
+    movable, pinned = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
     named(handler) = req -> begin
         task_local_storage(:caller, HTTP.header(req, "X-Caller", "?"))
-        handler(req)
+        current_task().sticky && return handler(req)
+        Threads.atomic_add!(movable, 1)
+        answer = handler(req)
+        current_task().sticky && Threads.atomic_add!(pinned, 1)
+        answer
     end
+    requests = Threads.nthreads(:interactive) > 0 ? :interactive : :default
     route!(PlainApp())
     errors = H.ERROR_DIR[] = mktempdir()
     server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing,
@@ -627,7 +636,7 @@ task's storage, and its failure is recorded with the place it was thrown. A
         @assert answer.status == status
         (_, asked, tid, caller) = match(r"((\d) (\d+) (\w+))</p>", String(answer.body)).captures
         @assert asked == string(n) && caller == "caller$n"
-        pool = path == "/direct" ? :interactive : :default
+        pool = path == "/direct" ? requests : :default
         n == 1 || @assert Threads.threadpool(parse(Int, tid)) === pool
     end
     @assert ask("/fails?n=0").status == 200
@@ -635,10 +644,15 @@ task's storage, and its failure is recorded with the place it was thrown. A
     @assert failed.status == 500
     log = read(joinpath(errors, HTTP.header(failed, "X-HTMXO-Error-Id") * ".log"), String)
     @assert occursin("body failed", log) && occursin("thrown_in_the_body", log)
+    # Requests on threads of their own are pinned from the start.
+    @assert pinned[] == 0 && (movable[] > 0) == isempty(H._REQUEST_THREADS)
     close(server)
     """
-    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -t 2,3 --project=$(Base.active_project()) -e $code`;
-                           stdout, stderr))
+    children = map(("2,3", "3")) do threads
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`
+        run(pipeline(cmd; stdout, stderr); wait=false)
+    end
+    @test all(success, children)
 end
 
 @testitem "a request task's failure reaches HTTP.jl as the task's own error" tags=[:unit] begin
