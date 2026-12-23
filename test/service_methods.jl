@@ -182,6 +182,7 @@ end
         @test current[].methods == (; compiled=0, renamed=0, skipped=0, rejected=0)
         @test !isfile(list)
         cold = first_page(current[])
+        builds = [current[].timings.build]
         front = ServiceFront(service_plan([read_service_manifest(manifest)]); default=:site,
             targets=Dict(:site => current[].origin), token, contract="listed/1")
         function replaced()
@@ -193,6 +194,7 @@ end
                 error("$(receipt.failed_phase): $(receipt.error)")
             end
             current[] = receipt.new
+            push!(builds, receipt.phases.build)
             receipt
         end
         # The same source: its image holds no list yet, and is built again.
@@ -207,9 +209,10 @@ end
         receipt = replaced()
         @test receipt.methods.renamed > 0 && receipt.methods.rejected == 0
         edited = first_page(current[])
-        @info "methods compiled for the first page" cold=length(cold) same=length(same) edited=length(edited) receipt.methods receipt.phases
+        @info "methods compiled for the first page" cold=length(cold) same edited receipt.methods builds receipt.phases
         for compiled in (same, edited)
-            @test length(compiled) <= length(cold) ÷ 20
+            # A twentieth of a short list would be no method at all.
+            @test length(compiled) <= max(5, length(cold) ÷ 20)
             @test !any(contains("ListedPage"), compiled)
         end
 
