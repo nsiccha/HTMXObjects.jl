@@ -417,7 +417,8 @@ end
         configure_job_queue!(; abandon_after=60)
         pool_release!(:heavy_read8)
         pool_release!(:heavy_read9)
-        @test contains(fetch(reader), "pool:heavy")
+        @test timedwait(() -> istaskdone(reader), 20.0; pollint=0.02) === :ok
+        @test istaskdone(reader) && contains(fetch(reader), "pool:heavy")
         @test contains(settle(poll_url(blocker)), "pool:heavy_read8")
         @test isempty(HTMXObjects._QUEUE_AWAITED)
 
