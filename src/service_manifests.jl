@@ -635,7 +635,7 @@ _service_plan_routes(plan::ServicePlan) = plan.root === nothing ?
 # --- Compile plan --------------------------------------------------------------
 
 """
-    precompile_service(Root, manifest; compile=[]) -> Vector{NamedTuple}
+    precompile_service(Root, manifest; compile=[], routes=true) -> Vector{NamedTuple}
 
 The compile half of a service package's own PrecompileTools workload. It checks
 that `manifest` still describes `Root` (same root name, every route present with
@@ -654,19 +654,59 @@ manifest() = service_manifest(Reader; name=:reader, forwards=["GET /assess"])
 end
 ```
 
+While the package is built it also compiles the methods listed in
+`service_methods/<service>.jl` in the package's directory, if that file exists.
+[`replace_service!`](@ref) writes it: the methods the process it replaces had to
+compile while it ran. Only the types named in `precompile(<type>)` statements
+are read from it. A line of any other form is counted and ignored, and so is a
+method this version of the package no longer has. Closures that an edit
+renumbered are found again by their file, order and code. A changed list
+rebuilds the package. `routes=false` compiles the list and `compile` only, which
+is the shorter build for a service with many routes.
+
 After the service listens, warm it over HTTP with
 `prewarm_routes!(base_url, service_warm_routes(Root, manifest))`.
 """
-function precompile_service(root::Type, manifest::ServiceManifest; compile=[])
+function precompile_service(root::Type, manifest::ServiceManifest; compile=[], routes::Bool=true)
     inventory = _route_inventory(root)
     _service_check_manifest_root(manifest, root, (r for (_, r) in inventory))
     keys = _service_keys(manifest.routes)
     selected = filter(inventory) do (owner, route)
-        _service_route_key(route) in keys && _route_package(owner) === _route_package(root)
+        routes && _service_route_key(route) in keys && _route_package(owner) === _route_package(root)
     end
     append!(selected, _resolve_collection_from_inventory(inventory, compile))
     unique!(e -> _service_route_key(last(e)), selected)
-    _precompile_routes(root, selected)
+    rows = _precompile_routes(root, selected)
+    _precompile_service_methods(_route_package(root), manifest.service)
+    rows
+end
+
+# Whether `pkg` is the package this process builds: Julia refuses to evaluate in
+# any other one, whose image is already written.
+_methods_open(pkg::Module) = try
+    Core.eval(pkg, nothing)
+    true
+catch err
+    err isa ErrorException || rethrow()
+    false
+end
+
+# Compile the package's stored list while its image is written, and keep in the
+# image what its process needs to extend the list (`_ServiceMethods`).
+function _precompile_service_methods(pkg::Module, service)
+    ccall(:jl_generating_output, Cint, ()) == 1 && pkg !== @__MODULE__() && _methods_open(pkg) ||
+        return nothing
+    path = _service_methods_path(pkgdir(pkg), service)
+    text = ""
+    if isfile(path)
+        include_dependency(path)
+        text = read(path, String)
+    end
+    methods = _methods_build(pkg, text)
+    Core.eval(pkg, :(const $(_service_methods_binding(service)) = $methods))
+    report = get(ENV, _SERVICE_BUILD_REPORT_ENV, "")
+    isempty(report) || isempty(text) || _service_write_json(report, methods.counts)
+    methods
 end
 
 """

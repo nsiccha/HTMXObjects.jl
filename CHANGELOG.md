@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.1.319
+
+- A replaced service answers its first requests without compiling them.
+  `replace_service!` with `build=true` asks the old process which methods it had
+  to compile while it ran, stores them in `service_methods/<service>.jl` in the
+  service's package, and builds the package with them. Any package whose
+  workload calls `precompile_service(Root, manifest)` takes part, without a
+  change to the caller. The list grows with each replacement, and drops what the
+  new version of the package no longer has. Closures that an edit renumbered are
+  found again by their file, order and code. Only the types named in
+  `precompile(<type>)` lines are read from the file, so a damaged list runs
+  nothing.
+
+  The first build after new methods were recorded takes longer: it compiles
+  them. The file belongs to one checkout, so commit it only to ship the list
+  with the source; otherwise ignore `service_methods/`.
+
+- `precompile_service(Root, manifest; routes=false)` compiles the stored list
+  without compiling every route of the service.
+
+- `ServiceLaunch(...; record=true)` starts the process with Julia's
+  `--trace-compile`, writing to a file in the launch's `dir`. `record=false`
+  turns it off. A `LaunchedService` has the file as `trace`, and `methods`, the
+  counts of what its image holds from the list. The receipt of
+  `replace_service!` has the same counts as `methods`, with `list` saying
+  whether this build updated it.
 
 - A page that opens or swaps in many sortable tables is laid out a few times
   while their sticky toolbars and headers are measured, not several times per

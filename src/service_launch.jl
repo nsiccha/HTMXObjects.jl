@@ -8,6 +8,8 @@ const _SERVICE_ANNOUNCE_ENV = "HTMXO_SERVICE_ANNOUNCE"
 # "wait" when the launched process is a replacement candidate, whose tasks
 # start only at the handover.
 const _SERVICE_TASKS_ENV = "HTMXO_SERVICE_TASKS"
+# Where `precompile_service` reports what a build took from the stored list.
+const _SERVICE_BUILD_REPORT_ENV = "HTMXO_SERVICE_BUILD_REPORT"
 const _SERVICE_LAUNCH_SCHEMA = "htmxobjects.service-launch/v1"
 
 mutable struct _ServiceControl
@@ -56,6 +58,13 @@ function _service_control(service::ServiceRuntime, req)
             drained = drain_service_peer!(service, form["peer"];
                 generation=_front_text(form, "generation"), timeout=_front_number(form, "timeout", 30.0))
             _service_json((; peer=form["peer"], drained))
+        elseif action == "methods"
+            methods = _service_methods(service)
+            methods === nothing && return _service_text_response(409,
+                "Service $(service.name)'s package keeps no list of methods.\n")
+            # Parsing a long trace must not hold a request thread.
+            answer = fetch(Threads.@spawn :default _methods_answer(methods, _service_trace()))
+            _service_json((; package=_service_package_name(service), answer...))
         elseif action == "exit"
             timeout = _front_number(form, "timeout", 30.0)
             grace = _front_number(form, "stream_grace", min(5.0, timeout))
@@ -76,6 +85,27 @@ function _service_control(service::ServiceRuntime, req)
 end
 
 _service_write_json(path, value) = _replace_file!(path, JSON.json(value))
+
+# The package that declares the service's root, as its manifest names it.
+_service_package_name(service::ServiceRuntime) =
+    String(first(eachsplit(_service_slice(service.plan, service.name).root, '.')))
+
+# What `precompile_service` left in the package's image, or `nothing`.
+function _service_methods(service::ServiceRuntime)
+    package, binding = _service_package_name(service), _service_methods_binding(service.name)
+    for m in Base.loaded_modules_array()
+        string(nameof(m)) == package && isdefined(m, binding) || continue
+        methods = getglobal(m, binding)
+        methods isa _ServiceMethods && return methods
+    end
+    nothing
+end
+
+# The file `--trace-compile` of this process writes to, or "".
+function _service_trace()
+    path = Base.JLOptions().trace_compile
+    path == C_NULL ? "" : unsafe_string(path)
+end
 
 """
     run_service(runtime; tasks=nothing, start_tasks=nothing, host="127.0.0.1", port=0,
@@ -98,8 +128,9 @@ This is the body of a service process's script, and the process a
 - Authenticated control requests (the deployment token and contract, and the
   identity headers the runtime's middleware needs) start and stop the tasks,
   read, switch and drain a peer (as [`switch_service_peer!`](@ref) and
-  [`drain_service_peer!`](@ref) do), and request the exit, whose `timeout`
-  and `stream_grace` replace `drain_timeout` and `stream_grace`.
+  [`drain_service_peer!`](@ref) do), answer the methods a replacement should be
+  built with, and request the exit, whose `timeout` and `stream_grace` replace
+  `drain_timeout` and `stream_grace`.
   [`replace_service!`](@ref) and [`RemoteRuntime`](@ref) send them.
 
 Other keywords go to [`serve`](@ref). Returns the origin and whether the drain
@@ -139,7 +170,8 @@ function run_service(service::ServiceRuntime; tasks=nothing, start_tasks::Union{
         record = (; schema=_SERVICE_LAUNCH_SCHEMA, service=string(service.name), origin,
             generation=service.generation, contract=service.contract,
             manifest=_service_slice(service.plan, service.name).manifest.contract,
-            pid=getpid(), entered_at=entered, bound_at=time())
+            pid=getpid(), entered_at=entered, bound_at=time(),
+            methods=(methods = _service_methods(service)) === nothing ? nothing : methods.counts)
         launched && _service_write_json(announce, record)
         @info "Service $(service.name) on $origin" generation=service.generation
         flush(stderr)
@@ -155,7 +187,7 @@ end
 
 """
     ServiceLaunch(project, entry, role; args=[], env=Dict(), julia_args=``,
-                  julia=Base.julia_cmd(), build=true, dir=nothing)
+                  julia=Base.julia_cmd(), build=true, record=true, dir=nothing)
 
 How to start one service process: `julia --project=project julia_args entry role args...`,
 with `env` added to this process's environment. `entry` builds the
@@ -165,6 +197,12 @@ project in a separate process first, so its time is measured apart from the
 start. `julia_args` are Julia options for both, such as `--threads=2,1` or
 `--compile=min`. Logs and announcements go to `dir` (by default a new
 temporary directory that is kept, since the process may outlive its launcher).
+
+With `record=true` the process writes each method it compiles to a file in
+`dir` (Julia's `--trace-compile`; [`LaunchedService`](@ref) names it as
+`trace`). [`replace_service!`](@ref) builds the next process's package with
+those methods if the package calls [`precompile_service`](@ref). A
+`--trace-compile` in `julia_args` is used instead.
 
 [`launch_service`](@ref) starts one; [`replace_service!`](@ref) starts one as
 the candidate that replaces a running process.
@@ -178,21 +216,23 @@ struct ServiceLaunch
     julia_args::Cmd
     julia::Cmd
     build::Bool
+    record::Bool
     dir::Union{Nothing,String}
 end
 
 function ServiceLaunch(project, entry, role; args=String[], env=Dict{String,String}(),
-        julia_args::Cmd=``, julia::Cmd=Base.julia_cmd(), build::Bool=true, dir=nothing)
+        julia_args::Cmd=``, julia::Cmd=Base.julia_cmd(), build::Bool=true,
+        record::Bool=true, dir=nothing)
     project = abspath(String(project))
     entry = abspath(String(entry))
     ispath(project) || throw(ArgumentError("project $project does not exist"))
     isfile(entry) || throw(ArgumentError("entry script $entry does not exist"))
     pairs = Pair{String,String}[String(k) => String(v) for (k, v) in env]
-    for name in (_SERVICE_ANNOUNCE_ENV, _SERVICE_TASKS_ENV)
+    for name in (_SERVICE_ANNOUNCE_ENV, _SERVICE_TASKS_ENV, _SERVICE_BUILD_REPORT_ENV)
         any(p -> first(p) == name, pairs) && throw(ArgumentError("$name is set by the launch"))
     end
     ServiceLaunch(project, entry, string(role), String[string(a) for a in args], pairs,
-        julia_args, julia, build, dir === nothing ? nothing : abspath(String(dir)))
+        julia_args, julia, build, record, dir === nothing ? nothing : abspath(String(dir)))
 end
 
 function Base.show(io::IO, launch::ServiceLaunch)
@@ -229,8 +269,11 @@ end
 
 A service process [`launch_service`](@ref) started: `service`, `origin`,
 `generation`, `contract`, `manifest` (its manifest's contract hash), `pid`,
-`process`, `log`, and `timings` (seconds of `build`, `start` and `bind`; `build`
-is `nothing` when skipped). [`stop_service!`](@ref) stops it.
+`process`, `log`, `timings` (seconds of `build`, `start` and `bind`; `build`
+is `nothing` when skipped), `trace` (the file it writes the methods it compiles
+to, or `nothing`) and `methods` (how many methods its package was built with
+from the stored list, or `nothing`: see [`precompile_service`](@ref)).
+[`stop_service!`](@ref) stops it.
 """
 struct LaunchedService
     service::Symbol
@@ -242,6 +285,8 @@ struct LaunchedService
     process::Base.Process
     log::String
     timings::NamedTuple{(:build, :start, :bind),Tuple{Union{Nothing,Float64},Float64,Float64}}
+    trace::Union{Nothing,String}
+    methods::Union{Nothing,_MethodCounts}
 end
 
 Base.show(io::IO, s::LaunchedService) = print(io, "LaunchedService(", repr(s.service), " at ",
@@ -273,19 +318,20 @@ function _service_run_logged(cmd, log, timeout)
     process.exitcode
 end
 
-# The build loads `Pkg` from the standard library even when the inherited
-# `JULIA_LOAD_PATH` has no `@stdlib` entry, as under `Pkg.test`, and the
-# project does not depend on `Pkg`. Appending it keeps the caller's entries
-# first, so the project resolves as it will when the service runs. Without
-# strict mode Julia 1.13 can report a compile error and still exit successfully,
-# which would let the launcher start a candidate whose build failed.
-const _SERVICE_BUILD_CODE =
-    "\"@stdlib\" in LOAD_PATH || push!(LOAD_PATH, \"@stdlib\"); import Pkg; Pkg.precompile(; strict=true)"
-
-function _service_build(launch::ServiceLaunch, dir, timeout)
-    log = joinpath(dir, string(launch.role, "-build-", Random.randstring(8), ".log"))
-    code = _service_run_logged(_service_launch_cmd(launch, `-e $_SERVICE_BUILD_CODE`),
-        log, timeout)
+# Build the launch's project. `methods` is the old process's answer, whose list
+# the build stores in the service's package first (`service_build.jl`).
+function _service_build(launch::ServiceLaunch, dir, timeout; methods=nothing)
+    stem = joinpath(dir, string(launch.role, "-build-", Random.randstring(8)))
+    log, report = stem * ".log", stem * ".json"
+    args = [report]
+    if methods !== nothing
+        write(stem * ".methods.jl", methods.list)
+        append!(args, [methods.package, methods.service, stem * ".methods.jl",
+            methods.changed ? "" : methods.source])
+    end
+    cmd = addenv(_service_launch_cmd(launch, `$(joinpath(@__DIR__, "service_build.jl")) $args`),
+        _SERVICE_BUILD_REPORT_ENV => report)
+    code = _service_run_logged(cmd, log, timeout)
     code == 0 || throw(ServiceLaunchError(:build, code === nothing ?
         "precompiling $(launch.project) took longer than $(timeout) s" :
         "precompiling $(launch.project) exited with code $code", log))
@@ -304,6 +350,11 @@ function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false, stand
         end
         before = `-L $(joinpath(@__DIR__, "service_standby.jl"))`
     end
+    trace = nothing
+    if launch.record && !any(startswith("--trace-compile"), launch.julia_args.exec)
+        trace = joinpath(dir, string(launch.role, "-", stamp, ".trace.jl"))
+        before = `$before --trace-compile=$trace`
+    end
     cmd = addenv(_service_launch_cmd(launch, `$before $(launch.entry) $(launch.role) $(launch.args)`),
         _SERVICE_ANNOUNCE_ENV => announce, _SERVICE_TASKS_ENV => candidate ? "wait" : "start")
     process = try
@@ -312,7 +363,7 @@ function _service_spawn(launch::ServiceLaunch, dir; candidate::Bool=false, stand
         err isa Base.IOError || rethrow()
         throw(ServiceLaunchError(:start, sprint(showerror, err), log))
     end
-    (; process, announce, log, spawned_at=time())
+    (; process, announce, log, trace, spawned_at=time())
 end
 
 """
@@ -422,8 +473,13 @@ function _service_launched(spawned, record, build)
     LaunchedService(Symbol(record["service"]), origin, String(record["generation"]),
         String(record["contract"]), String(record["manifest"]), Int(record["pid"]),
         spawned.process, spawned.log,
-        (; build, start=max(0.0, entered - spawned.spawned_at), bind=max(0.0, detected - entered)))
+        (; build, start=max(0.0, entered - spawned.spawned_at), bind=max(0.0, detected - entered)),
+        spawned.trace, _service_announced_methods(get(record, "methods", nothing)))
 end
+
+_service_announced_methods(::Nothing) = nothing
+_service_announced_methods(counts) =
+    _MethodCounts(Tuple(Int(counts[string(k)]) for k in fieldnames(_MethodCounts)))
 
 """
     launch_service(launch::ServiceLaunch; timeout=600) -> LaunchedService
@@ -511,6 +567,16 @@ end
 
 _replace_control(ctx, origin, fields; timeout=ctx.timeout) =
     _replace_request(ctx, "POST", origin * _SERVICE_CONTROL_PATH, fields; timeout)
+
+# The methods the next build should compile, from the process it replaces: a
+# `list` for the package it runs, `changed` when it says more than the list its
+# own image was built from. `nothing` when the process gives none.
+function _replace_methods(ctx, origin)
+    r = _replace_control(ctx, origin, ["action" => "methods"]; timeout=max(60.0, ctx.timeout))
+    r.status == 200 && r.value isa AbstractDict || return nothing
+    (; package=String(r.value["package"]), service=string(ctx.name), changed=r.value["changed"] === true,
+        source=String(r.value["source"]), statements=Int(r.value["statements"]), list=String(r.value["list"]))
+end
 
 _replace_refused(r) = r.status === nothing ? r.message : string("HTTP ", r.status, ": ", r.message)
 
@@ -748,7 +814,10 @@ and `activate` seconds from activation to `run_service` (the `start` phase,
 or `nothing` if the child never announced itself).
 
 1. `targets`: read where each target sends `name`.
-2. `build`: precompile the project when the launch specifies `build=true`.
+2. `build`: when the launch specifies `build=true`, ask the old process which
+   methods it had to compile, store that list in the service's package and
+   precompile the project. A package that calls [`precompile_service`](@ref)
+   compiles the list into its image.
 3. `start` and `bind`: start the candidate (see [`launch_service`](@ref)) and
    wait for its announcement.
 4. `warm`: send the `warm` requests to the candidate (a path, `verb => path`
@@ -782,7 +851,14 @@ The receipt has `service`, `outcome` (`:replaced` or `:rolled_back`),
 rollback it has been stopped),
 `phases` (seconds per phase, `nothing` when not reached, and `total`),
 `targets` (each target's label and switch status), `tasks` (`stopped_old`,
-`started`), `drained`, `stopped`, and `rollback` (what was restored).
+`started`), `drained`, `stopped`, `methods` and `rollback` (what was restored).
+`methods` is `nothing` unless the candidate's package calls
+[`precompile_service`](@ref). Otherwise it counts the stored list's statements
+in the candidate's image (`compiled`, of which `renamed` name a closure an edit
+renumbered; `skipped`, which this build could not compile; `rejected`, which
+are no `precompile` statement), and its `list` is `:updated` or `:unchanged` by
+this build, `:unavailable` when the old process answered none, or `nothing`
+without a build.
 Arguments are checked before anything starts; an invalid one throws.
 """
 function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStandby}, token=nothing, contract=nothing,
@@ -842,6 +918,7 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
     started_tasks = Symbol[]
     drained = stopped = nothing
     rollback = nothing
+    listed = nothing
     failed_phase = message = nothing
     committed = false
     try
@@ -856,13 +933,17 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
         dir = standby === nothing ? _service_launch_dir(spec) : dirname(standby.spawned.log)
         deadline = time() + launch_timeout
         if spec.build
-            phase(:build) do
+            listed = phase(:build) do
+                methods = _replace_methods(ctx, old_origin)
+                # A process that compiled nothing leaves nothing to store.
+                store = methods !== nothing && methods.statements > 0
                 try
-                    _service_build(spec, dir, launch_timeout)
+                    _service_build(spec, dir, launch_timeout; methods=store ? methods : nothing)
                 catch err
                     err isa ServiceLaunchError || rethrow()
                     fail(sprint(showerror, err))
                 end
+                methods === nothing ? :unavailable : methods.changed ? :updated : :unchanged
             end
         end
         spawned = phase(:start) do
@@ -998,7 +1079,10 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
             (get(phases, key, nothing) for key in _REPLACE_PHASES)..., time() - started)),
         targets=[(; target=_replace_label(t), switched=any(s -> first(s) === t, switched),
             status=get(statuses, i, nothing)) for (i, t) in enumerate(targets)],
-        tasks=(; stopped_old, started=started_tasks), drained, stopped, rollback)
+        tasks=(; stopped_old, started=started_tasks), drained, stopped,
+        methods=candidate === nothing || candidate.methods === nothing ? nothing :
+            (; list=listed, candidate.methods...),
+        rollback)
 end
 
 """

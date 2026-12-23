@@ -53148,6 +53148,7 @@ end
 
 include("routes/editor_routes.jl")
 include("services.jl")
+include("service_methods.jl")
 include("service_manifests.jl")
 include("service_settings.jl")
 include("service_tasks.jl")
