@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.327
+
+- A screen reader now finds the pages of a PDF in `pdf_panel`. Each page is an
+  image named by its place in the file, "page 2 of 5", in the panel's own words
+  (the `page` text of `pdf_panel_texts`, so "Seite 2 von 5" in German). Before,
+  a page was a bare canvas that no screen reader announced. The words on a page
+  are still not read out: the panel's "Open file" link leads to them.
+
 ## 0.1.326
 
 - Several slow requests at once no longer block the app when they get no poller:

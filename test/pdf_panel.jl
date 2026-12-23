@@ -938,10 +938,14 @@ end
             const seen = () => ({line: line(), href: href(), busy: busy(), pages: view.children.length,
                                  scrollTop: aside.scrollTop, shown: shown(), drawn1: drawn(1)});
             const settled = (url, n) => wait(() => !busy() && shown() === url && drawn(n) && line() === 'page ' + n + ' of 3');
+            // every page's canvas is an image named by its place in the file
+            const names = () => Array.from(view.querySelectorAll('.htmxo-pdf-page > canvas'),
+                                           c => c.getAttribute('role') + ' ' + c.getAttribute('aria-label')).join(', ');
             try {
                 // the first file, gone to its third page by a reference
                 document.getElementById('r3').click();
                 await settled('/lb.pdf', 3);
+                check('page-names', names() === 'img page 1 of 3, img page 2 of 3, img page 3 of 3', names());
                 check('lb-page-3', line() === 'page 3 of 3' && at(3) && aside.scrollTop > 0 && drawn(1), seen());
                 // the other file's pill: at once the old pages, page line and place are gone
                 radio('/lb2.pdf').closest('label').click();
@@ -963,6 +967,12 @@ end
                 await wait(() => aside.querySelector('.htmxo-pdf-hit[data-htmxo-pdf-active]'));
                 check('ref-own-page', line() === 'page 2 of 3' && aside.querySelector('.htmxo-pdf-hit[data-htmxo-pdf-active]'), seen());
                 check('ref-chooses', radio('/lb2.pdf').checked && href() === '/lb2.pdf#page=2', seen());
+                // a German panel names a file's pages in its own words, by that file's count
+                const de = document.getElementById('de');
+                window.htmxoPdf.show(de, {url: '/short.pdf', page: 1});
+                await wait(() => de.querySelectorAll('.htmxo-pdf-page').length === 2);
+                check('page-names-de', Array.from(de.querySelectorAll('canvas[role="img"]'), c => c.getAttribute('aria-label')).join(', ') ===
+                    'Seite 1 von 2, Seite 2 von 2', de.innerText);
             } catch (error) {
                 check('error ' + error.message, false);
             }
@@ -973,7 +983,8 @@ end
         });
         """))
         page = repr("text/html", htmx(h.main(pdf_beside(content,
-                pdf_panel(["LB" => "/lb.pdf", "LB 2" => "/lb2.pdf"]; id="orig"))), driver;
+                pdf_panel(["LB" => "/lb.pdf", "LB 2" => "/lb2.pdf"]; id="orig")),
+                pdf_panel("/short.pdf"; id="de", texts=pdf_panel_texts(:de), assets=false)), driver;
             hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2]); close(socket)
@@ -981,6 +992,7 @@ end
             path = HTTP.URI(req.target).path
             path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) :
             path == "/lb.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf) :
+            path == "/short.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], tiny_pdf(PDF_PAGES)) :
             # the other file takes a while: the switch is seen before it is shown
             path == "/lb2.pdf" ? (sleep(1); HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf)) :
             path == "/tick" ? (sleep(0.05); HTTP.Response(200, "ok")) : HTTP.Response(404)
@@ -996,7 +1008,7 @@ end
                     @test endswith(line, ":true")
                     endswith(line, ":true") || println("pdf_panel switch browser: ", line)
                 end
-                @test count(==('\n'), checks[1]) + 1 == 8
+                @test count(==('\n'), checks[1]) + 1 == 10
             end
         finally
             close(server)
