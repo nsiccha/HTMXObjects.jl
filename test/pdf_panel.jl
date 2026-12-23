@@ -1715,6 +1715,172 @@ end
     end
 end
 
+@testitem "pdf_panel browser: the pages follow the panel's width when only its surroundings change it" setup=[PdfFixtures, ChromeDump] tags=[:unit, :browser] begin
+    # Snag pdf-panel-width-56126eb3: the pages were laid out again only when the
+    # window was resized, at whatever width the panel had then, 200 px in a
+    # hidden table row. Each case is a page of its own, in a frame the driver
+    # sizes as a window.
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        pdf = tiny_pdf(PDF_PAGES)
+        panel(title="Fixture"; kw...) = pdf_panel([title => "/doc.pdf"]; id="orig", kw...)
+        words = repeat("words of the other column ", 12)
+        frame(body...) = repr("text/html", htmx(h.style("body { margin: 0 } main { padding: 0 }"),
+            h.main(pdf_ref("(p. 2)", "/doc.pdf"; page=2, panel="orig", id="ref", quoted="reported to the shared catalog"), body...);
+            pico_version=nothing, hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        frames = Dict(
+            "/box" => frame(h.div(; id="box", style="width: 800px")(panel())),
+            "/row" => frame(h.table(; style="width: 100%")(h.tr(h.td("Name"), h.td("Text")),
+                                                            h.tr(; id="row")(h.td(; colspan="2")(panel())))),
+            "/cell" => frame(h.table(; style="width: 100%")(h.tr(h.td(words), h.td(panel(repeat("A long title ", 8)))))),
+            "/flow" => frame(h.div(; style="--htmxo-pdf-height: none")(panel())),
+            "/beside" => frame(h.div(; id="row")(pdf_beside(h.p("Text"), panel()))))
+        driver = raw"""
+        <!DOCTYPE html><html><body><script>
+        window.addEventListener('load', async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
+            // as in the floating item: real time for PDF.js, then virtual time for frames and timers
+            const tick = () => fetch('/tick').then(r => r.text()).then(() => new Promise(ok => setTimeout(ok, 20)));
+            const wait = async (cond, n = 200) => { for (let i = 0; i < n && !cond(); i++) await tick(); return cond(); };
+            const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };   // three times the 200 ms a new width waits
+            // The page `name` in a frame, its reference clicked and the passage's page drawn.
+            async function open(name, width, height) {
+                const f = document.createElement('iframe');
+                f.style.cssText = 'display: block; border: 0; width: ' + width + 'px; height: ' + height + 'px';
+                f.src = name;
+                document.body.append(f);
+                await new Promise(ok => f.onload = ok);
+                const win = f.contentWindow, doc = f.contentDocument, aside = doc.getElementById('orig');
+                const view = aside.querySelector('[data-htmxo-pdf-pages]'), layouts = [];
+                const page = () => { const p = view.querySelector('.htmxo-pdf-page'); return p ? Math.round(parseFloat(p.style.width)) : 0; };
+                new win.MutationObserver(list => { if (list.some(r => r.addedNodes.length)) layouts.push(page()); }).observe(view, {childList: true});
+                const o = {f, win, doc, aside, view, layouts, page, row: doc.getElementById('row'),
+                    size: (w, h) => { f.style.width = w + 'px'; if (h) f.style.height = h + 'px'; },
+                    note: () => aside.querySelector('[data-htmxo-pdf-note]').textContent,
+                    fits: () => view.clientWidth > 0 && page() === view.clientWidth && aside.scrollWidth === aside.clientWidth,
+                    seen: () => ({view: view.clientWidth, page: page(), sideways: aside.scrollWidth - aside.clientWidth, layouts}),
+                    show: async () => { doc.getElementById('ref').click(); await wait(() => !view.hasAttribute('aria-busy') && view.querySelector('[data-htmxo-pdf-drawn]')); }};
+                return o;
+            }
+            try {
+                // its surroundings narrow the panel and widen it again
+                let p = await open('/box', 1000, 700);
+                const box = p.doc.getElementById('box');
+                await p.show();
+                const wide = p.page();
+                check('opens-at-its-width', p.fits() && wide > 700, p.seen());
+                box.style.width = '500px';
+                await wait(p.fits);
+                check('narrowed', p.fits() && p.page() < 500, p.seen());
+                box.style.width = '800px';
+                await wait(p.fits);
+                check('widened', p.fits() && p.page() === wide, p.seen());
+                p.f.remove();
+                // a new width while the file still loads: the passage is reached all the same
+                p = await open('/box', 1000, 700);
+                p.doc.getElementById('ref').click();
+                p.doc.getElementById('box').style.width = '500px';
+                p.win.htmxoPdf.toggle('orig', true);
+                await wait(() => !p.view.hasAttribute('aria-busy') && p.view.querySelector('.htmxo-pdf-hit') && p.fits());
+                check('narrowed-while-loading', p.note() === '' && p.fits() && p.aside.scrollTop > 100, [p.note(), p.seen(), p.aside.scrollTop]);
+                p.f.remove();
+                // an open table row follows a narrower window: the pages do not hold the table open
+                p = await open('/row', 1000, 700);
+                await p.show();
+                p.size(700);
+                await wait(() => p.fits() && p.page() < 700);
+                check('open-row', p.fits() && p.doc.documentElement.scrollWidth <= 700, [p.seen(), p.doc.documentElement.scrollWidth]);
+                // a row hidden while the window is resized is laid out once it is shown again, never at 200 px
+                p.layouts.length = 0;
+                p.row.hidden = true;
+                await tick();
+                p.size(900);
+                await settle();
+                check('hidden-row-waits', p.layouts.length === 0, p.seen());
+                p.row.hidden = false;
+                await wait(() => p.fits() && p.page() > 700);
+                check('shown-again', p.fits() && p.page() > 700 && p.layouts.length === 1, p.seen());
+                p.f.remove();
+                // the panel's kept size survives the same (it was set to -16px)
+                p = await open('/beside', 1000, 700);
+                localStorage.setItem('htmxo-pdf-size-beside', '420');
+                await p.show();
+                const kept = () => p.doc.querySelector('.htmxo-pdf-beside').style.getPropertyValue('--htmxo-pdf-reader-width');
+                p.row.hidden = true;
+                await tick();
+                p.size(900);
+                await settle();
+                p.row.hidden = false;
+                await settle();
+                check('kept-size', kept() === '420px' && p.fits(), [kept(), p.seen()]);
+                localStorage.clear();
+                p.f.remove();
+                // a column sized by its content does not creep with the pages in it
+                p = await open('/cell', 900, 700);
+                await p.show();
+                await settle();
+                check('no-creep', p.fits() && p.layouts.length <= 2, p.seen());
+                p.f.remove();
+                // the window's own scrollbar, which the pages bring, narrows the panel
+                p = await open('/flow', 980, 700);
+                await p.show();
+                await wait(p.fits);
+                check('scrollbar', p.fits() && p.win.innerWidth > p.doc.documentElement.clientWidth, p.seen());
+                p.f.remove();
+                // a window whose scrollbar the pages bring at one width and lose at the next: they settle, and fit
+                p = await open('/flow', 800, 3000);
+                await p.show();
+                p.layouts.length = 0;
+                p.size(800, Math.ceil(p.doc.querySelector('main').getBoundingClientRect().height) - 8);
+                await settle();
+                const settled = p.layouts.length;
+                await settle();
+                check('no-flicker', settled > 0 && p.layouts.length === settled && p.page() <= p.view.clientWidth &&
+                      p.aside.scrollWidth === p.aside.clientWidth, [settled, p.seen()]);
+                p.f.remove();
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+        });
+        </script></body></html>
+        """
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.URI(req.target).path
+            page = path == "/" ? driver : get(frames, path, nothing)
+            page !== nothing ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], page) :
+            path == "/doc.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf) :
+            path == "/tick" ? (sleep(0.05); HTTP.Response(200, "ok")) : HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1400,1200 --virtual-time-budget=180000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=180)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                for line in split(checks[1], '\n')
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("pdf_panel width browser: ", line)
+                end
+                @test count(==('\n'), checks[1]) + 1 == 11
+            end
+        finally
+            close(server)
+        end
+    end
+end
+
 @testitem "pdf_panel browser: every placement ends above a bar fixed at the bottom of the window" setup=[PdfFixtures, ChromeDump] tags=[:unit, :browser] begin
     # Snag pdf-overlay-floa-0fc53f98 (Claude:pdf-crosslinks): the KB's overlay bar
     # (`htmx(...; overlay=true)`) is fixed along the window's bottom and publishes
