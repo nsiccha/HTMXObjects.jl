@@ -318,7 +318,7 @@ its own process.
         bodies = [H._spawn_first(compile, pool) for _ in 1:places]
         waiting = [H._spawn_first(Threads.threadid, pool) for _ in 1:3]
         @assert all(in(free), fetch.(waiting))
-        @assert maximum(fetch.(bodies)) > 1.0
+        @assert maximum(fetch.(bodies)) > H._FIRST_CLAIM_LIMIT[]
 
         stop[] = false
         bodies = [H._spawn_first(hold, pool) for _ in 1:places]
@@ -437,6 +437,9 @@ held the requests that had started there; as many bodies as request threads
 stopped the server (snag second-concurren-3c7d294f). `/busy` is application
 compute on every `:default` thread, the reason why a body may use a request
 thread at all.
+
+Requests without a poller (`plain`, as curl asks) wait for their whole answer.
+Their bodies held the request threads in the same way.
 """
 @testitem "slow pages at once each get their poller, and others are answered" tags=[:integration, :server] begin
     using HTTP
@@ -464,6 +467,7 @@ thread at all.
             tid = Threads.threadid()
             h.p("computed $n on thread $tid: $(hold(HOLDING, RELEASE) ? "released" : "gave up")")
         end
+        @fresh @get quick() = h.p("quick")
         @fresh @direct @get state() = text("$(HOLDING[]) $(BUSY[])")
         @fresh @direct @get release(; on::Bool) = (RELEASE[] = on; text(on))
         @fresh @direct @get busy(; on::Bool) = begin
@@ -496,8 +500,9 @@ thread at all.
             # while `/busy` has all of `:default`. Without a request thread to
             # spare a body would then hold the requests' only one.
             spare = max(0, requests - 1)
-            ask(path) = String(HTTP.get(base * path, ["HX-Request" => "true"];
-                                        readtimeout=60, retry=false).body)
+            plain(path, headers=[]) = String(HTTP.get(base * path, headers;
+                                                      readtimeout=60, retry=false).body)
+            ask(path) = plain(path, ["HX-Request" => "true"])
             state() = parse.(Int, split(ask("/state")))
             running(answer) = occursin("treebar-poller", answer)
             poll_of(answer) = replace(split(split(answer, "hx-get=")[2], '"')[2], "&amp;" => "&")
@@ -514,6 +519,8 @@ thread at all.
             ask("/state")
             ask("/busy?on=false")
             foreach(pause -> finished(ask("/slow?n=0&pause=$pause")), (0.0, 0.5))
+            plain("/slow?n=0")
+            plain("/quick")
 
             asked = 0
             function slow_pages(n, places, pause, name)
@@ -535,16 +542,36 @@ thread at all.
                 check(all(d -> occursin("released", d) && !occursin("thread 1:", d), done),
                       "$name: finished as $done")
             end
+            function plain_pages(n, holding, name)
+                ask("/release?on=false")
+                pages = asked .+ (1:n)
+                asked += n
+                answers = map(i -> @async(plain("/slow?n=$i")), pages)
+                check(timedwait(() -> state()[1] in holding, 30; pollint=0.1) === :ok,
+                      "$name: $(state()[1]) bodies hold a thread, not $holding")
+                more = asyncmap(_ -> plain("/quick"), 1:12; ntasks=12)
+                check(all(contains("quick"), more), "$name: a quick page answered $more")
+                check(state()[1] in holding && !any(istaskdone, answers), "$name: bodies ended")
+                ask("/release?on=true")
+                done = map(fetch, answers)
+                check(all(((i, d),) -> occursin("computed $i ", d) && occursin("released", d) &&
+                                       !occursin("thread 1:", d), zip(pages, done)),
+                      "$name: finished as $done")
+            end
             for pause in (0.0, 0.05)
                 slow_pages(defaults + spare + 1, defaults + spare, pause, "pause $pause")
             end
+            plain_pages(defaults, defaults:defaults, "plain")
             if spare > 0
+                # The rest compute on their request's thread, which two may share.
+                plain_pages(defaults + spare, defaults+1:defaults+spare, "more plain")
                 ask("/busy?on=true")
                 check(timedwait(() -> state()[2] == defaults, 30; pollint=0.1) === :ok,
                       "application compute did not start")
                 for pause in (0.0, 0.3)
                     slow_pages(spare + 1, spare, pause, "busy, pause $pause")
                 end
+                plain_pages(spare, 1:spare, "busy, plain")
                 check(state()[2] == defaults, "application compute ended early")
                 ask("/busy?on=false")
             end
@@ -559,6 +586,59 @@ thread at all.
     # "3" is without interactive threads before Julia 1.12, and "3,1" from then on.
     failures = asyncmap(drive, ("4,4", "2,1", "3"); ntasks=3)
     @test isempty(reduce(vcat, failures))
+end
+
+"""
+The body of a request that waits for its whole answer runs on a `:default`
+thread and is otherwise the request's own: it sees what a middleware put into the
+task's storage, and its failure is recorded with the place it was thrown. A
+`@direct` body stays on the request's thread.
+"""
+@testitem "a body computed for a waiting request belongs to that request" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects, HTTP
+    import HTMXObjects: h
+    const H = HTMXObjects
+    where_am_i() = "$(Threads.threadid()) $(get(task_local_storage(), :caller, "nobody"))"
+    @noinline thrown_in_the_body() = throw(DomainError(-1, "body failed"))
+    @htmx struct PlainApp
+        @get memoized(; n::Int) = h.p("$n $(where_am_i())")
+        @fresh @get fresh(; n::Int) = h.p("$n $(where_am_i())")
+        @get response(; n::Int)::HTTP.Response = HTTP.Response(202, "<p>$n $(where_am_i())</p>")
+        @post form(; n::Int) = h.p("$n $(where_am_i())")
+        @fresh @direct @get direct(; n::Int) = h.p("$n $(where_am_i())")
+        @get fails(; n::Int) = n == 0 ? h.p("fine") : thrown_in_the_body()
+    end
+    named(handler) = req -> begin
+        task_local_storage(:caller, HTTP.header(req, "X-Caller", "?"))
+        handler(req)
+    end
+    route!(PlainApp())
+    errors = H.ERROR_DIR[] = mktempdir()
+    server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing,
+                   middleware=[named])
+    ask(path; method="GET", caller="me") =
+        HTTP.request(method, "http://127.0.0.1:$(HTTP.port(server))$path", ["X-Caller" => caller];
+                     status_exception=false, readtimeout=60)
+    # The first request of a route is answered on a `:default` thread as a whole.
+    for (path, method, status) in (("/memoized", "GET", 200), ("/fresh", "GET", 200),
+            ("/response", "GET", 202), ("/form", "POST", 200), ("/direct", "GET", 200)), n in 1:3
+        answer = ask("$path?n=$n"; method, caller="caller$n")
+        @assert answer.status == status
+        (_, asked, tid, caller) = match(r"((\d) (\d+) (\w+))</p>", String(answer.body)).captures
+        @assert asked == string(n) && caller == "caller$n"
+        pool = path == "/direct" ? :interactive : :default
+        n == 1 || @assert Threads.threadpool(parse(Int, tid)) === pool
+    end
+    @assert ask("/fails?n=0").status == 200
+    failed = ask("/fails?n=1")
+    @assert failed.status == 500
+    log = read(joinpath(errors, HTTP.header(failed, "X-HTMXO-Error-Id") * ".log"), String)
+    @assert occursin("body failed", log) && occursin("thrown_in_the_body", log)
+    close(server)
+    """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -t 2,3 --project=$(Base.active_project()) -e $code`;
+                           stdout, stderr))
 end
 
 @testitem "a request task's failure reaches HTTP.jl as the task's own error" tags=[:unit] begin

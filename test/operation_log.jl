@@ -257,6 +257,10 @@ end
         @test running(body_text(hx_get(url)))
         release!(:gone1)
         @test timedwait(() -> finished!(:gone1), 10.0; pollint=0.01) === :ok
+        # The body may end on another thread, a little before its end is noted.
+        ended() = all(e -> !isnan(e.finished_at[]),
+                      values(HTMXObjects._operation_poll_snapshot()))
+        @test timedwait(ended, 10.0; pollint=0.01) === :ok
         # The page was closed: nothing polls it for the registry's TTL, and
         # the next registry access drops it.
         later = HTMXObjects._operation_poll_now() + HTMXObjects._OPERATION_POLL_TTL

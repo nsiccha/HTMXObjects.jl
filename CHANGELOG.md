@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.1.326
+
+- Several slow requests at once no longer block the app when they get no poller:
+  requests from curl, Markdown reads (`?plain`), form posts without htmx, swaps
+  into nothing (`hx-swap="none"`), a route with a declared response type, and
+  every route under `OperationPolicy(:blocking)`. Such a request still gets its
+  whole answer. The answer is now computed on a free `:default` thread, as
+  0.1.325 does for pages with a poller. It was computed on the thread of the
+  request, so with `julia -t 4,4` three such requests stopped every other one.
+
+- When no `:default` thread is free, such a request computes its answer on its
+  own thread, as before, after at most 0.02 s. `@direct`, `@sse` and `@ws` routes
+  always do. A route's body now finds `:default` in `Threads.threadpool()` in
+  these requests too. It still sees what a middleware put into
+  `task_local_storage()`.
 
 - `ServiceQuickStart` works on Julia 1.13 and 1.14. On 1.13 it failed with a
   `BoundsError`, and on 1.14 it refused every change, because these versions
