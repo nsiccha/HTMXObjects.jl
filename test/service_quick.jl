@@ -116,6 +116,14 @@
     refused("can run any function", "y=1" => "y=2"; base=evals)
     warms = replace(source, "precompile_service(Site, manifest())" => "begin\n    precompile_service(Site, manifest())\n    fast(1)\nend")
     refused("changed function fast (Page.jl:18)", "fast(x) = x" => "fast(x) = x + 1"; base=warms)
+    # Reading the routes runs none of them, unless the package's own function does.
+    for call in ("[r.name for r in reflect(Site)]", "select_routes(Site; verb=:GET)", "HTMXObjects.reflect(Site)")
+        reads = replace(source, before => "chosen() = $call\n__init__() = chosen()\n" * before)
+        allowed(["changed area (Page.jl:14)"], "y=1" => "y=2"; base=reads)
+        refused("changed function chosen (Page.jl:25)", "chosen() = " => "chosen() = 1, "; base=reads)
+    end
+    owned = replace(source, before => "reflect(T) = T()\n__init__() = reflect(Site)\n" * before)
+    refused("changed function area (Page.jl:14), which __init__ (Page.jl:26)", "y=1" => "y=2"; base=owned)
 
     # What the image recorded, by file and line.
     function ran(record, pairs...)
@@ -155,9 +163,12 @@ end
         const HELD = Held(name -> heading(name))
         totals(xs; by=2) = sum(map(x -> x * by, filter(x -> x > 1, xs)))
         steps(xs) = join(map(x -> x + 1, xs), "-")
+        # Compiled for its argument's type when it is first called.
+        seldom(x) = string("seldom ", x)
         @htmx struct Site
             @fresh @get greeting() = h.p(heading("page"), " ", HELD.f("held"), " ", string(totals([1, 2, 3])), " ",
                 steps([1, 2]), " ", LABELS[1], ending())
+            @fresh @get rare() = h.p(Base.invokelatest(seldom, 7))
         end
         manifest() = service_manifest(Site; name=:site)
         @compile_workload precompile_service(Site, manifest())
@@ -212,7 +223,7 @@ end
     manifest = joinpath(root, "site.json")
     launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, dir=logs)
     timeout = pkgversion(HTTP) >= v"2" ? (; request_timeout=300) : (; readtimeout=300)
-    page(origin) = replace(String(HTTP.get(origin * "/greeting"; retry=false, timeout...).body), r"\s+" => " ")
+    page(origin, path="/greeting") = replace(String(HTTP.get(origin * path; retry=false, timeout...).body), r"\s+" => " ")
     shown(err) = (err isa ServiceLaunchError && err.log !== nothing && println(stderr, read(err.log, String)); rethrow())
     quick_start(; kwargs...) = try
         ServiceQuickStart(launch, :QuickPage; kwargs...)
@@ -237,6 +248,10 @@ end
             receipt
         end
         @test occursin("Hello page Hello held 10 2-3 label 1", page(current[].origin))
+        # Only this process is asked for this page.
+        @test occursin("seldom 7", page(current[].origin, "/rare"))
+        seldom = "precompile(Tuple{typeof(QuickPage.seldom), Int64})"
+        @test seldom in readlines(current[].trace)
 
         # A changed function that ran while the package was built is refused, and
         # the process that serves is left alone.
@@ -291,6 +306,8 @@ end
         receipt = replaced(quick)
         @test receipt.quick == (; package="QuickPage", quick.changes)
         @test receipt.phases.build === nothing && receipt.standby.prepare > 0
+        # Without a build the new process keeps the list for the next one.
+        @test receipt.methods.list === :kept
         quick_total = receipt.phases.total
         trace = receipt.new.trace
         answered = page(current[].origin)
@@ -300,11 +317,12 @@ end
         receipt = replaced(launch)
         @test receipt.quick === nothing && receipt.phases.build > 0
         @test receipt.methods.compiled > 0 && receipt.methods.rejected == 0
+        @test !(seldom in readlines(trace)) && receipt.methods.list === :updated
         @test page(current[].origin) == answered
         # The comparison's own methods are not recorded as the service's.
         list = read(joinpath(root, "second", "service_methods", "site.jl"), String)
         early = first(Iterators.filter(line -> startswith(line, "precompile(") && !occursin("Main", line), readlines(trace)))
-        @test occursin("precompile(", list)
+        @test occursin("precompile(", list) && occursin(seldom, list)
         @test !occursin(HTMXObjects._methods_text(HTMXObjects._methods_statement(early)), list)
         println("Quick start: ready after ", round(quick.standby.prepare; digits=1), " s, serving ",
             round(quick_total; digits=1), " s later. The full build took ",

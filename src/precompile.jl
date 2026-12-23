@@ -157,7 +157,7 @@ end
 # Use the same handler and control state as run_service, without waiting for
 # an exit command or starting a task. Neither runtime declares any tasks.
 function _with_workload_service(f, runtime)
-    runtime.control = _ServiceControl(Pair{Symbol,Function}[], Channel{Tuple{Float64,Float64}}(1), false)
+    runtime.control = _ServiceControl(Pair{Symbol,Function}[])
     try
         server = serve(runtime; workload=true, port=0, async=true)
         try
@@ -192,7 +192,8 @@ function _precompile_service_requests(reader, writer)
                 switched.switched || error("service workload switch failed: $(switched.status)")
                 _replace_drain(target, ctx, switched, ctx.timeout) || error("peer did not drain")
             end
-            _replace_methods(ctx, origin) === nothing || error("the workload's package keeps no methods")
+            _replace_hand_methods(ctx, origin, origin) === :unavailable ||
+                error("the workload's package keeps no methods")
             for action in ("start_tasks", "stop_tasks", "exit")
                 response = _replace_control(ctx, origin, ["action" => action])
                 response.status == (action == "exit" ? 202 : 200) ||

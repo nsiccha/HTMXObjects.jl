@@ -75,9 +75,9 @@ with it. The package takes part by calling
 
 `receipt.methods` counts the statements that were `compiled`, `renamed` (a
 closure an edit renumbered), `skipped` (gone from this version) and `rejected`
-(no `precompile` statement). A list with nothing new is left alone, so the
-package is not rebuilt for it. `record=false` starts a process that records
-nothing.
+(no `precompile` statement). A list with nothing new rebuilds nothing.
+`record=false` records nothing. Without a build, the new process keeps the list
+for the next build (`receipt.methods.list`: `:kept`, 0.1.322).
 
 ## Preparing a standby before an edit
 

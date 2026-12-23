@@ -2,7 +2,7 @@ using TestItemRunner
 
 @testitem "a stored list of methods is data, and closures keep their identity across an edit" setup=[HTMXOTestImports] tags=[:unit] begin
     import HTMXObjects: _methods_statement, _methods_text, _methods_resolve, _methods_align, _methods_sites,
-        _methods_names, _methods_build, _methods_answer, _methods_read, _methods_write
+        _methods_names, _methods_build, _methods_answer, _methods_read, _methods_write, _methods_translate
     roots = Dict{Symbol,Module}(nameof(m) => m for m in Base.loaded_modules_array())
     type(text) = _methods_resolve(_methods_statement("precompile($text)"), roots)
     # What a trace holds: qualified names, literals, `where` clauses in each form.
@@ -102,6 +102,22 @@ using TestItemRunner
     write(trace, first_line, "precompile(Tuple{typeof(Base.cos), Float64})\n")
     later = _methods_answer(built, trace; start=ncodeunits(first_line)).list
     @test contains(later, "Base.cos") && !contains(later, "Base.sin")
+
+    # The list of a process that ran another build, taken over in this one's names.
+    using_(s) = "precompile(Tuple{typeof(Base.identity), $(s.mod).var\"$(s.name)\"})"
+    moved = first(s for s in old if !(names[(s.mod, s.name)] in (nothing, s.name)))
+    lost = first(s for s in old if s.line == 3)
+    cosine = "precompile(Tuple{typeof(Base.cos), Float64})"
+    taken = _methods_translate(_methods_write([using_(moved), using_(lost), cosine, cosine, "exit(3)"], old), new)
+    @test [s.text for s in taken.statements] == [using_((; moved.mod, name=names[(moved.mod, moved.name)])), cosine]
+    @test [s.renamed for s in taken.statements] == [true, false]
+    @test taken.gone == 1 && taken.rejected == 1
+    # The process answers it with its own, and asks for a build when that says more.
+    write(trace, "precompile(Tuple{typeof(Base.sin), Float64})\n", cosine)
+    both = _methods_answer(built, trace; inherited=[known, cosine])
+    @test both.changed && _methods_read(both.list).statements == [known, cosine, "precompile(Tuple{typeof(Base.sin), Float64})"]
+    @test _methods_answer(built, ""; inherited=[cosine]).changed
+    @test !_methods_answer(built, ""; inherited=[known; built.skipped]).changed
 end
 
 @testitem "a replacement is built with the methods the old process compiled, also after an edit" setup=[HTMXOTestImports] tags=[:integration, :server] begin

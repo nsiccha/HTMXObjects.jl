@@ -32,6 +32,11 @@ the quick-started process, which keeps answering until then. The first receipt's
 `quick` names the package and its `changes`; it is `nothing` for a process that
 runs a complete build.
 
+The build compiles the methods the old processes had to compile
+([Replacing a service](service-replace.md)). From HTMXObjects 0.1.322 on, the
+quick-started process takes over the first one's list (`receipt.methods.list` is
+`:kept`) and passes it on with its own.
+
 `quick.changes` and `quick.refused` are known before anything is replaced. An
 error while the changes are loaded, such as an added constant whose value
 throws, is a [`ServiceLaunchError`](@ref) with the process's log.
@@ -62,6 +67,8 @@ It refuses, and names the definition, when the edit
 The package must call [`precompile_service`](@ref) in its
 [workload](service-packages.md): it records which functions ran before it. Call
 it last, because what follows it is searched by name, as `__init__` is.
+[`reflect`](@ref) and [`select_routes`](@ref) only read the routes, so a function
+that filters `reflect(Reader)` for the manifest reaches none of them.
 
 ## Making a package start quickly
 
