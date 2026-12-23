@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A page that opens or swaps in many sortable tables is laid out a few times
+  while their sticky toolbars and headers are measured, not several times per
+  table. The table runtime now reads the sizes of all new tables before it
+  writes any, a nesting level at a time, and writes only what changed. What it
+  writes is the same. A page of 45 tables with 23 nested ones went from 140
+  layouts to 8 in Chrome (snag `sticky-table-mea-55ea1abc`).
+
 - On HTTP.jl 2, HTMXObjects needs version 2.11 or newer. The package no longer
   built on 2.4 to 2.10, which `[compat]` still admitted, so an app that had
   recorded one of them failed to precompile. Resolving such an app now moves its

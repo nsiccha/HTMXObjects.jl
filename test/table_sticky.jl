@@ -589,3 +589,106 @@ end
         end
     end
 end
+
+@testitem "many new tables are measured together, not laid out one by one" setup=[TabsetBrowser] tags=[:browser] begin
+    using HTMXObjects, HTTP
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
+        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
+        # Per round: a wide table with an open detail that holds a table of its
+        # own, which fits the wide table but not its box's visible width; a wide
+        # table; and one that fits. The first is shorter than the window, so the
+        # box its detail's table becomes makes it taller and moves all below it.
+        columns(n, rows) = (; (Symbol("Spalte_$j") => ["Wert $i/$j" for i in 1:rows] for j in 1:n)...)
+        rounds = 8
+        tables = map(1:rounds) do r
+            items = [(; id=i) for i in 1:3]
+            outer = master_detail_table(vcat(["Name"], ["Wert $j" for j in 1:24]), items; key=x -> "r$r-$(x.id)",
+                master=x -> (h.td("Zeile $(x.id)"), (h.td("$(100j + x.id) mg") for j in 1:24)...),
+                detail=_ -> render_table(columns(14, 3); download=false), initially_open=x -> x.id == 2, searchable=true)
+            h.section(outer, render_table(columns(30, 10 + r); download=false, searchable=true),
+                render_table(columns(3, 10 + r); download=false, searchable=true))
+        end
+        content = h.main(h.template(; id="source")(tables...), h.div(; id="room", style="width:888px")())
+        mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            page = joinpath(directory, "page.html")
+            write(page, repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing)))
+            profile = joinpath(directory, "profile")
+            process = run(pipeline(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`;
+                stdout=devnull, stderr=devnull); wait=false)
+            try
+                active = joinpath(profile, "DevToolsActivePort")
+                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
+                debug_port = strip(first(readlines(active)))
+                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
+                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
+                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
+                    b = Browser(ws, Ref(0))
+                    TabsetBrowser.call(b, "Performance.enable")
+                    TabsetBrowser.call(b, "Emulation.setDeviceMetricsOverride",
+                        "{\"width\":1400,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}")
+                    @test open_page(b, "file://$page"; ready="typeof htmxoStickyMeasure === 'function'")
+                    # `fill`: the source's tables as new elements in the room.
+                    # `state`: what the runtime wrote for each table, in order.
+                    evaluate(b, raw"""
+                        (() => {
+                            const room = document.getElementById('room');
+                            window.fill = () => {
+                                room.replaceChildren(document.getElementById('source').content.cloneNode(true));
+                                return Array.from(room.querySelectorAll('.htmxo-table-toolbar[data-htmxo-sticky], table[data-htmxo-sticky]'));
+                            };
+                            window.state = () => Array.from(room.querySelectorAll('table[data-htmxo-sticky]')).map(t => {
+                                const wrap = t.parentElement, bar = wrap.parentElement;
+                                return [wrap.dataset.htmxoWidth, t.closest('td') ? 'nested' : 'outer',
+                                    t.style.getPropertyValue('--htmxo-table-head-h'),
+                                    bar.style.getPropertyValue('--htmxo-table-toolbar-h'),
+                                    wrap.style.getPropertyValue('--htmxo-detail-box-w'),
+                                    wrap.style.getPropertyValue('--htmxo-detail-box-start'),
+                                    t.tHead.style.getPropertyValue('--htmxo-box-top')].join(' ');
+                            }).join(';');
+                            return 'ready';
+                        })()
+                        """)
+                    layouts() = parse(Int, match(r"\"name\":\"LayoutCount\",\"value\":(\d+)", TabsetBrowser.call(b, "Performance.getMetrics"))[1])
+                    function measured(js)
+                        before = layouts()
+                        state = evaluate(b, js)
+                        (; state, layouts=layouts() - before)
+                    end
+                    # Control: one table at a time, the outer ones first.
+                    single = measured("(() => { fill().forEach(el => htmxoStickyMeasure([el])); return state(); })()")
+                    @test single.layouts > 3rounds
+                    @test count(startswith("wide outer"), split(single.state, ';')) == 2rounds
+                    @test count(startswith("wide nested"), split(single.state, ';')) == rounds
+                    @test count(startswith("fits outer"), split(single.state, ';')) == rounds
+                    # Tables a swap brings in, read before any timer, resize
+                    # notification or paint could correct them.
+                    swapped = measured("(async () => { fill(); htmxoStickyTrack(document.getElementById('room')); " *
+                        "await Promise.resolve(); return state(); })()")
+                    @test swapped.state == single.state
+                    @test swapped.layouts <= 12
+                    # Tables the observer queues, each with its wrapper.
+                    queued = measured("(async () => { fill().forEach(el => { htmxoStickyQueue(el); " *
+                        "if (el.tagName === 'TABLE') htmxoStickyQueue(el.parentElement); }); " *
+                        "await new Promise(resolve => setTimeout(resolve, 20)); return state(); })()")
+                    @test queued.state == single.state
+                    @test queued.layouts <= 12
+                    # Measured again with nothing changed, the page is not laid out.
+                    again = measured("(() => { const els = Array.from(document.querySelectorAll('#room table[data-htmxo-sticky]')); " *
+                        "document.body.offsetHeight; htmxoStickyMeasure(els); return state(); })()")
+                    @test again.state == single.state
+                    @test again.layouts <= 1
+                end
+            finally
+                kill(process)
+                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                wait(process)
+            end
+        end
+    end
+end
