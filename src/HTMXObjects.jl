@@ -19714,8 +19714,7 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
     # A `@queued` route's computation is enqueued from here: mark it as the
     # route's, so the ledger records it as this operation's job (and the reaper
     # may abandon it once nobody polls it — never one a request waits on inline).
-    if _operation_start_queued(start) &&
-            !haskey(task_local_storage(), _ROUTE_QUEUE_SCOPE)
+    if _operation_start_queued(start) && !_in_queue_scope()
         return _route_queue_scope(
             _UntypedCall(_materialize_route, (target, name, verb_inst, idx_vals,
                 kw_pairs, fetch, start, parent_progress, declared_fresh)),
@@ -19976,6 +19975,7 @@ struct _PollTransport
     stalled::Any
     stream::Bool
     sent_ahead::Any         # () -> the parts it sent ahead
+    job_label::String       # what the ledger calls it
 end
 Base.get(transport::_PollTransport, name::Symbol, _default) = getfield(transport, name)
 
@@ -20005,6 +20005,7 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
         stalled,
         _operation_stream_wanted(req),
         () -> _sent_ahead_carriers(req, entry),
+        _runtime_operation_label(descriptor, name),
     )
 end
 

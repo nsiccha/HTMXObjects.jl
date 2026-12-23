@@ -79,6 +79,8 @@ struct _PolledOperation
     prop::Any
     keys::Tuple
     call_kwargs::NamedTuple
+    job_label::String
+    req::Any
 end
 struct _PolledHandle
     handle::Any
@@ -86,7 +88,13 @@ end
 Base.isready(polled::_PolledHandle) = isready(polled.handle)::Bool
 Base.fetch(polled::_PolledHandle) = fetch(polled.handle)
 
+# This read starts the computation afresh if the job queue dropped it, so it
+# runs as the page's own start did (`HTMXObjects._polled_queue_scope`).
 HTMXObjects.DynamicObjects.fetchindex(f, polled::_PolledOperation; kwargs...) =
+    HTMXObjects._polled_queue_scope(
+        HTMXObjects._UntypedCall(_read_polled, (f, polled, NamedTuple(kwargs))),
+        polled.job_label, polled.req)
+_read_polled(@nospecialize(f), polled::_PolledOperation, @nospecialize(kwargs)) =
     HTMXObjects.DynamicObjects.fetchindex(
         HTMXObjects._UntypedCall(_polled_answer, (f,)), polled.prop, polled.keys...;
         kwargs..., polled.call_kwargs...)
@@ -94,7 +102,8 @@ HTMXObjects.DynamicObjects.getstatus(polled::_PolledOperation; kwargs...) =
     HTMXObjects.DynamicObjects.getstatus(polled.prop, polled.keys...;
                                          kwargs..., polled.call_kwargs...)
 _polled_answer(@nospecialize(f), @nospecialize(value), @nospecialize(status)) =
-    f(value isa HTMXObjects._OperationHandle ? _PolledHandle(value) : value, status)
+    HTMXObjects._leave_queue_scope(HTMXObjects._UntypedCall(f,
+        (value isa HTMXObjects._OperationHandle ? _PolledHandle(value) : value, status)))
 
 function _operation_treebars_kwargs(transport, treebars_tracks_jobs::Bool)
     kwargs = (
@@ -235,7 +244,8 @@ Base.@nospecializeinfer function _poll_operation(@nospecialize(render_result),
     kwargs = _operation_treebars_kwargs(transport, _treebars_tracks_jobs())
     responded = try
         Treebars.polling_fetchindex(render_operation_result,
-            _PolledOperation(ip, keys, call_kwargs); kwargs...)
+            _PolledOperation(ip, keys, call_kwargs,
+                             get(transport, :job_label, ""), transport.req); kwargs...)
     catch
         # keep_progress=true renders failures internally; propagated
         # failures (including keep_progress=false) have no future poll.

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.324
+
+- A `@queued` route's computation that nobody watches is dropped after
+  `abandon_after` in two cases where it stayed in the queue for good. One is a
+  computation that reached the queue late: the task that drops them had stopped
+  by then. The other is a dropped one that its page asked for again, with a late
+  poll or while its first request was still waiting: it was queued again as
+  work that is never dropped. It is now that page's job again, which its polls
+  keep and which is dropped without them.
+
 ## 0.1.323
 
 - On Julia 1.14, time that Julia spends compiling no longer counts as time a

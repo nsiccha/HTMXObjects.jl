@@ -953,6 +953,8 @@ const _QUEUE_ABANDON_AFTER = Ref(60.0)
 # once its task is spawned. Only a polled route's item is reapable.
 const _QUEUE_ITEMS = WeakKeyDict{Any,Tuple{RuntimeTracker,Any,Bool}}()
 const _QUEUE_REAPING = Threads.Atomic{Bool}(false)
+# Open queue scopes of polled routes: each may still put an item in the queue.
+const _QUEUE_STARTING = Threads.Atomic{Int}(0)
 
 const _ROUTE_QUEUE_SCOPE = :htmxo_route_queue_scope
 
@@ -1147,14 +1149,43 @@ end
 # (a memoized computation's cache cell); `reapable` is whether nobody but a
 # poller waits for it. Task-local, so a property the route's body computes
 # later — on the queue's own task — stays a property's.
-_route_queue_scope(f, tracker::RuntimeTracker, key, reapable::Bool) =
-    task_local_storage(f, _ROUTE_QUEUE_SCOPE, (tracker, key, reapable))
+function _route_queue_scope(f, tracker::RuntimeTracker, key, reapable::Bool)
+    reapable && Threads.atomic_add!(_QUEUE_STARTING, 1)
+    try
+        return task_local_storage(f, _ROUTE_QUEUE_SCOPE, (tracker, key, reapable))
+    finally
+        reapable && Threads.atomic_sub!(_QUEUE_STARTING, 1)
+    end
+end
+
+# The `key` of a scope in which a page's poller reads its operation: the job a
+# computation started there is recorded as.
+struct _PolledJob
+    label::String
+    req::Any
+end
+
+# Run `f`, which reads a route's computation to answer the poller of `req`'s
+# page. It is running or finished, unless the reaper dropped it: then this read
+# starts it afresh, as that page's job again, which its polls keep and which is
+# dropped without them.
+_polled_queue_scope(f, label, req) =
+    _route_queue_scope(f, _runtime_tracker_of(req), _PolledJob(label, req), true)
+
+# Run `f`, which renders what was read there: work it queues is its own.
+_leave_queue_scope(f) = task_local_storage(f, _ROUTE_QUEUE_SCOPE, nothing)
+_in_queue_scope() = get(task_local_storage(), _ROUTE_QUEUE_SCOPE, nothing) !== nothing
 
 # The queue observer (installed in `__init__`).
 function _observe_queued!(item)
     route = get(task_local_storage(), _ROUTE_QUEUE_SCOPE, nothing)
     if route !== nothing
         tracker, key, reapable = route
+        if key isa _PolledJob
+            track_job!(_queued_watch_handle(item.work); key.label, key.req,
+                       progress=_queued_status(item.work), tracker)
+            key = nothing
+        end
         _remember_queued!(item, tracker, something(key, _queued_work_key(item.work)),
                           reapable)
         reapable && _start_queue_reaper!()
@@ -1215,34 +1246,38 @@ function _job_queue_positions()
     positions
 end
 
-# Abandon routes' queued computations nobody watches. Runs while any waits.
+# Abandon routes' queued computations nobody watches. Runs while any waits or
+# may still arrive: the observer starts it just before DynamicObjects queues the
+# item, however long that takes.
 function _start_queue_reaper!()
     Threads.atomic_cas!(_QUEUE_REAPING, false, true) && return nothing
     errormonitor(Threads.@spawn _job_queue_reaper())
     nothing
 end
 
-# It stops after two idle passes: the observer remembers an item just before
-# DynamicObjects queues it, and one pass could fall in between.
 function _job_queue_reaper()
     try
-        idle = 0
-        while idle < 2
+        while true
             sleep(clamp(_QUEUE_ABANDON_AFTER[] / 4, 0.05, 1.0))
-            idle = _job_queue_reap!() == :idle ? idle + 1 : 0
+            _job_queue_reap!() === :idle && break
         end
     finally
         _QUEUE_REAPING[] = false
     end
+    # An item announced after that last pass found this reaper still running.
+    _job_queue_reap!() === :idle || _start_queue_reaper!()
+    nothing
 end
 
 function _job_queue_reap!(now_ns::UInt64=time_ns())
+    # Read before the queue: an item is in the queue once its scope has closed.
+    starting = _QUEUE_STARTING[] > 0
     waiting = DynamicObjects.queued_items()
     routes = lock(_QUEUE_ITEMS) do
         [(item, _QUEUE_ITEMS[item]) for item in waiting
          if haskey(_QUEUE_ITEMS, item) && _QUEUE_ITEMS[item][3]]
     end
-    isempty(routes) && return :idle
+    isempty(routes) && return starting ? :watching : :idle
     limit = _QUEUE_ABANDON_AFTER[]
     isfinite(limit) || return :watching
     stale = [item for (item, (tracker, key, _)) in routes
