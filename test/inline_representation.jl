@@ -13,7 +13,7 @@ using TestItemRunner
     using HTMXObjects, HTTP
     import HTMXObjects: h
 
-    export InlineReadApp, InlinePollingApp, InlineMutationApp, reset_inline!,
+    export InlineReadApp, InlineFailingApp, InlinePollingApp, InlineMutationApp, reset_inline!,
         inline_runs, release_inline!, request_task, still_waiting, answered,
         body_text,
         running, poll_url, poll_token, age_inline_operations!, hx, markdown
