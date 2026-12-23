@@ -125,36 +125,64 @@ phases, in order:
 
 1. `targets`: read where each target sends the service.
 2. `build`, `start`, `bind`: precompile with the old process's methods, start the candidate, and wait for
-   its announcement. `start` ends when the script reaches `run_service`;
-   `bind` covers the bind and the announcement.
+   its announcement. `start` ends when the script reaches `run_service`.
 3. `warm`: send the `warm` requests to the candidate alone. A refused
    connection or a 5xx answer fails the phase.
 4. `check`: the candidate's observations must show it accepting requests with
-   the announced generation, its contract must be the deployment's, and its
-   manifest the one the targets' plans route by. Then `ready(candidate)` must
-   return `true`; `candidate(method, target)` sends one request to the
-   candidate.
+   the announced generation, its contract must be the deployment's, and every
+   target must be able to route to it (see "Changed routes" below).
+   Then `ready(candidate)` must return `true`; `candidate(method, target)`
+   sends one request to the candidate.
 5. `switch`: switch each target, guarded by the old origin and pinned to the
    candidate's generation.
-6. `handover`: the old process stops the tasks and waits up to
-   `task_timeout` for them to return. Only then does the candidate start them.
+6. `handover`: the old process stops the tasks within `task_timeout`. Only
+   then does the candidate start them.
 7. `drain`: wait for requests the targets had already sent to the old process.
 8. `stop`: ask the old process to drain and exit, and wait for it to go.
 
 `timeout` bounds each request the replacement sends (10 s by default). A
 process's first requests compile their paths, so a loaded host may need more.
-`warm` defaults to nothing: a candidate's first requests compile their
-routes, and warming every route of a large slice can take longer than the
-compilation it saves. Name the routes callers will hit first.
+`warm` defaults to nothing, because warming every route of a large slice can
+take longer than the compilation it saves. Name the routes callers will hit
+first.
+
+## A process that already runs
+
+From HTMXObjects 0.1.320 on, `launch=RunningService(origin)` switches to a
+process something else started, such as a service manager. It skips `build`,
+`start` and `bind`. Start the process with `HTMXO_SERVICE_TASKS=wait`, so that
+its tasks wait for the handover; a candidate whose tasks already run is
+refused.
+
+A rollback leaves that process running with its tasks stopped, or asks it to
+exit with `RunningService(origin; stop_on_rollback=true)`.
+
+The process may also be the old one restarted at the same origin. Its running
+tasks are then accepted, and nothing is drained or stopped.
+
+## Changed routes
+
+From 0.1.320 on, the candidate may serve other routes than the old process. A
+[`ServiceFront`](@ref) composes a new plan from the candidate's manifest and
+those of the other services, and takes it over in the same step as the switch.
+A [`ServiceRuntime`](@ref) keeps its plan: the routes it exchanges with `name`,
+and their events, must still fit it. If a target cannot route to the
+candidate, `check` fails with the reason and nothing switches. A rollback
+restores the old routes.
+
+A service answers only the calls its own plan lists. If the candidate forwards
+a new route to another service, first replace that one with a process whose
+plan has the forward. A runtime target checks this; a front cannot.
+
+The receipt's `routes` lists what was `added` and `removed`.
 
 ## Failures and rollback
 
 A failure up to and including the handover rolls back: the old process
 restarts the tasks it stopped, the switched targets switch back to it, and
-the candidate is stopped. The old process serves throughout, since nothing
-drains it before the handover has succeeded. After the handover the candidate
-serves and owns the tasks, so a `drain` or `stop` that does not finish is
-reported and not undone.
+the candidate is stopped. The old process serves throughout. After the
+handover the candidate serves and owns the tasks, so a `drain` or `stop` that
+does not finish is reported, not undone.
 
 Here the front and the pages runtime send the counter to different
 processes, so the replacement stops in its first phase, before anything is
@@ -205,16 +233,12 @@ julia --project=. -t2,1 examples/service_replace/replace.jl
 julia --project=. -t2,1 examples/service_replace/replace.jl --standby
 ```
 
-The second command prepares a standby with HTMXObjects loaded before the
-requests start. It prints the preparation time separately.
+The second command prepares a standby first. Both print the receipt's phases,
+the front's answers during the replacement, and the compactor's runs by
+process. `test/service_replace.jl`
+checks the same services under load: no failed request, no lost write, a
+rollback from each phase from `build` to `handover`, and no compactor running
+in two processes at once.
 
-It prints the receipt's phases, the answers the front gave during the
-replacement, and the compactor's runs by process. `test/service_replace.jl`
-runs the same services and checks a replacement under load with no failed
-request and no lost write, a rollback from each phase from `build` to
-`handover` with the old process still serving, and that the compactor never
-ran in two processes at once.
-
-The candidate is a child of the calling process; it keeps running when its
-launcher exits. Its log, and the build's, go to the launch's `dir`, which is
-kept.
+The candidate keeps running when its launcher exits. Its log and the build's
+stay in the launch's `dir`.

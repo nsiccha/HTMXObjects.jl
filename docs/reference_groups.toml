@@ -13,6 +13,7 @@ names = [
     "ReflectionRoutes",
     "RemoteFront",
     "RemoteRuntime",
+    "RunningService",
     "SchemaRoutes",
     "ServiceLaunch",
     "ServiceLaunchError",

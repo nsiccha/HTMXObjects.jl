@@ -185,7 +185,9 @@ function _precompile_service_requests(reader, writer)
             _with_workload_service(reader) do caller
                 target = RemoteRuntime(caller)
                 previous = _replace_current(target, ctx)
-                switched = _replace_switch(target, ctx, origin; expected_origin=previous.origin,
+                checked = _replace_check(target, ctx, origin)
+                checked isa NamedTuple && checked.ok || error("a workload target refuses its own service: $checked")
+                switched = _replace_switch(target, ctx, origin; adopt_routes=checked.changed, expected_origin=previous.origin,
                     candidate_generation=writer.generation)
                 switched.switched || error("service workload switch failed: $(switched.status)")
                 _replace_drain(target, ctx, switched, ctx.timeout) || error("peer did not drain")

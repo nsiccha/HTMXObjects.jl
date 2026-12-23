@@ -7,6 +7,29 @@
   first run once more. A memoized route whose first run failed is a first run
   again the next time, as a `@fresh` one already was.
 
+## 0.1.320
+
+- `replace_service!(targets, name; launch=RunningService(origin))` switches to a
+  process something else started. It skips the build and the start, and reads
+  the generation and manifest from the process. Start it with
+  `HTMXO_SERVICE_TASKS=wait` so its tasks wait for the handover. A rollback
+  leaves it running, or asks it to exit with `stop_on_rollback=true`. A service
+  that was restarted at its old origin is accepted too, with its tasks running.
+
+- A replacement may serve other routes than the process it replaces. Until now
+  `replace_service!` refused it, and the front had to be rebuilt. A
+  `ServiceFront` now composes a plan from the candidate's manifest and the other
+  services', and routes by it from the moment it switches. When they conflict,
+  or a changed route no longer fits the plan of a `ServiceRuntime` target,
+  nothing switches and the receipt's `error` says why. The receipt's `routes` has the
+  routes `added` and `removed`, and a rollback restores the old ones.
+
+- `switch_front_target!(...; adopt_routes=true)` does the same for one front.
+  `mount_front_admin!` takes `adopt_routes=true` on `switch`, and answers
+  `POST path/check` with whether a switch would be accepted. A front or runtime
+  in another process needs this version to take over changed routes; with an
+  older one the replacement is refused before it switches.
+
 ## 0.1.319
 
 - A replaced service answers its first requests without compiling them.
