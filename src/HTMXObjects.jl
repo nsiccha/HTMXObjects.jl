@@ -494,13 +494,13 @@ that handles its request, so with requests on `:interactive` pages keep answerin
 while application compute saturates `:default`. A `@queued` route declares heavy
 computation and runs it on `:default` instead, through [`configure_job_queue!`](@ref).
 
-**A route's first request compiles the route**, and Julia compiles under one lock,
-without yielding the thread. So that request is answered on a `:default` thread
+**A route's first request compiles the route**, and Julia compiles without
+yielding the thread, before Julia 1.14 also under one lock. So that request is answered on a `:default` thread
 other than thread 1 when one is free, and its operation starts only once its
 poller is compiled: the reader gets the poller before a slow body compiles, and
-the request threads keep answering other pages. A route first requested while
-another one's body compiles still waits for the compiler to finish the function
-at hand, and on Julia 1.10 a garbage collection stops every thread until then.
+the request threads keep answering other pages. Before Julia 1.14, a route first
+requested while another one's body compiles still waits for the compiler to finish
+the function at hand, and on Julia 1.10 a garbage collection stops every thread until then.
 Compile an app's routes in a package image ([`prewarm_workload!`](@ref)) to avoid
 both.
 
@@ -913,7 +913,8 @@ end
 # A route's FIRST request in the process compiles the route: its argument
 # parsing, its poller, and its body, for as long as that takes. Julia compiles
 # under one process-wide lock, and a thread that needs the lock stops running
-# tasks until it gets it. On thread 1 that stops the timers that end every
+# tasks until it gets it. (From Julia 1.14 compiles can run side by side; a
+# thread that compiles still runs no other task meanwhile.) On thread 1 that stops the timers that end every
 # request's grace period; on a request thread it stops the requests there. So:
 #
 # - The first requests of a route run on a `:default` thread other than thread
@@ -1121,19 +1122,21 @@ function _await_claim(start::_FirstStart, offered::Bool)
         overdue() = !start.claimed[] && _work_elapsed(clock).busy >= _FIRST_CLAIM_LIMIT[]
         overdue() || continue
         # One at a time: the settled clock answers all that wait.
-        lock(_FIRST_SETTLING) do
+        again = lock(_FIRST_SETTLING) do
             overdue() && _settle_compile_clock_elsewhere()
         end
-        overdue() && break
+        again || overdue() && break
     end
     return offered
 end
 
 # `_settle_compile_clock` on a thread for first work, so that no request thread
 # waits for the compiler. Not at all when none becomes free for it, unless a
-# first request is being answered: that one needs the compiler too.
+# first request is being answered: that one needs the compiler too. From Julia
+# 1.14 on the wait holds no thread, so it needs none of its own.
 const _FIRST_SETTLING = ReentrantLock()
 function _settle_compile_clock_elsewhere()
+    _COMPILE_FLAG == 0 || return _settle_compile_clock()
     probe = _first_start(_settle_compile_clock, :default; answers=true)
     put!(_FIRST_QUEUE[], probe)
     until = time() + 1.0
@@ -1141,7 +1144,7 @@ function _settle_compile_clock_elsewhere()
         sleep(0.01)
     end
     _claim!(probe) || wait(probe.task)
-    return nothing
+    return false
 end
 
 # Answer `req` with `answer(req)` on a thread for first work, and wait for it.
@@ -22312,19 +22315,65 @@ end
 _work_clock() = (; wall=time_ns(), compile=_compile_clock_ns())
 
 # Julia adds a compile to its clock when that compile ends, and one can last many
-# seconds. Compilation takes turns, so once this new method instance is compiled,
-# the clock has the compile that was running.
+# seconds. `_settle_compile_clock` waits until the clock has one that is running
+# now. Up to Julia 1.13 compilation takes turns, so that is once this new method
+# instance is compiled; the wait holds the thread. From Julia 1.14 compiles run
+# side by side, and the tasks that are compiling say so (`_COMPILE_FLAG`): it
+# waits, without holding the thread, for the first of them to end. Returns
+# whether to call it again, as another compile may still be running.
 _compile_probe(x) = Base.inferencebarrier(x)
-_settle_compile_clock() = (precompile(_compile_probe, (Val{time_ns()},)); nothing)
+function _settle_compile_clock()
+    if _COMPILE_FLAG == 0
+        precompile(_compile_probe, (Val{time_ns()},))
+        return false
+    end
+    before = _compile_clock_ns()
+    compiling = filter!(_is_compiling, ccall(:jl_live_tasks, Any, ())::Vector{Any})
+    isempty(compiling) && return false
+    while _compile_clock_ns() == before && all(_is_compiling, compiling)
+        sleep(0.002)
+    end
+    return true
+end
+
+# Where a task's `reentrant_timing` byte is, whose lowest bit Julia sets while the
+# task infers or generates code; 0 before Julia 1.14, which does not need it, and
+# when the bytes before it are not where `julia_threads.h` has them. It follows
+# the task's thread (Int16) and threadpool (Int8), the first fields that `Task`
+# does not show. A task that never runs is given values to find there.
+function _compile_flag_offset()
+    VERSION >= v"1.14-" || return 0
+    last = fieldcount(Task)
+    type = fieldtype(Task, last)
+    hidden = Int(fieldoffset(Task, last)) +
+        (isbitstype(type) ? sizeof(type) : sizeof(Ptr{Cvoid}))
+    task = Task(() -> nothing)
+    byte(offset) = _task_byte(task, hidden + offset)
+    tid = 0x1234
+    ccall(:jl_set_task_tid, Cint, (Any, Cint), task, tid) == 1 || return 0
+    (byte(0) | UInt16(byte(1)) << 8) == htol(tid) || return 0
+    for pool in (Int8(-1), Int8(0))     # no pool, and the first
+        ccall(:jl_set_task_threadpoolid, Cint, (Any, Int8), task, pool) == 1 &&
+            byte(2) % Int8 == pool || return 0
+    end
+    return byte(3) == 0 ? hidden + 3 : 0
+end
+_task_byte(task::Task, offset::Int) = GC.@preserve task unsafe_load(
+    Ptr{UInt8}(pointer_from_objref(task)) + offset, :monotonic)
+const _COMPILE_FLAG = _compile_flag_offset()
+_is_compiling(task) = _task_byte(task::Task, _COMPILE_FLAG) & 0x01 == 0x01
 
 # Seconds since `clock`: elapsed, compiling, and `busy`, the elapsed seconds not
 # spent compiling, which is what a prewarm `timeout` limits. With `timeout`, a
 # compile that is still running, on another thread, does not count as `busy`.
 function _work_elapsed(clock, timeout::Real)
     spent = _work_elapsed(clock)
-    spent.busy < timeout && return spent
-    _settle_compile_clock()
-    _work_elapsed(clock)
+    while spent.busy >= timeout
+        again = _settle_compile_clock()
+        spent = _work_elapsed(clock)
+        again || break
+    end
+    return spent
 end
 function _work_elapsed(clock)
     wall = (time_ns() - clock.wall) / 1e9
