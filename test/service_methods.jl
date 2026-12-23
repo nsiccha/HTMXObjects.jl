@@ -48,7 +48,10 @@ using TestItemRunner
         keyword(x; by=1) = x * by
         listed(xs) = [string(x) for x in xs if x > 3]
         """
-    sites(source) = (m = Module(:Listed); Base.include_string(m, source, "src/listed.jl"); _methods_sites([m]))
+    # A build asks at top level, after the definitions; here they are newer than
+    # the running code.
+    sites(source) = (m = Module(:Listed); Base.include_string(m, source, "src/listed.jl");
+        Base.invokelatest(_methods_sites, [m]))
     old, new = sites(before), sites(after)
     names = _methods_names(old, new)
     code(sites, name) = only(s.shape for s in sites if s.name == name)
@@ -166,7 +169,13 @@ end
         readlines(service.trace)[before+1:end]
     end
     list = joinpath(package, "service_methods", "site.jl")
-    current = Ref(launch_service(launch; timeout=1800))
+    # An error shows a log's last lines; Julia prints a failed build's cause first.
+    current = Ref(try
+        launch_service(launch; timeout=1800)
+    catch err
+        err isa ServiceLaunchError && err.log !== nothing && println(stderr, read(err.log, String))
+        rethrow()
+    end)
     try
         @test current[].methods == (; compiled=0, renamed=0, skipped=0, rejected=0)
         @test !isfile(list)
@@ -175,7 +184,12 @@ end
             targets=Dict(:site => current[].origin), token, contract="listed/1")
         function replaced()
             receipt = replace_service!(front, :site; launch, timeout=300, launch_timeout=1800)
-            receipt.outcome === :replaced || error("$(receipt.failed_phase): $(receipt.error)")
+            if receipt.outcome !== :replaced
+                for log in filter(endswith(".log"), readdir(joinpath(root, "logs"); join=true))
+                    println(stderr, log, "\n", read(log, String))
+                end
+                error("$(receipt.failed_phase): $(receipt.error)")
+            end
             current[] = receipt.new
             receipt
         end

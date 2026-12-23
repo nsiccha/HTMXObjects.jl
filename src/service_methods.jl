@@ -241,19 +241,22 @@ function _methods_align(old, new)
     append!(pairs, edited)
 end
 
+function _methods_by_file(sites)
+    files = Dict{Tuple{String,String},Vector{_MethodSite}}()
+    for s in sites
+        push!(get!(() -> _MethodSite[], files, (s.mod, s.file)), s)
+    end
+    foreach(v -> sort!(v; by=_methods_order), values(files))
+    files
+end
+
 # (module, old name) => this build's name of the same closure, or `nothing` when
 # it is gone: its old name may belong to other code now.
 function _methods_names(old, new)
-    group(sites) = begin
-        files = Dict{Tuple{String,String},Vector{_MethodSite}}()
-        foreach(s -> push!(get!(() -> _MethodSite[], files, (s.mod, s.file)), s), sites)
-        foreach(v -> sort!(v; by=_methods_order), values(files))
-        files
-    end
     names = Dict{Tuple{String,String},Union{Nothing,String}}((s.mod, s.name) => nothing for s in old)
-    files = group(new)
-    for (key, before) in group(old)
-        after = get(files, key, nothing)
+    current = _methods_by_file(new)
+    for (key, before) in _methods_by_file(old)
+        after = get(current, key, nothing)
         after === nothing && continue
         for (i, j) in _methods_align([s.shape for s in before], [s.shape for s in after])
             names[(before[i].mod, before[i].name)] = after[j].name
