@@ -474,10 +474,9 @@ interactive threads, `false` (on HTTP.jl 2) and `:interactive` run each request
 on a task claimed from a shared queue by an interactive thread other than
 thread 1. That thread starts the task immediately: a thread held by a
 non-yielding request cannot claim another request while other threads answer.
-A route's background operation that starts on `:interactive` uses the same
-queue. Once started, a task stays on its thread, including after it yields.
-If every request thread is held, pending work waits until one can run; thread
-1 handles no requests. Give requests enough interactive threads.
+Once started, a request stays on its thread, including after it yields. If every
+request thread is held, pending work waits until one can run; thread 1 handles no
+requests. Give requests enough interactive threads.
 `:default` (`true`, or a process without interactive
 threads) is left to Julia's scheduler, because requests there share threads
 with computations that need not yield, and a pinned request would wait behind
@@ -489,10 +488,17 @@ and `:interactive` both handle requests one at a time on it; with none,
 `:interactive` cases. Julia 1.12 and later start one interactive thread by
 default, so `julia -t 8` is such a process.
 
-A route's background operation (see [`OperationPolicy`](@ref)) starts on the pool
-that handles its request, so with requests on `:interactive` pages keep answering
-while application compute saturates `:default`. A `@queued` route declares heavy
-computation and runs it on `:default` instead, through [`configure_job_queue!`](@ref).
+A route's background operation (see [`OperationPolicy`](@ref)) starts on a free
+`:default` thread other than thread 1, so several slow pages at once hold up
+neither each other's pollers nor other requests. While application compute holds
+all of those, it starts on a request thread, so pages keep answering; with two or
+more request threads, operations leave one of them free. With one interactive
+thread (`julia -t 8,1`, or plain `julia -t 8` from Julia 1.12) or none, an
+operation that finds no `:default` thread may start on thread 1 and hold every
+timer; it first waits for operations that hold the others. Work that a request
+does itself, like a `@direct` route's, still holds its request thread. A `@queued`
+route declares heavy computation and always runs it on `:default`, through
+[`configure_job_queue!`](@ref).
 
 **A route's first request compiles the route**, and Julia compiles without
 yielding the thread, before Julia 1.14 also under one lock. So that request is answered on a `:default` thread
@@ -928,11 +934,29 @@ end
 #   compiles, but at most for `_FIRST_HOLD_LIMIT`.
 # - It then runs on such a `:default` thread as well.
 #
-# Work is offered to those threads (`_offer_first`), each with a dispatcher
-# pinned to it. If there are several, bodies leave one of them free for answers.
-# When application compute holds them all, nothing claims the work, and after
-# `_FIRST_CLAIM_DELAY` it starts where a later run would, so pages still answer
-# while `:default` is saturated. While first work holds one of them, the rest
+# A route's LATER bodies are offered to the same threads (`_spawn_later`). A body
+# may compute for seconds without yielding, and on a request thread it holds every
+# request that started there: one still in its grace period cannot send its
+# poller, and as many bodies as request threads stop the whole server. So a body
+# goes to a request thread only when it finds no `:default` thread, which is how
+# pages still start while application compute saturates `:default`, and then
+#
+# - one request thread at least has no unfinished body, and requests start only on
+#   such threads, and
+# - a request thread takes a body only while no request that started there waits
+#   for its answer (`_answering`), or after `_LATER_ANSWER_LIMIT`.
+#
+# With one request thread or none, no thread can be kept free like that. There a
+# body starts on its request's pool, possibly on thread 1, once other work than
+# bodies holds the `:default` threads. While bodies hold them it waits: for as
+# long as they hold all of them, else for `_FIRST_CLAIM_LIMIT` at most.
+#
+# Work is offered to the `:default` threads through one queue; each has a
+# dispatcher pinned to it. If there are several, first bodies leave one of them
+# free for answers, and so do later ones that have request threads to go to
+# (`_offer!`). When other work holds them all, nothing claims the work, and after
+# `_FIRST_CLAIM_DELAY` an answer starts on its request's pool and a first body
+# goes where a later one would. While first work holds one of them, the rest
 # waits for its turn until `_FIRST_CLAIM_LIMIT` has passed outside compilation
 # (`_work_elapsed`): started elsewhere while Julia compiles, it would only wait
 # for the same lock, holding a request thread.
@@ -941,22 +965,129 @@ end
 # created by the submitting task, preserving its scoped values and logger.
 # Dispatchers belong to the process, not to an individual serve/terminate cycle.
 const _REQUEST_THREADS = Int[]
-const _REQUEST_QUEUE = Ref{Channel{Task}}()
 const _REQUEST_DISPATCHERS = Task[]
 
-# First work: a request's answer (`answers`) or a route's body. Whoever claims
-# it starts its task; `pool` is where it starts when no dispatcher does.
+# Work on offer: a first request's answer (`answers`), or a route's body, its
+# first or a `later` one. Whoever claims it starts its task; `pool` is its
+# request's. `overdue`: a request thread may take it although a request there
+# waits for its answer.
 struct _FirstStart
     task::Task
     pool::Symbol
     answers::Bool
+    later::Bool
     claimed::Threads.Atomic{Bool}
+    overdue::Threads.Atomic{Bool}
 end
-_FirstStart(task::Task, pool::Symbol, answers::Bool) =
-    _FirstStart(task, pool, answers, Threads.Atomic{Bool}(false))
+_FirstStart(task::Task, pool::Symbol, answers::Bool, later::Bool=false) =
+    _FirstStart(task, pool, answers, later, Threads.Atomic{Bool}(false),
+                Threads.Atomic{Bool}(false))
 _claim!(start::_FirstStart) = !Threads.atomic_xchg!(start.claimed, true)
 
-# The `:default` threads first work is offered to, as above.
+# What the request threads take from: requests in their order, and the bodies
+# that found no other thread. By thread, `answering` counts the requests that
+# started there and wait for their answer, and `hosted` has the bodies that
+# started there and have not ended, on `places` threads at most. `changed` guards
+# all of it.
+struct _RequestQueue
+    changed::Threads.Condition
+    requests::Vector{Task}
+    bodies::Vector{_FirstStart}
+    answering::Dict{Int,Int}
+    hosted::Dict{Int,Vector{Task}}
+    places::Int
+    open::Threads.Atomic{Bool}
+end
+_RequestQueue(places::Int) =
+    _RequestQueue(Threads.Condition(), Task[], _FirstStart[], Dict{Int,Int}(),
+                  Dict{Int,Vector{Task}}(), places, Threads.Atomic{Bool}(true))
+const _REQUEST_QUEUE = Ref{_RequestQueue}()
+
+# Change `queue` and wake every dispatcher that waits for it: a task unrelated to
+# requests may hold the thread of any one of them.
+function _change!(f, queue::_RequestQueue)
+    lock(queue.changed)
+    try
+        f(queue)
+        notify(queue.changed)
+    finally
+        unlock(queue.changed)
+    end
+    return nothing
+end
+Base.put!(queue::_RequestQueue, task::Task) =
+    _change!(q -> push!(q.requests, task), queue)
+Base.put!(queue::_RequestQueue, body::_FirstStart) =
+    _change!(q -> push!(q.bodies, body), queue)
+Base.close(queue::_RequestQueue) = _change!(q -> (q.open[] = false), queue)
+
+# The next request or claimed body for thread `tid`, once there is one; `nothing`
+# when the queue is closed and has neither.
+function _take_work!(queue::_RequestQueue, tid::Int)
+    lock(queue.changed)
+    try
+        while true
+            foreach(tasks -> filter!(!istaskdone, tasks), values(queue.hosted))
+            hosted = get!(() -> Task[], queue.hosted, tid)
+            isempty(hosted) && !isempty(queue.requests) && return popfirst!(queue.requests)
+            body = _take_body!(queue, tid, hosted)
+            body === nothing || return body
+            queue.open[] || return nothing
+            wait(queue.changed)
+        end
+    finally
+        unlock(queue.changed)
+    end
+end
+
+function _take_body!(queue::_RequestQueue, tid::Int, hosted::Vector{Task})
+    filter!(body -> !body.claimed[], queue.bodies)
+    isempty(queue.bodies) && return nothing
+    isempty(hosted) && count(!isempty, values(queue.hosted)) >= queue.places &&
+        return nothing
+    answering = get(queue.answering, tid, 0) > 0
+    i = findfirst(body -> (!answering || body.overdue[]) && _claim!(body), queue.bodies)
+    i === nothing && return nothing
+    body = popat!(queue.bodies, i)
+    push!(hosted, body.task)
+    return body
+end
+
+# Handle a request with `f()` and count it as waiting for its answer on this
+# thread meanwhile, or until it starts a stream (`_answered!`).
+struct _RequestAnswer
+    queue::_RequestQueue
+    tid::Int
+    waiting::Threads.Atomic{Bool}
+end
+function _answering(f)
+    # With fewer request threads no body looks at the count.
+    (length(_REQUEST_THREADS) > 1 && Threads.threadpool() === :interactive) || return f()
+    queue, tid = _REQUEST_QUEUE[], Threads.threadid()
+    lock(() -> (queue.answering[tid] = get(queue.answering, tid, 0) + 1), queue.changed)
+    answer = _RequestAnswer(queue, tid, Threads.Atomic{Bool}(true))
+    try
+        return task_local_storage(f, :htmxo_request_answer, answer)
+    finally
+        _answered!(answer)
+    end
+end
+_answered!() = _answered!(get(task_local_storage(), :htmxo_request_answer, nothing))
+_answered!(::Nothing) = nothing
+function _answered!(answer::_RequestAnswer)
+    Threads.atomic_xchg!(answer.waiting, false) || return nothing
+    queue = answer.queue
+    lock(queue.changed)
+    try
+        left = queue.answering[answer.tid] -= 1
+        left == 0 && !isempty(queue.bodies) && notify(queue.changed)
+    finally
+        unlock(queue.changed)
+    end
+    return nothing
+end
+
+# The `:default` threads bodies and first answers are offered to, as above.
 const _FIRST_THREADS = Int[]
 const _FIRST_QUEUE = Ref{Channel{_FirstStart}}()
 const _FIRST_DISPATCHERS = Task[]
@@ -964,11 +1095,20 @@ const _FIRST_CLAIM_DELAY = Ref(0.1)     # seconds, like the two below
 const _FIRST_CLAIM_LIMIT = Ref(10.0)
 const _FIRST_HOLD_LIMIT = Ref(2.0)
 # How many of those threads run first work that has not yielded yet, how many
-# of the places for bodies are taken (`_offer!`), and how many first requests
-# have not rendered their poller or answer yet.
+# places bodies take (`_offer!`), and how many first requests have not rendered
+# their poller or answer yet.
 const _FIRST_HOLDING = Threads.Atomic{Int}(0)
 const _FIRST_BODIES = Threads.Atomic{Int}(0)
 const _FIRST_ANSWERING = Threads.Atomic{Int}(0)
+# How many of them run a later body that has not yielded yet, and the bodies that
+# have yielded there and not ended: those may hold a thread again.
+const _LATER_HOLDING = Threads.Atomic{Int}(0)
+const _YIELDED_BODIES = Task[]
+const _YIELDED_LOCK = ReentrantLock()
+# Seconds until a later body is offered to the request threads too, and until it
+# no longer waits for the requests that wait for their answer there.
+const _LATER_CLAIM_DELAY = Ref(0.02)
+const _LATER_ANSWER_LIMIT = Ref(1.0)
 
 function _pin_request_task!(task::Task, tid::Int, pool::Symbol=:interactive)
     task.sticky = true
@@ -978,11 +1118,14 @@ function _pin_request_task!(task::Task, tid::Int, pool::Symbol=:interactive)
     return task
 end
 
-function _dispatch_requests(queue::Channel{Task}, tid::Int)
-    for task in queue
-        _pin_request_task!(task, tid)
+function _dispatch_requests(queue::_RequestQueue, tid::Int)
+    while true
+        work = _take_work!(queue, tid)
+        work === nothing && break
         # Unlike schedule(task), yield(task) begins it on THIS thread before
         # the scheduler can run another task. Never claim a batch in advance.
+        task = work isa _FirstStart ? work.task : work
+        _pin_request_task!(task, tid)
         yield(task)
         # The handoff requeues this dispatcher ahead of a request that
         # yields. Give ready tasks a turn before claiming the next request,
@@ -992,21 +1135,26 @@ function _dispatch_requests(queue::Channel{Task}, tid::Int)
     return nothing
 end
 
-# Starts the first work it claims on the thread this dispatcher is pinned to,
+# Starts the work it claims on the thread this dispatcher is pinned to,
 # one at a time as above. Without interactive threads thread 1 is one of
 # `:default`'s, so the task stays on this thread: resumed on thread 1, its next
 # compile would stop the timers there. An answer leaves it once it has compiled
 # its poller (`_rehearse_poller`), so that its operation can start here.
 function _dispatch_first(queue::Channel{_FirstStart}, tid::Int)
     for start in queue
-        _claim!(start) || continue
+        if !_claim!(start)     # started elsewhere
+            _leave_place!(start)
+            continue
+        end
         Threads.threadpool(1) === :default &&
             _pin_request_task!(start.task, tid, :default)
-        Threads.atomic_add!(_FIRST_HOLDING, 1)
+        holding = start.later ? _LATER_HOLDING : _FIRST_HOLDING
+        Threads.atomic_add!(holding, 1)
         try
             yield(start.task)
         finally
-            Threads.atomic_sub!(_FIRST_HOLDING, 1)
+            start.answers || _yielded!(start.task)
+            Threads.atomic_sub!(holding, 1)
             _leave_place!(start)
         end
         yield()
@@ -1014,18 +1162,30 @@ function _dispatch_first(queue::Channel{_FirstStart}, tid::Int)
     return nothing
 end
 
+_yielded!(task::Task) = lock(_YIELDED_LOCK) do
+    filter!(!istaskdone, _YIELDED_BODIES)
+    istaskdone(task) || push!(_YIELDED_BODIES, task)
+    nothing
+end
+_bodies_unfinished() =
+    lock(() -> !isempty(filter!(!istaskdone, _YIELDED_BODIES)), _YIELDED_LOCK)
+
 function _init_request_threads!()
     _init_dispatchers!(_dispatch_requests, :interactive, _REQUEST_QUEUE,
-                       _REQUEST_THREADS, _REQUEST_DISPATCHERS)
+                       _REQUEST_THREADS, _REQUEST_DISPATCHERS) do tids
+        _RequestQueue(length(tids) - 1)
+    end
     _init_dispatchers!(_dispatch_first, :default, _FIRST_QUEUE,
-                       _FIRST_THREADS, _FIRST_DISPATCHERS)
+                       _FIRST_THREADS, _FIRST_DISPATCHERS) do _
+        Channel{_FirstStart}(Inf)
+    end
 end
 
 # One dispatcher on each of `pool`'s threads except thread 1, all taking from
-# one new queue; none, and no queue, when `pool` has no other thread. A process
-# that writes a package image serves nothing and gets none either.
-function _init_dispatchers!(dispatch, pool::Symbol, queue_ref::Ref{Channel{T}},
-        tids::Vector{Int}, dispatchers::Vector{Task}) where {T}
+# one new queue, `new_queue(tids)`; none, and no queue, when `pool` has no other
+# thread. A process that writes a package image serves nothing and gets none either.
+function _init_dispatchers!(new_queue, dispatch, pool::Symbol, queue_ref::Ref,
+        tids::Vector{Int}, dispatchers::Vector{Task})
     isassigned(queue_ref) && close(queue_ref[])
     empty!(tids)
     empty!(dispatchers)
@@ -1033,9 +1193,9 @@ function _init_dispatchers!(dispatch, pool::Symbol, queue_ref::Ref{Channel{T}},
     pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
     append!(tids, (tid for tid in 2:pools if Threads.threadpool(tid) === pool))
     isempty(tids) && return nothing
-    # A buffered Channel wakes all waiting takers on put!: an unrelated task
-    # holding one dispatcher's thread cannot strand the notification there.
-    queue = queue_ref[] = Channel{T}(Inf)
+    # Both queues wake all waiting takers on put!: an unrelated task holding one
+    # dispatcher's thread cannot strand the notification there.
+    queue = queue_ref[] = new_queue(tids)
     for tid in tids
         dispatcher = _pin_request_task!(Task(() -> dispatch(queue, tid)), tid, pool)
         push!(dispatchers, dispatcher)
@@ -1058,13 +1218,79 @@ function _spawn_placed(f, ::Val{:interactive})
     return task
 end
 
-# `f()` as first work of a request on `pool`, not on offer yet.
-function _first_start(f, pool::Symbol; answers::Bool=false)
+# `f()` as first work of a request on `pool`, or as a `later` body, not on offer
+# yet.
+function _first_start(f, pool::Symbol; answers::Bool=false, later::Bool=false)
     task = Task(f)
     task.sticky = false
+    # An in-process `dispatch` from there belongs to the same request.
+    task.storage = IdDict{Any,Any}(:htmxo_request_pool => pool)
     Threads._spawn_set_thrpool(task, :default)
-    return _FirstStart(task, pool, answers)
+    return _FirstStart(task, pool, answers, later)
 end
+
+# Start `f()`, a later body of a request on `pool`, as above; without threads for
+# bodies, as any other work.
+function _spawn_later(f, pool::Symbol)
+    isempty(_FIRST_THREADS) && return _spawn_placed(f, pool)
+    start = _first_start(f, pool; later=true)
+    _follow(_UntypedCall(_follow_later, (start, _offer!(start))), pool)
+    return start.task
+end
+
+# Whether bodies of requests on `pool` may use request threads and leave one free.
+_spares_request_thread(pool::Symbol) =
+    pool === :interactive && length(_REQUEST_THREADS) > 1
+
+# Offer a body to the request threads too, or start it on its own pool, when no
+# `:default` thread takes it. It stays on offer to those meanwhile.
+function _follow_later(start::_FirstStart, offered::Bool)
+    since = time()
+    if _spares_request_thread(start.pool)
+        sleep(_LATER_CLAIM_DELAY[])
+        start.claimed[] && return nothing
+        queue = _REQUEST_QUEUE[]
+        put!(queue, start)
+        while !start.claimed[]
+            sleep(0.05)
+            offered || (offered = _offer!(start))
+            if !start.overdue[] && time() - since >= _LATER_ANSWER_LIMIT[]
+                start.overdue[] = true
+                _change!(identity, queue)
+            end
+        end
+        # Its end may free the thread for requests, and others for bodies.
+        hosted = lock(() -> any(tasks -> start.task in tasks, values(queue.hosted)),
+                      queue.changed)
+        try
+            hosted && wait(start.task)
+        catch
+            # Its failure is for whoever reads the operation.
+        end
+        return _change!(identity, queue)
+    end
+    sleep(_FIRST_CLAIM_DELAY[])
+    while !start.claimed[]
+        if !offered && (offered = _offer!(start))
+            sleep(_LATER_CLAIM_DELAY[])
+            continue
+        end
+        holding = _FIRST_HOLDING[] + _LATER_HOLDING[]
+        if holding >= length(_FIRST_THREADS) ||
+                (holding > 0 || _bodies_unfinished()) &&
+                time() - since < _FIRST_CLAIM_LIMIT[]
+            sleep(0.02)
+        else
+            _claim!(start) && _start_placed(start.task, start.pool)
+        end
+    end
+    return nothing
+end
+
+# Run `follow()`, which follows an offer, on `pool`.
+_follow(follow, pool::Symbol) =
+    errormonitor(pool === :interactive ? Threads.@spawn(:interactive, follow()) :
+                                         Threads.@spawn(:default, follow()))
 
 # Start `f()` as first work of a request on `pool`; without threads for it, as
 # any other work.
@@ -1076,23 +1302,28 @@ _spawn_first(f, pool::Symbol) = isempty(_FIRST_THREADS) ?
 # answered before that.
 function _offer_first(start::_FirstStart; answers_first::Bool=false)
     offered = !(answers_first && _FIRST_ANSWERING[] > 0) && _offer!(start)
-    offer = _UntypedCall(_follow_offer, (start, offered))
-    errormonitor(start.pool === :interactive ? Threads.@spawn(:interactive, offer()) :
-                                               Threads.@spawn(:default, offer()))
+    _follow(_UntypedCall(_follow_offer, (start, offered)), start.pool)
     return start.task
 end
 
 # Put `start` on offer; `false` when it is a body and the places for bodies are
-# taken: all the threads but one, or the only one. A body leaves its place when
-# it first yields, or when it starts elsewhere.
+# taken: all the threads but one, or the only one. A later body that has no request
+# thread to go to may take the last one too, and so may any later body while no
+# first work is around. A body leaves its place when it first yields, or when a
+# dispatcher finds that it started elsewhere.
 function _offer!(start::_FirstStart)
-    if !start.answers &&
-            Threads.atomic_add!(_FIRST_BODIES, 1) >= max(1, length(_FIRST_THREADS) - 1)
-        Threads.atomic_sub!(_FIRST_BODIES, 1)
-        return false
-    end
+    start.answers || _take_place!(start) || return false
     put!(_FIRST_QUEUE[], start)
     return true
+end
+function _take_place!(start::_FirstStart)
+    threads = length(_FIRST_THREADS)
+    all = start.later && (!_spares_request_thread(start.pool) ||
+                          _FIRST_HOLDING[] == _FIRST_ANSWERING[] == 0)
+    Threads.atomic_add!(_FIRST_BODIES, 1) < (all ? threads : max(1, threads - 1)) &&
+        return true
+    Threads.atomic_sub!(_FIRST_BODIES, 1)
+    return false
 end
 _leave_place!(start::_FirstStart) =
     (start.answers || Threads.atomic_sub!(_FIRST_BODIES, 1); nothing)
@@ -1104,21 +1335,23 @@ function _follow_offer(start::_FirstStart, offered::Bool)
             sleep(0.005)
         end
     end
-    offered = _await_claim(start, offered)
+    _await_claim(start, offered)
     _claim!(start) || return nothing
-    offered && _leave_place!(start)
-    _start_placed(start.task, start.pool)
-    return nothing
+    start.answers && return _start_placed(start.task, start.pool)
+    # What is still on offer is the claimed `start`, so offer the task anew.
+    later = _FirstStart(start.task, start.pool, false, true)
+    return _follow_later(later, _offer!(later))
 end
 
-# Wait until `start` is claimed or should start on its own pool, offering it as
-# soon as it can be. Returns whether it was offered.
+# Wait until `start` is claimed or should start elsewhere, offering it as soon as
+# it can be.
 function _await_claim(start::_FirstStart, offered::Bool)
-    clock = _work_clock()
+    clock, since = _work_clock(), time()
     while !start.claimed[]
         offered || (offered = _offer!(start))
         sleep(offered ? _FIRST_CLAIM_DELAY[] : 0.01)
-        start.claimed[] || offered && _FIRST_HOLDING[] == 0 && break
+        start.claimed[] || _FIRST_HOLDING[] == 0 &&
+            (offered || time() - since >= _FIRST_CLAIM_DELAY[]) && break
         overdue() = !start.claimed[] && _work_elapsed(clock).busy >= _FIRST_CLAIM_LIMIT[]
         overdue() || continue
         # One at a time: the settled clock answers all that wait.
@@ -1127,7 +1360,7 @@ function _await_claim(start::_FirstStart, offered::Bool)
         end
         again || overdue() && break
     end
-    return offered
+    return nothing
 end
 
 # `_settle_compile_clock` on a thread for first work, so that no request thread
@@ -1194,8 +1427,10 @@ function _start_placed(task::Task, pool::Symbol)
 end
 
 # Compiled into this package's image: they run while a route compiles.
+precompile(_dispatch_requests, (_RequestQueue, Int))
 precompile(_dispatch_first, (Channel{_FirstStart}, Int))
 precompile(_follow_offer, (_FirstStart, Bool))
+precompile(_follow_later, (_FirstStart, Bool))
 precompile(_await_claim, (_FirstStart, Bool))
 precompile(_settle_compile_clock_elsewhere, ())
 precompile(_start_placed, (Task, Symbol))
@@ -1217,7 +1452,7 @@ function (handler::_PoolStreamHandler)(stream)
     pool = handler.pool
     pool === nothing && return handler.handle(stream)
     try
-        wait(_spawn_placed(() -> handler.handle(stream), pool))
+        wait(_spawn_placed(() -> _answering(() -> handler.handle(stream)), pool))
     catch err
         err isa TaskFailedException && throw(err.task.exception)
         rethrow()
@@ -11805,16 +12040,16 @@ and SSE route lambdas, [`record!`](@ref)'s static export (it forces
 `:blocking`), and routes marked `@direct` — the per-route opt-out for a
 fragment that must answer inline on the request's own task.
 
-A background operation starts on the threadpool of the request that started it:
-`:interactive` under HTTP.jl 2 or `serve(; parallel=:interactive)`, so a page keeps
-answering while application compute saturates `:default`. Mark heavy computation
-`@queued`: it runs on `:default`, admitted through [`configure_job_queue!`](@ref),
+A background operation starts on a free `:default` thread. While application
+compute saturates `:default`, it starts on the threadpool of its request instead
+(`:interactive` under HTTP.jl 2 or `serve(; parallel=:interactive)`), so a page
+keeps answering ([`serve`](@ref) has the details). Mark heavy computation
+`@queued`: it always runs on `:default`, admitted through [`configure_job_queue!`](@ref),
 whatever the transport — polled, page-load, preload, or inline (`@direct`,
 non-HTMX, `:blocking`), where the request waits for it. Only `@queued` work is
 queued. Work a route body spawns itself (`Threads.@threads`) runs where it spawns
-it. A route's first background operation in the process also compiles its body. It
-starts on a free `:default` thread other than thread 1 when there is one, and for
-a request `serve` received once that request's poller is compiled ([`serve`](@ref)).
+it. A route's first background operation in the process also compiles its body. For
+a request `serve` received, it starts once that request's poller is compiled.
 
 You never have to write `OperationPolicy` to get non-blocking long routes —
 `route!(app)` alone already does. Reach for it to tune (`grace_period`,
@@ -13406,6 +13641,7 @@ function _register_websocket_handler(path, handler)
                 return HTTP.Response(403, ["Content-Type" => "text/plain; charset=utf-8"],
                     "websocket origin rejected")
         end
+        _answered!()
         try
             HTTP.WebSockets.upgrade(ws -> _run_websocket(handler, ws, req), stream;
                 check_origin)
@@ -13840,6 +14076,7 @@ function _serve_sse(req::HTTP.Request, body; error_obj=nothing)
     _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
     _stamp_stream_head!(stream, req)
     HTTP.startwrite(stream)
+    _answered!()
     sse = SSEStream(stream, req; coding)
     heartbeat = _start_sse_heartbeat(sse)
     try
@@ -18232,10 +18469,10 @@ const _fresh_operation_root_impl = Ref{Any}(() -> nothing)
 
 _fresh_operation_root() = _fresh_operation_root_impl[]()
 
-# Where a route's background work starts. An ordinary route's operation stays
-# on the pool of the request that started it — `:interactive` under HTTP.jl 2
-# or `serve(; parallel=:interactive)` — so a page answers while application
-# compute saturates `:default`. A `@queued` route declares heavy computation:
+# Where a route's background work starts. An ordinary route's operation takes a
+# free `:default` thread; while application compute saturates `:default`, it
+# starts on the pool of its request (`pool`), so that a page answers then too
+# (`_spawn_later`). A `@queued` route declares heavy computation:
 # DynamicObjects' `@queued` marker admits each of its computations through the
 # job queue (`configure_job_queue!`), on `:default` (`tracker` names the
 # requesting ledger, which records the job).
@@ -18273,8 +18510,11 @@ mutable struct _FirstRun
 end
 _FirstRun() = _FirstRun(ReentrantLock(), false, nothing)
 
-# The pool of the calling task; a foreign thread counts as `:default`.
-_request_pool() = Threads.threadpool() === :interactive ? :interactive : :default
+# The pool of the request the calling task works for: the task's own, unless it is
+# an operation (`_first_start`). A foreign thread counts as `:default`.
+_request_pool() = get(task_local_storage(), :htmxo_request_pool) do
+    Threads.threadpool() === :interactive ? :interactive : :default
+end::Symbol
 # The pool of the task `req` arrived on, wherever it is answered (`_answer_first`).
 _request_pool(req::HTTP.Request) =
     get(_request_pool, req.context, :htmxo_request_pool)::Symbol
@@ -18374,11 +18614,11 @@ _operation_start_queued(start::_OperationStart) = start.tracker !== nothing
 # The `fetch` selector for a background compute started at `start`. A queued
 # start passes `identity`: the route property's declared executor (its
 # `@queued` marker) then admits the compute through the job queue. Any other
-# starts at once on its pool, through a `_PoolExecutor`.
+# starts as `_spawn_operation` places it, through a `_PoolExecutor`.
 _operation_background_fetch(start) =
     _operation_start_queued(start) ? identity : _pool_fetch(start.pool, start.first)
 
-# Starts a memoized compute on `pool`. Every pool shares this one executor
+# Starts a memoized compute for a request on `pool`. Every pool shares this executor
 # type, so the DynamicObjects types a compute flows through
 # (`Deferred{_PoolExecutor}`, the `Pending` carrying it) do not depend on the
 # server's thread topology: a single-threaded PrecompileTools workload, whose
@@ -18410,15 +18650,19 @@ _pool_fetch(pool::Symbol, first=nothing) =
 # and report flag a worker-bound body renders under (`carry_to_worker!` in
 # `__init__`).
 
-# Every background start goes through here: a memoized compute (through
-# `_PoolExecutor`), a fresh invocation, and a preload. The task inherits the
-# request contexts of the answer that starts it, so what a route body renders
-# there is for the same reader (`private`) in the same language (`page_lang`).
-# On `:interactive` it stays off thread 1, as requests do (`_spawn_placed`).
-# `first` is the route's first run, if this is it.
+# Every body that runs in the background starts here: a memoized compute (through
+# `_PoolExecutor`) or a fresh invocation. The task inherits the request contexts
+# of the answer that starts it, so what a route body renders there is for the same
+# reader (`private`) in the same language (`page_lang`). It is offered to the
+# threads for bodies (`_spawn_later`); `first` is the route's first run, if this
+# is it (`_spawn_first`).
 _spawn_operation(f, pool::Symbol, first=nothing) = first === nothing ?
-    _spawn_placed(_traced_operation(f), pool) :
+    _spawn_later(_traced_operation(f), pool) :
     _spawn_first(_traced_operation(f), pool, first)
+
+# A task that only starts an operation, or waits for its turn, computes nothing
+# itself: it runs on the request's pool.
+_spawn_starter(f, pool::Symbol) = _spawn_placed(_traced_operation(f), pool)
 
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
@@ -18436,7 +18680,7 @@ function _start_fresh_operation(compute, parent_progress,
     # this task waits for its turn and its value. What it enqueues is this
     # operation's, keyed in the ledger by the operation itself.
     op = Ref{Any}(nothing)
-    task = _spawn_operation(_request_pool()) do
+    task = _spawn_starter(_request_pool()) do
         _route_queue_scope(run, start.tracker, () -> _runtime_handle_key(op[]), true)
     end
     op[] = _FreshOperation(task, root)
@@ -19469,7 +19713,7 @@ function _start_preload(descriptor, target, name, verb_inst, idx_vals, kw_pairs,
     fetch = _operation_background_fetch(start)
     # The starter only kicks the computation off, so it stays on the request's
     # pool; `start` places the computation itself.
-    task = _spawn_operation(_request_pool()) do
+    task = _spawn_starter(_request_pool()) do
         Base.invokelatest(_execute_materialization,
             target, name, verb_inst, idx_vals, kw_pairs;
             fetch, start, declared_fresh)
@@ -23409,11 +23653,12 @@ How a declaration becomes a route:
 - `@direct` (alongside the verb marker, e.g. `@fresh @direct @get rows()`) pins a
   route to direct transport: it always answers inline on the request's own task.
 - `@queued` (e.g. `@queued @get results(id::String)`) declares heavy computation.
-  An ordinary route's background operation starts on the pool of the request that
-  started it; a `@queued` route's computation runs on `:default` instead, admitted
-  through [`configure_job_queue!`](@ref), however the request is answered (a
-  blocking or `@direct` request waits for it). It is an `ArgumentError` on a `@ws`
-  or `@sse` route, whose body runs on its connection's task.
+  An ordinary route's background operation starts on a free `:default` thread, or
+  on its request's pool when there is none; a `@queued` route's computation always
+  runs on `:default`, admitted through [`configure_job_queue!`](@ref), however the
+  request is answered (a blocking or `@direct` request waits for it). It is an
+  `ArgumentError` on a `@ws` or `@sse` route, whose body runs on its connection's
+  task.
 - The `:index` property (with empty prefix) maps to `GET /`
 
 Keywords:

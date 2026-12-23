@@ -927,8 +927,7 @@ end
 # property it marks, route properties included, so each memoized or fresh
 # computation of one is admitted there, on `:default`, whoever starts it.
 # `configure_job_queue!` forwards `max_running` to it. Ordinary (unmarked)
-# operations never queue; they start on their request's pool (`_spawn_first` says
-# where a route's first one does).
+# operations never queue; `_spawn_operation` says where they start.
 #
 # What HTMXObjects adds is request-aware:
 #
@@ -980,7 +979,8 @@ it is every computation, from any caller — a route, another property's body, a
 *Queued properties* in the API docs). A queued computation that blocks on
 another queued computation — itself, or any task it spawned — gives its slot
 back for the rest of its run, so the cap counts heavy work rather than the jobs
-waiting on it. Ordinary operations start at once on their request's pool.
+waiting on it. Ordinary operations never wait in this queue ([`serve`](@ref) says
+where they start).
 
 A route's queued computation nobody has started, joined or polled for
 `abandon_after` seconds (default 60) is abandoned instead of run — its page is

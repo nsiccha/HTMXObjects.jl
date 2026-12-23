@@ -271,6 +271,7 @@ function _start_kept_response!(s::_KeptStream)
         _sse_http1() && HTTP.setheader(stream, "Connection" => "close")
         _stamp_stream_head!(stream, s.request)
         HTTP.startwrite(stream)
+        _answered!()
         s.writer = SSEStream(stream, s.request; coding)
         true
     catch err

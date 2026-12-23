@@ -1,11 +1,11 @@
 using TestItemRunner
 
-# A route's background operation starts on the pool of the request that
-# started it, so a request served on `:interactive` (HTTP.jl 2, or
-# `serve(; parallel=:interactive)`) still gets its answer while application
-# compute saturates every `:default` thread. `@queued` declares heavy
-# computation: it runs on `:default`, admitted through the job queue, however
-# the request is answered.
+# A route's background operation starts on a free `:default` thread. While
+# application compute saturates them all, it starts on the pool of its request,
+# so a request served on `:interactive` (HTTP.jl 2, or
+# `serve(; parallel=:interactive)`) still gets its answer. `@queued` declares
+# heavy computation: it always runs on `:default`, admitted through the job
+# queue, however the request is answered.
 @testmodule OperationPoolFixtures begin
     using HTMXObjects
     import HTMXObjects: h
@@ -83,7 +83,7 @@ using TestItemRunner
     end
 end
 
-@testitem "operations start on their request's pool; @queued computations on :default" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:unit, :semantic] begin
+@testitem "operations start on a free :default thread, @queued computations always on :default" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects, HTTP, Treebars
     import HTMXObjects: _clear_operation_polls!
 
@@ -95,13 +95,17 @@ end
         HTMXObjects._route_ran!((PoolApp, name, HTMXObjects.Verb{verb}))
     end
 
-    request_pool, bodies = on_request_pool() do
+    # However busy this process is, no operation goes elsewhere meanwhile.
+    delays = (HTMXObjects._LATER_CLAIM_DELAY, HTMXObjects._FIRST_CLAIM_DELAY)
+    usual = getindex.(delays)
+    foreach(delay -> delay[] = 60.0, delays)
+    bodies = last(on_request_pool() do
         Dict(:plain_read1 => body_text(hx_get("/plain_read?n=1")),
              :plain_fresh1 => body_text(hx_get("/plain_fresh?n=1")),
              :plain_post1 => body_text(hx_post("/plain_post", "n=1")),
              :heavy_read1 => body_text(hx_get("/heavy_read?n=1")),
              :heavy_fresh1 => body_text(hx_get("/heavy_fresh?n=1")))
-    end
+    end)
     preload = last(on_request_pool() do
         dispatch(:GET, "/plain_preload?n=1";
                  headers=["HX-Request" => "true", "HX-Preloaded" => "true"])
@@ -113,12 +117,12 @@ end
     for key in (keys(bodies)..., :plain_preload1)
         @test timedwait(() -> pool_started(key), 10.0; pollint=0.01) === :ok
     end
-    # Ordinary operations — memoized, fresh, a mutation, a preload — run where
-    # their request runs, once their route has run before.
-    @test pool_of(:plain_read1) === request_pool
-    @test pool_of(:plain_fresh1) === request_pool
-    @test pool_of(:plain_post1) === request_pool
-    @test pool_of(:plain_preload1) === request_pool
+    foreach((delay, seconds) -> delay[] = seconds, delays, usual)
+    # Ordinary operations: memoized, fresh, a mutation, a preload.
+    @test pool_of(:plain_read1) === :default
+    @test pool_of(:plain_fresh1) === :default
+    @test pool_of(:plain_post1) === :default
+    @test pool_of(:plain_preload1) === :default
     # Heavy ones run on `:default`, memoized or fresh.
     @test pool_of(:heavy_read1) === :default
     @test pool_of(:heavy_fresh1) === :default
@@ -170,11 +174,6 @@ end
         pool_release!(key)
         @test contains(repr("text/html", fetch(handle)), "pool:$(key)")
     end
-    # Each compute still runs on the pool it was started for (`:interactive`
-    # is `:default` in a process without interactive threads).
-    @test pool_of(:plain_read31) === :default
-    @test pool_of(:plain_read32) ===
-        (Threads.nthreads(:interactive) > 0 ? :interactive : :default)
 end
 
 @testitem "an ordinary operation starts while app compute saturates :default" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:unit, :semantic] begin

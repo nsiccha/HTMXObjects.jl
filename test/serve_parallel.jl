@@ -185,7 +185,7 @@ them on thread 1.
         @test results["first_handler"][1] in 5:7
         @test results["handlers_interactive"] == [2, 3, 4]
         @test results["handlers_false"] == [2, 3, 4]
-        @test !isempty(results["operations"]) && issubset(results["operations"], [2, 3, 4])
+        @test !isempty(results["operations"]) && issubset(results["operations"], 2:7)
         @test results["thread1_block"][1] >= 1.0
         @test results["placed_delay"][1] < 0.5
         @test length(results["placed_threads"]) == 4 && 1 ∉ results["placed_threads"]
@@ -223,9 +223,9 @@ its own process.
     @assert timedwait(() -> istaskfailed(failed), 30) === :ok
     @assert fetch(H._spawn_first(() -> :alive, pool)) === :alive
 
-    # Through a route: a run that failed leaves the next one a first run; once
-    # one has ended, operations start on the request's pool. Treebars is not
-    # loaded, so a request answers its operation's own result.
+    # Through a route: a run that failed leaves the next one a first run. Later
+    # ones start on a free thread too. Treebars is not loaded, so a request
+    # answers its operation's own result.
     const FAIL = Ref(true)
     @htmx struct FirstRunApp
         @fresh @get placed() = begin
@@ -246,7 +246,8 @@ its own process.
     tid = parse(Int, ask())
     @assert isempty(free) ? tid == 1 : tid in free
     @assert ran()
-    @assert Threads.threadpool(parse(Int, ask())) === pool
+    tid = parse(Int, ask())
+    @assert isempty(free) ? tid == 1 : tid in free
 
     # Application compute holds every one of those threads: the operation
     # starts on its request's pool, before any of them is free again.
@@ -261,6 +262,32 @@ its own process.
         stop[] = true
         foreach(wait, holders)
         @assert started === :ok && fetch(late) ∉ free
+
+        # So does a later body. While another body is unfinished it waits for
+        # that one instead, `limit` seconds at most: a body that has yielded
+        # may hold a thread again. Returns whether `late` did as expected.
+        function later_body(; paused::Bool, limit::Float64, starts::Bool)
+            H._FIRST_CLAIM_LIMIT[] = limit
+            stop[] = false
+            held[] = 0
+            wake = Base.Event()
+            body = paused ? H._spawn_later(() -> wait(wake), pool) : nothing
+            paused && @assert timedwait(H._bodies_unfinished, 30) === :ok
+            tasks = [schedule(H._pin_request_task!(Task(hold), t, :default)) for t in free]
+            @assert timedwait(() -> held[] == length(free), 30) === :ok
+            later = H._spawn_later(Threads.threadid, pool)
+            expected = starts ? timedwait(() -> istaskdone(later), 30) === :ok :
+                                (sleep(0.5); !istaskstarted(later))
+            stop[] = true
+            notify(wake)
+            foreach(wait, tasks)
+            body === nothing || wait(body)
+            expected && (fetch(later) in free) == !starts
+        end
+        @assert later_body(; paused=false, limit=60.0, starts=true)
+        @assert later_body(; paused=true, limit=60.0, starts=false)
+        @assert later_body(; paused=true, limit=0.5, starts=true)
+        H._FIRST_CLAIM_LIMIT[] = 10.0
     end
 
     # Bodies that hold their threads, as compiling does, leave one to answers.
@@ -357,11 +384,11 @@ needs, and it does so off the request threads (snag cold-route-body-09f5f874).
     @assert !isready(LOG)
 
     # The route has run, for whoever has seen its result, although the task of
-    # that operation has not ended: its next one neither waits nor moves.
+    # that operation has not ended: its next one waits for no poller.
     @assert H._route_ran((HeldApp, :slow, H.Verb{:GET}))
     ask("/slow")
     (kind, tid) = take!(LOG)
-    @assert kind === :body && Threads.threadpool(tid) === :interactive && !isready(LOG)
+    @assert kind === :body && tid in H._FIRST_THREADS && !isready(LOG)
     notify(SETTLE)
 
     # A rehearsal that fails holds nothing back.
@@ -400,6 +427,138 @@ needs, and it does so off the request threads (snag cold-route-body-09f5f874).
         run(pipeline(cmd; stdout, stderr); wait=false)
     end
     @test all(success, children)
+end
+
+"""
+Several slow pages at once, each with a body that holds its thread. Every client
+gets its poller while all the bodies still run, and another page answers: the
+bodies end only after that. A body used to start on a request thread, where it
+held the requests that had started there; as many bodies as request threads
+stopped the server (snag second-concurren-3c7d294f). `/busy` is application
+compute on every `:default` thread, the reason why a body may use a request
+thread at all.
+"""
+@testitem "slow pages at once each get their poller, and others are answered" tags=[:integration, :server] begin
+    using HTTP
+    code = raw"""
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: h
+    const H = HTMXObjects
+    const RELEASE, IDLE = Threads.Atomic{Bool}(true), Threads.Atomic{Bool}(true)
+    const HOLDING, BUSY = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
+    function hold(count, release)
+        Threads.atomic_add!(count, 1)
+        until = time() + 120
+        while !release[] && time() < until
+            Libc.systemsleep(0.002)      # holds the thread, not a CPU
+            GC.safepoint()
+        end
+        Threads.atomic_sub!(count, 1)
+        release[]
+    end
+    text(x) = HTTP.Response(200, string(x))
+    @htmx struct SlowPagesApp
+        # `pause`: the body yields first, as one that logs a line does.
+        @fresh @get slow(; n::Int, pause::Float64=0.0) = begin
+            pause > 0 && sleep(pause)
+            tid = Threads.threadid()
+            h.p("computed $n on thread $tid: $(hold(HOLDING, RELEASE) ? "released" : "gave up")")
+        end
+        @fresh @direct @get state() = text("$(HOLDING[]) $(BUSY[])")
+        @fresh @direct @get release(; on::Bool) = (RELEASE[] = on; text(on))
+        @fresh @direct @get busy(; on::Bool) = begin
+            IDLE[] = !on
+            on && for t in H._FIRST_THREADS
+                schedule(H._pin_request_task!(Task(() -> hold(BUSY, IDLE)), t, :default))
+            end
+            text(on)
+        end
+    end
+    route!(SlowPagesApp())
+    server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing,
+                   operation_log=nothing)
+    println(join((HTTP.port(server), length(H._FIRST_THREADS), length(H._REQUEST_THREADS)), ' '))
+    flush(stdout)
+    readline(stdin)
+    exit(0)
+    """
+
+    # Drive one server from here, so that no client shares its threads.
+    function drive(threads)
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`
+        server = open(pipeline(cmd; stderr), "r+")
+        failures = String[]
+        check(ok, what) = (ok || push!(failures, "-t $threads: $what"); ok)
+        try
+            port, defaults, requests = parse.(Int, split(readline(server)))
+            base = "http://127.0.0.1:$port"
+            # At most `defaults + spare` bodies hold a thread at once, and `spare`
+            # while `/busy` has all of `:default`. Without a request thread to
+            # spare a body would then hold the requests' only one.
+            spare = max(0, requests - 1)
+            ask(path) = String(HTTP.get(base * path, ["HX-Request" => "true"];
+                                        readtimeout=60, retry=false).body)
+            state() = parse.(Int, split(ask("/state")))
+            running(answer) = occursin("treebar-poller", answer)
+            poll_of(answer) = replace(split(split(answer, "hx-get=")[2], '"')[2], "&amp;" => "&")
+            function finished(answer)
+                running(answer) || return answer
+                poll, page = poll_of(answer), ""
+                timedwait(60; pollint=0.1) do
+                    page = ask(poll)
+                    occursin("computed ", page)
+                end
+                page
+            end
+            # Compile everything first; the bodies end at once.
+            ask("/state")
+            ask("/busy?on=false")
+            foreach(pause -> finished(ask("/slow?n=0&pause=$pause")), (0.0, 0.5))
+
+            asked = 0
+            function slow_pages(n, places, pause, name)
+                ask("/release?on=false")
+                pages = asked .+ (1:n)
+                asked += n
+                answers = asyncmap(i -> ask("/slow?n=$i&pause=$pause"), pages; ntasks=n)
+                check(all(running, answers), "$name: a page had no poller")
+                # Several bodies that pause can share a thread.
+                holding = pause > 0 ? (1:places) : (places:places)
+                check(timedwait(() -> state()[1] in holding, 30; pollint=0.1) === :ok,
+                      "$name: $(state()[1]) bodies hold a thread, not $holding")
+                # More requests than there are request threads, and the pollers.
+                more = asyncmap(_ -> state()[1], 1:12; ntasks=12)
+                check(all(in(holding), more), "$name: bodies ended or started: $more")
+                check(all(a -> running(ask(poll_of(a))), answers), "$name: a poll had no answer")
+                ask("/release?on=true")
+                done = map(finished, answers)
+                check(all(d -> occursin("released", d) && !occursin("thread 1:", d), done),
+                      "$name: finished as $done")
+            end
+            for pause in (0.0, 0.05)
+                slow_pages(defaults + spare + 1, defaults + spare, pause, "pause $pause")
+            end
+            if spare > 0
+                ask("/busy?on=true")
+                check(timedwait(() -> state()[2] == defaults, 30; pollint=0.1) === :ok,
+                      "application compute did not start")
+                for pause in (0.0, 0.3)
+                    slow_pages(spare + 1, spare, pause, "busy, pause $pause")
+                end
+                check(state()[2] == defaults, "application compute ended early")
+                ask("/busy?on=false")
+            end
+        catch err
+            check(false, sprint(showerror, err))
+        finally
+            process_running(server) && println(server)
+            timedwait(() -> process_exited(server), 30) === :ok || kill(server, Base.SIGKILL)
+        end
+        failures
+    end
+    # "3" is without interactive threads before Julia 1.12, and "3,1" from then on.
+    failures = asyncmap(drive, ("4,4", "2,1", "3"); ntasks=3)
+    @test isempty(reduce(vcat, failures))
 end
 
 @testitem "a request task's failure reaches HTTP.jl as the task's own error" tags=[:unit] begin
