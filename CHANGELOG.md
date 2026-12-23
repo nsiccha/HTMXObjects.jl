@@ -9,8 +9,13 @@
   queued again as work that is never dropped. It is now that page's job again,
   which its polls keep and which is dropped without them.
 - A `@queued` route's computation is not dropped while a request waits for it:
-  one still waiting for its first answer, or a Markdown read of its poll URL,
-  which waits for the result however long that takes.
+  one still waiting for its first answer, or one that waits for the result (a
+  Markdown read of the route or of its poll URL, or a blocking `dispatch`),
+  however long that takes. The latter answered an error once the wait in the
+  queue passed `abandon_after`, or never.
+- A Markdown read of an operation's poll URL answers the failure when the
+  operation fails. It kept waiting: for `stall_after` (600 s by default), and
+  without end on a `@queued` route.
 
 ## 0.1.323
 

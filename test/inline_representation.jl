@@ -52,6 +52,15 @@ using TestItemRunner
             gated(key, run -> h.p("listing-$key:$run"))
     end
 
+    @htmx struct InlineFailingApp
+        "Compute the failing listing"
+        @get failing_listing(; key::String="failing") =
+            gated(key, run -> error("failed-$key"))
+        "Compute the failing heavy listing"
+        @queued @get failing_heavy(; key::String="heavy") =
+            gated(key, run -> error("failed-$key"))
+    end
+
     @htmx struct InlinePollingApp
         "Compute the forced listing"
         @get forced_listing(; key::String="forced") =
@@ -233,6 +242,50 @@ end
     @test !haskey(_operation_poll_snapshot(), token)
     @test inline_runs(:stalled) == 1
     release_inline!(:stalled)
+end
+
+# A failed computation never becomes `isready`, so this read waited for the
+# stall bound: 600 s by default, and none for a `@queued` route.
+@testitem "a Markdown read of a failed operation answers the failure" setup=[InlineFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: _clear_operation_polls!, _operation_poll_snapshot
+
+    reset_inline!()
+    _clear_operation_polls!()
+    route!(InlineFailingApp())
+    configure_job_queue!(; max_running=1)
+    failure(response) = response.status == 500 &&
+        startswith(HTTP.header(response, "Content-Type"), "text/markdown") &&
+        !isempty(HTTP.header(response, "X-HTMXO-Error-Id", ""))
+    try
+        for route in ("failing_listing", "failing_heavy")
+            polled(key) = poll_url(body_text(dispatch(:GET, "/$route?key=$key";
+                headers=[hx; "Accept" => "text/html"])))
+
+            # It fails while the reader waits.
+            during = "$route-during"
+            url = polled(during)
+            task = request_task(:GET, url, markdown)
+            @test still_waiting(task)
+            release_inline!(Symbol(during))
+            @test failure(answered(task))
+            @test inline_runs(Symbol(during)) == 1
+            @test !haskey(_operation_poll_snapshot(), poll_token(url))
+
+            # The read comes after it failed.
+            before = "$route-before"
+            url = polled(before)
+            entry = _operation_poll_snapshot()[poll_token(url)]
+            release_inline!(Symbol(before))
+            @test timedwait(() -> !isnan(entry.finished_at[]), 10.0; pollint=0.01) === :ok
+            @test failure(answered(request_task(:GET, url, markdown)))
+            @test inline_runs(Symbol(before)) == 1
+        end
+    finally
+        configure_job_queue!(; max_running=0)
+        reset_inline!()
+        _clear_operation_polls!()
+    end
 end
 
 @testitem "Markdown is answered inline under :polling, and by a mutation" setup=[InlineFixtures] tags=[:unit, :semantic] begin

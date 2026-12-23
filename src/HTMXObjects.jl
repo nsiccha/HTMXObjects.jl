@@ -18866,9 +18866,10 @@ end
 # an inline read of a retained operation (`_operation_await_resume`, up to
 # `Inf`): short waits (and the first second of a long wait) poll at 2 ms so a
 # finished operation answers promptly even with a raised `grace_period`, then
-# long waits drop to 50 ms.
+# long waits drop to 50 ms. `ended` says when to fetch a handle: by default once
+# it has a value, since `isready` stays false for a computation that failed.
 Base.@nospecializeinfer function _operation_grace_fetch(@nospecialize(render_result),
-        @nospecialize(started), grace_period::Real)
+        @nospecialize(started), grace_period::Real, ended::Function=isready)
     rv = started
     grace_started = time_ns()
     while rv isa _OperationHandle
@@ -18876,17 +18877,17 @@ Base.@nospecializeinfer function _operation_grace_fetch(@nospecialize(render_res
         remaining = grace_period - elapsed
         remaining > 0 || return (ready=false, value=nothing)
         if grace_period <= 1.0
-            outcome = timedwait(() -> isready(rv), remaining; pollint=2.0e-3)
+            outcome = timedwait(() -> ended(rv), remaining; pollint=2.0e-3)
         else
             fast_remaining = min(remaining, 1.0 - elapsed)
             outcome = fast_remaining > 0 ?
-                timedwait(() -> isready(rv), fast_remaining; pollint=2.0e-3) :
+                timedwait(() -> ended(rv), fast_remaining; pollint=2.0e-3) :
                 :timed_out
             if outcome !== :ok
                 elapsed = (time_ns() - grace_started) / 1.0e9
                 remaining = grace_period - elapsed
                 remaining > 0 || return (ready=false, value=nothing)
-                outcome = timedwait(() -> isready(rv), remaining; pollint=0.05)
+                outcome = timedwait(() -> ended(rv), remaining; pollint=0.05)
             end
         end
         outcome === :ok || return (ready=false, value=nothing)
@@ -19337,6 +19338,17 @@ end
 # request's task, so this is also where an `HXResponse` is rendered.
 _resolve_operation_value(value) =
     _answer_value(value isa _OperationHandle ? fetch(value) : value)
+
+# The same for a request that waits here for the computation, which the job
+# queue then keeps however long that takes (`_hold_queued!`).
+Base.@nospecializeinfer function _await_operation_value(@nospecialize(value))
+    held = _hold_queued!(value)
+    try
+        _resolve_operation_value(value)
+    finally
+        _release_queued!(held)
+    end
+end
 
 # Speculative preloads (`@preload`). htmx's `preload` extension issues the GET
 # a link WOULD issue — early, on hover or mousedown — marked `HX-Preloaded:
@@ -20098,9 +20110,11 @@ function _operation_await_resume(entry::_OperationPollEntry, token,
     budget = bound === nothing ? Inf :
         max(bound - (_operation_poll_now() - entry.created_at), 0.1)
     held = _hold_queued!(entry.started)
+    # A failure ends the wait too: the entry's watcher records either end.
+    ended = handle -> isready(handle) || !isnan(entry.finished_at[])
     awaited = try
         _operation_grace_fetch(Base.Fix1(_finish_operation_poll, token),
-                               entry.started, budget)
+                               entry.started, budget, ended)
     catch
         _end_operation_poll!(token, :failed)
         rethrow()
@@ -20322,11 +20336,11 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
             _execute_materialization(target, name, verb_inst, idx_vals, kw_pairs;
                 start, parent_progress,
                 declared_fresh=_operation_declared_fresh(descriptor))
-        mode === :polling ? value : _resolve_operation_value(value)
+        mode === :polling ? value : _await_operation_value(value)
     else
         # A blocking transport answers the value, as a blocking start would.
         mode === :polling ? preloaded.started :
-            _resolve_operation_value(preloaded.started)
+            _await_operation_value(preloaded.started)
     end
     if mode === :polling
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,

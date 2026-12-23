@@ -436,3 +436,52 @@ end
         _clear_operation_polls!()
     end
 end
+
+# These wait for the result on their request and never poll, so the queue saw
+# nobody watching and dropped the computation under them.
+@testitem "a request that waits for a queued computation's result keeps it" setup=[FreshTransportFixtures, OperationPoolFixtures] tags=[:integration, :semantic] begin
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: _clear_operation_polls!
+
+    pool_reset!()
+    _clear_operation_polls!()
+    route!(PoolApp())
+    md = ["Accept" => "text/markdown"]
+    awaited() = lock(() -> length(HTMXObjects._QUEUE_AWAITED), HTMXObjects._QUEUE_ITEMS)
+    try
+        configure_job_queue!(; max_running=1, abandon_after=60)
+        blocker = body_text(hx_get("/heavy_read?n=11"))
+        @test timedwait(() -> pool_started(:heavy_read11), 10.0; pollint=0.01) === :ok
+        # One joins the computation of a page that does not come back.
+        @test running(body_text(hx_get("/heavy_read?n=12")))
+        waiting = (
+            "heavy_read12" => Threads.@spawn(dispatch(:GET, "/heavy_read?n=12"; headers=md)),
+            "heavy_read13" => Threads.@spawn(dispatch(:GET, "/heavy_read?n=13"; headers=md)),
+            "heavy_fresh13" => Threads.@spawn(dispatch(:GET, "/heavy_fresh?n=13"; headers=md)),
+            "heavy_read14" => Threads.@spawn(dispatch(:GET, "/heavy_read?n=14";
+                headers=["HX-Request" => "true"], operation_policy=:blocking)),
+        )
+        @test timedwait(() -> awaited() == 4 && configure_job_queue!().queued == 4, 20.0;
+                        pollint=0.01) === :ok
+        configure_job_queue!(; abandon_after=0.15)
+        sleep(1.0)
+        @test configure_job_queue!().queued == 4
+        @test !any(istaskdone ∘ last, waiting)
+
+        configure_job_queue!(; abandon_after=60)
+        foreach(key -> pool_release!(Symbol(key)), ("heavy_read11", first.(waiting)...))
+        for (key, task) in waiting
+            @test timedwait(() -> istaskdone(task), 20.0; pollint=0.02) === :ok
+            # Markdown may escape the underscore.
+            @test istaskdone(task) &&
+                contains(replace(body_text(fetch(task)), "\\" => ""), "pool:$key")
+        end
+        @test contains(settle(poll_url(blocker)), "pool:heavy_read11")
+        @test awaited() == 0
+    finally
+        configure_job_queue!(; max_running=0, abandon_after=60)
+        lock(() -> foreach(notify, values(OperationPoolFixtures.pool_gates)),
+             OperationPoolFixtures.pool_lock)
+        _clear_operation_polls!()
+    end
+end
