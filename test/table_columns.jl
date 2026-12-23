@@ -225,6 +225,10 @@ end
             detail=r -> h.p(r[2]), detail_toggle=:label, searchable=true, texts=HTMXObjects.table_texts(:de),
             groupings=Pair{String,Any}["Land" => first], group_by="Land",
             group_summary=["Kitas" => HTMXObjects.ColumnSummary(:sum, r -> r[3])])
+        # A branch's label button, which keeps room for the ⓘ after it on each line.
+        branch = (; key="kreis", label="Kreis Steinfurt", children=[(; key="url", label=url, children=())])
+        beside = master_detail_table(["Name", "N1", "N2", "N3", "N4"], [branch]; key=r -> r.key, children=r -> r.children,
+            master=r -> (h.td(r.label), (h.td("1.234,5$j") for j in 1:4)...), detail=r -> h.p("d"), initially_open=true)
         driver = h.script(Raw(raw"""
         window.addEventListener('load', async () => {
           const out = {}, pause = () => new Promise(r => setTimeout(r, 300));
@@ -257,7 +261,10 @@ end
                 numbers: rows.flatMap(r => Array.from(r.cells).slice(1)).filter(c => lines(c) > 1).map(c => c.textContent.trim()),
               };
             };
-            for (const id of ['explorer', 'fits', 'scrolls', 'paths', 'aside']) out[id] = measure(id);
+            for (const id of ['explorer', 'fits', 'scrolls', 'paths', 'aside', 'beside']) out[id] = measure(id);
+            const after = table('beside').querySelector('[data-htmxo-tree-label]').closest('td, th');
+            out.beside.past = after.querySelector(':scope > button').getBoundingClientRect().right -
+                (after.getBoundingClientRect().right - parseFloat(getComputedStyle(after).paddingRight));
             // Positive controls. Shares of the pane rounded up break the numbers.
             const t = table('fits'), held = window.htmxoColumnsHeld.get(t), cols = t.querySelectorAll(':scope > colgroup > col');
             held.widths.forEach((w, i) => { cols[i].style.width = 100 * (i ? w : w + 0.5) / held.room + '%'; });
@@ -276,13 +283,14 @@ end
             plain("fits", ["Essen, Stadt", "Steinfurt, Kreis", url]),
             plain("scrolls", ["Essen, Stadt", "Hochsauerlandkreis", url]),
             plain("paths", ["src/a.jl", "test/fixtures.jl", "src/" * "table_columns"^2 * ".jl"]),
-            plain("aside", [("Essen, Stadt", hidden), "Steinfurt, Kreis", url]), driver)
+            plain("aside", [("Essen, Stadt", hidden), "Steinfurt, Kreis", url]),
+            h.div(beside; id="beside-pane", class="pane"), driver)
         dom = mktempdir() do dir
             copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
             page = htmx(content; assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
                 htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)
             # Monospace keeps the word widths the same on every host.
-            css = "<style>.pane{width:497.6px}#explorer-pane{width:569.6px}.pane table{font:16px monospace}</style>"
+            css = "<style>.pane{width:497.6px}#explorer-pane{width:569.6px}#beside-pane{width:511.6px}.pane table{font:16px monospace}</style>"
             path = joinpath(dir, "page.html")
             write(path, replace(repr("text/html", page), "</head>" => css * "</head>"))
             dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=980,2400 --virtual-time-budget=8000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$path`)
@@ -292,7 +300,7 @@ end
         out = HTMXObjects.JSON.parse(replace(m[1], "&quot;" => "\"", "&amp;" => "&", "&gt;" => ">", "&lt;" => "<"))
         @info "Ordinary words in a long column narrowed to fit" out
         @test !haskey(out, "error")
-        for id in ("explorer", "fits", "scrolls", "paths", "aside")
+        for id in ("explorer", "fits", "scrolls", "paths", "aside", "beside")
             @test out[id]["held"] == "held"
             @test out[id]["client"] > out[id]["pane"]    # rounded up
             @test isempty(out[id]["numbers"])
@@ -310,6 +318,9 @@ end
             @test 0.2 * 497 < out[id]["name"] < 0.4 * 497
             @test out[id]["broken"] == [url]
         end
+        # So does a label button's word, with the control after it in its cell.
+        @test !out["beside"]["scrolls"] && 0.2 * 512 < out["beside"]["name"] < 0.4 * 512
+        @test out["beside"]["broken"] == [url] && out["beside"]["past"] <= 0.05
         # Paths the preferred width would keep whole break, so the table fits.
         @test !out["paths"]["scrolls"] && out["paths"]["over"] <= 0.5
         @test "test/fixtures.jl" in out["paths"]["broken"] && !("src/a.jl" in out["paths"]["broken"])

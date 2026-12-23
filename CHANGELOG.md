@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- In a hierarchical `master_detail_table`, the ⓘ of a branch stays inside its
+  cell when the branch's label wraps. Before, the label took the cell's whole
+  width and pushed the ⓘ over the next column. The ▸ before a branch's label
+  (`detail_toggle=:label`) had the same problem.
+
 ## 0.1.317
 
 - `service_settings(; prefix, contract)` reads what one process of a split app

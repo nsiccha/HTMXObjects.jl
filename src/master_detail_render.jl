@@ -387,6 +387,11 @@ function _master_detail_table(headers, items;
     # `text-wrap-mode` leaves an app's `white-space` collapsing alone. Engines
     # disagree on which style governs a break beside an atomic button, so a
     # control after the label and a glyph before it are joined by U+2060.
+    # A label button whose text wraps takes the whole cell's width, which
+    # pushed the control beside it out over the next column. Its margin keeps
+    # that control's room free (a margin counts against the width it may
+    # take), and the control's negative margin moves it in there. A ▸ before
+    # it stands at the label's first line, not its last.
     # Pico's inline-block code sizes against the whole cell, ignoring a
     # disclosure already on the line. Inline code must instead wrap as text
     # in the space left on each line; preformatted code keeps its block.
@@ -433,6 +438,10 @@ function _master_detail_table(headers, items;
     :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
     :is(td, th) > [data-htmxo-row-label] code:not(pre code) { display: inline; }
     :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
+    :is(td, th) > [data-htmxo-row-label]:has(+ [data-htmxo-detail-toggle]) > [data-htmxo-label] { margin-inline-end: 1.5em; }
+    :is(td, th) > [data-htmxo-row-label]:has(> [data-htmxo-label]) + [data-htmxo-detail-toggle] { inline-size: 1em; margin-inline-start: -1em; }
+    :is(td, th) > [data-htmxo-tree-toggle] + [data-htmxo-row-label] > [data-htmxo-label] { margin-inline-start: .85em; vertical-align: top; }
+    :is(td, th) > [data-htmxo-tree-toggle]:has(+ [data-htmxo-row-label] > [data-htmxo-label]) { position: relative; inline-size: .6em; margin-inline-end: -.6em; text-align: start; vertical-align: top; }
     """ * join(("[data-htmxo-hierarchy] > tbody > tr[data-htmxo-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"
                   for level in 2:max(max_level[], _max_level)), "\n")
     table = h.div(h.style(Raw(rules)), table, (isempty(details) ? () : (_MDDetailsMarkdown(details),))...)
