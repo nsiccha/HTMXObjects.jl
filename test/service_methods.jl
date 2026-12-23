@@ -158,7 +158,9 @@ end
         open(io -> success(pipeline(cmd; stdout=io, stderr=io)), log, "w") || error(read(log, String))
         read(log, String)
     end
-    run_logged(julia("-e", "using Pkg; Pkg.develop(PackageSpec(path=ARGS[1]))", package))
+    # The copied manifest may name this checkout by a relative path.
+    run_logged(julia("-e", "using Pkg; Pkg.develop([PackageSpec(path=p) for p in ARGS])",
+        pkgdir(HTMXObjects), package))
     launch = ServiceLaunch(env, entry, :site; args=[manifest], env=child_env, dir=joinpath(root, "logs"))
     timeout = pkgversion(HTTP) >= v"2" ? (; request_timeout=300) : (; readtimeout=300)
     # The methods the process compiles for its first request to the page.
