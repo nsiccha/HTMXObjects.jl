@@ -45,10 +45,10 @@ end
     # Give one dispatcher a fixed backlog. The first request stays runnable
     # when it yields. It must get a turn while the next request is still
     # available to other threads, even if it then holds this one.
-    queue = Channel{Task}(2)
+    queue = HTMXObjects._RequestQueue(2)
     first_request = Task() do
         yield()
-        isready(queue)
+        !isempty(queue.requests)
     end
     next_request = Task(() -> istaskdone(first_request))
     put!(queue, first_request)
@@ -89,12 +89,12 @@ end
         @test fetch(HTMXObjects._spawn_placed(() -> :alive, :interactive)) === :alive
     end
 
-    # Long-lived, yielding operations remain open while a CPU-bound operation
+    # Long-lived, yielding requests remain open while a CPU-bound one
     # holds one thread. All later HTTP handlers must start elsewhere, even
     # though their own gates keep the unfinished-task counts high.
     polls_release = Base.Event()
     polls_started = Threads.Atomic{Int}(0)
-    polls = [HTMXObjects._spawn_operation(:interactive) do
+    polls = [HTMXObjects._spawn_placed(:interactive) do
         Threads.atomic_add!(polls_started, 1)
         wait(polls_release)
         Threads.threadid()
@@ -118,7 +118,7 @@ end
         @test fetch(Threads.@spawn :default get_response()).status == 200
         take!(PLACEMENT_ARRIVALS)
         PLACEMENT_GATE[] = Base.Event()
-        holder = HTMXObjects._spawn_operation(:interactive) do
+        holder = HTMXObjects._spawn_placed(:interactive) do
             tid = Threads.threadid()
             held[] = tid
             placement_hold(stop, started, tid)
@@ -160,7 +160,7 @@ end
     pending = Task[]
     try
         @test timedwait(() -> all(started[tid][] for tid in tids), 10) === :ok
-        pending = [HTMXObjects._spawn_operation(() -> Threads.threadid(), :interactive) for _ in 1:24]
+        pending = [HTMXObjects._spawn_placed(() -> Threads.threadid(), :interactive) for _ in 1:24]
         sleep(0.1)
         @test all(task -> !istaskstarted(task), pending)
         stop[3][] = true

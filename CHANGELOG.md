@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.325
+
+- Several slow pages at once no longer block the app. The body of an ordinary
+  route (one without `@queued`) now computes on a free `:default` thread, also
+  after the route's first run. It used to compute on one of the threads that
+  answer requests, so with `julia -t 4,4` one slow page got its poller after
+  0.3 s, but of two at the same moment one could wait until the other had
+  computed, and three stopped every other request.
+
+- While application compute holds every `:default` thread, a body still starts on
+  a request thread, so pages keep answering. With two or more request threads
+  such bodies leave one of them free, and new requests start only there. With one
+  interactive thread (`julia -t 8,1`, or `julia -t 8` from Julia 1.12) or none, a
+  body waits for other bodies before it takes the requests' thread.
+
+- `@queued` keeps its meaning: such a route always computes on `:default`,
+  through the job queue. A body that reads `Threads.threadpool()` now finds
+  `:default` where it found `:interactive`, and shares those threads with the
+  app's own work.
+
 ## 0.1.324
 
 - A `@queued` route's computation that nobody watches is dropped after
