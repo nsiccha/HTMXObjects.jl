@@ -279,6 +279,15 @@ end
         note = joinpath(first_release, "src", "note.txt")
         @test occursin("note.txt when it is built, and that file changed", refused(note, "read again"))
         @test occursin(r"a package it depends on changed.*QuickText"s, refused(text_source, "module QuickText\nending() = \"!\"\nend\n"))
+        # `@compile_workload` read this preference of the package.
+        preferences = joinpath(env, "LocalPreferences.toml")
+        had = isfile(preferences) ? read(preferences, String) : nothing
+        write(preferences, something(had, ""), "\n[QuickPage]\nprecompile_workload = true\n")
+        try
+            @test occursin("built with other preferences", only(quick_start().refused))
+        finally
+            had === nothing ? rm(preferences) : write(preferences, had)
+        end
         @test occursin("label 1", page(current[].origin))
 
         # An error while the changes are loaded fails the start.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `ServiceQuickStart` works on Julia 1.13 and 1.14. On 1.13 it failed with a
+  `BoundsError`, and on 1.14 it refused every change, because these versions
+  store what a package was built with in another form.
+
 ## 0.1.325
 
 - Several slow pages at once no longer block the app. The body of an ordinary
