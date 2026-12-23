@@ -867,14 +867,15 @@ _replace_warm(w) = throw(ArgumentError("a warm request is a path, a `verb => pat
 
 # Waits at most `timeout` seconds for the process at `origin` to be gone: a
 # process this one launched is awaited, another one polled until it refuses
-# connections.
+# connections. Windows takes about two seconds to refuse one, so a shorter wait
+# would never see it.
 function _replace_await_gone(ctx, origin, timeout)
     process = lock(() -> get(_SERVICE_LAUNCHED, origin, nothing), _SERVICE_LAUNCHED_LOCK)
     gone = if process !== nothing
         timedwait(() -> process_exited(process), timeout; pollint=0.05) === :ok
     else
         timedwait(timeout; pollint=0.1) do
-            _replace_request(ctx, "GET", origin * _SERVICE_OBSERVATIONS_PATH; timeout=min(2.0, ctx.timeout)).unreachable
+            _replace_request(ctx, "GET", origin * _SERVICE_OBSERVATIONS_PATH; timeout=min(10.0, ctx.timeout)).unreachable
         end === :ok
     end
     gone && lock(() -> delete!(_SERVICE_LAUNCHED, origin), _SERVICE_LAUNCHED_LOCK)
