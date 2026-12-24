@@ -133,6 +133,16 @@ end
 # current-arguments recovery behavior.
 const _ISOLATED_REQUEST = (hx_params="none", hx_vals="unset", hx_vars="unset")
 
+# A poll is no request of the element its poller stands in. Under an inherited
+# `hx-sync="this:replace"`, as a `semantic_app` tab's result has, htmx aborts
+# what that element has in flight before it announces the next poll: every
+# 200 ms tick ended a poll still out, so no answer slower than a tick ever
+# arrived, and a tick also ended the element's own request for changed inputs
+# (snag followed-operati-5ddd99c5). `unset` gives the polling element its own
+# request lock. `Run again` (`_operation_stalled_response`) is a request for
+# the element's content and keeps the inherited rule.
+const _ISOLATED_POLL = (; _ISOLATED_REQUEST..., hx_sync="unset")
+
 # The polling element of a poller `serve` renders while it answers operation
 # streams also carries `data-htmxo-operation-stream`, which tells the page's
 # runtime to follow its operation on the page's stream
@@ -152,9 +162,9 @@ function _isolate_polling_inner(poller, stream::Bool=false, carriers=())
     inner === nothing && error(
         "Treebars' running poller has no `.treebar-poller-inner` child to isolate")
     children[inner] = stream ?
-        children[inner](carriers...; _ISOLATED_REQUEST...,
+        children[inner](carriers...; _ISOLATED_POLL...,
                         data_htmxo_operation_stream=_STREAM_MODE) :
-        children[inner](carriers...; _ISOLATED_REQUEST...)
+        children[inner](carriers...; _ISOLATED_POLL...)
     HTMXObjects.Node(HTMX.tag(poller), HTMX.attrs(poller), children)
 end
 
