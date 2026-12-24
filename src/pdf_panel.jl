@@ -248,8 +248,14 @@ script from the page ([`htmxo_utility_styles`](@ref),
   and the panel says it is loading until the new file is shown.
 
 Each page of a PDF is an image to a screen reader, named by its place in the
-file in the panel's `page` text ("page 2 of 5"). The words on it are not read
-out: the link that opens the file itself leads to them.
+file in the panel's `page` text ("page 2 of 5"), followed by the words on the
+page, in the order and the language the file gives them. The words lie unseen
+over the picture, under the marks (PDF.js's text layer), so they can also be
+selected, copied and found with the browser's search. A drag that selects them
+never follows a mark, even one begun on it. The pages drawn and the one after
+them have their words, and the others get them as the reader comes near. A page
+that is only a picture (a scan) keeps its name and has no words. A `pdfjs`
+build before 4.3 lays none.
 
 While the panel goes to a page, its pages (the element marked
 `data-htmxo-pdf-pages`) carry `aria-busy="true"`: a browser test waits for
@@ -667,6 +673,32 @@ pdf_panel_styles() = h.style(Raw(raw"""
 .htmxo-pdf-page { position: relative; background: #fff; box-shadow: 0 0 0 1px var(--pico-muted-border-color, #ccc); }
 .htmxo-pdf-page canvas { display: block; }
 .htmxo-pdf-marks { position: absolute; inset: 0; pointer-events: none; }
+/* The words of a PDF's page, transparent over its picture, where PDF.js's
+   TextLayer puts them: these are the rules its own viewer gives that layer
+   (`.textLayer` in pdfjs-dist's web/pdf_viewer.css). Up to version 4 it writes
+   a run's size and transform on the run, from 5 on as the variables read here. */
+.htmxo-pdf-words {
+    position: absolute; inset: 0; z-index: 0; overflow: clip; transform-origin: 0 0; forced-color-adjust: none;
+    font-style: normal; font-weight: normal; line-height: 1; letter-spacing: normal; word-spacing: normal;
+    text-align: initial; text-indent: 0; text-transform: none; -webkit-text-size-adjust: none; text-size-adjust: none;
+    --min-font-size: 1; --scale-round-x: 1px; --scale-round-y: 1px;
+}
+.htmxo-pdf-words[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.htmxo-pdf-words[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.htmxo-pdf-words[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+.htmxo-pdf-words > :is(span, br) {
+    position: absolute; z-index: 1; color: transparent; white-space: pre; cursor: text; transform-origin: 0 0;
+    --font-height: 0; --scale-x: 1; --rotate: 0deg;
+    font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height));
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(calc(1 / var(--min-font-size)));
+}
+.htmxo-pdf-words ::selection { background: color-mix(in srgb, AccentColor 25%, transparent); }
+.htmxo-pdf-words br::selection { background: transparent; }
+/* While the mouse selects words (`select`), what is between the lines belongs
+   to the place reached. */
+.htmxo-pdf-gap { display: none; position: absolute; inset: 0; z-index: 0; user-select: none; -webkit-user-select: none; }
+.htmxo-pdf-panel[data-htmxo-pdf-selecting] .htmxo-pdf-gap { display: block; }
+.hiddenCanvasElement { display: none; }   /* what PDF.js measures letters with, at the body's end */
 /* An HTML document: the fragment at the panel's width in the page's text
    size, its passages boxes over its words in a layer of their own; no page
    line. */
@@ -859,6 +891,10 @@ a[data-htmxo-pdf-ref][data-htmxo-pdf-flash] { animation: htmxo-pdf-flash 1.6s ea
     background: color-mix(in srgb, var(--htmxo-pdf-hue, #ffc400) 55%, transparent);
     outline: 2px solid var(--htmxo-pdf-hue, #ffc400); outline-offset: 1px;
 }
+/* On a PDF's page a mark holds no words to select, and lets the mouse through
+   while it selects those under it. */
+.htmxo-pdf-page .htmxo-pdf-hit { user-select: none; -webkit-user-select: none; }
+.htmxo-pdf-panel[data-htmxo-pdf-selecting] .htmxo-pdf-page .htmxo-pdf-hit { pointer-events: none; }
 /* Code in an HTML document wraps at the panel's width rather than scrolling
    sideways under its marks (unlayered: highlighters set it unlayered). Over a
    dark page a mark lightens what it covers, as it darkens it over a light one. */
@@ -1612,6 +1648,7 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
           var n = Number(entry.target.dataset.htmxoPdfPage);
           if (entry.isIntersecting) draw(aside, file, n); else release(file, n);
         });
+        forget(file);
       }, {root: aside, rootMargin: '100% 0px'});
       pages.forEach(function (page, i) {
         var viewport = page.getViewport({scale: width / page.getViewport({scale: 1}).width});
@@ -1651,10 +1688,91 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
     canvas.style.height = viewport.height + 'px';
     entry.task = entry.page.render({canvasContext: canvas.getContext('2d'), viewport: viewport,
                                     transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0]});
-    entry.task.promise.then(function () { entry.box.setAttribute('data-htmxo-pdf-drawn', ''); }, function (error) {
+    entry.task.promise.then(function () {
+      entry.box.setAttribute('data-htmxo-pdf-drawn', '');
+      // the next page's words too, so a screen reader at this one's end reads on
+      words(file, n);
+      words(file, n + 1);
+    }, function (error) {
       if (!(error && error.name === 'RenderingCancelledException')) failed(aside, error);
     });
     marks(aside, file, n).catch(function (error) { failed(aside, error); });
+  }
+  // Page n's words over its picture and under its marks, laid by PDF.js, for a
+  // screen reader to read and anyone to select. A scanned page has none, and a
+  // PDF.js without a TextLayer (before 4.3) lays none.
+  function words(file, n) {
+    var entry = file.boxes[n - 1];
+    if (!entry || entry.words || !file.lib.TextLayer) return;
+    var layer = entry.words = make('div', {'class': 'htmxo-pdf-words'}), viewport = entry.viewport;
+    pageText(entry).then(function (page) {
+      if (entry.words !== layer || !page.items.some(function (item) { return item.str && item.str.trim(); })) return;
+      var size = viewport.rawDims, scale = viewport.width / (viewport.rotation % 180 ? size.pageHeight : size.pageWidth);
+      layer.style.setProperty('--scale-factor', scale);         // what PDF.js 4 places by
+      layer.style.setProperty('--total-scale-factor', scale);   // and PDF.js 5 and later
+      if (page.content.lang) layer.lang = page.content.lang;
+      return new file.lib.TextLayer({textContentSource: page.content, container: layer, viewport: viewport}).render().then(function () {
+        if (entry.words !== layer) return;
+        layer.append(make('div', {'class': 'htmxo-pdf-gap'}));
+        entry.box.querySelector('.htmxo-pdf-marks').before(layer);
+      });
+    }).catch(function (error) {
+      // the file is shown all the same, so this is not the panel's failure
+      if (entry.words === layer) entry.words = null;
+      console.error('pdf_panel: the words of page ' + n + ' of ' + file.url + ' could not be read', error);
+    });
+  }
+  // Words go with the pictures, so a long file does not fill the memory: those
+  // of a page neither drawn nor after a drawn one, unless they are selected.
+  function forget(file) {
+    var selection = window.getSelection();
+    file.boxes.forEach(function (entry, i) {
+      if (!entry.words || entry.task || (i && file.boxes[i - 1].task)) return;
+      if (selection && !selection.isCollapsed && selection.containsNode(entry.words, true)) return;
+      entry.words.remove();
+      entry.words = entry.text = null;
+    });
+  }
+  // Words selected with the mouse, from its press `e` on a page. Once it moves,
+  // the marks let it through, so a drag is never a click on one, and a drag
+  // begun on a mark, which holds no words, selects those under it. Between two
+  // lines the browser would take the page's end for the place pointed at: each
+  // page's gap element, kept beside the run reached last, holds it there (as
+  // the text layer of PDF.js's own viewer does).
+  function select(aside, e) {
+    var hit = e.target.closest('.htmxo-pdf-hit'), from = null, moved = false;
+    var over = new AbortController(), on = {signal: over.signal}, selection = window.getSelection();
+    function caret(at) {
+      var place = document.caretPositionFromPoint ? document.caretPositionFromPoint(at.clientX, at.clientY) : null;
+      var range = place || !document.caretRangeFromPoint ? null : document.caretRangeFromPoint(at.clientX, at.clientY);
+      var node = place ? place.offsetNode : range && range.startContainer;
+      return node && node.nodeType === 3 && node.parentElement.closest('.htmxo-pdf-words') ?
+        [node, place ? place.offset : range.startOffset] : null;
+    }
+    document.addEventListener('pointermove', function (at) {
+      if (!moved && Math.hypot(at.clientX - e.clientX, at.clientY - e.clientY) < 4) return;
+      moved = true;
+      aside.setAttribute('data-htmxo-pdf-selecting', '');
+      if (!hit) return;
+      var to = caret(at);
+      from = from || caret(e) || to;
+      if (to) selection.setBaseAndExtent(from[0], from[1], to[0], to[1]);
+    }, on);
+    // the words just selected from a mark on are not to be dragged away
+    document.addEventListener('dragstart', function (drag) { if (hit) drag.preventDefault(); }, on);
+    document.addEventListener('selectionchange', function () {
+      var run = selection.focusNode && selection.focusNode.parentElement, layer = run && run.parentElement;
+      if (!layer || !layer.classList.contains('htmxo-pdf-words') || !aside.contains(layer)) return;
+      var back = selection.anchorNode === selection.focusNode ? selection.focusOffset < selection.anchorOffset :
+        selection.anchorNode.compareDocumentPosition(selection.focusNode) & Node.DOCUMENT_POSITION_PRECEDING;
+      run[back ? 'before' : 'after'](layer.querySelector('.htmxo-pdf-gap'));
+    }, on);
+    ['pointerup', 'pointercancel'].forEach(function (name) {
+      document.addEventListener(name, function () {
+        over.abort();
+        setTimeout(function () { aside.removeAttribute('data-htmxo-pdf-selecting'); });   // after the click it ends with
+      }, on);
+    });
   }
   function release(file, n) {
     var entry = file.boxes[n - 1];
@@ -1693,7 +1811,7 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
           for (var k = 0; k < part.length; k++) owner.push(i);
           all += part;
         });
-        return {items: content.items, letters: all, starts: starts, lengths: lengths, owner: owner};
+        return {content: content, items: content.items, letters: all, starts: starts, lengths: lengths, owner: owner};
       });
       entry.text.catch(function () { entry.text = null; });
     }
@@ -2068,6 +2186,9 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
     }
     aside.addEventListener('mouseover', function (e) { point(e.target.closest('.htmxo-pdf-hit')); });
     aside.addEventListener('mouseleave', function () { point(null); });
+    aside.addEventListener('pointerdown', function (e) {
+      if (e.button === 0 && e.pointerType === 'mouse' && e.target.closest('.htmxo-pdf-page')) select(aside, e);
+    });
     aside.addEventListener('click', function (e) {
       var hit = e.target.closest('.htmxo-pdf-hit');
       if (hit) goTo(aside, hit.dataset.htmxoPdfKey);

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.330
+
+- A screen reader now reads the words on a PDF's page in `pdf_panel`. They
+  follow the page's name ("page 2 of 5") in the order the file gives them, and
+  in its language where the file names one. PDF.js's text layer lays them unseen
+  over the page's picture. The pages near the panel's view have their words, and
+  always the one after them, so a screen reader reads on from page to page. A
+  scanned page has no words and keeps its name.
+
+- The words on a PDF's page can be selected with the mouse and copied, and the
+  browser's search finds them on the pages near the view. Marks take the pointer
+  and clicks as before. A drag across a mark selects the words under it and does
+  not follow it.
+
 ## 0.1.329
 
 - A screen reader now finds the pages of a PDF in `pdf_panel`. Each page is an
