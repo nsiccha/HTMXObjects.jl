@@ -35187,8 +35187,10 @@ and the default row click handler ignores clicks on controls inside the row.
   marked live (`master_attrs = _ -> (data_htmxo_live = "",)`, the action
   targeting `closest tr`) keeps its cells instead, the poller showing in a row
   of its own below the row's detail (`live_refresh_script()`) until the
-  rows land. A slow route can also send rows ahead while it runs, each as it
-  is ready: `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
+  rows land. If the action fails, the row stays or comes back, and the error
+  shows in such a row below it until the row's next request. A slow route can
+  also send rows ahead while it runs, each as it is ready:
+  `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
   [`send_ahead`](@ref)). A table first rendered with stand-ins for those rows
   marks them `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`:
   the rows replacing them size the columns again, so the filled table has
@@ -44570,6 +44572,15 @@ moves it along, the search hides it with its row, the CSV leaves it out, and a
 row update (`master_detail_table(...; update_rows)`) places rows past it. A
 refresh whose answer is such a row update, applied by the table whatever the
 request's target, ends there: its reporter leaves as the rows land.
+
+A table row whose request fails stays, marked live or not. The error answer
+(`X-HTMXO-Error-Id`) would replace the row or its cells with an article, so it
+shows in the row's reporter instead (`tr.htmxo-live-reporter.htmxo-live-failed`),
+undimmed, until the row's next request. That holds for an answer that comes
+directly and for one that comes through a poller. An `__error__` hook that
+answers with a `tr`, `td` or `th` still lands where the request sends it, and
+row updates in its answer are applied first.
+
 The terminal is applied with the *request's* swap style —
 `morph:*` styles swap through the morph extension (via `contextElement`,
 exactly like the ajax path), so an outer morph replaces in place instead of
@@ -44634,6 +44645,7 @@ live_refresh_script() = _dom_membership_script(raw"""
   var SETTLED = 'data-htmxo-live-settled';
   var BUSY = 'data-htmxo-live-busy';
   var MARKER = 'data-htmxo-live';
+  var FAILED = 'htmxo-live-failed';
 """ * _opening_element_js() * raw"""
 
   // The reporter lives "behind the hairline": a subtle, muted strip below a
@@ -44644,7 +44656,8 @@ live_refresh_script() = _dom_membership_script(raw"""
     '.htmxo-live-reporter{margin-top:.35rem;padding-top:.3rem;' +
     'border-top:1px solid color-mix(in srgb, currentColor 22%, transparent);' +
     'opacity:.6;font-size:.82em}.htmxo-live-reporter[hidden]{display:none}' +
-    'tr.htmxo-live-reporter>td{padding-top:.3rem;padding-bottom:.3rem}';
+    'tr.htmxo-live-reporter>td{padding-top:.3rem;padding-bottom:.3rem}' +
+    '.htmxo-live-reporter.htmxo-live-failed{opacity:1;font-size:inherit}';
   (document.head || document.documentElement).appendChild(st);
 
   // A live element is either a periodic self-poll (an `every` trigger swapping
@@ -44704,6 +44717,32 @@ live_refresh_script() = _dom_membership_script(raw"""
       if (el.classList.contains('treebar-terminal-content')) return true;
     }, 'treebar-terminal-content');
   }
+  // A row's detail row, when it stands beside it.
+  function detailOf(row) {
+    var dash = row.id ? row.id.indexOf('-') : -1, next = row.nextElementSibling;
+    // A finished poller that stood in for the row leaves only after its answer.
+    while (next && next.classList.contains('treebar-poller')) next = next.nextElementSibling;
+    return dash >= 0 && next && next.id === 'detail-' + row.id.slice(dash + 1) ? next : null;
+  }
+  // The reporter of the row that `row` replaced: a row update, one sent ahead
+  // too, puts a new element of the same id in place, and what the reporter
+  // shows (a running refresh, a failure) is still that row's.
+  function inherited(row) {
+    var rep = (detailOf(row) || row).nextElementSibling;
+    if (!row.id || !rep || !rep.classList.contains('htmxo-live-reporter')) return null;
+    var old = rep.__htmxoLiveTarget;
+    if (!old || old === row || old.isConnected || old.id !== row.id) return null;
+    if (old.hasAttribute(BUSY)) row.setAttribute(BUSY, '1');
+    row.__htmxoReporter = rep;
+    rep.__htmxoLiveTarget = row;
+    return rep;
+  }
+  // The row as the page has it now, if a row update replaced its element.
+  function currentRow(row) {
+    if (row.isConnected || !row.id) return row;
+    var now = document.getElementById(row.id);
+    return now && now.tagName === 'TR' ? now : row;
+  }
   // The unobtrusive progress reporter that sits beside a live element while a
   // refresh of it runs. It joins the page when a refresh diverts into it and
   // leaves once that refresh is over, so a page at rest holds none; what it
@@ -44717,6 +44756,7 @@ live_refresh_script() = _dom_membership_script(raw"""
     var rep = el.__htmxoReporter;
     if (rep) return rep;
     var row = el.tagName === 'TR';
+    if (row && (rep = inherited(el))) return rep;
     rep = document.createElement(row ? 'tr' : 'div');
     rep.className = 'htmxo-live-reporter';
     rep.hidden = true;
@@ -44732,8 +44772,7 @@ live_refresh_script() = _dom_membership_script(raw"""
     if (!parent) return;
     var after = el, row = rep.tagName === 'TR';
     if (row) {
-      var dash = el.id ? el.id.indexOf('-') : -1, next = el.nextElementSibling;
-      if (dash >= 0 && next && next.id === 'detail-' + el.id.slice(dash + 1)) after = next;
+      after = detailOf(el) || el;
       // All the row's columns, those a column menu hides too: the table
       // runtime writes the cell for the columns shown, as for any new row.
       var cell = slotOf(rep), span = 0;
@@ -44762,6 +44801,7 @@ live_refresh_script() = _dom_membership_script(raw"""
     rep.__htmxoFollow = null;
     rep.__htmxoCycleKey = null;
     slotOf(rep).innerHTML = '';
+    rep.classList.remove(FAILED);
     rep.hidden = true;
     Promise.resolve().then(function() {
       if (rep.hidden && rep.parentNode) rep.parentNode.removeChild(rep);
@@ -44912,7 +44952,12 @@ live_refresh_script() = _dom_membership_script(raw"""
   var seq = 0;
   document.addEventListener('htmx:beforeRequest', function(evt) {
     var d = evt.detail;
-    if (d && d.xhr && d.target && isLive(d.target)) d.xhr.__htmxoLiveSeq = ++seq;
+    if (!d || !d.xhr || !d.target) return;
+    var row = isRow(d.target);
+    if (row || isLive(d.target)) d.xhr.__htmxoLiveSeq = ++seq;
+    // The row runs again: what its last run failed with is over.
+    var rep = row && (d.target.__htmxoReporter || inherited(d.target));
+    if (rep && rep.classList.contains(FAILED)) rest(rep);
   });
   function seqOf(d) { return (d && d.xhr && d.xhr.__htmxoLiveSeq) || 0; }
   // What htmx itself proposed for a live answer, seen before any listener
@@ -44990,6 +45035,69 @@ live_refresh_script() = _dom_membership_script(raw"""
     if (r.successful !== undefined && o.detail.shouldSwap) return;
     if (bareSwapStyle(xhr.__htmxoLiveStyle || '') === 'none') return;
     landed(t, rep, seqOf(o.detail));
+  });
+
+  // --- A row's request that failed ---
+  // An error answer (`X-HTMXO-Error-Id`) is an article, which cannot stand in
+  // a table's body: in the row's place it would leave the reader without the
+  // row until the page loads again. So the row keeps its place and its cells,
+  // and the article shows in the row's reporter until the row's next request,
+  // for a marked row and any other. An error hook that answers with a row or
+  // cells of its own still lands where the request sends it, as does a swap
+  // that adds to the row instead of replacing it.
+  function isRow(el) {
+    return !!el && el.tagName === 'TR' && !el.closest('.htmxo-live-reporter');
+  }
+  function failsRow(d, row, content, swap) {
+    if (!isRow(row) || !d.xhr || !d.xhr.getResponseHeader ||
+        !d.xhr.getResponseHeader('X-HTMXO-Error-Id')) return false;
+    if (/^(none|beforebegin|afterbegin|beforeend|afterend)$/.test(bareSwapStyle(swap || ''))) return false;
+    var head = openingTag(content), el = head ? head.el : firstEl(content);
+    return !(el && /^(TR|TD|TH)$/.test(el.tagName));
+  }
+  // The reporter `rep` of `row`, emptied for the failure of request `n`:
+  // whatever ran in it is over.
+  function openFailure(row, rep, n) {
+    if (n > (rep.__htmxoLandedSeq || 0)) rep.__htmxoLandedSeq = n;
+    if (n > (rep.__htmxoCycleSeq || 0)) rep.__htmxoCycleSeq = n;
+    rest(rep);
+    row.removeAttribute(BUSY);
+    rep.classList.add(FAILED);
+    showReporter(row, rep);
+  }
+  // An error answer without content (a hook that returns `nothing`, or one of
+  // out-of-band swaps alone) leaves no empty strip.
+  function closeEmptyFailure(rep) {
+    var slot = slotOf(rep);
+    if (rep.classList.contains(FAILED) && !slot.firstElementChild && !/\S/.test(slot.textContent)) rest(rep);
+  }
+  // A failure that answers the row's request itself, with no poller in the
+  // reporter: htmx swaps it into the reporter's cell instead. On `window`,
+  // after every listener of the page, so that row updates in the answer have
+  // landed and a gate that skips the answer has done so.
+  window.addEventListener('htmx:beforeSwap', function(evt) {
+    var d = evt.detail;
+    if (!d || !d.shouldSwap || evt.defaultPrevented || d.htmxoLiveTerminal) return;
+    var swap = d.swapOverride || closestSwap(d.requestConfig && d.requestConfig.elt);
+    if (!failsRow(d, d.target, d.serverResponse, swap)) return;
+    var row = currentRow(d.target), rep = reporterFor(row), n = seqOf(d);
+    if (n < (rep.__htmxoCycleSeq || 0) && row.hasAttribute(BUSY)) {
+      // A newer run of the row is already under way in the reporter.
+      d.shouldSwap = false;
+      d.xhr.__htmxoLiveDropped = true;
+      return;
+    }
+    openFailure(row, rep, n);
+    d.xhr.__htmxoFailedIn = rep;
+    d.target = slotOf(rep);
+    d.swapOverride = 'innerHTML';
+    d.selectOverride = 'unset';
+  });
+  document.addEventListener('htmx:afterRequest', function(evt) {
+    var xhr = evt.detail && evt.detail.xhr, rep = xhr && xhr.__htmxoFailedIn;
+    if (!rep) return;
+    xhr.__htmxoFailedIn = null;
+    closeEmptyFailure(rep);
   });
 
   // A live element may say after how many seconds a refresh that is still
@@ -45126,6 +45234,11 @@ live_refresh_script() = _dom_membership_script(raw"""
     if (found && found.is) {
       d.shouldSwap = false;
       var live = rep2.__htmxoLiveTarget;
+      if (live.tagName === 'TR') {
+        live = currentRow(live);
+        live.__htmxoReporter = rep2;
+        rep2.__htmxoLiveTarget = live;
+      }
       // The refresh this answers lands unless an answer to a newer request
       // already has — (C) normally stops such a loop before it gets here.
       var cyc = rep2.__htmxoCycleSeq || 0;
@@ -45137,7 +45250,7 @@ live_refresh_script() = _dom_membership_script(raw"""
       // `.innerHTML` serialization before `htmx.swap` parses it once); fall back
       // to `firstEl` (reusing any parse classification already needed) for nested
       // wrappers, trailing siblings or non-well-nested markup.
-      var content = null, offer;
+      var content = null, offer, failure = false;
       if (!stale) {
         if (found.head) content = unwrapOpening(resp, found.head);
         if (content === null) {
@@ -45156,9 +45269,18 @@ live_refresh_script() = _dom_membership_script(raw"""
       if (content != null) {
         var swap = rep2.__htmxoSwapStyle || live.getAttribute('hx-swap') || 'outerHTML';
         offer = offerTerminal(live, content, swap, d);
-        if (offer) swapTerminal(live, offer.serverResponse, offer.swapOverride || swap);
+        // Row updates in the answer may have replaced the row just now.
+        if (live.tagName === 'TR') live = currentRow(live);
+        failure = !!offer && failsRow(d, live, offer.serverResponse, offer.swapOverride || swap);
+        if (failure) {
+          live.__htmxoReporter = rep2;
+          rep2.__htmxoLiveTarget = live;
+          openFailure(live, rep2, cyc);
+          swapTerminal(slotOf(rep2), offer.serverResponse, 'innerHTML');
+          closeEmptyFailure(rep2);
+        } else if (offer) swapTerminal(live, offer.serverResponse, offer.swapOverride || swap);
       }
-      rest(rep2, !!offer);
+      if (!failure) rest(rep2, !!offer);
       var still = live.id ? document.getElementById(live.id) : live;
       if (still && still.removeAttribute) still.removeAttribute(BUSY);
       return;
@@ -45219,6 +45341,9 @@ the spent poller is removed. An `HX-Retarget` that matches nothing raises
 htmx's `htmx:targetError` and leaves the page as it was before the request.
 A poller that a later request's poller replaced does not come back: what it
 displaced does.
+
+A failed request of a table row goes the same way: the row its poller displaced
+comes back, and the error shows below it (`live_refresh_script()`).
 
 It also removes a poller whose final answer the page applied itself, so that no
 swap replaces it: a table's row update (`update_rows`, `update_groups`), which
@@ -45503,9 +45628,14 @@ auto_terminal_script() = h.script(Raw(raw"""
     var origin = wrapper.__htmxoOrigin || null;
     wrapper.__htmxoOrigin = null;
     if (origin && wrapper.parentNode) {
-      origin.displaced.forEach(function(n) { wrapper.parentNode.insertBefore(n, wrapper); });
+      // A row the running operation sent ahead is on the page already, newer
+      // than the one of the same id the poller displaced.
+      var back = origin.displaced.filter(function(n) {
+        return !(n.tagName === 'TR' && n.id && document.getElementById(n.id));
+      });
+      back.forEach(function(n) { wrapper.parentNode.insertBefore(n, wrapper); });
       // htmx cleaned these nodes up when the poller displaced them.
-      origin.displaced.forEach(function(n) {
+      back.forEach(function(n) {
         if (n.nodeType === 1 && window.htmx) htmx.process(n);
       });
     }
@@ -45525,9 +45655,13 @@ auto_terminal_script() = h.script(Raw(raw"""
   document.addEventListener('htmx:beforeOnLoad', function(evt) {
     var d = (evt && evt.detail) || {}, xhr = d.xhr, poll = d.elt;
     if (!xhr || xhr.status !== 286 || !pollRequest(poll)) return;
-    if (!/^(hx-retarget|hx-reswap|hx-reselect|hx-location):/im
-          .test(xhr.getAllResponseHeaders() || '')) return;
     var wrapper = (poll.closest && poll.closest('.treebar-poller')) || poll;
+    var headers = xhr.getAllResponseHeaders() || '';
+    // A failure of a table row's request goes back to the row too, which
+    // keeps its place (`live_refresh_script`).
+    var from = wrapper.__htmxoOrigin && wrapper.__htmxoOrigin.target;
+    if (!/^(hx-retarget|hx-reswap|hx-reselect|hx-location):/im.test(headers) &&
+        !(from && from.tagName === 'TR' && /^x-htmxo-error-id:/im.test(headers))) return;
     var origin = putBack(wrapper);
     xhr.__htmxoRetire = { origin: origin, poll: poll, wrapper: wrapper,
       retarget: !!xhr.getResponseHeader('HX-Retarget'),
@@ -45558,6 +45692,11 @@ auto_terminal_script() = h.script(Raw(raw"""
     // HX-Reselect, which htmx reads after this event, still applies.
     d.selectOverride = 'unset';
     var origin = r.origin;
+    if (origin && origin.target && origin.target.tagName === 'TR' && !origin.target.isConnected &&
+        origin.target.id) {
+      // A row update put a newer row of the same id in its place.
+      origin.target = document.getElementById(origin.target.id) || origin.target;
+    }
     var original = origin && origin.target && origin.target.isConnected;
     if (r.retarget) {
       // `HX-Retarget: this` names the requester, which was the original one.

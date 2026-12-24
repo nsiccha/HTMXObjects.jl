@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.340
+
+- A table row whose own action fails stays on the page. The request of a control
+  with `hx_target="closest tr"` that threw used to replace the row with the
+  error article, and the row was gone until the page was loaded again. The error
+  now shows in a row of its own below the row's detail, with its id, until the
+  row's next request. This holds for a row marked live
+  (`data_htmxo_live=""`), which already kept its cells while the action ran, for
+  any other row, for an error that comes at once and for one that comes after a
+  progress poller. An `__error__` hook that answers with a `tr` still replaces
+  the row. A route that sends its row ahead (`send_ahead`) before it throws keeps
+  the row it sent.
+
 ## 0.1.339
 
 - A docstring left at the end of an `@htmx` body, with no declaration after it,
