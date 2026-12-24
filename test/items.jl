@@ -11816,18 +11816,19 @@ end
         end
     end
     route!(EditorParents())
-    htmx = ["HX-Request" => "true"]
-    form = dispatch(:GET, "/config/editor_routes/form"; headers=htmx)
+    # Blocking: on a slow runner the first request outlasts the grace period.
+    ask(path) = dispatch(:GET, path; headers=["HX-Request" => "true"], operation_policy=:blocking)
+    form = ask("/config/editor_routes/form")
     @test form.status == 200 && contains(String(form.body), "# Config")
     # Cancel's address is the page.
-    @test contains(String(dispatch(:GET, "/config"; headers=htmx).body), "config page")
+    @test contains(String(ask("/config").body), "config page")
     failure = try
         HTMXObjects._check_editor_page(EditorParents().template); nothing
     catch err
         sprint(showerror, err)
     end
     @test failure !== nothing && contains(failure, "@get index()") && contains(failure, "/template")
-    @test HTTP.header(dispatch(:GET, "/template/editor_routes/form"; headers=htmx), "X-HTMXO-Error-Id") != ""
+    @test HTTP.header(ask("/template/editor_routes/form"), "X-HTMXO-Error-Id") != ""
 end
 
 @testitem "GitRepo editor versions() lists that file's own revisions" setup=[HTMXOTestImports] tags=[:unit] begin
