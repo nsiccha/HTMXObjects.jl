@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.330
+
+- New `FileResponse(name, body; type, inline=false, headers)`: a route's answer
+  that the browser saves as the file `name`. The media type comes from the
+  name's extension unless `type` gives it. `name` can hold any character: the
+  `Content-Disposition` header carries it percent-encoded beside a plain ASCII
+  form, and a quote or a line break cannot end the header. `inline=true` shows
+  the file in the browser where it can. `record!` gives the recorded file the
+  extension of its name.
+
+- New `fenced_code_lines(markdown)`: which lines of a Markdown text are fenced
+  code, read from CommonMark. `pdf_report`, `numbered` documents and result
+  reports use it. They used to end a block at a line such as ```` ```julia ````
+  inside it and to start one at a line of inline code, so they could read shown
+  code as a contents list or a metadata block, or change an id in it.
+
+- `GitRepo(path).editor(file).versions()` asks `git log` for the one file. It
+  used to read the file at every commit of the repository. The revisions and
+  their fields are the same. Without a `git` program, or if `git log` fails, it
+  still reads the history itself.
+
+- A generated form shows an operation argument's default when that is an
+  expression or a constant (`states::Vector{String}=["a", "c"]`,
+  `limit::Int=LIMIT`). Such a choice had nothing selected and such a field held
+  the constant's name, and the form sent that instead of the default. The
+  control now follows the default as a computed `@param` default does: the
+  request leaves it out until the reader changes it, and it is drawn again when
+  an input the default reads changes. A default that names another argument
+  stays blank, and the route applies it.
+
+- `show_when=(:flag, ==, false)` and `(:flag, !=, true)` now show their field
+  while the box `flag` is unticked. The script read an unticked box as no value.
+
+- `replace_service!` rolls back and returns its receipt when the old process runs
+  tasks but takes no control requests. It threw a field error and left the new
+  process running.
+
+- A test run that a signal killed is now shown as failed, with exit code 128
+  plus the signal. It was shown as passed. Service builds and starts and
+  `pdf_report` name the same code in their errors, where they said 0.
+
+- **Breaking:** `overlay_bar`, `overlay_bar_style` and `overlay_bar_script` are
+  gone. Nothing called them: `htmx(...; overlay=true)` loads the bar from
+  `/overlay/bar.js`, as before.
+
 ## 0.1.329
 
 - A screen reader now finds the pages of a PDF in `pdf_panel`. Each page is an
