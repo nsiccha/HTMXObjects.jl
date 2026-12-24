@@ -18602,6 +18602,8 @@ end
 
 DynamicObjects.getstatus(op::_FreshOperation; kwargs...) = op.status
 
+DynamicObjects.has_ended(op::_FreshOperation) = istaskdone(op.task)
+
 # Every in-flight operation handle the transport follows: a memoized
 # computation's `Pending` or a fresh invocation.
 const _OperationHandle = Union{DynamicObjects.Pending,_FreshOperation}
@@ -19184,7 +19186,8 @@ end
 # memoized computation (another request started it, or the two starts raced)
 # hands what its own list holds to that computation's, so whichever list the
 # body was bound to, its parts reach the one pages read. Computations that
-# have finished leave the registry here.
+# have ended leave the registry here. That includes failed ones, whose handle
+# is never `isready`: a retry has the same key and must start with an empty list.
 function _with_sent_ahead(start)
     mine = _SentAhead()
     started = ScopedValues.with(start, _SENT_AHEAD => mine, _PREVIEW_READER => mine)
@@ -19197,7 +19200,7 @@ end
 # `started`, or hand what it holds to the list that computation has.
 Base.@nospecializeinfer function _join_sent_ahead!(@nospecialize(started), mine::_SentAhead)
     key = _runtime_handle_key(started)
-    filter!(((_, (handle, _)),) -> !isready(handle), _sent_ahead_lists)
+    filter!(((_, (handle, _)),) -> !DynamicObjects.has_ended(handle), _sent_ahead_lists)
     kept = last(get!(_sent_ahead_lists, key, Pair{Any,_SentAhead}(started, mine)))
     kept === mine && return nothing
     lock(mine.lock) do

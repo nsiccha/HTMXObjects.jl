@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.332
+
+- After a memoized read failed, a page that asked for it again showed the parts
+  the failed run had sent with `send_ahead`, in front of the new run's own. Each
+  run now starts without parts.
+
+- HTMXObjects needs DynamicObjects 0.5.83 or later. 0.5.80 and 0.5.81 change how
+  a failed property is polled and where a `remount` view reports its progress;
+  its changelog says what to change in code that does either itself.
+
 ## 0.1.331
 
 - New `FileResponse(name, body; type, inline=false, headers)`: a route's answer
