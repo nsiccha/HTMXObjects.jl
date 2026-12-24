@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.340
+
+- `GitRepo`'s `versions()` no longer answers now and then that a file has no
+  history. On Julia 1.10 it could look at the output of `git log` before that had
+  arrived, when another task kept the thread busy. `pdf_report(…; url_map)` read
+  the report's link targets the same way and could miss them all.
+
+- `versions()` throws the error of a repository whose HEAD cannot be read. It
+  returned an empty list, as for a repository without a commit.
+
 ## 0.1.339
 
 - A docstring left at the end of an `@htmx` body, with no declaration after it,

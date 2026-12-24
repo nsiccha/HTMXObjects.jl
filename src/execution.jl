@@ -385,6 +385,31 @@ _signal_group(group::Int, signal) = iszero(ccall(:kill, Cint, (Cint, Cint), -gro
 _process_exit_code(process) = iszero(process.termsignal) ? Int(process.exitcode) :
     128 + Int(process.termsignal)
 
+# Run `command` to its end: the ended process, and all it wrote to its output
+# and to its error stream.
+#
+# `run(pipeline(command; stdout=IOBuffer()))` can lose the output on Julia 1.10.
+# There it returns once the program has ended, and the task that copies the
+# output into the buffer may not have run yet, so the buffer of a program that
+# succeeded is empty. A pipe read to its end has no such gap.
+function _command_output(command; stdin=devnull)
+    output, errors = Pipe(), Pipe()
+    try
+        process = run(pipeline(ignorestatus(command); stdin, stdout=output, stderr=errors); wait=false)
+        # The parent's copies of the program's pipe ends would keep its streams open.
+        close(output.in)
+        close(errors.in)
+        # Both at once: a program whose error stream is full would wait forever.
+        reported = @async read(errors, String)
+        written = read(output, String)
+        wait(process)
+        (; process, output=written, errors=fetch(reported))
+    finally
+        close(output)
+        close(errors)
+    end
+end
+
 _run_command(input, envelope, output, diagnostics) =
     throw(ArgumentError("command_executor runs BoundedCommand inputs, got $(typeof(input))"))
 

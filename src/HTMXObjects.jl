@@ -25448,12 +25448,11 @@ _pdf_report_mapped_url(url, target) = throw(ArgumentError(
 # The link targets of the `.qmd` `document`, as Quarto's Pandoc reads them
 # (`--eol=lf`: on Windows a native line end would stay on each target).
 function _pdf_report_link_targets(exe, document)
-    output, errors = IOBuffer(), IOBuffer()
-    proc = run(pipeline(ignorestatus(`$exe pandoc -f $_PDF_REPORT_READER -t $_PDF_REPORT_LINK_TARGETS_WRITER --eol=lf`);
-                        stdin=IOBuffer(document), stdout=output, stderr=errors))
-    success(proc) || error("pdf_report: Pandoc could not list the report's links for `url_map` " *
-        "(exit code $(_process_exit_code(proc))):\n$(String(take!(errors)))")
-    String[t for t in split(String(take!(output)), '\n') if !isempty(t)]
+    command = `$exe pandoc -f $_PDF_REPORT_READER -t $_PDF_REPORT_LINK_TARGETS_WRITER --eol=lf`
+    (; process, output, errors) = _command_output(command; stdin=IOBuffer(document))
+    success(process) || error("pdf_report: Pandoc could not list the report's links for `url_map` " *
+        "(exit code $(_process_exit_code(process))):\n$errors")
+    String[t for t in split(output, '\n') if !isempty(t)]
 end
 
 # `url_map`'s answer for each link target of `document`, or `nothing` without one.
@@ -53617,8 +53616,10 @@ function _file_versions(path, relpath)
         head = try
             string(LibGit2.head_oid(repo))
         catch err
-            err isa LibGit2.GitError || rethrow()
-            return _FileVersion[] # No commit yet.
+            # No commit yet. Any other error is no answer: an empty list would
+            # say that the file has no history.
+            err isa LibGit2.GitError && err.code == LibGit2.Error.EUNBORNBRANCH || rethrow()
+            return _FileVersion[]
         end
         git = Sys.which("git")
         found = git === nothing ? nothing :
@@ -53643,14 +53644,13 @@ function _git_log_versions(git, path, gitdir, head, relpath)
         -c log.follow=false -c log.showSignature=false
         log --full-history -c --raw --no-abbrev --no-renames --no-color --encoding=UTF-8
         $format $head -- $relpath`; dir=path)
-    output, errors = IOBuffer(), IOBuffer()
-    process = run(pipeline(ignorestatus(command); stdin=devnull, stdout=output, stderr=errors))
+    (; process, output, errors) = _command_output(command)
     if !success(process)
-        @warn "GitRepo: `git log` failed, so versions() reads the whole history instead" path relpath exit_code=_process_exit_code(process) error=String(take!(errors)) maxlog=1
+        @warn "GitRepo: `git log` failed, so versions() reads the whole history instead" path relpath exit_code=_process_exit_code(process) error=errors maxlog=1
         return nothing
     end
     # A commit holds no NUL: sha, author time, author, message and raw line.
-    fields = split(String(take!(output)), '\0')[2:end]
+    fields = split(output, '\0')[2:end]
     out = _FileVersion[]
     for (sha, timestamp, author, message, raw) in Iterators.partition(fields, 5)
         line = strip(raw)

@@ -105,3 +105,47 @@ using TestItemRunner
         end
     end
 end
+
+# On Julia 1.10, `run` with an `IOBuffer` for the output returns once the program
+# has ended, and the buffer is filled by a task of its own. With another task on
+# the thread, `versions()` then found nothing in it and answered that the file has
+# no history (seen on Windows, GitHub run 51614662203).
+@testitem "a file's versions are complete while other tasks keep the thread busy" tags=[:unit] begin
+    using HTMXObjects
+    using HTMXObjects: GitRepo
+
+    handle = GitRepo(mktempdir()).editor("notes.md")
+    @test handle.versions() == [] # No commit yet.
+    for content in ("one\n", "two\n", "three\n")
+        handle.write!(content; version=handle.current_version(), message=content)
+    end
+    expected = handle.versions()
+    @test length(expected) == 3
+
+    busy = Ref(true)
+    # `systemsleep` holds the thread, as a request's computation does.
+    others = @async while busy[]
+        Libc.systemsleep(0.001)
+        yield()
+    end
+    try
+        @test all(_ -> handle.versions() == expected, 1:100)
+    finally
+        busy[] = false
+        wait(others)
+    end
+end
+
+@testitem "a repository whose HEAD cannot be read has no empty history" tags=[:unit] begin
+    using HTMXObjects
+    using HTMXObjects: GitRepo
+    import LibGit2
+
+    dir = mktempdir()
+    handle = GitRepo(dir).editor("notes.md")
+    handle.write!("one\n"; version=handle.current_version(), message="one")
+    @test length(handle.versions()) == 1
+    branch = LibGit2.with(repo -> LibGit2.with(LibGit2.name, LibGit2.head(repo)), LibGit2.GitRepo(dir))
+    write(joinpath(dir, ".git", split(branch, '/')...), "no commit id\n")
+    @test_throws LibGit2.GitError handle.versions()
+end
