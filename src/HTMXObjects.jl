@@ -3358,7 +3358,8 @@ function _convert_params!(struct_expr; parent_params=())
         end
         _convert_declarations!(declare!, new_args, arg, Symbol("@param")) || push!(new_args, arg)
     end
-    body.args = append!(new_args, record_inputs)
+    # In front, because a docstring written last in the body would describe them.
+    body.args = prepend!(new_args, record_inputs)
     for (name, _) in relevance
         name in names || throw(ArgumentError(string(
             "@htmx: `@relevant($name)` names no `@param` of this struct; ",
@@ -3718,8 +3719,11 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     reroute && _warn_redundant_req_decl!(struct_expr)
     reroute && _warn_hardcoded_url_in_attrs!(struct_expr)
     reroute && _inject_dunder_props!(struct_expr)
-    append!(struct_expr.args[3].args,
-            _route_argument_defaults(route_info, _struct_type_params(struct_expr)))
+    # In front of the body: DynamicObjects reads a docstring as the next
+    # declaration's, so methods behind the body would take one written last in
+    # it, and its warning about a docstring without a declaration would not come.
+    prepend!(struct_expr.args[3].args,
+             _route_argument_defaults(route_info, _struct_type_params(struct_expr)))
     _rewrite_bound!(struct_expr)
     own_params, own_relevance, own_resets, own_browser, own_controls = _convert_params!(struct_expr; parent_params)
     own_headers = _convert_headers!(struct_expr)
@@ -3853,7 +3857,7 @@ _route_macros() = keys(_http_verbs)
 function _extract_route_info(struct_expr)
     body = struct_expr.args[3]
     route_macros = _route_macros()
-    routes = @NamedTuple{prop_name::Symbol, verb::Symbol, pos_params::Vector, kw_params::Vector, rest_kw::Union{Nothing,Symbol}}[]
+    routes = @NamedTuple{prop_name::Symbol, verb::Symbol, pos_params::Vector, kw_params::Vector, rest_kw::Union{Nothing,Symbol}, line::Union{Nothing,LineNumberNode}}[]
     lnn = nothing
     for arg in body.args
         arg isa LineNumberNode && (lnn = arg; continue)
@@ -3933,7 +3937,7 @@ function _extract_route_info(struct_expr)
                 The empty parentheses make `$(bare_name)` an indexable property; the route registrar then invokes it as `prop(Verb{:$(_verb_short(verb))}())` so multiple HTTP verbs and non-verb IPs can share the name `:$(bare_name)` without collision.
                 """)
         end
-        push!(routes, (prop_name=prop_name, verb=verb, pos_params=pos_params, kw_params=kw_params, rest_kw=rest_kw))
+        push!(routes, (prop_name=prop_name, verb=verb, pos_params=pos_params, kw_params=kw_params, rest_kw=rest_kw, line=lnn))
     end
     routes
 end
@@ -4143,7 +4147,8 @@ _expression_names!(names, _) = names
 # in whose body DynamicObjects reads a property's name as `__self__.<name>`,
 # as it does in the route's own signature. A default that names another
 # argument or a type parameter of the struct has none: only the route's call
-# binds those.
+# binds those. The body starts with the route's line, which the stack trace of a
+# default that fails names.
 function _route_argument_defaults(routes, type_params)
     methods = Expr[]
     for route in routes
@@ -4157,7 +4162,7 @@ function _route_argument_defaults(routes, type_params)
                     :(::Val{$(QuoteNode(route.prop_name))}),
                     :(::$(Expr(:curly, GlobalRef(@__MODULE__, :Verb), QuoteNode(_verb_short(route.verb))))),
                     :(::Val{$(QuoteNode(name))})),
-                Expr(:block, default)))
+                Expr(:block, route.line, default)))
         end
     end
     methods
