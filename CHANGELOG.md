@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.332
+
+- A passage's mark in `pdf_panel` now covers words that read sideways or upside
+  down on the screen: a table set sideways on an upright page, or a page stored
+  turned by 90, 180 or 270 degrees. The mark was always drawn upright from where
+  the words begin, so it stood beside them, sometimes beside the page, and the
+  panel scrolled sideways. Marks over words that read upright stay where they
+  were, also on a turned page.
+
 ## 0.1.331
 
 - New `FileResponse(name, body; type, inline=false, headers)`: a route's answer

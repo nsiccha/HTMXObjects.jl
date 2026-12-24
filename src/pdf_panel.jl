@@ -1892,15 +1892,27 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
       var a = Math.max(0, from - page.starts[i]) / length, b = Math.min(length, to - page.starts[i]) / length;
       var place = file.lib.Util.transform(entry.viewport.transform, item.transform);
       var height = Math.hypot(place[2], place[3]), width = item.width * entry.viewport.scale;
+      // The way the run reads on the screen, and square to it the way its
+      // letters stand: neither need be upright, on a page stored turned or in
+      // a table set sideways. The mark is the box around the stretch's corners.
+      var size = Math.hypot(place[0], place[1]) || 1, x = place[0] / size, y = place[1] / size;
+      var up = y * place[2] < x * place[3] ? -height : height, xs = [], ys = [];
+      [a * width, b * width].forEach(function (along) {
+        [up, -0.2 * up].forEach(function (above) {
+          xs.push(place[4] + along * x + above * y);
+          ys.push(place[5] + along * y - above * x);
+        });
+      });
+      var left = Math.min.apply(null, xs), top = Math.min.apply(null, ys);
       var hit = document.createElement('div');
       hit.className = 'htmxo-pdf-hit';
       hit.dataset.htmxoPdfKey = passage.key;
       if (passage.hue) hit.dataset.htmxoPdfHue = passage.hue;
       hit.title = passage.label;
-      hit.style.left = (place[4] + a * width) + 'px';
-      hit.style.top = (place[5] - height) + 'px';
-      hit.style.width = Math.max(2, (b - a) * width) + 'px';
-      hit.style.height = (height * 1.2) + 'px';
+      hit.style.left = left + 'px';
+      hit.style.top = top + 'px';
+      hit.style.width = Math.max(2, Math.max.apply(null, xs) - left) + 'px';
+      hit.style.height = Math.max(2, Math.max.apply(null, ys) - top) + 'px';
       layer.appendChild(hit);
     });
   }

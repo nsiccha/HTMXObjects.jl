@@ -4,8 +4,9 @@
     export tiny_pdf, PDF_PAGES, html, PDF3, PdfExportApp
 
     # A PDF of text lines in Helvetica, one page per entry, each line its own
-    # text run: enough for PDF.js to draw the pages and read their words.
-    function tiny_pdf(pages::Vector{Vector{String}})
+    # text run: enough for PDF.js to draw the pages and read their words. Page i
+    # is stored turned by `rotate[i]` degrees, its text begins with `place[i]`.
+    function tiny_pdf(pages::Vector{Vector{String}}; rotate=fill(0, length(pages)), place=fill("72 720 Td", length(pages)))
         esc(s) = replace(s, '\\' => "\\\\", '(' => "\\(", ')' => "\\)")
         n = length(pages)
         kids = [4 + 2(i - 1) for i in 1:n]
@@ -13,8 +14,8 @@
                       "<< /Type /Pages /Kids [$(join(("$k 0 R" for k in kids), " "))] /Count $n >>",
                       "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
         for (i, lines) in enumerate(pages)
-            content = "BT /F1 14 Tf 72 720 Td 20 TL " * join(("(" * esc(l) * ") Tj T*" for l in lines), " ") * " ET"
-            push!(objs, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] " *
+            content = "BT /F1 14 Tf $(place[i]) 20 TL " * join(("(" * esc(l) * ") Tj T*" for l in lines), " ") * " ET"
+            push!(objs, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate $(rotate[i]) " *
                         "/Resources << /Font << /F1 3 0 R >> >> /Contents $(kids[i] + 1) 0 R >>")
             push!(objs, "<< /Length $(sizeof(content)) >>\nstream\n$content\nendstream")
         end
@@ -2014,6 +2015,93 @@ end
                     endswith(line, ":true") || println("pdf_panel width browser: ", line)
                 end
                 @test count(==('\n'), checks[1]) + 1 == 11
+            end
+        finally
+            notify(done)
+            close(server)
+        end
+    end
+end
+
+@testitem "pdf_panel browser: a passage's mark covers its words however they are turned" setup=[PdfFixtures, ChromeDump] tags=[:unit, :browser] begin
+    # Todo 05xg5ci: a mark was always drawn upright from its run's start, so it
+    # stood beside words that read sideways or upside down, even beside the page.
+    # PDF.js's own text layer says where the words are. In real time, as in the
+    # item before this one.
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        quoted = "is reported to the shared catalog"
+        # The text of the last two runs up the page: sideways on an upright page,
+        # and upright again on a turned one, as a wide table is often stored.
+        names = ["upright", "turned-90", "turned-180", "turned-270", "sideways-text", "wide-table"]
+        pdf = tiny_pdf(fill(PDF_PAGES[2], 6); rotate=[0, 90, 180, 270, 0, 90],
+                       place=[fill("72 720 Td", 4); fill("0 1 -1 0 72 72 Tm", 2)])
+        driver = raw"""
+        <img src="/hold" alt=""><script>
+        (async function () {
+            const checks = [];
+            const check = (name, ok, seen) => checks.push([ok ? name : name + ' ' + JSON.stringify(seen), Boolean(ok)]);
+            const wait = async (cond, n = 400) => { for (let i = 0; i < n && !cond(); i++) await new Promise(ok => setTimeout(ok, 25)); return cond(); };
+            const around = r => [r.left, r.top, r.right, r.bottom].map(Math.round);
+            try {
+                await wait(() => window.htmxoPdf);
+                const aside = document.getElementById('orig'), names = NAMES, quoted = 'QUOTED';
+                for (let n = 1; n <= names.length; n++) {
+                    const page = () => aside.querySelector('.htmxo-pdf-page[data-htmxo-pdf-page="' + n + '"]');
+                    document.getElementById('r' + n).click();
+                    await wait(() => page() && page().querySelector('.htmxo-pdf-words') && page().querySelector('.htmxo-pdf-hit'));
+                    const run = Array.from(page().querySelectorAll('.htmxo-pdf-words span')).find(s => s.textContent.includes(quoted));
+                    const words = document.createRange(), from = run.textContent.indexOf(quoted);
+                    words.setStart(run.firstChild, from);
+                    words.setEnd(run.firstChild, from + quoted.length);
+                    const w = words.getBoundingClientRect(), hits = page().querySelectorAll('.htmxo-pdf-hit'), m = hits[0].getBoundingClientRect();
+                    const both = Math.max(0, Math.min(w.right, m.right) - Math.max(w.left, m.left)) * Math.max(0, Math.min(w.bottom, m.bottom) - Math.max(w.top, m.top));
+                    const share = [both / (w.width * w.height), both / (m.width * m.height)];
+                    check(names[n - 1] + '-covers-its-words', hits.length === 1 && Math.min(...share) > 0.75, [share, around(w), around(m)]);
+                    check(names[n - 1] + '-not-sideways', aside.scrollWidth === aside.clientWidth, [aside.scrollWidth, aside.clientWidth]);
+                }
+            } catch (error) {
+                check('error ' + error.message, false);
+            }
+            const result = document.createElement('pre');
+            result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+            fetch('/done');
+        })();
+        </script>"""
+        driver = replace(driver, "NAMES" => "['" * join(names, "', '") * "']", "QUOTED" => quoted)
+        site = repr("text/html", htmx(h.main(
+                (h.p("Reports ", pdf_ref("(p. $n)", "/doc.pdf"; page=n, panel="orig", id="r$n", quoted)) for n in eachindex(names))...,
+                h.div(; style="width: 700px")(pdf_panel("/doc.pdf"; id="orig")));
+            hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        site = replace(site, "</body>" => driver * "</body>")
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        done = Base.Event()
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            path = HTTP.URI(req.target).path
+            path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], site) :
+            path == "/doc.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf) :
+            path == "/hold" ? (wait(done); HTTP.Response(204)) :
+            path == "/done" ? (notify(done); HTTP.Response(204)) : HTTP.Response(404)
+        end
+        try
+            dom = mktempdir() do profile
+                dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port/`; timeout=120)
+            end
+            checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+            @test !isnothing(checks)
+            if !isnothing(checks)
+                for line in split(checks[1], '\n')
+                    @test endswith(line, ":true")
+                    endswith(line, ":true") || println("pdf_panel turned pages browser: ", line)
+                end
+                @test count(==('\n'), checks[1]) + 1 == 2length(names)
             end
         finally
             notify(done)
