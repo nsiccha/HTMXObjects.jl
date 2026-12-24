@@ -105,3 +105,44 @@ using TestItemRunner
         end
     end
 end
+
+# `versions()` answered that a file has no history when it had not seen the output
+# of `git log` yet: on Julia 1.10, `run` with an `IOBuffer` returns once the
+# program has ended, and the buffer is filled later. Output that arrives after the
+# program has ended shows that every time; in `versions()` it took a busy thread.
+@testitem "a program's output is read to its end" tags=[:unit] begin
+    using HTMXObjects: _command_output
+
+    if Sys.iswindows() || Sys.which("sh") === nothing
+        @test_skip false
+    else
+        (; process, output, errors) = _command_output(
+            `sh -c '(sleep 0.3; echo late; echo problem >&2) & echo early; exit 3'`)
+        @test process.exitcode == 3
+        @test output == "early\nlate\n"
+        @test errors == "problem\n"
+
+        # More than a pipe holds, on both streams and from memory.
+        text = "ä"^200_000
+        (; process, output, errors) = _command_output(`sh -c 'tee /dev/stderr'`; stdin=IOBuffer(text))
+        @test success(process)
+        @test output == errors == text
+        @test_throws Base.IOError _command_output(`no-such-program-here`)
+    end
+end
+
+@testitem "a repository whose HEAD cannot be read has no empty history" tags=[:unit] begin
+    using HTMXObjects
+    using HTMXObjects: GitRepo, _file_versions
+    import LibGit2
+
+    dir = mktempdir()
+    handle = GitRepo(dir).editor("notes.md")
+    @test handle.versions() == [] # No commit yet.
+    handle.write!("one\n"; version=handle.current_version(), message="one")
+    @test length(handle.versions()) == 1
+    branch = LibGit2.with(repo -> LibGit2.with(LibGit2.name, LibGit2.head(repo)), LibGit2.GitRepo(dir))
+    write(joinpath(dir, ".git", split(branch, '/')...), "no commit id\n")
+    @test_throws LibGit2.GitError _file_versions(dir, "notes.md")
+    @test_throws "corrupted loose reference" handle.versions()
+end
