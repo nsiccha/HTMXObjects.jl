@@ -6,6 +6,7 @@ started = time()
 include("application.jl")
 using .ServiceExample
 using HTMXObjects
+using HTMXObjects.DynamicObjects.Treebars: replace_file
 import JSON
 
 length(ARGS) in (3, 4) || error("expected ROLE PORT CONTROL_DIR [PEER_URL]")
@@ -28,11 +29,7 @@ mount_service_monitor!(runtime; timeout=30)
 server = serve(runtime; port, async=true, parallel=:interactive,
     runtime_tracking=false, access_log=nothing, operation_log=nothing)
 
-function receipt(name, value)
-    temporary = joinpath(control, name * ".tmp")
-    write(temporary, JSON.json(value))
-    mv(temporary, joinpath(control, name); force=true)
-end
+receipt(name, value) = replace_file(tmp -> write(tmp, JSON.json(value)), joinpath(control, name))
 receipt("ready.json", (; pid=getpid(), generation=runtime.generation,
     startup_seconds=time() - parse(Float64, get(ENV, "HTMXO_SERVICE_LAUNCHED_AT", string(started))),
     startup_origin=haskey(ENV, "HTMXO_SERVICE_LAUNCHED_AT") ? "process-launch" : "script-entry",

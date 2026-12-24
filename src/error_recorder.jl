@@ -60,17 +60,13 @@ function _record_failing_url(rec::ErrorRecorder, uid, req, timestamp)
         "last_seen" => timestamp))
     push!(rows, row)
     mkpath(dirname(path))
-    tmp, io = mktemp(dirname(path))
-    try
-        for r in @view rows[max(1, length(rows) - rec.max_urls + 1):end]
-            println(io, join((key * "=" * r[key] for key in
-                ("url", "verb", "log", "first_seen", "last_seen")), '\t'))
+    replace_file(path) do tmp
+        open(tmp, "w") do io
+            for r in @view rows[max(1, length(rows) - rec.max_urls + 1):end]
+                println(io, join((key * "=" * r[key] for key in
+                    ("url", "verb", "log", "first_seen", "last_seen")), '\t'))
+            end
         end
-        close(io)
-        _rename_over!(tmp, path)
-    finally
-        isopen(io) && close(io)
-        isfile(tmp) && rm(tmp)
     end
     nothing
 end

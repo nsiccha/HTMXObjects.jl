@@ -50,6 +50,14 @@
   also while the service is silent. Before, an event stream without events stayed
   open until the service next wrote to it.
 
+- `write_service_manifest`, `pdf_report`, `GitRepo`'s editor and the index of
+  failed addresses replace a file in one step, through `Treebars.replace_file`. A
+  reader never finds the file missing: `mv(…; force=true)`, which the first two
+  used, removes the old file first on Julia 1.10 and 1.11. A replaced file keeps
+  its permission bits, and a symbolic link stays a link.
+
+- Needs Treebars 0.1.18.
+
 ## 0.1.336
 
 - Text typed into a `compose_box` while the form is being sent is no longer

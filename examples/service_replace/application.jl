@@ -1,6 +1,7 @@
 module ReplaceExample
 
 using HTMXObjects
+using HTMXObjects.DynamicObjects.Treebars: replace_file
 import HTTP
 import JSON
 
@@ -58,10 +59,10 @@ function compactor(data_dir)
             while service_task_sleep(0.05)
                 values = read_values(data_dir)
                 # Readers see the old or the new summary, never none or part
-                # of one: a temporary file is renamed over it. (`mv(...;
-                # force=true)` removes the old file first.)
-                HTMXObjects._replace_file!(summary_path(data_dir), JSON.json((;
-                    total=sum(values; init=0), count=length(values), pid=getpid(), at=time())))
+                # of one. (`mv(tmp, path; force=true)` can remove the old file
+                # first.)
+                summary = (; total=sum(values; init=0), count=length(values), pid=getpid(), at=time())
+                replace_file(tmp -> write(tmp, JSON.json(summary)), summary_path(data_dir))
             end
         finally
             append_line(owners_path(data_dir), "stop $(getpid()) $(time())")

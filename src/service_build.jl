@@ -32,8 +32,11 @@ function store(package, service, list, source)
     end
     try
         mkpath(dirname(path))
-        write(path * ".tmp", text)
-        mv(path * ".tmp", path; force=true)
+        # Not Treebars' `replace_file`: no package may be loaded here. `mv` with
+        # `force=true` would remove the old list first on Julia 1.10 and 1.11.
+        temporary = "$path.tmp-$(getpid())"
+        write(temporary, text)
+        Base.Filesystem.rename(temporary, path)
     catch err
         err isa Union{Base.IOError,SystemError} || rethrow()
         println("The list of methods could not be stored: ", sprint(showerror, err))

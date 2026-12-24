@@ -135,6 +135,7 @@ import ScopedValues
 # (`ColumnSummary`): the group row shows the range its summary lies in.
 import IntervalSets
 import DynamicObjects: @persist, fetchindex, getstatus, _nested_struct_type
+using DynamicObjects.Treebars: replace_file
 using HTMX
 import HTMX: h, auto, Node, @__str, HyperscriptString, Raw
 
@@ -19207,11 +19208,7 @@ function _publish_preview_deadline!(path::String, deadline::Float64)
     if iszero(deadline)
         rm(path; force=true)
     else
-        mktemp(dirname(path)) do tmp, io
-            write(io, deadline)
-            close(io)
-            Base.Filesystem.rename(tmp, path)
-        end
+        replace_file(tmp -> write(tmp, deadline), path)
     end
     nothing
 end
@@ -25770,7 +25767,7 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
                 "Quarto's output:\n$log")
             _pdf_repair_text_layer!(pdf)
             mkpath(dirname(abspath(pdf_path)))
-            mv(pdf, pdf_path; force=true)
+            replace_file(tmp -> mv(pdf, tmp), pdf_path)
         finally
             rm(qmd; force=true)
             rm(pdf; force=true)
@@ -53691,38 +53688,15 @@ function _walked_versions(repo, relpath)
     out
 end
 
-# Replace the file at `path` with `content` without ever exposing a partial
-# file: write a sibling temp file, then rename it over `path`. A concurrent
-# reader opens either the old file or the new one, each complete. Writing in
-# place truncated the file first, so a plain `read`/`YAML.load_file` racing a
-# write saw a cut-off document (snag `gitrepo-editor-w-0ed7cd16`).
-#
-# The temp file sits in the target's directory (a rename is atomic only within
-# one filesystem), is hidden and ends in `.tmp`, so a reader listing `*.yml`
-# or `*.md` never picks one up, and takes over an existing file's permissions.
+# Write `content` to the file `path`, creating its directory. A concurrent reader
+# opens the old file or the new one, each complete: writing in place truncated
+# the file first, so a plain `read`/`YAML.load_file` racing a write saw a
+# cut-off document (snag `gitrepo-editor-w-0ed7cd16`).
 function _replace_file!(path::AbstractString, content)
-    dir = dirname(path)
-    mkpath(isempty(dir) ? "." : dir)
-    tmp = joinpath(dir, "." * basename(path) * "." *
-                        Random.randstring(Random.RandomDevice(), 12) * ".tmp")
-    try
-        write(tmp, content)
-        isfile(path) && chmod(tmp, filemode(path) & 0o7777)
-        _rename_over!(tmp, path)
-    catch
-        rm(tmp; force=true)
-        rethrow()
-    end
+    mkpath(dirname(abspath(path)))
+    replace_file(tmp -> write(tmp, content), path)
     nothing
 end
-
-# rename(2) replaces `dst` atomically on POSIX. Windows refuses to replace a
-# file another handle holds open, Julia's own readers included, so retry there
-# for a few reads' worth of time (≈3 s in all) before the error propagates.
-_rename_over!(src, dst) = Sys.iswindows() ?
-    retry(() -> Base.Filesystem.rename(src, dst);
-          delays=ExponentialBackOff(; n=12, first_delay=0.005, max_delay=0.5, factor=2.0))() :
-    Base.Filesystem.rename(src, dst)
 
 # Commit `relpath` as it stands in the working tree of the repository at `path`.
 function _commit_file(path, relpath, message, signature)
