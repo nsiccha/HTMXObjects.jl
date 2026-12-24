@@ -656,6 +656,10 @@ pdf_panel_styles() = h.style(Raw(raw"""
 .htmxo-pdf-note { margin: 0 0 .35rem; color: var(--htmxo-muted, GrayText); }
 .htmxo-pdf-note:empty { display: none; }
 .htmxo-pdf-pages { display: grid; gap: .5rem; justify-content: start; }
+/* A PDF's pages take the panel's width and never give it one: drawn wide,
+   they would hold a table cell or a shrink-to-fit box around the panel open
+   when it could narrow. 200px is the least `layout` draws them at. */
+.htmxo-pdf-panel:not([data-htmxo-pdf-kind="html"]) .htmxo-pdf-pages { contain: inline-size; contain-intrinsic-inline-size: 200px; }
 .htmxo-pdf-page { position: relative; background: #fff; box-shadow: 0 0 0 1px var(--pico-muted-border-color, #ccc); }
 .htmxo-pdf-page canvas { display: block; }
 .htmxo-pdf-marks { position: absolute; inset: 0; pointer-events: none; }
@@ -1578,7 +1582,8 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   }
   // The file's pages laid out at the panel's width, a box of its final size
   // each, so nothing moves as they are drawn; each drawn once it comes near
-  // the panel's view and let go again far from it.
+  // the panel's view and let go again far from it. Laid out again meanwhile
+  // (at another width), it is the later layout that is ready.
   function layout(aside, url) {
     var view = aside.querySelector('[data-htmxo-pdf-pages]');
     var width = Math.max(200, view.clientWidth), file = aside.htmxoPdfFile;
@@ -1593,7 +1598,8 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
       for (var n = 1; n <= loaded.doc.numPages; n++) pages.push(loaded.doc.getPage(n));
       return Promise.all(pages);
     }).then(function (pages) {
-      if (aside.htmxoPdfFile !== file) return file;
+      var now = aside.htmxoPdfFile, before = view.clientWidth;
+      if (now !== file) return now && now.kind === 'pdf' && now.url === url ? now.ready : file;
       view.replaceChildren();
       file.observer = new IntersectionObserver(function (entries) {
         entries.forEach(function (entry) {
@@ -1614,6 +1620,12 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
         file.boxes.push({box: box, page: page, viewport: viewport, drawn: new Set()});
         file.observer.observe(box);
       });
+      // These pages, being higher, brought a scrollbar around the panel: lay
+      // them out beside it, before any is drawn. Being lower, they took one
+      // away: at the width that gives (`loose`), it would be back.
+      var after = view.clientWidth;
+      if (after && Math.max(200, after) < width) return layout(aside, url);
+      if (after > before) file.loose = after;
       return file;
     }, function (error) {
       if (aside.htmxoPdfFile === file) aside.htmxoPdfFile = null;   // asked for again, it loads anew
@@ -2025,6 +2037,20 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
     ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach(function (name) {
       aside.addEventListener(name, function () { aside.htmxoPdfPinned = null; }, {passive: true});
     });
+    // The panel's surroundings change its width too, without the window's: a
+    // table sizing its columns, a scrollbar, something hidden shown again.
+    var view = aside.querySelector('[data-htmxo-pdf-pages]'), width = null, settled = null, back = false;
+    if (typeof ResizeObserver === 'function') new ResizeObserver(function () {
+      if (view.clientWidth === width) return;
+      if (width === 0) back = true;
+      width = view.clientWidth;
+      clearTimeout(settled);
+      settled = setTimeout(function () {
+        var file = aside.htmxoPdfFile;
+        if (back && width) { back = false; fit(aside); }
+        else if (file && view.clientWidth !== file.loose) refresh(aside);
+      }, 200);
+    }).observe(view);
     // Pointing at a passage names it in the group (lighting its references),
     // without moving anything; a click on it goes to its reference.
     function point(hit) {
@@ -2132,12 +2158,20 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
     var file = aside.htmxoPdfFile;
     if (aside.hidden || !file || file.kind !== 'pdf') return;   // an HTML document's marks follow it themselves
     var view = aside.querySelector('[data-htmxo-pdf-pages]');
-    if (Math.max(200, view.clientWidth) === file.width) return;
+    if (!view.clientWidth || Math.max(200, view.clientWidth) === file.width) return;
     var share = aside.scrollTop / Math.max(1, aside.scrollHeight);
     layout(aside, file.url).then(function () {
       scrollPanel(aside, share * aside.scrollHeight);
       info(aside);
     }).catch(function (error) { failed(aside, error); });
+  }
+  // The panel after a change around it: its size within its bounds, its pages
+  // at its width. In something hidden it has neither: `wire` fits it once it
+  // is shown again.
+  function fit(aside) {
+    if (aside.hidden || !visible(aside)) return;
+    if (wrapOf(aside)) { resize(aside, null); room(aside); }
+    refresh(aside);
   }
   function step(aside, by) {
     var file = aside.htmxoPdfFile;
@@ -2207,16 +2241,12 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   }
   document.addEventListener('htmx:load', renew);
   document.addEventListener('htmxo:thread-updated', renew);
-  // The pages are drawn to the panel's width: lay them out again when that
-  // changes; the panel's size stays within its bounds.
+  // The window resized (`wire` watches every other change of the panel's width).
   var pending = null;
   window.addEventListener('resize', function () {
     clearTimeout(pending);
     pending = setTimeout(function () {
-      panels().forEach(function (aside) {
-        if (!aside.hidden && wrapOf(aside)) { resize(aside, null); room(aside); }
-        refresh(aside);
-      });
+      panels().forEach(fit);
     }, 200);
   });
   // A narrow screen shows every placement below; a wide one, the reader's.
