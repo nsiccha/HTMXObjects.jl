@@ -34,6 +34,13 @@ git-tree-sha1 = "70f6616a8fa8a13f41c21dd7c7159f566bb653f3"
 url = "https://registry.npmjs.org/htmx-ext-preload/-/htmx-ext-preload-2.1.2.tgz"
 sha256 = "0a52c9b293bf7a2e00d59c0c9ee64b7488387434c3c96e5ff2f5204968ae12c5"
 
+[idiomorph]
+lazy = true
+git-tree-sha1 = "35f4e056ede20e309fae5fe39428a006fb4941b5"
+[[idiomorph.download]]
+url = "https://registry.npmjs.org/idiomorph/-/idiomorph-0.8.0.tgz"
+sha256 = "c2b48584153f0167b5c98cb815576338ccd82a97378e53fbf29d139dfd67207e"
+
 [hyperscript]
 lazy = true
 git-tree-sha1 = "d8551c72b62ca587b1f38f1a82c18ef45edf884d"

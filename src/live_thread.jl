@@ -149,7 +149,7 @@ answers with one of:
   key** (all items when `since == ""`), in order. The client reconciles the part
   of its list after `since` to exactly these items: identical items are left
   alone, changed ones are morphed in place (with idiomorph when it is loaded,
-  keeping `<details>` open state), new ones are inserted, missing ones removed.
+  keeping what the reader opened), new ones are inserted, missing ones removed.
   The new `since` must name an item the client holds afterwards; every item up
   to it must be final, because the client never revisits it;
 - `live_thread_tail(items; reset=true, cursor, ...)` when the route cannot honour
@@ -321,6 +321,22 @@ function _fnv1a(s::AbstractString)
 end
 _thread_digest(s::AbstractString) = string(_fnv1a(s); base=36)
 
+"""
+    content_digest(parts...) -> String
+
+A short digest of `parts` that says whether something a page shows has changed:
+equal parts give an equal digest, in every process and Julia version. A text
+counts as it is, a node as the HTML it renders to, and any other value as it
+prints.
+
+A table that refreshes itself compares the digests of its rows and leaves the
+unchanged ones alone: see `update_rows` in [`master_detail_table`](@ref). It is
+no protection against a deliberate collision.
+"""
+content_digest(parts...) = _thread_digest(join((_digest_text(p) for p in parts), '\x1f'))
+_digest_text(x) = string(x)
+_digest_text(x::Union{Node,Raw}) = repr("text/html", x)
+
 _thread_poll_ms(::Nothing) = 0
 _thread_poll_ms(seconds::Real) = seconds > 0 ? round(Int, 1000seconds) :
     throw(ArgumentError("live thread poll interval must be positive, got $seconds"))
@@ -421,6 +437,7 @@ const _LIVE_THREAD_JS = replace(raw"""
     if (raw !== s.textsRaw) { s.textsRaw = raw; s.texts = raw ? JSON.parse(raw) : {}; }
     return fill(typeof s.texts[name] === 'string' ? s.texts[name] : TEXTS[name], values);
   }
+  // Without the page's own rules (`morph_rules_script`), which keep more.
   var MORPH = {
     morphStyle: 'outerHTML',
     ignoreActiveValue: true,
@@ -502,7 +519,7 @@ const _LIVE_THREAD_JS = replace(raw"""
 
   function updateItem(cur, fresh) {
     if (window.Idiomorph && Idiomorph.morph) {
-      Idiomorph.morph(cur, fresh, MORPH);
+      Idiomorph.morph(cur, fresh, window.htmxoMorphRules ? { morphStyle: 'outerHTML' } : MORPH);
       if (window.htmx) htmx.process(cur);
       return cur;
     }

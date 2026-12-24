@@ -27,6 +27,14 @@ using TestItemRunner
         @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects)[b].docs))
     end
 
+    # The modules HTMXObjects exports have entries as well.
+    @test HTMXObjects.BrowserChecks in reference_modules()
+    click = Base.Docs.Binding(HTMXObjects.BrowserChecks, :mouse_click)
+    @test all(haskey(summaries, doc) for doc in values(Base.Docs.meta(HTMXObjects.BrowserChecks)[click].docs))
+    # `reference_summaries` refuses a link to a name without an entry.
+    linked(text) = reference_links(Markdown.parse(text))
+    @test linked("[`a`](@ref) and **[`b(x)`](@ref)**, [c](@ref M.d), [e](@ref \"A heading\"), [f](/f)") == [:a, :b, :d]
+
     # The signature is optional. A prose paragraph is required even when a signature exists.
     signature = "    RelativeTo(columns)"
     summarize(text) = reference_summary(binding, Markdown.parse(text))

@@ -383,55 +383,10 @@ end
 const _FRONT_SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
 _front_safe(method) = method in _FRONT_SAFE_METHODS
 
-const _FRONT_HOP_HEADERS = Set(["connection", "keep-alive", "proxy-authenticate",
-    "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
-    "expect", "x-htmxo-front"])
-const _FRONT_WEBSOCKET_HEADERS = Set(["sec-websocket-key", "sec-websocket-version",
-    "sec-websocket-extensions", "sec-websocket-protocol", "sec-websocket-accept"])
-const _FRONT_RESPONSE_HOP_HEADERS = Set(["connection", "keep-alive", "proxy-authenticate",
-    "te", "transfer-encoding", "upgrade"])
-
-_front_listed(message) =
-    Set(lowercase(strip(s)) for s in split(HTTP.header(message, "Connection", ""), ',') if !isempty(strip(s)))
-
-function _front_client_ip(stream)
-    addr = try
-        HTTP.peeraddr(stream)
-    catch
-        nothing
-    end
-    addr === nothing && return nothing
-    text = string(addr)
-    i = findlast(':', text)
-    host = i === nothing ? text : text[1:prevind(text, i)]
-    strip(host, ['[', ']'])
-end
-
 function _front_request_headers(front::ServiceFront, stream, req; websocket::Bool=false)
-    drop = union(_FRONT_HOP_HEADERS, _front_listed(req))
-    websocket && union!(drop, _FRONT_WEBSOCKET_HEADERS)
-    headers = Pair{String,String}[]
-    forwarded_for = String[]
-    for (k, v) in req.headers
-        name = lowercase(k)
-        if name == "x-forwarded-for"
-            push!(forwarded_for, String(v))
-        elseif !(name in drop)
-            push!(headers, String(k) => String(v))
-        end
-    end
-    ip = _front_client_ip(stream)
-    ip === nothing || push!(forwarded_for, ip)
-    isempty(forwarded_for) || push!(headers, "X-Forwarded-For" => join(forwarded_for, ", "))
-    if front.forwarded_defaults
-        isempty(HTTP.header(req, "X-Forwarded-Proto", "")) && push!(headers, "X-Forwarded-Proto" => "http")
-        host = HTTP.header(req, "Host", "")
-        isempty(HTTP.header(req, "X-Forwarded-Host", "")) && !isempty(host) &&
-            push!(headers, "X-Forwarded-Host" => String(host))
-    end
+    headers = _relay_headers(stream, req; websocket, defaults=front.forwarded_defaults, drop=("x-htmxo-front",))
     hops = strip(HTTP.header(req, "X-HTMXO-Front", ""))
     push!(headers, "X-HTMXO-Front" => isempty(hops) ? front.id : string(hops, ", ", front.id))
-    headers
 end
 
 _front_looped(front::ServiceFront, req) =
@@ -667,7 +622,7 @@ function _front_refuse!(front::ServiceFront, stream, req, service, status::Strin
     end
     HTTP.setstatus(stream, response.status)
     for (k, v) in response.headers
-        lowercase(k) in _FRONT_RESPONSE_HOP_HEADERS || lowercase(k) == "content-length" ||
+        lowercase(k) in _RELAY_RESPONSE_HOP_HEADERS || lowercase(k) == "content-length" ||
             push!(stream.response.headers, String(k) => String(v))
     end
     HTTP.setheader(stream, "X-HTMXO-Front-Outcome" => outcome === :known_clean ? "known-clean" : "unknown")
@@ -704,12 +659,13 @@ mutable struct _FrontAttempt
     head::Bool
     mismatch::Bool
     ended::Bool
+    left::Bool
     stream_id::Int
     coding::Union{Nothing,String}
     compressor::Union{Nothing,_StreamCompressor}
 end
 _FrontAttempt(ctx; coding::Union{Nothing,String}=nothing) =
-    _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, 0, coding, nothing)
+    _FrontAttempt(ReentrantLock(), ctx, nothing, false, nothing, false, false, false, false, 0, coding, nothing)
 
 # An event stream the front compresses itself is ended as its coding ends one,
 # so a client can tell a finished stream (or one a drain ended) from a cut one,
@@ -791,31 +747,17 @@ end
 Base.showerror(io::IO, e::_FrontMismatch) =
     print(io, "service $(e.service) answered from an unexpected process generation")
 
-struct _FrontTrace
-    front::ServiceFront
-    stream::Any
-    service::Symbol
-    target::_ServicePeerTarget
-    attempt::_FrontAttempt
-    wait_id::Int
-end
-
-function (trace::_FrontTrace)(event)
-    event isa HTTP.ResponseHeadEvent || return nothing
-    (; front, stream, service, target, attempt) = trace
-    response = event.response
+# The response head arrived: pass it on, unless a bound fired or another process answered.
+function _front_head!(front::ServiceFront, stream, service::Symbol, target::_ServicePeerTarget,
+        attempt::_FrontAttempt, wait_id::Int, response)
     _front_settle!(attempt) || throw(HTTP.CanceledError("read bound $(attempt.fired.status)"))
-    _front_wait_end!(front, trace.wait_id, "answered")
+    _front_wait_end!(front, wait_id, "answered")
     if target.generation !== nothing &&
             HTTP.header(response, "X-HTMXO-Service-Generation", "") != target.generation
         attempt.mismatch = true
         throw(_FrontMismatch(service))
     end
-    HTTP.setstatus(stream, response.status)
-    drop = union(_FRONT_RESPONSE_HOP_HEADERS, _front_listed(response))
-    for (k, v) in response.headers
-        lowercase(k) in drop || push!(stream.response.headers, String(k) => String(v))
-    end
+    _relay_head!(stream, response)
     if startswith(lowercase(HTTP.header(response, "Content-Type", "")), "text/event-stream")
         if attempt.coding !== nothing && isempty(HTTP.header(response, "Content-Encoding", ""))
             HTTP.setheader(stream, "Content-Encoding" => attempt.coding)
@@ -831,10 +773,6 @@ function (trace::_FrontTrace)(event)
     attempt.head = true
     nothing
 end
-
-_front_not_sent(err) = err isa HTTP.ConnectError || err isa HTTP.DNSError ||
-    (err isa HTTP.TimeoutError && err.operation in ("connect", "tls_handshake")) ||
-    (err isa HTTP.RequestRetryError && _front_not_sent(err.err))
 
 function _front_mark_transport!()
     scope = _SERVICE_SCOPE[]
@@ -876,11 +814,13 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
             sent = client === front.fresh ? vcat(headers, ["Connection" => "close"]) : headers
             try
                 _front_watch_bounds!(front, attempt, bounds, started)
-                response = HTTP.request(req.method, target.origin * req.target, sent, body;
-                    client, context=attempt.ctx, response_stream=_FrontSink(front, stream, attempt),
-                    trace=_FrontTrace(front, stream, owner, target, attempt, wait_id),
-                    status_exception=false, retry=false, redirect=false, decompress=false,
-                    cookies=false, connect_timeout=front.connect_timeout)
+                on_head(response) = _front_head!(front, stream, owner, target, attempt, wait_id, response)
+                leave() = (attempt.left = true; HTTP.cancel!(attempt.ctx; message="the client left"))
+                response = _relay_watching(stream, leave) do
+                    _relay_send(on_head, req.method, target.origin * req.target, sent, body;
+                        client, context=attempt.ctx, sink=_FrontSink(front, stream, attempt),
+                        connect_timeout=front.connect_timeout)
+                end
                 _front_settle!(attempt)
                 _front_end_compression!(attempt, stream; finish=true)
                 if !isempty(response.trailers) && isempty(HTTP.header(stream.response, "Content-Length", ""))
@@ -891,6 +831,11 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                 return (; status=response.status)
             catch err
                 _front_settle!(attempt)
+                if attempt.left || _relay_unwritable(stream)
+                    outcome = "client_left"
+                    _relay_cut!(stream)
+                    return (; status=499)
+                end
                 if attempt.head
                     if attempt.ended
                         # `drain_front!` ended this event stream: finish it cleanly.
@@ -913,7 +858,7 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
                     outcome = "generation_mismatch"
                     return _front_refuse!(front, stream, req, owner, outcome,
                         safe ? :known_clean : :unknown; code=502)
-                elseif _front_not_sent(err)
+                elseif _relay_not_sent(err)
                     replayable = !(body isa _FrontBody) || body.consumed == 0
                     switched = lock(() -> front.peers[owner].current !== target, front.lock)
                     if replayable && switched && attempt_number < _FRONT_ATTEMPTS
@@ -939,49 +884,6 @@ function _front_forward(front::ServiceFront, stream, req, service::Symbol, route
     end
 end
 
-const _FRONT_RESERVED_CLOSE = Dict(1005 => 1000, 1006 => 1001, 1015 => 1001)
-
-# Relay one direction's messages, then close the other side with the code
-# this side closed with; whatever ends the relay, the other side is closed.
-# `upstream` marks the backend's direction.
-function _front_ws_pump(front::ServiceFront, from, to; upstream::Bool)
-    body = nothing
-    try
-        for message in from
-            upstream && _front_upstream_byte!(front)
-            HTTP.WebSockets.send(to, message)
-        end
-        body = from.closebody
-    catch err
-        if err isa HTTP.WebSockets.WebSocketError
-            body = err.message
-        elseif !_service_transport_error(err)
-            rethrow()
-        end
-    finally
-        code = body === nothing ? 1001 : get(_FRONT_RESERVED_CLOSE, body.code, body.code)
-        reason = body === nothing ? "" : body.reason
-        HTTP.WebSockets.isclosed(to) || try
-            close(to, HTTP.WebSockets.CloseFrameBody(code, reason))
-        catch
-        end
-    end
-    nothing
-end
-
-function _front_ws_end!(client, backend)
-    for ws in (client, backend)
-        HTTP.WebSockets.isclosed(ws) || try
-            close(ws, HTTP.WebSockets.CloseFrameBody(1001, "Front draining"))
-        catch
-        end
-    end
-end
-
-_front_ws_status(err) = let m = match(r"status (\d{3})", sprint(showerror, err))
-    m === nothing ? nothing : parse(Int, m.captures[1])
-end
-
 function _front_websocket(front::ServiceFront, stream, req, service::Symbol, route, started,
         lease::_FrontLease)
     target = lease.target
@@ -989,18 +891,15 @@ function _front_websocket(front::ServiceFront, stream, req, service::Symbol, rou
     wait_id = _front_wait_begin!(front, started, req, service, route, false)
     outcome = "error"
     try
-        url = replace(target.origin, r"^http" => "ws") * req.target
         headers = _front_request_headers(front, stream, req; websocket=true)
-        protocols = String[strip(p) for p in split(HTTP.header(req, "Sec-WebSocket-Protocol", ""), ',')
-                           if !isempty(strip(p))]
         backend = try
-            HTTP.WebSockets.open(url; headers, subprotocols=protocols, redirect=false,
-                cookies=false, connect_timeout=front.connect_timeout, suppress_close_error=true)
+            _relay_open_websocket(target.origin * req.target, req, headers;
+                connect_timeout=front.connect_timeout)
         catch err
             _service_transport_error(err) || rethrow()
             _front_mark_transport!()
-            outcome = _front_not_sent(err) ? "backend_unavailable" : "backend_gone"
-            status = _front_ws_status(err)
+            outcome = _relay_not_sent(err) ? "backend_unavailable" : "backend_gone"
+            status = _relay_websocket_status(err)
             if status !== nothing && status != 101
                 # The service refused the handshake: pass its status on.
                 outcome = "answered"
@@ -1020,17 +919,9 @@ function _front_websocket(front::ServiceFront, stream, req, service::Symbol, rou
             return _front_refuse!(front, stream, req, service, "generation_mismatch", :known_clean; code=502)
         end
         lock(() -> (front.counts[service].websockets += 1), front.lock)
-        subprotocol = backend.subprotocol
-        HTTP.WebSockets.upgrade(stream; check_origin=(_, _) -> true,
-                subprotocols=subprotocol === nothing ? String[] : [subprotocol]) do client
-            id = _front_stream_open!(front, () -> _front_ws_end!(client, backend))
-            try
-                up = errormonitor(@async _front_ws_pump(front, client, backend; upstream=false))
-                _front_ws_pump(front, backend, client; upstream=true)
-                wait(up)
-            finally
-                _front_stream_close!(front, id)
-            end
+        _relay_websocket(stream, backend; on_message=() -> _front_upstream_byte!(front)) do client
+            id = _front_stream_open!(front, () -> _relay_going_away(client, backend, "Front draining"))
+            () -> _front_stream_close!(front, id)
         end
         (; status=101)
     finally
@@ -1049,7 +940,7 @@ function _front_local!(front::ServiceFront, stream, req, handler)
     response isa HTTP.Response || throw(ArgumentError("a front route must return an HTTP.Response"))
     HTTP.setstatus(stream, response.status)
     for (k, v) in response.headers
-        lowercase(k) in _FRONT_RESPONSE_HOP_HEADERS || lowercase(k) == "content-length" ||
+        lowercase(k) in _RELAY_RESPONSE_HOP_HEADERS || lowercase(k) == "content-length" ||
             push!(stream.response.headers, String(k) => String(v))
     end
     bytes = response.body isa AbstractVector{UInt8} ? response.body : Vector{UInt8}(string(response.body))

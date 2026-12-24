@@ -30,15 +30,18 @@ const _SCRIPT_TABLES = _script_shown("table"; needs=(:comparison, :toast_script)
 const _SCRIPT_USES = (
     # The vendored libraries (`_VENDOR_ASSETS`): htmx with its extensions.
     htmx = _SCRIPT_WITH_HTMX, sse = _SCRIPT_WITH_HTMX, ws = _SCRIPT_WITH_HTMX,
-    preload = _SCRIPT_WITH_HTMX,
+    preload = _SCRIPT_WITH_HTMX, idiomorph = _SCRIPT_WITH_HTMX,
     hyperscript = _script_shown("[_], [script], [data-script], script[type=\"text/hyperscript\"]"),
     # The runtime's script blocks (`_runtime_blocks`).
     ready = _SCRIPT_ALWAYS,
     preload_runtime = _SCRIPT_WITH_HTMX,
+    morph_rules = _SCRIPT_WITH_HTMX,
     request_feedback_script = _SCRIPT_WITH_HTMX,
     compose_box_script = _script_shown(".htmxo-compose-form, .htmxo-compose-textarea"),
     toast_script = _SCRIPT_ALWAYS,
     copy = _SCRIPT_ALWAYS,
+    dialog = _script_shown("[data-htmxo-dialog], .htmxo-dialog"),
+    alternate = _script_shown("[data-htmxo-alternate]"),
     live_thread_script = _script_shown("[data-htmxo-thread]"),
     tabset_script = _script_shown(".tabset"),
     comparison = _SCRIPT_ALWAYS,

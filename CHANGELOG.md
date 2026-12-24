@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.1.337
+
+- New `hx_link(url; dialog=true)` opens a link's page in a modal box over the
+  current one, titled with the link's text (`dialog="Edit invoice"`: with
+  another). New `dialog_box(title, body...; id)` is such a box for content the
+  page already has; a button opens it with `data-htmxo-dialog-open="<id>"`.
+  Escape and the close button close a box, Tab stays inside it, and the focus
+  goes back to where it was. The answer to a form in it closes it with
+  `hx_response(…; trigger="htmxo:dialog-close")`. `htmx` pages carry the runtime
+  (`dialog_script`, `dialog_styles`).
+
+- A row update (`update_rows`, `update_groups`) keeps what is inside a replaced
+  detail as the reader left it: the open and closed rows of its tables, also in a
+  detail that loads again, and the caret or selection of a text field. An
+  element marked `hx-preserve` that waits for an answer no longer asks for the
+  same twice.
+
+- A table that refreshes itself with row updates can leave its unchanged rows
+  alone: rows carry `data-htmxo-digest`, and one whose digest is the page's keeps
+  its element with all that is in it. New `content_digest(parts...)` writes such a
+  digest.
+
+- `htmx(...; idiomorph_version="0.8.0")` loads idiomorph, from the CDN or with
+  the other stored libraries, and enables `morph` swaps on the page. With it come
+  common rules (`morph_rules_script`): such a swap keeps the sections and table
+  details the reader opened and the text being typed. `data_htmxo_morph="server"`
+  lets an answer decide for itself. Off by default.
+
+- `alternate_button(label, alternate; vals)`: a button with a second action, taken
+  with Ctrl/Cmd-click, Ctrl/Cmd+Enter or a long press. It shows the second label
+  while the key or the press is held and sends `vals` with that request only.
+  `data-htmxo-alternate` gives any other element the same.
+  `BrowserChecks.mouse_click` takes `modifiers` and `hold`.
+
+- `HTMXObjects.CompileTraces` makes the parts public with which a replaced service
+  compiles its methods ahead: `trace_closures`, `translate_trace` and
+  `compile_statement`, for a server that starts its replacements itself. The list
+  of a replaced service also keeps methods with a character or a small number in
+  a type, such as those that write a date.
+
+- New `relay_request(req, origin; target, headers, on_head, on_failure)` answers a
+  raw handler's request (`route_handler!`, `ServiceRuntime(…; handlers)`) with
+  another server's answer as it arrives: event streams, large downloads,
+  several cookies and WebSockets included. It says whether a request that failed was
+  sent.
+
+- `ServiceFront` closes its connection to a service when an HTTP/1 client leaves,
+  also while the service is silent. Before, an event stream without events stayed
+  open until the service next wrote to it.
+
 ## 0.1.336
 
 - Text typed into a `compose_box` while the form is being sent is no longer

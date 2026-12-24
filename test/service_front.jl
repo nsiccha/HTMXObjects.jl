@@ -138,6 +138,44 @@ end
     end
 end
 
+@testitem "a service front hangs up on a silent service when the reader leaves" setup=[HTMXOTestImports, HTMXOTestPorts, HTMXOTestRawServer] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontSilent
+        @get status() = "ok"
+    end
+    hung_up = Threads.Atomic{Int}(0)
+    behind = raw_server() do socket, head
+        # One answers its head and stays silent, the other says nothing at all.
+        occursin("/events", head) && write(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        eof(socket) && Threads.atomic_add!(hung_up, 1)
+    end
+    front = ServiceFront(service_plan(FrontSilent, [ServiceSlice(:writer; routes=[:status])]);
+        default=:writer, token="token", contract="v1", targets=Dict(:writer => behind.origin))
+    port = free_port()
+    try
+        serve(front; port, async=true)
+        client, head = ask_raw(port, "/events")
+        @test startswith(head, "HTTP/1.1 200")
+        waiting = HTMXOTestRawServer.connect(HTMXOTestRawServer.Sockets.localhost, port)
+        write(waiting, "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        @test soon(() -> front_activity(front).active == 2)
+        sleep(1.5)
+        @test hung_up[] == 0
+        close(client)
+        close(waiting)
+        @test soon(() -> hung_up[] == 2)
+        @test soon(() -> front_activity(front).active == 0)
+        # The service did nothing wrong.
+        @test front_observations(front).services[1].front.cut == 0
+    finally
+        behind.stop()
+        close(front)
+    end
+    end
+end
+
 @testitem "a service front gives writer and reader processes one address: routing, streams, read bounds, failures, live switch and drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import JSON
 

@@ -108,3 +108,118 @@ using TestItemRunner
         end
     end
 end
+
+@testitem "a row update keeps the open rows, the caret and the running load of what is inside a detail" tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        using HTMXObjects, HTMXObjects.BrowserChecks, HTTP, Sockets
+        import HTMXObjects: h
+        asked = Threads.Atomic{Int}(0)
+        inner(name, changed) = master_detail_table(["Invoice"], ["$name-x", "$name-y"]; id="inner-$name", key=identity,
+            master=k -> (h.td(k),),
+            detail=k -> h.p(h.input(; id="kept-$k", hx_preserve=true, value=""), h.input(; id="plain-$k", value="$k text"),
+                h.span(changed ? "new" : "old"; id="seen-$k")))
+        part(k) = k == "a" ? h.div("Loading"; id="part", hx_preserve=true, hx_get="/part", hx_trigger="load, show") : ""
+        rows(changed; kw...) = master_detail_table(["Booking"], ["a", "b"]; id="outer", key=identity,
+            master=k -> (h.td(k),), detail=k -> h.div(part(k), inner(k, changed)), kw...)
+        lazy(; kw...) = master_detail_table(["Booking"], ["l"]; id="lazy", key=identity,
+            master=k -> (h.td(k),), detail_url=k -> "/detail?k=$k", kw...)
+        # A refresh that says which rows changed: only `q`, and `p` now stands last.
+        stamped(keys, changed; kw...) = master_detail_table(["Row"], keys; id="stamped", key=identity,
+            master=k -> (h.td(changed ? "$k new" : "$k old"),), detail=k -> h.input(; id="note-$k"),
+            master_attrs=k -> (; data_htmxo_digest=content_digest(k, changed && k == "q")), kw...)
+        port = let s = Sockets.listenany(Sockets.localhost, 20000); close(s[2]); Int(s[1]) end
+        mktempdir() do dir
+            htmxjs = read(only(copy_vendorfiles(dir; packages=(:htmx,), runtime=false)), String)
+            page = repr("text/html", h.html(h.head(h.script(HTMXObjects.Raw(htmxjs)), sortable_table_js(), sortable_table_styles()),
+                h.body(rows(false), lazy(), stamped(["p", "q", "r"], false))))
+            loads = Threads.Atomic{Int}(0)
+            server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+                body = if req.target == "/"
+                    page
+                elseif req.target == "/part"
+                    Threads.atomic_add!(asked, 1)
+                    sleep(1.5)
+                    "Loaded"
+                elseif startswith(req.target, "/detail")
+                    repr("text/html", inner("l", Threads.atomic_add!(loads, 1) > 0))
+                elseif req.target == "/update-a"
+                    repr("text/html", rows(true; update_rows="a"))
+                elseif req.target == "/update-stamped"
+                    repr("text/html", stamped(["q", "r", "p"], true; update_rows=["p", "q", "r"]))
+                elseif req.target == "/update-l"
+                    repr("text/html", lazy(; update_rows="l"))
+                else
+                    return HTTP.Response(404)
+                end
+                HTTP.Response(200, ["Content-Type" => "text/html; charset=utf-8"], body)
+            end
+            try
+                with_browser() do b
+                    @test open_page(b, "http://127.0.0.1:$port/"; ready="window.htmx && window.htmxoUpdateRows")
+                    toggle(k) = evaluate(b, "document.querySelector('#row-$k [data-htmxo-detail-toggle]').click()")
+                    open_rows() = evaluate(b, "[...document.querySelectorAll('tr[id^=detail-]')].filter(d => !d.hidden).map(d => d.id.slice(7)).join(' ')")
+                    update(k) = evaluate(b, "fetch('/update-$k').then(r => r.text()).then(t => htmxoUpdateRows(t))")
+
+                    # The part asks while the page loads; two updates arrive before its answer.
+                    @test wait_for(b, "document.getElementById('part').classList.contains('htmx-request')")
+                    toggle("a"); toggle("a-x")
+                    @test open_rows() == "a a-x"
+                    evaluate(b, "(f => { f.focus(); f.setSelectionRange(2, 4); })(document.getElementById('plain-a-x'))")
+                    update("a")
+                    evaluate(b, "htmx.trigger('#part', 'show')")
+                    @test open_rows() == "a a-x" && evaluate(b, "document.getElementById('seen-a-x').textContent") == "new"
+                    caret(id) = evaluate(b, "document.activeElement.id === '$id' && [document.activeElement.selectionStart, document.activeElement.selectionEnd]")
+                    @test caret("plain-a-x") == [2, 4]
+
+                    # What is typed into a kept field stays, and typing goes on where it was.
+                    evaluate(b, "document.getElementById('kept-a-x').focus()")
+                    type_text(b, "half typed")
+                    evaluate(b, "document.activeElement.setSelectionRange(4, 4)")
+                    update("a")
+                    @test caret("kept-a-x") == [4, 4]
+                    type_text(b, "!")
+                    @test evaluate(b, "document.getElementById('kept-a-x').value") == "half! typed"
+                    @test wait_for(b, "document.getElementById('part').textContent === 'Loaded'") && asked[] == 1
+                    # With its answer there, it may ask again.
+                    evaluate(b, "htmx.trigger('#part', 'show')")
+                    @test timedwait(() -> asked[] == 2, 10) === :ok
+
+                    # A row the reader closed stays closed, another one opens.
+                    toggle("a-x"); toggle("a-y")
+                    update("a")
+                    @test open_rows() == "a a-y"
+
+                    # Rows with the digest on the page stay as they are, in their new place.
+                    toggle("p")
+                    evaluate(b, "(window.rowP = document.getElementById('row-p'), document.getElementById('note-p').value = 'mine')")
+                    update("stamped")
+                    @test evaluate(b, "[...document.getElementById('stamped').rows].filter(r => r.id.startsWith('row-')).map(r => r.cells[r.cells.length - 1].textContent.trim()).join(', ')") |> contains("q new")
+                    @test evaluate(b, "[...document.getElementById('stamped').rows].map(r => r.id).join(' ')") == "row-q detail-q row-r detail-r row-p detail-p"
+                    @test evaluate(b, "rowP === document.getElementById('row-p') && rowP.textContent.includes('p old') && !document.getElementById('detail-p').hidden && document.getElementById('note-p').value === 'mine'")
+                    toggle("p")
+
+                    # A detail that loads again opens the row in its table then.
+                    toggle("l")
+                    @test wait_for(b, "document.getElementById('row-l-y')")
+                    toggle("l-y")
+                    update("l")
+                    @test wait_for(b, "document.getElementById('seen-l-y')?.textContent === 'new'") && open_rows() == "a a-y l l-y"
+                end
+            finally
+                close(server)
+            end
+        end
+    end
+end
+
+@testitem "content_digest is equal for equal content only" tags=[:unit] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    @test content_digest("a", 1) == content_digest("a", 1) != content_digest("a", 2)
+    @test content_digest("ab", "c") != content_digest("a", "bc") && content_digest() != content_digest(nothing)
+    @test content_digest(h.td("x")) == content_digest("<td>x</td>") != content_digest(h.td("y"))
+    # The same in every process: pages rendered by two workers agree.
+    @test content_digest("a") == string(0xaf63dc4c8601ec8c; base=36)
+end

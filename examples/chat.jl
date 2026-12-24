@@ -94,9 +94,7 @@ const SIMULATIONS = Dict(
 
 @htmx struct App
     __page__(content) = htmx(h.main(class="container")(content);
-        pico_version="2",
-        extra_head=(h.style(CSS),
-                    h.script(src="https://cdn.jsdelivr.net/npm/idiomorph@0.7.3/dist/idiomorph.min.js")))
+        pico_version="2", idiomorph_version="0.8.0", extra_head=(h.style(CSS),))
 
     @fresh @direct @get index() = let w = lock(window, LOCK)
         h.div(
