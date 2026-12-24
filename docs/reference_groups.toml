@@ -118,6 +118,7 @@ names = [
 [responses]
 names = [
     "DefaultMarkdownRenderer",
+    "FileResponse",
     "Glossary",
     "GlossaryTerm",
     "HTMLDocument",

@@ -17,7 +17,7 @@ export create_app
 export HTTP, queryparams, formparams, formdata, bodyparams, multipartparams, Upload, MultilineText
 export terminate, serve, staticfiles, dynamicfiles, vendorfiles, copy_vendorfiles, vendor_head
 export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
-export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, JSONResponse,
+export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, FileResponse, JSONResponse,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
     export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
@@ -7854,6 +7854,65 @@ end
 to_response(m::MIMEResponse) =
     HTTP.Response(200, ["Content-Type" => m.content_type]; body=m.body)
 
+"""
+    FileResponse(name, body; type=nothing, inline=false, headers=())
+
+A route's answer that the browser saves as the file `name`: an export, a report,
+the source of a model. `body` is the file's text or bytes.
+
+- `type` is its media type (`"text/csv"`, `MIME"text/csv"()`). By default it is
+  the one the extension of `name` stands for, or `application/octet-stream`.
+- `inline=true` lets the browser show the file where it can, a PDF for example;
+  `name` is then the one it saves it under.
+- `headers` are further headers of the answer (`"Cache-Control" => "no-store"`).
+
+`name` can hold any character. One outside plain ASCII is sent in the encoded
+`filename*` form of the `Content-Disposition` header, beside a plain name for
+clients that do not read it, and a quote or a line break cannot end the header.
+
+The answer is final, as a [`MIMEResponse`](@ref) is: no page chrome and no
+Markdown projection. Point a plain link at the route (`h.a("CSV"; href=…)`): what
+htmx fetches (`hx_get`) goes into the page and is not saved.
+
+```julia
+@get sizes(year::Int) = FileResponse("Größen \$year.csv", csv_text(rows))
+@get report() = FileResponse("report.pdf", read(report_path); inline=true)
+```
+"""
+struct FileResponse
+    name::String
+    content_type::String
+    body
+    inline::Bool
+    headers::Vector{Pair{String,String}}
+    function FileResponse(name::AbstractString, body; type::Union{Nothing,AbstractString,MIME}=nothing,
+                          inline::Bool=false, headers=())
+        isempty(name) && throw(ArgumentError("FileResponse: the file needs a name"))
+        own = Pair{String,String}[string(key) => string(value) for (key, value) in headers]
+        for (key, _) in own
+            lowercase(key) in ("content-type", "content-disposition") && throw(ArgumentError(
+                "FileResponse: `type`, `name` and `inline` write the header $(repr(key))"))
+        end
+        new(name, _file_content_type(name, type), body, inline, own)
+    end
+end
+
+_file_content_type(_name, type) = string(type)
+_file_content_type(name, ::Nothing) = MIMEs.contenttype_from_mime(
+    MIMEs.mime_from_path(name, MIME("application/octet-stream")))
+
+# RFC 6266: `filename` holds plain ASCII, `filename*` any name, percent-encoded.
+# Some browsers decode a `%41` in `filename`, so a percent sign is not plain.
+function _content_disposition(name::AbstractString, inline::Bool)
+    plain = map(c -> isascii(c) && isprint(c) && !(c in ('"', '\\', '%', '/')) ? c : '_', name)
+    string(inline ? "inline" : "attachment", "; filename=\"", plain, '"',
+           plain == name ? "" : "; filename*=UTF-8''" * HTTP.URIs.escapeuri(name))
+end
+
+to_response(f::FileResponse) = HTTP.Response(200,
+    ["Content-Type" => f.content_type,
+     "Content-Disposition" => _content_disposition(f.name, f.inline), f.headers...]; body=f.body)
+
 # Dispatch hook used by `_resolve_response`
 # to bypass the HTML-page pipeline for handler return values that are
 # already a final HTTP response shape. Methods return the finalized
@@ -7862,7 +7921,7 @@ to_response(m::MIMEResponse) =
 # this function to teach the framework about a new escape-hatch type.
 _finalized_response(::Any) = nothing
 _finalized_response(r::HTTP.Response) = r
-_finalized_response(m::MIMEResponse) = to_response(m)
+_finalized_response(m::Union{MIMEResponse,FileResponse}) = to_response(m)
 
 """
     to_markdown_string(val; audience=nothing, lang=nothing, report=nothing) -> String
@@ -8582,13 +8641,17 @@ _filter_errors_child(c::_MDCompanionRow) = _filter_errors_child(c.row)
     _save_typed_response(record_dir, url_path, response)
 
 Save an `HTTP.Response` body using a file extension derived from its
-Content-Type header. Used by the recording flow to capture routes that
+Content-Type header, or the extension of the name a [`FileResponse`](@ref) gives
+the file. Used by the recording flow to capture routes that
 hand-roll their response (`/aov_runtime_js` → `.js`, `/spec/<id>` → `.json`,
 etc.) so the deployed static site serves them with the right MIME.
 """
 function _save_typed_response(record_dir::String, url_path::String, response::HTTP.Response)
     ct = HTTP.header(response, "Content-Type", "")
-    ext = if occursin("application/javascript", ct) || occursin("text/javascript", ct)
+    named = match(r"; filename=\"[^\"]*(\.[A-Za-z0-9]+)\"", HTTP.header(response, "Content-Disposition", ""))
+    ext = if named !== nothing
+        String(named[1])
+    elseif occursin("application/javascript", ct) || occursin("text/javascript", ct)
         ".js"
     elseif occursin("application/json", ct)
         ".json"
@@ -8808,8 +8871,8 @@ alone, so concurrent ordinary requests are unaffected.
   rendered before the export (a `Raw` string) throws
   [`PrivateContentEscaped`](@ref).
 
-A route that returns a finished `HTTP.Response`, [`MIMEResponse`](@ref) or
-[`JSONResponse`](@ref) has no value to transform, so a static dispatch of it throws
+A route that returns a finished `HTTP.Response`, [`MIMEResponse`](@ref),
+[`FileResponse`](@ref) or [`JSONResponse`](@ref) has no value to transform, so a static dispatch of it throws
 [`StaticExportRefused`](@ref) instead of handing back live markup; fetch those
 with a plain `dispatch`. Markdown requests (`Accept: text/markdown`, `?plain`)
 are forced blocking too but carry no attributes to rewrite.
@@ -8847,7 +8910,7 @@ StaticExport(; url_map=nothing, controls::Symbol=:disable,
     StaticExportRefused <: Exception
 
 Thrown by `dispatch(...; static=spec)` when the route returned a finished
-`HTTP.Response`, `MIMEResponse` or `JSONResponse`. Such a response bypasses the static
+`HTTP.Response`, `MIMEResponse`, `FileResponse` or `JSONResponse`. Such a response bypasses the static
 transform, so returning it would put live markup into a static bundle; the
 handler rethrows instead of rendering an ordinary route error, so the export
 fails at the `dispatch` call.
@@ -10318,7 +10381,7 @@ can run inside a serving app (it renders in process with
   `hx-push-url`, `src` or `static_url`, is fetched as a full answer (a page in
   its page chrome); one reached through `hx-get` or as a `url_params` value is
   fetched as a fragment (`HX-Request: true`), into its own file. A route that
-  returns a finished response (a [`MIMEResponse`](@ref) download, a
+  returns a finished response (a [`FileResponse`](@ref) download, a
   [`JSONResponse`](@ref)) is written as it answers.
 - **File names** come from `file_name` ([`static_file_name`](@ref) by default):
   flat names in the bundle's root for pages, below `hx/` for fragments, the
@@ -12118,7 +12181,7 @@ response. A read that declares it swaps nowhere (`HTMXO-Swap: none`) is
 answered by its finished result too, since no poller could live in it.
 
 Direct handling is reserved for what genuinely needs it: declared
-`HTTP.Response`, `MIMEResponse` and `JSONResponse` outputs (a route whose answer
+`HTTP.Response`, `MIMEResponse`, `FileResponse` and `JSONResponse` outputs (a route whose answer
 is its status or headers — `hx_response` included — or a JSON body declares
 that return type), WebSocket
 and SSE route lambdas, [`record!`](@ref)'s static export (it forces
@@ -17399,7 +17462,7 @@ _with_error_status(req, resp::HTTP.Response, err) =
 # A hook that returns a finished response answers the request as it is: no
 # `wrap`, no Markdown projection, no `__page__` shell, so a JSON API's error
 # stays JSON. An `HTTP.Response` chose its own status and keeps it. Any other
-# finalized value (`MIMEResponse`, or a type with its own `_finalized_response`
+# finalized value (`MIMEResponse`, `FileResponse`, or a type with its own `_finalized_response`
 # method) carries only a body and its type, so it gets the status the error
 # would have had.
 _hook_response(req, r::HTTP.Response, err) = r
@@ -18055,7 +18118,7 @@ end
 
 function _declared_final_response(descriptor)
     T = _declared_output_type(descriptor)
-    T isa Type && T <: Union{HTTP.Response,MIMEResponse,JSONResponse}
+    T isa Type && T <: Union{HTTP.Response,MIMEResponse,FileResponse,JSONResponse}
 end
 
 # How a verb's request can be answered off its own task. A GET read polls
@@ -18932,7 +18995,7 @@ shows kept parts above its poller like any part, then the parts followed by
 the returned value. An answer within the grace period, an htmx swap,
 [`dispatch`](@ref), a static export and `?error` get the parts followed by the
 returned value. A route that keeps parts must return content, not an
-`HTTP.Response`, `MIMEResponse`, `HXResponse` or `JSONResponse`.
+`HTTP.Response`, `MIMEResponse`, `FileResponse`, `HXResponse` or `JSONResponse`.
 
 The route's value is its kept parts followed by what it returned (a vector of
 them, to Julia code that reads the route property), so a memoized route's
@@ -24097,7 +24160,7 @@ for a loopback request.
   written to disk and no registration, operation policy, or global
   recording state changes, so ordinary requests served concurrently are
   unaffected; `parent=` nests the blocking execution as usual. A route that
-  returns a finished `HTTP.Response`/`MIMEResponse`/`JSONResponse` makes the call throw
+  returns a finished `HTTP.Response`/`MIMEResponse`/`FileResponse`/`JSONResponse` makes the call throw
   [`StaticExportRefused`](@ref).
 - `operation_policy` — an optional [`OperationPolicy`](@ref), or its mode
   Symbol, that this one request runs under instead of its root's registered

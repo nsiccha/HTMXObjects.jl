@@ -70,7 +70,7 @@ page shell, no Markdown projection, no `:auto` poller; an `__error__` hook may
 return one to answer errors as JSON.
 
 A body that returns a finished answer of its own on some branch (an
-`HTTP.Response`, a `MIMEResponse` or another `JSONResponse`, such as an untyped
+`HTTP.Response`, a `MIMEResponse`, a `FileResponse` or another `JSONResponse`, such as an untyped
 `JSONResponse((; error = "NotInSnapshot"))`) is answered as it is, with its own
 status and content type; it is not encoded through `T` and is not an error.
 `openapi` still describes only `T` at the declared status (200 by default),
@@ -117,7 +117,7 @@ end
 _as_declared(_declared, value) = value
 _as_declared(::Type{J}, value) where {J<:JSONResponse} = J(value)
 _as_declared(::Type{<:JSONResponse},
-             value::Union{HTTP.Response,MIMEResponse,JSONResponse,_PreloadSkipped,_Prestarted}) =
+             value::Union{HTTP.Response,MIMEResponse,FileResponse,JSONResponse,_PreloadSkipped,_Prestarted}) =
     value
 
 # --- Project values through the declared response type ---
