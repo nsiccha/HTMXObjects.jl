@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.337
+
+- A docstring left at the end of an `@htmx` body, with no declaration after it,
+  is reported with its file and line, as DynamicObjects 0.5.85 does for a
+  `@dynamicstruct`. In a struct with a route argument whose default is an
+  expression, or with a `Records` input, its text disappeared silently.
+
+- The stack trace of a failing argument default names the route's line. It named
+  the struct's last one.
+
+- HTMXObjects needs DynamicObjects 0.5.85 or later.
+
 ## 0.1.336
 
 - Text typed into a `compose_box` while the form is being sent is no longer

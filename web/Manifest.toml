@@ -99,11 +99,11 @@ version = "1.6.0"
 
 [[deps.DynamicObjects]]
 deps = ["FileWatching", "Malt", "MappedArrays", "Mmap", "OrderedCollections", "PrecompileTools", "SHA", "ScopedValues", "Serialization", "Treebars"]
-git-tree-sha1 = "47e9ef374e9af4cd303f4ac5c4ba9599b4425c3e"
-repo-rev = "61f7cb8dc65d641725e6edd11444f7cc2ed2d2bb"
+git-tree-sha1 = "53bacddd045fcbd5780f96f628c83eff51ef8c95"
+repo-rev = "68fd0417250ac452d1548a5d7a61235821ddfe24"
 repo-url = "https://github.com/nsiccha/DynamicObjects.jl.git"
 uuid = "23d02862-63fe-4c6e-8fdb-1d52cbbd39d5"
-version = "0.5.83"
+version = "0.5.85"
 
     [deps.DynamicObjects.extensions]
     DataFramesArrowExt = ["Arrow", "DataFrames"]
@@ -136,7 +136,7 @@ version = "1.4.13"
 deps = ["Base64", "CodecZlib", "CodecZstd", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
 path = ".."
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.336"
+version = "0.1.337"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]
