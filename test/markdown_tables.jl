@@ -126,7 +126,8 @@ end
     using HTMXObjects
     import HTMX
     F = MarkdownTableFixtures
-    N, D = HTMXObjects._md_sort_number, HTMXObjects._md_sort_date
+    N(text) = only(HTMXObjects._md_sort_numbers([text]))
+    D = HTMXObjects._md_sort_date
     @test N("€1.2M") == 1.2e6 && N("450k") == 450e3 && N("3,000,000") == 3e6 && N("2,5 Mio") == 2.5e6
     @test N("1.234,5") == 1234.5 && N("1,234.5") == 1234.5 && N("1.234.567") == 1234567 && N("12 %") == 12
     @test N("-3") == -3 && N("−3") == -3 && N("~ 7") == 7 && N("1'234") == 1234
@@ -185,6 +186,48 @@ end
     order(t) = [text(r) for r in F.nodes(only(F.nodes(t, :tbody)), :tr)]
     @test order(asc) == ["2026-05", "1.2.2027", "rolling", ""]
     @test order(desc) == ["1.2.2027", "2026-05", "rolling", ""]
+end
+
+@testitem "A Markdown column of measurements sorts by size, whatever unit each cell uses" setup=[MarkdownTableFixtures] tags=[:unit, :markdown] begin
+    using HTMXObjects
+    F = MarkdownTableFixtures
+    # The cells of a one-column table in the order its sort keys give, smallest
+    # first. Every cell must have a key.
+    function ascending(cells...)
+        table = render_markdown("| a |\n|---|\n" * join("| $c |\n" for c in cells); math=false)
+        keys = [F.attr(td, Symbol("data-sort-value")) for td in F.nodes(table, :td)]
+        any(isnothing, keys) && return keys
+        collect(cells)[sortperm(parse.(Float64, keys))]
+    end
+    sorted(cells...) = ascending(reverse(cells)...) == collect(cells)
+
+    # A unit right behind the digits: the whole number counts, not its part
+    # before the decimal mark.
+    @test sorted("0.2s", "0.4s", "0.9s")
+    @test sorted("1.2s", "1.8s", "12s")
+    @test sorted("1.1x", "1.5x", "2.3x")
+    @test sorted("10.2mg", "10.5mg")
+    @test sorted("1.2e-5", "3.4e-3", "0.5")
+
+    # Different units of one kind compare by size.
+    @test sorted("450 ms", "1.2 s", "2 min")
+    @test sorted("12 µs", "0.9ms", "45s", "2m 14s", "3m50s", "1h16m", "2 h")
+    @test sorted("512 B", "3 MB", "1.5 GB")
+    @test sorted("900 KiB", "1 MiB", "2 GiB")
+    @test sorted("300 µg/L", "1.2 mg/L")
+    @test sorted("30 cm", "2 m", "1 km") && sorted("30 s", "2 m", "1 h")
+
+    # Money and counts keep their scale words, `B` alone a billion.
+    @test sorted("450k", "1.2M", "2 Mio", "1 B")
+    # Units of different kinds, or per different things, have no common size:
+    # the numbers compare.
+    @test sorted("3 kg", "5 s") && sorted("2 mg/L", "300 µg/kg")
+    # Words are no units: `12 patients` is 12.
+    @test sorted("5 of 10", "12 patients")
+    # Commits, versions, ordinals and labels are still no numbers.
+    for cells in (("039c6d7", "17d3a74", "20d7318"), ("1.10.2", "1.9.3"), ("v2", "v10"), ("1st", "2nd"), ("12a", "3b"))
+        @test all(isnothing, ascending(cells...))
+    end
 end
 
 @testitem "A CommonMark table sorts in the browser, blank cells last" setup=[ChromeDump] tags=[:browser, :markdown] begin

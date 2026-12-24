@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.334
+
+- A Markdown table's number column sorts cells in different units of one kind
+  by size: `450 ms` before `1.2 s`, `512 B` before `3 MB`, `300 µg/L` before
+  `1.2 mg/L`, and times in several units (`2m 14s`). They were compared by their
+  digits alone. A unit right behind the number (`0.9s`, `1.5x`) no longer cuts
+  the number short: `0.9s` counted as 0. `1.2e-5` is read as a number.
+
+- A toast stays visible and clickable while a modal dialog is open: the toast
+  region moves into the dialog in front and back to the page when it closes. The
+  dialog used to cover it.
+
+- `RecordingRoutes` waits for every page it records. With a deferring
+  `operation_policy` a slow page's file held its loading placeholder. Afterwards
+  the app has its own `operation_policy` again; it used to get the default one.
+
+- `serve` also warns when a single thread answers every request with
+  `parallel=false`: with one interactive thread (`julia -t 4,1`, and `julia -t 8`
+  from Julia 1.12) and with one thread in all (`julia`). It did so only for
+  `parallel=:interactive`.
+
+- An app made by `create_app` listens on this computer only. The environment
+  variable `<MODULENAME>_HOST` names another address (`0.0.0.0` for every device
+  that reaches this one). Its start command gives requests threads of their own.
+  Apps made earlier are not changed.
+
 ## 0.1.333
 
 - A form with the class `htmxo-compose-form` is cleared only by its own request.

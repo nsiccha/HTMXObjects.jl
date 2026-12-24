@@ -185,6 +185,88 @@ end
     end
 end
 
+@testitem "toasts stay in reach while a modal dialog is open" setup=[ChromeDump] tags=[:browser] begin
+    using HTMXObjects
+    import HTMXObjects: h, Raw, toast_styles, toast_script
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async function() {
+            const checks = [];
+            const check = (name, ok) => checks.push([name, Boolean(ok)]);
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const region = () => document.getElementById('htmxo-toasts');
+            const toasts = () => Array.from(document.querySelectorAll('.htmxo-toast'));
+            const outer = document.getElementById('outer'), inner = document.getElementById('inner');
+            // What a click in the middle of the toast's dismiss button hits.
+            const reachable = toast => {
+                const close = toast.querySelector('.htmxo-toast-close'), box = close.getBoundingClientRect();
+                return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === close;
+            };
+            const first = region();
+            try {
+                // Shown before the dialog opens, then while it is open.
+                const early = window.htmxoToast('Before', 'error');
+                await sleep(400);
+                check('page-reachable', reachable(early) && region().parentElement === document.body);
+                outer.showModal();
+                await sleep(400);
+                check('follows-into-dialog', reachable(early));
+                const late = window.htmxoToast('Inside', 'error');
+                await sleep(400);
+                check('reachable-in-dialog', reachable(late));
+                // A dialog opened from the dialog is in front of it.
+                inner.showModal();
+                await sleep(400);
+                check('reachable-in-inner', reachable(late));
+                inner.close();
+                await sleep(400);
+                check('back-in-outer', reachable(late));
+                // New content for the dialog does not take the toasts away.
+                outer.innerHTML = '<p>New content</p>';
+                await sleep(400);
+                check('survives-new-content', toasts().length === 2 && reachable(late));
+                outer.close();
+                await sleep(400);
+                check('back-on-page', region().parentElement === document.body && reachable(late));
+                check('same-region', region() === first && document.querySelectorAll('.htmxo-toasts').length === 1);
+                // A dialog that goes while it is open.
+                const gone = document.createElement('dialog');
+                gone.textContent = 'Gone soon';
+                document.body.appendChild(gone);
+                gone.showModal();
+                await sleep(400);
+                gone.remove();
+                await sleep(400);
+                check('survives-removed-dialog', region() === first && reachable(late));
+                late.querySelector('.htmxo-toast-close').click();
+                await sleep(400);
+                check('dismissed', !late.isConnected);
+            } catch (err) { check('error: ' + err, false); }
+            const result = document.createElement('pre'); result.id = 'checks';
+            result.textContent = checks.map(([name, ok]) => name + ':' + ok).join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        page = "<!DOCTYPE html>" * repr("text/html", h.html(h.head(toast_styles()), h.body(
+            h.p("Page"),
+            h.dialog(h.p("Outer"), h.dialog(h.p("Inner"); id="inner"); id="outer"),
+            toast_script(), driver)))
+        dom = mktempdir() do dir
+            file = joinpath(dir, "page.html")
+            write(file, page)
+            dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=20000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$file`)
+        end
+        checks = match(r"<pre id=\"checks\">(.*?)</pre>"s, dom)
+        @test !isnothing(checks)
+        lines = isnothing(checks) ? SubString{String}[] : split(checks[1], '\n')
+        @test filter(!endswith(":true"), lines) == []
+        @test length(lines) == 10
+    end
+end
+
 @testitem "a toast and its dismiss button stay in sight when zooming and panning" setup=[TabsetBrowser] tags=[:browser] begin
     using HTMXObjects, HTTP
     import JSON
