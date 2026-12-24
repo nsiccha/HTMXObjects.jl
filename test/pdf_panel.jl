@@ -1045,94 +1045,78 @@ end
             path == "/doc.pdf" ? HTTP.Response(200, ["Content-Type" => "application/pdf"], pdf) : HTTP.Response(404)
         end
         try
-            mktempdir() do profile
-                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1280,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-                process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-                try
-                    active = joinpath(profile, "DevToolsActivePort")
-                    @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                    devtools = strip(first(readlines(active)))
-                    targets = JSON.parse(String(HTTP.get("http://127.0.0.1:$devtools/json/list").body))
-                    target = only(t for t in targets if t["type"] == "page")
-                    HTTP.WebSockets.open(target["webSocketDebuggerUrl"]; suppress_close_error=true) do ws
-                        b = Browser(ws, Ref(0))
-                        send(method; kw...) = JSON.parse(TabsetBrowser.call(b, method, JSON.json((; kw...))))["result"]
-                        js(source) = get(send("Runtime.evaluate"; expression=source, returnByValue=true, awaitPromise=true)["result"], "value", nothing)
-                        mouse(type, x, y; buttons=1) = send("Input.dispatchMouseEvent"; type, x, y, button="left", buttons, clickCount=1)
-                        page(n) = "document.querySelector('.htmxo-pdf-page[data-htmxo-pdf-page=\"$n\"]')"
-                        words(n) = "$(page(n)).querySelector('.htmxo-pdf-words')"
-                        # What a screen reader is given on page n: every image and text, in its order.
-                        function read(n)
-                            object = send("Runtime.evaluate"; expression=page(n))["result"]["objectId"]
-                            nodes = send("Accessibility.queryAXTree"; objectId=object)["nodes"]
-                            [string(x["role"]["value"], ": ", x["name"]["value"]) for x in nodes
-                             if !get(x, "ignored", false) && x["role"]["value"] in ("image", "StaticText")]
-                        end
-                        # Page 2 is laid out, drawn and marked, at the panel's settled width.
-                        shown = "(() => { const v = document.querySelector('[data-htmxo-pdf-pages]'), p = $(page(2)); return p && " *
-                            "!v.hasAttribute('aria-busy') && parseFloat(p.style.width) === v.clientWidth && $(words(2)) && $(words(4)) && p.querySelector('.htmxo-pdf-hit'); })()"
-                        for (locale, name) in ("en" => n -> "page $n of 12", "de" => n -> "Seite $n von 12")
-                            @test open_page(b, "http://127.0.0.1:$port/$locale"; ready="window.htmxoPdf")
-                            js("window.went = 0; document.addEventListener('htmxo:pdf-goto', () => { window.went++; }); document.getElementById('r2').click()")
-                            @test wait_for(b, shown)
-                            @test read(1) == ["image: $(name(1))"; "StaticText: " .* pages[1]]
-                            @test read(2) == ["image: $(name(2))"; "StaticText: " .* pages[2]]
-                            # a scanned page keeps its name and claims nothing else
-                            @test read(3) == ["image: $(name(3))"]
-                        end
-                        # The words lie over the picture's: the run's box starts where the PDF puts it (72 of 612 pt).
-                        @test js("(() => { const p = $(page(2)).getBoundingClientRect(), s = $(words(2)).firstElementChild.getBoundingClientRect(); return Math.abs((s.left - p.left) / p.width - 72 / 612) < 0.005; })()") === true
-                        # A click on a mark over the words goes to its reference.
-                        spot(el) = js("(() => { const r = $el.getBoundingClientRect(); return [r.left, r.right, (r.top + r.bottom) / 2]; })()")
-                        hit = spot("$(page(2)).querySelector('.htmxo-pdf-hit')")
-                        line = spot("$(words(2)).querySelectorAll('span')[1]")
-                        function drag(x0, y0, x1, y1)
-                            js("getSelection().removeAllRanges(); window.went = 0")
-                            mouse("mouseMoved", x0, y0; buttons=0)
-                            mouse("mousePressed", x0, y0)
-                            for k in 1:8
-                                mouse("mouseMoved", x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8)
-                            end
-                            mouse("mouseReleased", x1, y1; buttons=0)
-                            js("new Promise(ok => setTimeout(ok, 50))")
-                            js("getSelection().toString()"), js("window.went")
-                        end
-                        @test js("document.elementFromPoint($(hit[1] + 20), $(hit[3])).className") == "htmxo-pdf-hit"
-                        @test drag(hit[1] + 20, hit[3], hit[1] + 20, hit[3]) == ("", 1)
-                        # Selecting words across a mark, or from inside one on, never does.
-                        @test drag(line[1] + 1, line[3], line[2] - 1, line[3]) == (pages[2][2], 0)
-                        text, went = drag(hit[1] + 20, hit[3], hit[2] - 20, hit[3])
-                        @test 10 < length(text) < length("is reported to the shared catalog") && contains("is reported to the shared catalog", text) && went == 0
-                        # From one line to the next, the gap between them does not jump to the page's end.
-                        first_line = spot("$(words(2)).querySelectorAll('span')[0]")
-                        gap = (first_line[3] + line[3]) / 2
-                        text, went = drag(first_line[1] + 1, first_line[3], first_line[1] + 60, gap)
-                        @test length(text) > 3 && startswith(pages[2][1], strip(text)) && went == 0
-                        @test js("document.getElementById('orig').hasAttribute('data-htmxo-pdf-selecting')") === false
-                        # The words follow the panel's width.
-                        wide = js("$(words(2)).querySelectorAll('span')[1].getBoundingClientRect().width")
-                        js("window.old = $(page(2)); document.getElementById('box').style.width = '500px'")
-                        @test wait_for(b, "$(page(2)) !== window.old && $shown")
-                        narrow = js("$(words(2)).querySelectorAll('span')[1].getBoundingClientRect().width")
-                        share = js("parseFloat($(page(2)).style.width)") / js("parseFloat(window.old.style.width)")
-                        @test share < 0.8 && isapprox(narrow / wide, share; atol=0.02)
-                        # A screen reader reads on: it brings each page's end into
-                        # view, and the next page's words are there. Those far
-                        # behind are let go, unless they are selected.
-                        js("getSelection().selectAllChildren($(words(2)))")
-                        for n in 3:11
-                            js("($(words(n)) ? $(words(n)).querySelector('span:last-of-type') : $(page(n))).scrollIntoView({block: 'nearest'})")
-                            @test wait_for(b, words(n + 1))
-                        end
-                        @test read(12) == ["image: Seite 12 von 12"; "StaticText: " .* pages[12]]
-                        @test wait_for(b, "!$(words(4))")
-                        @test js("Boolean($(words(2)))") === true
-                    end
-                finally
-                    process_exited(process) || kill(process)
-                    timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
-                    wait(process)
+            with_browser(; window_size=(1280, 900)) do b
+                send(method; kw...) = JSON.parse(TabsetBrowser.call(b, method, JSON.json((; kw...))))["result"]
+                js(source) = get(send("Runtime.evaluate"; expression=source, returnByValue=true, awaitPromise=true)["result"], "value", nothing)
+                mouse(type, x, y; buttons=1) = send("Input.dispatchMouseEvent"; type, x, y, button="left", buttons, clickCount=1)
+                page(n) = "document.querySelector('.htmxo-pdf-page[data-htmxo-pdf-page=\"$n\"]')"
+                words(n) = "$(page(n)).querySelector('.htmxo-pdf-words')"
+                # What a screen reader is given on page n: every image and text, in its order.
+                function read(n)
+                    object = send("Runtime.evaluate"; expression=page(n))["result"]["objectId"]
+                    nodes = send("Accessibility.queryAXTree"; objectId=object)["nodes"]
+                    [string(x["role"]["value"], ": ", x["name"]["value"]) for x in nodes
+                     if !get(x, "ignored", false) && x["role"]["value"] in ("image", "StaticText")]
                 end
+                # Page 2 is laid out, drawn and marked, at the panel's settled width.
+                shown = "(() => { const v = document.querySelector('[data-htmxo-pdf-pages]'), p = $(page(2)); return p && " *
+                    "!v.hasAttribute('aria-busy') && parseFloat(p.style.width) === v.clientWidth && $(words(2)) && $(words(4)) && p.querySelector('.htmxo-pdf-hit'); })()"
+                for (locale, name) in ("en" => n -> "page $n of 12", "de" => n -> "Seite $n von 12")
+                    @test open_page(b, "http://127.0.0.1:$port/$locale"; ready="window.htmxoPdf")
+                    js("window.went = 0; document.addEventListener('htmxo:pdf-goto', () => { window.went++; }); document.getElementById('r2').click()")
+                    @test wait_for(b, shown)
+                    @test read(1) == ["image: $(name(1))"; "StaticText: " .* pages[1]]
+                    @test read(2) == ["image: $(name(2))"; "StaticText: " .* pages[2]]
+                    # a scanned page keeps its name and claims nothing else
+                    @test read(3) == ["image: $(name(3))"]
+                end
+                # The words lie over the picture's: the run's box starts where the PDF puts it (72 of 612 pt).
+                @test js("(() => { const p = $(page(2)).getBoundingClientRect(), s = $(words(2)).firstElementChild.getBoundingClientRect(); return Math.abs((s.left - p.left) / p.width - 72 / 612) < 0.005; })()") === true
+                # A click on a mark over the words goes to its reference.
+                spot(el) = js("(() => { const r = $el.getBoundingClientRect(); return [r.left, r.right, (r.top + r.bottom) / 2]; })()")
+                hit = spot("$(page(2)).querySelector('.htmxo-pdf-hit')")
+                line = spot("$(words(2)).querySelectorAll('span')[1]")
+                function drag(x0, y0, x1, y1)
+                    js("getSelection().removeAllRanges(); window.went = 0")
+                    mouse("mouseMoved", x0, y0; buttons=0)
+                    mouse("mousePressed", x0, y0)
+                    for k in 1:8
+                        mouse("mouseMoved", x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8)
+                    end
+                    mouse("mouseReleased", x1, y1; buttons=0)
+                    js("new Promise(ok => setTimeout(ok, 50))")
+                    js("getSelection().toString()"), js("window.went")
+                end
+                @test js("document.elementFromPoint($(hit[1] + 20), $(hit[3])).className") == "htmxo-pdf-hit"
+                @test drag(hit[1] + 20, hit[3], hit[1] + 20, hit[3]) == ("", 1)
+                # Selecting words across a mark, or from inside one on, never does.
+                @test drag(line[1] + 1, line[3], line[2] - 1, line[3]) == (pages[2][2], 0)
+                text, went = drag(hit[1] + 20, hit[3], hit[2] - 20, hit[3])
+                @test 10 < length(text) < length("is reported to the shared catalog") && contains("is reported to the shared catalog", text) && went == 0
+                # From one line to the next, the gap between them does not jump to the page's end.
+                first_line = spot("$(words(2)).querySelectorAll('span')[0]")
+                gap = (first_line[3] + line[3]) / 2
+                text, went = drag(first_line[1] + 1, first_line[3], first_line[1] + 60, gap)
+                @test length(text) > 3 && startswith(pages[2][1], strip(text)) && went == 0
+                @test js("document.getElementById('orig').hasAttribute('data-htmxo-pdf-selecting')") === false
+                # The words follow the panel's width.
+                wide = js("$(words(2)).querySelectorAll('span')[1].getBoundingClientRect().width")
+                js("window.old = $(page(2)); document.getElementById('box').style.width = '500px'")
+                @test wait_for(b, "$(page(2)) !== window.old && $shown")
+                narrow = js("$(words(2)).querySelectorAll('span')[1].getBoundingClientRect().width")
+                share = js("parseFloat($(page(2)).style.width)") / js("parseFloat(window.old.style.width)")
+                @test share < 0.8 && isapprox(narrow / wide, share; atol=0.02)
+                # A screen reader reads on: it brings each page's end into
+                # view, and the next page's words are there. Those far
+                # behind are let go, unless they are selected.
+                js("getSelection().selectAllChildren($(words(2)))")
+                for n in 3:11
+                    js("($(words(n)) ? $(words(n)).querySelector('span:last-of-type') : $(page(n))).scrollIntoView({block: 'nearest'})")
+                    @test wait_for(b, words(n + 1))
+                end
+                @test read(12) == ["image: Seite 12 von 12"; "StaticText: " .* pages[12]]
+                @test wait_for(b, "!$(words(4))")
+                @test js("Boolean($(words(2)))") === true
             end
         finally
             close(server)

@@ -34,8 +34,6 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
 
         # As `test/tabset_a11y.jl`: every tab agrees with what the page shows.
         CONSISTENT = raw"""
@@ -60,7 +58,7 @@ end
         # A real click in the middle of the element, as a reader's.
         function click(b, id)
             box = evaluate(b, "(r => (r.left + r.width / 2) + ',' + (r.top + r.height / 2))(document.getElementById('$id').getBoundingClientRect())")
-            x, y = split(box, ',')
+            x, y = parse.(Float64, split(box, ','))
             mouse_click(b, x, y)
         end
 
@@ -131,128 +129,113 @@ end
         end
         base = "http://127.0.0.1:$port"
         try
-            mktempdir() do profile
-                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-                process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-                try
-                    active = joinpath(profile, "DevToolsActivePort")
-                    @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                    debug_port = strip(first(readlines(active)))
-                    targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                    target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                    HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                        b = Browser(ws, Ref(0))
-                        # (page, whether `tabset_script` is on it)
-                        for (path, scripted) in (("/", true), ("/export", true), ("/bare", true), ("/scriptless", false))
-                            @test open_page(b, base * path; ready="true")
-                            @test evaluate(b, "typeof window._hyperscript") == "undefined"
-                            @test evaluate(b, "typeof window.htmxoTabset") == (scripted ? "function" : "undefined")
-                            @test selected(b, "ts") == "ts-tablink-1"
-                            @test consistent(b, "ts") == "ok"
+            with_browser(; options=`--hide-scrollbars`) do b
+                # (page, whether `tabset_script` is on it)
+                for (path, scripted) in (("/", true), ("/export", true), ("/bare", true), ("/scriptless", false))
+                    @test open_page(b, base * path; ready="true")
+                    @test evaluate(b, "typeof window._hyperscript") == "undefined"
+                    @test evaluate(b, "typeof window.htmxoTabset") == (scripted ? "function" : "undefined")
+                    @test selected(b, "ts") == "ts-tablink-1"
+                    @test consistent(b, "ts") == "ok"
 
-                            # The click opens the tab: its panel shows, the
-                            # other hides, and the tabs say which is selected.
-                            click(b, "ts-tablink-2")
-                            @test selected(b, "ts") == "ts-tablink-2"
-                            @test consistent(b, "ts") == "ok"
-                            @test evaluate(b, "getComputedStyle(document.getElementById('zwei-text')).display") == "block"
-                            @test evaluate(b, "String(document.getElementById('eins-text').offsetParent === null)") == "true"
-                            # A tab is a link to `#`, which is not followed, and
-                            # the script records the tab's name.
-                            @test evaluate(b, "location.hash + '|' + String(location.href.endsWith('#'))") == "|false"
-                            @test evaluate(b, "location.search") == (scripted ? "?model=zwei" : "")
-                            # Back to the first tab.
-                            click(b, "ts-tablink-1")
-                            @test selected(b, "ts") == "ts-tablink-1"
-                            @test consistent(b, "ts") == "ok"
-                            @test evaluate(b, "location.search") == (scripted ? "?model=eins" : "")
+                    # The click opens the tab: its panel shows, the
+                    # other hides, and the tabs say which is selected.
+                    click(b, "ts-tablink-2")
+                    @test selected(b, "ts") == "ts-tablink-2"
+                    @test consistent(b, "ts") == "ok"
+                    @test evaluate(b, "getComputedStyle(document.getElementById('zwei-text')).display") == "block"
+                    @test evaluate(b, "String(document.getElementById('eins-text').offsetParent === null)") == "true"
+                    # A tab is a link to `#`, which is not followed, and
+                    # the script records the tab's name.
+                    @test evaluate(b, "location.hash + '|' + String(location.href.endsWith('#'))") == "|false"
+                    @test evaluate(b, "location.search") == (scripted ? "?model=zwei" : "")
+                    # Back to the first tab.
+                    click(b, "ts-tablink-1")
+                    @test selected(b, "ts") == "ts-tablink-1"
+                    @test consistent(b, "ts") == "ok"
+                    @test evaluate(b, "location.search") == (scripted ? "?model=eins" : "")
 
-                            # A tabset's panels are its own.
-                            click(b, "inner-tablink-2")
-                            @test selected(b, "inner") == "inner-tablink-2"
-                            @test selected(b, "outer") == "outer-tablink-1"
-                            @test consistent(b, "inner") == "ok" && consistent(b, "outer") == "ok"
-                            click(b, "outer-tablink-2")
-                            @test selected(b, "outer") == "outer-tablink-2"
-                            @test consistent(b, "outer") == "ok"
-                            click(b, "outer-tablink-1")
-                            @test selected(b, "inner") == "inner-tablink-2"
-                            @test consistent(b, "inner") == "ok" && consistent(b, "outer") == "ok"
+                    # A tabset's panels are its own.
+                    click(b, "inner-tablink-2")
+                    @test selected(b, "inner") == "inner-tablink-2"
+                    @test selected(b, "outer") == "outer-tablink-1"
+                    @test consistent(b, "inner") == "ok" && consistent(b, "outer") == "ok"
+                    click(b, "outer-tablink-2")
+                    @test selected(b, "outer") == "outer-tablink-2"
+                    @test consistent(b, "outer") == "ok"
+                    click(b, "outer-tablink-1")
+                    @test selected(b, "inner") == "inner-tablink-2"
+                    @test consistent(b, "inner") == "ok" && consistent(b, "outer") == "ok"
 
-                            # Nothing around a tabset takes a tab click for its own.
-                            @test evaluate(b, "window.seen.wrapper + ',' + window.seen.document") == "0,0"
-                            # A click beside the tabs does travel up: the probes work.
-                            click(b, "eins-text")
-                            @test evaluate(b, "String(window.seen.wrapper)") == "1"
-                        end
+                    # Nothing around a tabset takes a tab click for its own.
+                    @test evaluate(b, "window.seen.wrapper + ',' + window.seen.document") == "0,0"
+                    # A click beside the tabs does travel up: the probes work.
+                    click(b, "eins-text")
+                    @test evaluate(b, "String(window.seen.wrapper)") == "1"
+                end
 
-                        # A page opened with the tab in its address shows it,
-                        # exported or not.
-                        for path in ("/", "/export", "/bare")
-                            @test open_page(b, "$base$path?model=zwei"; ready="true")
-                            @test selected(b, "ts") == "ts-tablink-2"
-                            @test consistent(b, "ts") == "ok"
-                        end
+                # A page opened with the tab in its address shows it,
+                # exported or not.
+                for path in ("/", "/export", "/bare")
+                    @test open_page(b, "$base$path?model=zwei"; ready="true")
+                    @test selected(b, "ts") == "ts-tablink-2"
+                    @test consistent(b, "ts") == "ok"
+                end
 
-                        # htmx alone fetches a lazy tab, once, on its first click.
-                        @test open_page(b, base * "/"; ready="window.htmx")
-                        @test lazy_loads[] == 0
-                        click(b, "lz-tablink-2")
-                        @test wait_for(b, "document.getElementById('lazy-b')")
-                        @test selected(b, "lz") == "lz-tablink-2"
-                        @test consistent(b, "lz") == "ok"
-                        click(b, "lz-tablink-1")
-                        click(b, "lz-tablink-2")
-                        @test selected(b, "lz") == "lz-tablink-2"
-                        sleep(0.3)
-                        @test lazy_loads[] == 1
-                        # Space opens the focused tab, through the same click.
-                        evaluate(b, "document.getElementById('lz-tablink-2').focus(); ''")
-                        press(b, "ArrowLeft")
-                        @test focused(b) == "lz-tablink-1"
-                        press(b, " ")
-                        @test selected(b, "lz") == "lz-tablink-1"
-                        @test consistent(b, "lz") == "ok"
+                # htmx alone fetches a lazy tab, once, on its first click.
+                @test open_page(b, base * "/"; ready="window.htmx")
+                @test lazy_loads[] == 0
+                click(b, "lz-tablink-2")
+                @test wait_for(b, "document.getElementById('lazy-b')")
+                @test selected(b, "lz") == "lz-tablink-2"
+                @test consistent(b, "lz") == "ok"
+                click(b, "lz-tablink-1")
+                click(b, "lz-tablink-2")
+                @test selected(b, "lz") == "lz-tablink-2"
+                sleep(0.3)
+                @test lazy_loads[] == 1
+                # Space opens the focused tab, through the same click.
+                evaluate(b, "document.getElementById('lz-tablink-2').focus(); ''")
+                press(b, "ArrowLeft")
+                @test focused(b) == "lz-tablink-1"
+                press(b, " ")
+                @test selected(b, "lz") == "lz-tablink-1"
+                @test consistent(b, "lz") == "ok"
 
-                        for path in ("/deferred", "/linked", "/early")
-                            @test open_page(b, base * path; ready="window.__htmxoSemanticBrowser")
-                            @test evaluate(b, "typeof window.htmx") == (path == "/linked" ? "object" : "undefined")
-                            if path != "/early"
-                                @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "0"
-                                @test evaluate(b, "Array.from(document.querySelectorAll('details > template'),
-                                    t => t.content.childElementCount).join(',')") == "0,0"
-                                @test evaluate(b, "typeof window.mounts") == "undefined"
-                                evaluate(b, "document.querySelector('summary').focus()")
-                                press(b, "Enter")
-                            end
-                            @test wait_for(b, "window.mounts && window.htmxoTabset")
-                            @test evaluate(b, "String(document.querySelectorAll('.declaration > span').length)") == "1000"
-                            @test evaluate(b, "document.getElementById('literal').textContent") == "</template><b id=unexpected> &"
-                            @test evaluate(b, "String(!document.querySelector('#unexpected, #nested'))") == "true"
-                            evaluate(b, "window.original = document.getElementById('model'); document.querySelector('summary').focus()")
-                            press(b, "Tab")
-                            @test focused(b) == "model-tablink-1"
-                            press(b, "ArrowRight")
-                            @test focused(b) == "model-tablink-2"
-                            press(b, "Enter")
-                            @test selected(b, "model") == "model-tablink-2"
-                            evaluate(b, "document.querySelector('summary').focus()")
-                            press(b, "Enter")
-                            @test wait_for(b, "!document.querySelector('details').open")
-                            press(b, "Enter")
-                            @test wait_for(b, "document.querySelector('details').open")
-                            press(b, "Tab")
-                            @test focused(b) == selected(b, "model") == "model-tablink-2"
-                            @test consistent(b, "model") == "ok"
-                            @test evaluate(b, "String(window.original === document.getElementById('model') && window.mounts === 1)") == "true"
-                            evaluate(b, "document.querySelector('details details').open = true")
-                            @test wait_for(b, "document.getElementById('nested')")
-                            @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "1"
-                        end
+                for path in ("/deferred", "/linked", "/early")
+                    @test open_page(b, base * path; ready="window.__htmxoSemanticBrowser")
+                    @test evaluate(b, "typeof window.htmx") == (path == "/linked" ? "object" : "undefined")
+                    if path != "/early"
+                        @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "0"
+                        @test evaluate(b, "Array.from(document.querySelectorAll('details > template'),
+                            t => t.content.childElementCount).join(',')") == "0,0"
+                        @test evaluate(b, "typeof window.mounts") == "undefined"
+                        evaluate(b, "document.querySelector('summary').focus()")
+                        press(b, "Enter")
                     end
-                finally
-                    kill(process)
-                    timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                    @test wait_for(b, "window.mounts && window.htmxoTabset")
+                    @test evaluate(b, "String(document.querySelectorAll('.declaration > span').length)") == "1000"
+                    @test evaluate(b, "document.getElementById('literal').textContent") == "</template><b id=unexpected> &"
+                    @test evaluate(b, "String(!document.querySelector('#unexpected, #nested'))") == "true"
+                    evaluate(b, "window.original = document.getElementById('model'); document.querySelector('summary').focus()")
+                    press(b, "Tab")
+                    @test focused(b) == "model-tablink-1"
+                    press(b, "ArrowRight")
+                    @test focused(b) == "model-tablink-2"
+                    press(b, "Enter")
+                    @test selected(b, "model") == "model-tablink-2"
+                    evaluate(b, "document.querySelector('summary').focus()")
+                    press(b, "Enter")
+                    @test wait_for(b, "!document.querySelector('details').open")
+                    press(b, "Enter")
+                    @test wait_for(b, "document.querySelector('details').open")
+                    press(b, "Tab")
+                    @test focused(b) == selected(b, "model") == "model-tablink-2"
+                    @test consistent(b, "model") == "ok"
+                    @test evaluate(b, "String(window.original === document.getElementById('model') && window.mounts === 1)") == "true"
+                    evaluate(b, "document.querySelector('details details').open = true")
+                    @test wait_for(b, "document.getElementById('nested')")
+                    @test evaluate(b, "String(document.querySelectorAll('.declaration').length)") == "1"
                 end
             end
         finally

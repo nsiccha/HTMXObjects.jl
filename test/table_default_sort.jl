@@ -324,3 +324,39 @@ end
         end
     end
 end
+
+@testitem "an empty number cell sorts last in the browser both ways, and has no ratio" tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        using HTMXObjects, HTMXObjects.BrowserChecks
+        import HTMXObjects: h
+        values = ["a" => 2.0, "b" => missing, "c" => 1.0, "d" => -3.0]
+        rows(cell) = [h.tr(id=string(n))(h.td(n), cell(n, x), number_cell(4.0)) for (n, x) in values]
+        sorted = sortable_table(["Name", "Value", "Four"], rows((n, x) -> number_cell(x)); id="sorted", default_sort=2,
+            relative_to=RelativeTo(2:3))
+        mktempdir() do dir
+            page = joinpath(dir, "page.html")
+            copy_vendorfiles(joinpath(dir, "vendor"); packages=(:pico,))
+            write(page, repr("text/html", htmx(h.main(sorted); assets="vendor", pico_version=HTMXObjects._PICO_VERSION,
+                htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing)))
+            with_browser() do b
+                @test open_page(b, "file://$page"; ready="window.htmxoResort")
+                names() = evaluate(b, "Array.from(document.getElementById('sorted').rows).map(r => r.id).join('')")
+                click() = evaluate(b, "(th => (th.querySelector('button') || th).click())(document.getElementById('sorted').closest('table').querySelector('th[aria-sort]'))")
+                @test names() == "dcab"
+                evaluate(b, "htmxoResort(document.getElementById('sorted').closest('table'))")
+                @test names() == "dcab"
+                click()
+                @test names() == "acdb"
+                click()
+                @test names() == "dcab"
+                # Relative to the other column, no value has no ratio.
+                evaluate(b, "(s => { s.value = 'Four'; s.dispatchEvent(new Event('change', { bubbles: true })); })(document.querySelector('select[data-htmxo-relative-select]'))")
+                cell(n) = evaluate(b, "document.getElementById('$n').cells[1].textContent.trim()")
+                @test wait_for(b, "document.getElementById('a').cells[1].textContent.includes('0.5')")
+                @test cell("b") == "–" && names() == "dcab"
+            end
+        end
+    end
+end

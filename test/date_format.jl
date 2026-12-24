@@ -35,6 +35,10 @@ using TestItemRunner
     # The day and year are digits alone: no zero padding, no thousands mark.
     @test format_date(Dates.Date(1999, 12, 31); texts=de) == "31. Dezember 1999"
     @test format_date(Dates.Date(12345, 1, 2)) == "2 January 12345"
+    # In digits: ISO in English, two digits for the day and month.
+    @test format_date(Dates.Date(2026, 3, 9); style=:numeric) == "2026-03-09"
+    @test format_date(Dates.Date(2026, 3, 9); texts=de, style=:numeric) == "09.03.2026"
+    @test format_date(Dates.Date(2026, 11, 30); texts=table_texts(; date_numeric="{mm}/{dd}/{year}"), style=:numeric) == "11/30/2026"
     # No value writes the dash `format_number` writes.
     @test format_date(missing) == "–" && format_date(nothing; texts=de, style=:month) == "–"
 end
@@ -67,12 +71,35 @@ end
     @test occursin("Date(x)", sprint(showerror, err))
 end
 
+@testitem "date_cell sorts by the day, whatever its text starts with" tags=[:unit] begin
+    using HTMXObjects
+    import Dates
+    html(x) = repr("text/html", x)
+    de = table_texts(:de)
+    key(cell) = parse(Float64, match(r"data-sort-value=\"([^\"]*)\"", html(cell))[1])
+    days = [Dates.Date(2024, 3, 15), Dates.Date(2024, 10, 2), Dates.Date(2025, 1, 1)]
+    cells = [date_cell(d; texts=de, style=:numeric) for d in days]
+    @test issorted(key.(cells); lt=<) && allunique(key.(cells))
+    @test contains(html(cells[2]), ">02.10.2024</td>") && contains(html(cells[2]), "data-htmxo-number=\"2024-10-02\"")
+    # Milliseconds since 1970 name the same day.
+    @test html(date_cell(Dates.value(Dates.DateTime(days[1])) - Dates.UNIXEPOCH; texts=de, style=:numeric)) == html(cells[1])
+    @test contains(html(date_cell(days[1]; class="due")), "class=\"due\"") && contains(html(date_cell(days[1])), ">15 March 2024<")
+    # No day is the empty cell of a number column.
+    @test html(date_cell(missing)) == html(number_cell(missing)) == html(date_cell(nothing; style=:numeric))
+    @test_throws ArgumentError date_cell(days[1]; style=:digits)
+    @test_throws ArgumentError date_cell(missing; style=:digits)
+    @test_throws ArgumentError date_cell(Dates.DateTime(2024, 10, 2))
+    # A `render_table` column takes the same style.
+    column = html(render_table((day=days,); texts=de, columns=["day" => ColumnSpec("Tag"; date=:numeric)]))
+    @test contains(column, ">15.03.2024</td>") && contains(column, ">02.10.2024</td>")
+end
+
 @testitem "a table's HTML does not carry the date texts" tags=[:unit] begin
     using HTMXObjects
     import JSON
     de = table_texts(:de)
     # The browser reads every table text but the dates, in field order.
-    browser = [n for n in fieldnames(TableTexts) if !(n in (:months, :months_short, :date_long, :date_short, :date_month))]
+    browser = [n for n in fieldnames(TableTexts) if !(n in (:months, :months_short, :date_long, :date_short, :date_month, :date_numeric))]
     @test collect(Symbol.(keys(JSON.parse(HTMXObjects._table_texts_json(de))))) == browser
     @test HTMXObjects._table_texts_json(de) == JSON.json(NamedTuple{Tuple(browser)}(Tuple(getfield(de, n) for n in browser)))
     html(x) = repr("text/html", x)

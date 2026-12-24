@@ -19,6 +19,7 @@ _runtime_blocks() = (
     compose_box_script = (:js, compose_box_script),
     toast_styles = (:css, toast_styles),
     toast_script = (:js, toast_script),
+    copy = (:js, copy_script),
     live_thread_styles = (:css, live_thread_styles),
     live_thread_script = (:js, live_thread_script),
     utility_styles = (:css, htmxo_utility_styles),

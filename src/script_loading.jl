@@ -19,7 +19,7 @@
 # - `needs`: the scripts it calls into, which run with it, before it.
 # Neither `uses` nor `with`: always. A block whose code page scripts may call
 # without any markup of its own — the browser formatters and the table texts
-# (`comparison`), `htmxoToast` — runs always.
+# (`comparison`), `htmxoToast`, `htmxoCopy` — runs always.
 const _SCRIPT_ALWAYS = (; uses=nothing, with=nothing, needs=())
 _script_shown(uses; with=nothing, needs=()) = (; uses, with, needs)
 const _SCRIPT_WITH_HTMX = (; uses=nothing, with="htmx", needs=())
@@ -38,6 +38,7 @@ const _SCRIPT_USES = (
     request_feedback_script = _SCRIPT_WITH_HTMX,
     compose_box_script = _script_shown(".htmxo-compose-form, .htmxo-compose-textarea"),
     toast_script = _SCRIPT_ALWAYS,
+    copy = _SCRIPT_ALWAYS,
     live_thread_script = _script_shown("[data-htmxo-thread]"),
     tabset_script = _script_shown(".tabset"),
     comparison = _SCRIPT_ALWAYS,
@@ -65,7 +66,8 @@ const _SCRIPT_USES = (
     # A number field; table cells carry `data-htmxo-number` too.
     number_control = _script_shown("input[data-htmxo-number-field]"; needs=(:comparison,)),
     url_params = _script_shown("[data-htmxo-url-params]"),
-    url_anchor = _SCRIPT_WITH_HTMX,
+    # A link or `htmxoReveal` opens a row or a tab on a page without htmx too.
+    url_anchor = _script_shown("table, .tabset"; with="htmx"),
     instance_scope = _SCRIPT_WITH_HTMX,
     glossary = _script_shown(".htmxo-term, details.htmxo-glossary-disclosure"),
     unit_script = _script_shown("[data-htmxo-unit], [data-htmxo-unit-view]"),

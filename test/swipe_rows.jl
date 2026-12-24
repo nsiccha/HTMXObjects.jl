@@ -99,9 +99,7 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
-        cdp = parentmodule(Browser).call
+        cdp = TabsetBrowser.call
         media = HTMXObjects._SWIPE_ROW_MEDIA
 
         # A gallery section with 18 tags, some of them long, and a glossary of
@@ -277,125 +275,114 @@ end
             y0
         end
 
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
+        try
+            with_browser(; options=`--hide-scrollbars`) do b
 
-                    # A phone (390 px, touch): a slim toolbar that still sticks,
-                    # one row of 44 px chips cut on the right, and the opened
-                    # glossary's bar the search box and one row of 44 px pills.
-                    emulate(b; width=390, height=844, mobile=true, touch=true)
-                    @test open_page(b, "$base/"; ready)
-                    facts(b)
-                    @test wait_for(b, "$(cut(PILLS)) === 'right'")
-                    @test wait_for(b, "$(cut(CHIPS)) === 'right'")
-                    f = facts(b)
-                    @test f["coarse"] == "true"
-                    @test num(f, "toolbar") <= 56 && f["sticky"] == "sticky"
-                    @test f["chiplines"] == "1" && f["chipswipes"] == "true" && num(f, "chip") >= 44
-                    @test num(f, "chiprow") <= 52
-                    @test num(f, "bar") <= 116 && f["barsticky"] == "sticky"
-                    @test f["pilllines"] == "1" && f["pillswipes"] == "true" && num(f, "pill") >= 44
+                # A phone (390 px, touch): a slim toolbar that still sticks,
+                # one row of 44 px chips cut on the right, and the opened
+                # glossary's bar the search box and one row of 44 px pills.
+                emulate(b; width=390, height=844, mobile=true, touch=true)
+                @test open_page(b, "$base/"; ready)
+                facts(b)
+                @test wait_for(b, "$(cut(PILLS)) === 'right'")
+                @test wait_for(b, "$(cut(CHIPS)) === 'right'")
+                f = facts(b)
+                @test f["coarse"] == "true"
+                @test num(f, "toolbar") <= 56 && f["sticky"] == "sticky"
+                @test f["chiplines"] == "1" && f["chipswipes"] == "true" && num(f, "chip") >= 44
+                @test num(f, "chiprow") <= 52
+                @test num(f, "bar") <= 116 && f["barsticky"] == "sticky"
+                @test f["pilllines"] == "1" && f["pillswipes"] == "true" && num(f, "pill") >= 44
 
-                    # The cut edge shows a 44 px › over it, whatever lies under
-                    # the cut, hidden from a screen reader and out of the Tab
-                    # order; the other edge shows none.
-                    @test cue(b, CHIPS, "right") == RIGHT
-                    @test cue(b, CHIPS, "left") == "none"
-                    @test cue(b, PILLS, "right") == RIGHT
-                    # A tap on it scrolls the row towards the chips beyond,
-                    # presses none, and leaves the page where it was; the row
-                    # is then cut on both sides, each with its button.
-                    left0 = evaluate(b, "String($CHIPS.scrollLeft)")
-                    pressed0 = evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)")
-                    y0 = tap_cue(b, CHIPS, "right")
-                    @test wait_for(b, "$CHIPS.scrollLeft > $left0 + 50")
-                    @test settle(b, CHIPS)
-                    @test wait_for(b, "$(cut(CHIPS)) === 'both'")
-                    @test cue(b, CHIPS, "left") == LEFT
-                    @test cue(b, CHIPS, "right") == RIGHT
-                    @test evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)") == pressed0
-                    @test evaluate(b, "String(scrollY)") == y0
-                    # The left one scrolls it back.
-                    left1 = evaluate(b, "String($CHIPS.scrollLeft)")
-                    tap_cue(b, CHIPS, "left")
-                    @test wait_for(b, "$CHIPS.scrollLeft < $left1 - 50")
-                    @test settle(b, CHIPS)
+                # The cut edge shows a 44 px › over it, whatever lies under
+                # the cut, hidden from a screen reader and out of the Tab
+                # order; the other edge shows none.
+                @test cue(b, CHIPS, "right") == RIGHT
+                @test cue(b, CHIPS, "left") == "none"
+                @test cue(b, PILLS, "right") == RIGHT
+                # A tap on it scrolls the row towards the chips beyond,
+                # presses none, and leaves the page where it was; the row
+                # is then cut on both sides, each with its button.
+                left0 = evaluate(b, "String($CHIPS.scrollLeft)")
+                pressed0 = evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)")
+                y0 = tap_cue(b, CHIPS, "right")
+                @test wait_for(b, "$CHIPS.scrollLeft > $left0 + 50")
+                @test settle(b, CHIPS)
+                @test wait_for(b, "$(cut(CHIPS)) === 'both'")
+                @test cue(b, CHIPS, "left") == LEFT
+                @test cue(b, CHIPS, "right") == RIGHT
+                @test evaluate(b, "String(document.querySelectorAll('[aria-pressed=true]').length)") == pressed0
+                @test evaluate(b, "String(scrollY)") == y0
+                # The left one scrolls it back.
+                left1 = evaluate(b, "String($CHIPS.scrollLeft)")
+                tap_cue(b, CHIPS, "left")
+                @test wait_for(b, "$CHIPS.scrollLeft < $left1 - 50")
+                @test settle(b, CHIPS)
 
-                    # A tap on a chip the row's edge cuts presses it, brings it
-                    # into the row whole, and leaves the page where it was.
-                    id, y0 = tap_cut(b, CHIPS, ":scope > button")
-                    @test wait_for(b, "document.getElementById('$id').getAttribute('aria-pressed') === 'true'")
-                    @test wait_for(b, "$INVIEW(document.getElementById('$id')) === 'true'")
-                    @test evaluate(b, "String(scrollY)") == y0
-                    @test wait_for(b, "$(cut(CHIPS)) === 'both'")
+                # A tap on a chip the row's edge cuts presses it, brings it
+                # into the row whole, and leaves the page where it was.
+                id, y0 = tap_cut(b, CHIPS, ":scope > button")
+                @test wait_for(b, "document.getElementById('$id').getAttribute('aria-pressed') === 'true'")
+                @test wait_for(b, "$INVIEW(document.getElementById('$id')) === 'true'")
+                @test evaluate(b, "String(scrollY)") == y0
+                @test wait_for(b, "$(cut(CHIPS)) === 'both'")
 
-                    # A finger swipe moves the row, not the page; swiped to its
-                    # end, the row is cut on the left only.
-                    xy = split(evaluate(b, "(() => { const u = $CHIPS.getBoundingClientRect(); return Math.round(u.left + u.width * .8) + ' ' + Math.round(u.top + u.height / 2); })()"))
-                    x, y = parse(Int, xy[1]), parse(Int, xy[2])
-                    y1 = evaluate(b, "String(scrollY)")
-                    for _ in 1:8
-                        drag(b, x, y, -250)
-                        sleep(0.2)
-                    end
-                    @test wait_for(b, "$(cut(CHIPS)) === 'left'")
-                    @test cue(b, CHIPS, "right") == "none" && cue(b, CHIPS, "left") == LEFT
-                    @test evaluate(b, "String(scrollY) + ',' + String(scrollX)") == "$y1,0"
-
-                    # A page opened with the last chip pressed shows it in the row.
-                    @test open_page(b, "$base/?tag.examples=$(last(tags))"; ready)
-                    last_chip = "document.querySelector('[data-tag=$(last(tags))]')"
-                    @test evaluate(b, "$last_chip.getAttribute('aria-pressed')") == "true"
-                    @test wait_for(b, "$INVIEW($last_chip) === 'true'")
-                    @test wait_for(b, "$(cut(CHIPS)) === 'left'")
-
-                    # In the opened glossary a tap on a topic the row's edge cuts
-                    # chooses it and brings it into the row whole.
-                    facts(b)
-                    @test wait_for(b, "$(cut(PILLS)) === 'right'")
-                    id, y0 = tap_cut(b, PILLS, ":scope > label")
-                    @test wait_for(b, "document.getElementById('$id').querySelector('input').checked")
-                    @test wait_for(b, "$INVIEW(document.getElementById('$id')) === 'true'")
-                    @test wait_for(b, "$(cut(PILLS)) !== 'right'")
-
-                    # Turned into a phone's desktop view, the page drops its
-                    # buttons with the cut.
-                    @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length > 0")
-                    emulate(b; width=980, height=900, mobile=false, touch=true)
-                    @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length === 0")
-                    @test wait_for(b, "$(cut(PILLS)) === 'none'")
-
-                    # A phone's desktop view (980 px, touch) and a mouse at 980
-                    # and 1400 px: every measured size as on the page without
-                    # the phone rules, and no row is cut.
-                    for (width, touch_on) in ((980, true), (980, false), (1400, false))
-                        emulate(b; width, height=900, mobile=false, touch=touch_on)
-                        @test open_page(b, "$base/control"; ready)
-                        sleep(0.3)
-                        want = facts(b)
-                        @test open_page(b, "$base/"; ready)
-                        sleep(0.3)
-                        got = facts(b)
-                        @test got["coarse"] == string(touch_on)
-                        @test got == want
-                        @test got["chipcut"] == "none" && got["pillcut"] == "none" && got["cues"] == "0"
-                        # The rows wrap there, as they did.
-                        @test num(got, "chiplines") >= 2 && got["chipswipes"] == "false"
-                    end
+                # A finger swipe moves the row, not the page; swiped to its
+                # end, the row is cut on the left only.
+                xy = split(evaluate(b, "(() => { const u = $CHIPS.getBoundingClientRect(); return Math.round(u.left + u.width * .8) + ' ' + Math.round(u.top + u.height / 2); })()"))
+                x, y = parse(Int, xy[1]), parse(Int, xy[2])
+                y1 = evaluate(b, "String(scrollY)")
+                for _ in 1:8
+                    drag(b, x, y, -250)
+                    sleep(0.2)
                 end
-            finally
-                kill(process)
-                close(server)
+                @test wait_for(b, "$(cut(CHIPS)) === 'left'")
+                @test cue(b, CHIPS, "right") == "none" && cue(b, CHIPS, "left") == LEFT
+                @test evaluate(b, "String(scrollY) + ',' + String(scrollX)") == "$y1,0"
+
+                # A page opened with the last chip pressed shows it in the row.
+                @test open_page(b, "$base/?tag.examples=$(last(tags))"; ready)
+                last_chip = "document.querySelector('[data-tag=$(last(tags))]')"
+                @test evaluate(b, "$last_chip.getAttribute('aria-pressed')") == "true"
+                @test wait_for(b, "$INVIEW($last_chip) === 'true'")
+                @test wait_for(b, "$(cut(CHIPS)) === 'left'")
+
+                # In the opened glossary a tap on a topic the row's edge cuts
+                # chooses it and brings it into the row whole.
+                facts(b)
+                @test wait_for(b, "$(cut(PILLS)) === 'right'")
+                id, y0 = tap_cut(b, PILLS, ":scope > label")
+                @test wait_for(b, "document.getElementById('$id').querySelector('input').checked")
+                @test wait_for(b, "$INVIEW(document.getElementById('$id')) === 'true'")
+                @test wait_for(b, "$(cut(PILLS)) !== 'right'")
+
+                # Turned into a phone's desktop view, the page drops its
+                # buttons with the cut.
+                @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length > 0")
+                emulate(b; width=980, height=900, mobile=false, touch=true)
+                @test wait_for(b, "document.querySelectorAll('.htmxo-swipe-cue:not([hidden])').length === 0")
+                @test wait_for(b, "$(cut(PILLS)) === 'none'")
+
+                # A phone's desktop view (980 px, touch) and a mouse at 980
+                # and 1400 px: every measured size as on the page without
+                # the phone rules, and no row is cut.
+                for (width, touch_on) in ((980, true), (980, false), (1400, false))
+                    emulate(b; width, height=900, mobile=false, touch=touch_on)
+                    @test open_page(b, "$base/control"; ready)
+                    sleep(0.3)
+                    want = facts(b)
+                    @test open_page(b, "$base/"; ready)
+                    sleep(0.3)
+                    got = facts(b)
+                    @test got["coarse"] == string(touch_on)
+                    @test got == want
+                    @test got["chipcut"] == "none" && got["pillcut"] == "none" && got["cues"] == "0"
+                    # The rows wrap there, as they did.
+                    @test num(got, "chiplines") >= 2 && got["chipswipes"] == "false"
+                end
             end
+        finally
+            close(server)
         end
     end
 end

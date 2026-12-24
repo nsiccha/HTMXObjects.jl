@@ -69,9 +69,7 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
-        cdp = parentmodule(Browser).call
+        cdp = TabsetBrowser.call
 
         controls = h.aside(h.label("Level ", h.input(; type="range", id="level")), h.button("Reset"; type="button"))
         wide = h.p("A result as wide as its column. "^12)
@@ -158,80 +156,65 @@ end
             cdp(b, "Emulation.setTouchEmulationEnabled", "{\"enabled\":$mobile,\"maxTouchPoints\":$(mobile ? 5 : 1)}")
         end
 
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1400,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    # In the title's row the tabs end at its right; below it they
-                    # start at its left, 0.4rem under the title, as a heading row
-                    # that wraps (`justify-content: space-between`, a 0.4rem row
-                    # gap) does. The sidebar and the panel start 0.2rem under the
-                    # bar either way (snag titled-tabset-ke-ece9191a).
-                    inrow = "row=true middle=true right=true left=false drop=none body=0.20 below=true"
-                    under = "row=false middle=false right=false left=true drop=0.40 body=0.20 below=true"
-                    for path in ("/", "/dark", "/plain")
-                        emulate(b; width=1400)
-                        @test open_page(b, base * path; ready="window.htmxoTabset")
-                        @testset "$path" begin
-                            @test place(b, "card") == "$inrow aside=left fits=true"
-                            # A short title, its tabs and a narrow sidebar would fit one
-                            # line together; the sidebar still starts the next.
-                            @test place(b, "short") == "$inrow aside=left fits=true"
-                            @test place(b, "under") == "$inrow aside=none fits=true"
-                            # Without a title the bar stands over the sidebar and the panel.
-                            @test startswith(place(b, "side"), "row=none middle=none right=false left=true drop=none body=0.00 below=true aside=left")
-                            @test look(b, "card") == "filled=true legible=true outlined=true height=true rule=none"
-                            @test look(b, "bare") == "filled=true legible=true outlined=true height=true rule=none"
-                            # A tabset is one part of a page: not as tall as the window.
-                            @test evaluate(b, "String(document.getElementById('side').offsetHeight < 300)") == "true"
-                            emulate(b; width=390)
-                            @test place(b, "card") == "$under aside=above fits=true"
-                            @test startswith(place(b, "many"), "row=false")
-                            @test endswith(place(b, "many"), "fits=true")
-                        end
-                    end
-
-                    # The tabs open and keep their place as every tabset's do.
-                    emulate(b; width=1400)
-                    @test open_page(b, "$base/?tab=numbers"; ready="window.htmxoTabset")
-                    selected() = evaluate(b, "document.querySelector('#card > nav [aria-selected=true]').id")
-                    shown() = evaluate(b, "document.querySelector('#card > .tab-panel:not(.u-hidden)').id")
-                    @test (selected(), shown()) == ("card-tablink-2", "card-tab-2")
-                    x, y = parse.(Int, split(evaluate(b, "(() => { const r = document.getElementById('card-tablink-1').getBoundingClientRect(); return Math.round(r.left + r.width / 2) + ' ' + Math.round(r.top + r.height / 2); })()")))
-                    mouse_click(b, x, y)
-                    @test (selected(), shown()) == ("card-tablink-1", "card-tab-1")
-                    @test evaluate(b, "location.search") == "?tab=figure"
-                    press(b, "ArrowRight")
-                    @test focused(b) == "card-tablink-2" && selected() == "card-tablink-1"
-                    @test evaluate(b, "getComputedStyle(document.activeElement).outlineStyle + ' ' + getComputedStyle(document.activeElement).outlineWidth") == "solid 2px"
-                    press(b, "Enter")
-                    @test (selected(), shown()) == ("card-tablink-2", "card-tab-2")
-                    @test evaluate(b, "location.search") == "?tab=numbers"
-                    # Tab goes on from the tabs to the controls, as they are read.
-                    evaluate(b, "document.getElementById('card-tablink-2').focus(); ''")
-                    press(b, "Tab")
-                    @test focused(b) == "level"
-
-                    # On a phone each button is a finger's target, and a bar too wide
-                    # for the screen swipes in one row below its title.
-                    emulate(b; width=390, height=844, mobile=true)
-                    @test open_page(b, "$base/"; ready="window.htmxoTabset")
-                    target_size = raw"(id => Array.from(document.querySelectorAll('#' + id + ' > nav [role=tab]')).every(a => a.offsetWidth >= 44 && a.offsetHeight >= 44))"
-                    @test evaluate(b, "String($target_size('card'))") == "true"
+        with_browser(; window_size=(1400, 900), options=`--hide-scrollbars`) do b
+            # In the title's row the tabs end at its right; below it they
+            # start at its left, 0.4rem under the title, as a heading row
+            # that wraps (`justify-content: space-between`, a 0.4rem row
+            # gap) does. The sidebar and the panel start 0.2rem under the
+            # bar either way (snag titled-tabset-ke-ece9191a).
+            inrow = "row=true middle=true right=true left=false drop=none body=0.20 below=true"
+            under = "row=false middle=false right=false left=true drop=0.40 body=0.20 below=true"
+            for path in ("/", "/dark", "/plain")
+                emulate(b; width=1400)
+                @test open_page(b, base * path; ready="window.htmxoTabset")
+                @testset "$path" begin
+                    @test place(b, "card") == "$inrow aside=left fits=true"
+                    # A short title, its tabs and a narrow sidebar would fit one
+                    # line together; the sidebar still starts the next.
+                    @test place(b, "short") == "$inrow aside=left fits=true"
+                    @test place(b, "under") == "$inrow aside=none fits=true"
+                    # Without a title the bar stands over the sidebar and the panel.
+                    @test startswith(place(b, "side"), "row=none middle=none right=false left=true drop=none body=0.00 below=true aside=left")
+                    @test look(b, "card") == "filled=true legible=true outlined=true height=true rule=none"
+                    @test look(b, "bare") == "filled=true legible=true outlined=true height=true rule=none"
+                    # A tabset is one part of a page: not as tall as the window.
+                    @test evaluate(b, "String(document.getElementById('side').offsetHeight < 300)") == "true"
+                    emulate(b; width=390)
                     @test place(b, "card") == "$under aside=above fits=true"
-                    @test evaluate(b, "(() => { const ul = document.querySelector('#many > nav > ul'); return new Set(Array.from(ul.children).map(li => Math.round(li.getBoundingClientRect().top))).size + ' ' + (ul.scrollWidth > ul.clientWidth) + ' ' + (ul.getBoundingClientRect().right <= innerWidth); })()") == "1 true true"
+                    @test startswith(place(b, "many"), "row=false")
+                    @test endswith(place(b, "many"), "fits=true")
                 end
-            finally
-                kill(process)
-                wait(process)
             end
+
+            # The tabs open and keep their place as every tabset's do.
+            emulate(b; width=1400)
+            @test open_page(b, "$base/?tab=numbers"; ready="window.htmxoTabset")
+            selected() = evaluate(b, "document.querySelector('#card > nav [aria-selected=true]').id")
+            shown() = evaluate(b, "document.querySelector('#card > .tab-panel:not(.u-hidden)').id")
+            @test (selected(), shown()) == ("card-tablink-2", "card-tab-2")
+            x, y = parse.(Int, split(evaluate(b, "(() => { const r = document.getElementById('card-tablink-1').getBoundingClientRect(); return Math.round(r.left + r.width / 2) + ' ' + Math.round(r.top + r.height / 2); })()")))
+            mouse_click(b, x, y)
+            @test (selected(), shown()) == ("card-tablink-1", "card-tab-1")
+            @test evaluate(b, "location.search") == "?tab=figure"
+            press(b, "ArrowRight")
+            @test focused(b) == "card-tablink-2" && selected() == "card-tablink-1"
+            @test evaluate(b, "getComputedStyle(document.activeElement).outlineStyle + ' ' + getComputedStyle(document.activeElement).outlineWidth") == "solid 2px"
+            press(b, "Enter")
+            @test (selected(), shown()) == ("card-tablink-2", "card-tab-2")
+            @test evaluate(b, "location.search") == "?tab=numbers"
+            # Tab goes on from the tabs to the controls, as they are read.
+            evaluate(b, "document.getElementById('card-tablink-2').focus(); ''")
+            press(b, "Tab")
+            @test focused(b) == "level"
+
+            # On a phone each button is a finger's target, and a bar too wide
+            # for the screen swipes in one row below its title.
+            emulate(b; width=390, height=844, mobile=true)
+            @test open_page(b, "$base/"; ready="window.htmxoTabset")
+            target_size = raw"(id => Array.from(document.querySelectorAll('#' + id + ' > nav [role=tab]')).every(a => a.offsetWidth >= 44 && a.offsetHeight >= 44))"
+            @test evaluate(b, "String($target_size('card'))") == "true"
+            @test place(b, "card") == "$under aside=above fits=true"
+            @test evaluate(b, "(() => { const ul = document.querySelector('#many > nav > ul'); return new Set(Array.from(ul.children).map(li => Math.round(li.getBoundingClientRect().top))).size + ' ' + (ul.scrollWidth > ul.clientWidth) + ' ' + (ul.getBoundingClientRect().right <= innerWidth); })()") == "1 true true"
         end
         close(server)
     end

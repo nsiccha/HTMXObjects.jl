@@ -43,6 +43,43 @@ using TestItemRunner
     @test haskey(HTMXObjects.runtime_snapshot().process, :worker)
 end
 
+@testitem "a pool of workers takes DynamicObjects' options, shows each process and restarts the stalled one" tags=[:unit] begin
+    using HTMXObjects, Test
+    settings = configure_job_queue!()
+    # `worker_start=:lazy`: configuring the pool starts no process.
+    try
+        @test configure_job_queue!(; workers=3, worker_idle_timeout=600, worker_reply_warn_bytes=2^20).workers == 3
+        @test_throws ArgumentError configure_job_queue!(; worker_idle_timeout=-1)
+        @test contains(repr("text/html", system_load_panel("/load")), "<dt>Workers</dt><dd>configured, not running</dd>")
+    finally
+        configure_job_queue!(; workers=settings.workers, worker_idle_timeout=300, worker_reply_warn_bytes=2^26)
+    end
+    @test_throws MethodError configure_job_queue!(; worker_idle=3)
+
+    process(pid, in_flight, at) = (; running=!isnothing(pid), pid, started_at=isnothing(pid) ? nothing : 0.0,
+        in_flight, last_message_at=at)
+    pool = (; workers=3, running=true, pid=nothing, started_at=nothing, in_flight=3, last_message_at=nothing,
+        processes=[process(11, 2, 90.0), process(12, 1, 40.0), process(nothing, 0, nothing)])
+    texts(status) = [repr("text/html", x) for x in HTMXObjects._worker_dl_items(status, 100.0)]
+    @test texts(pool) == ["<dt>Workers</dt>", "<dd>pid 11, 2 in flight, last message 10 s ago</dd>",
+        "<dd>pid 12, 1 in flight, last message 60 s ago</dd>", "<dd>1 more not running</dd>"]
+    one = (; workers=1, process(11, 0, nothing)...)
+    @test texts(one) == ["<dt>Worker</dt>", "<dd>pid 11, 0 in flight</dd>"]
+
+    # Process 12 is silent and uses no CPU time; 11 sends messages; 13 is
+    # silent while it computes; 14 has nothing to do.
+    seen = Dict{Any,Any}()
+    ticks = Dict(11 => 5, 12 => 5, 13 => 5, 14 => 5)
+    step(now, processes) = HTMXObjects._stalled_workers!(seen, processes, 60, now; ticks=pid -> ticks[pid])
+    busy(now) = [process(11, 1, now - 1), process(12, 2, 10.0), process(13, 1, 10.0), process(14, 0, 10.0)]
+    @test isempty(step(20.0, busy(20.0)))
+    ticks[13] = 9
+    @test [(p.pid, p.in_flight, p.quiet) for p in step(100.0, busy(100.0))] == [(12, 2, 80.0)]
+    @test sort(collect(keys(seen))) == [11, 12, 13]
+    # A process that has ended is forgotten.
+    @test isempty(step(110.0, [process(11, 1, 109.0)])) && collect(keys(seen)) == [11]
+end
+
 @testitem "worker routes preserve request parameters through parent and nested mounts" setup=[FreshTransportFixtures, WorkerAppFixtures] tags=[:integration, :workers] begin
     using HTMXObjects, Test
     import HTMXObjects: _clear_operation_polls!

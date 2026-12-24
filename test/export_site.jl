@@ -4,7 +4,7 @@ using TestItemRunner
 @testmodule ExportSiteFixture begin
     using HTMXObjects, HTTP
     import HTMXObjects: h, Raw
-    export ExportSiteApp, BrokenSiteApp, CollidingSiteApp, PlacedSiteApp, PLACED_CALLS,
+    export ExportSiteApp, BrokenSiteApp, SafelySiteApp, CollidingSiteApp, PlacedSiteApp, PLACED_CALLS,
         InlineSiteApp, BigInlineSiteApp, QueriedSiteApp, StationSiteApp, TypedSiteApp, ParallelSiteApp, MOST_RENDERING,
         BundleSiteApp, finished_bundle, plain_folder,
         bundle_files, bundle_tree, subdirectory_misses, SectionSiteApp, SECTION_OLD_CALLS, served_at
@@ -53,6 +53,18 @@ using TestItemRunner
             h.script(Raw("var spec = {\"data\":{\"url\":\"/broken_vega\"}};")))
         @get broken_part() = error("the part failed")
         @get broken_fine() = h.p("fine")
+    end
+
+    # A page whose section fails inside `safely` answers 200 with the error
+    # article in the section's place.
+    @htmx struct SafelySiteApp
+        __page__(content) = htmx(h.main(content); assets=:vendor, runtime=:linked,
+            pico_version=HTMXObjects._PICO_VERSION)
+        @get index() = h.div(h.a("Gut"; href=base * "/safely_fine"), h.a("Kaputt"; href=base * "/safely_broken"))
+        @get safely_fine() = h.div(safely(() -> h.p("fine"); obj=__self__))
+        @get safely_broken() = h.div(h.h1("Page"), safely(; obj=__self__) do
+            error("missing study")
+        end)
     end
 
     @htmx struct CollidingSiteApp
@@ -593,6 +605,28 @@ end
     msg = sprint(showerror, err)
     @test occursin("2 addresses failed and 2 references", msg)
     @test occursin("failed: /broken_part", msg) && occursin("unresolved: /broken_raw in index.html", msg)
+end
+
+@testitem "export_site fails on a page with a section that failed inside safely" setup=[HTMXOTestImports, ExportSiteFixture] tags=[:unit] begin
+    route!(SafelySiteApp())
+    vendorfiles()
+    dir = mktempdir()
+    err = try
+        export_site(dir; pages=["/"]); nothing
+    catch e
+        e
+    end
+    @test err isa StaticSiteIncomplete
+    if err isa StaticSiteIncomplete
+        failed = Dict(err.failed)
+        @test collect(keys(failed)) == ["/safely_broken"]
+        @test startswith(failed["/safely_broken"], "a section in `safely` failed: error ")
+        @test endswith(failed["/safely_broken"], "(missing study)")
+    end
+    @test isfile(joinpath(dir, "safely_fine.html")) && !isfile(joinpath(dir, "safely_broken.html"))
+    # The live app still shows the page with the error in the section's place.
+    live = dispatch(:GET, "/safely_broken")
+    @test live.status == 200 && contains(String(live.body), "<h1>Page</h1>")
 end
 
 @testitem "export_site checks the elements of a page that inlines the runtime, not its style text" setup=[HTMXOTestImports, ExportSiteFixture] tags=[:unit] begin

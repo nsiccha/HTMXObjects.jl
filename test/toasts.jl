@@ -292,57 +292,42 @@ end
             write(page, """<!doctype html><meta name="viewport" content="width=980">
                 <style>html { color-scheme: light dark }</style>""",
                 repr("text/html", toast_styles()), repr("text/html", toast_script()), "<body></body>")
-            profile = joinpath(dir, "profile")
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                port = strip(first(readlines(active)))
-                targets = JSON.parse(String(HTTP.get("http://127.0.0.1:$port/json/list").body))
-                target = only(t for t in targets if t["type"] == "page")
-                HTTP.WebSockets.open(target["webSocketDebuggerUrl"]; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    send(method; kw...) = TabsetBrowser.call(b, method, JSON.json((; kw...)))
-                    touch(type, points...) = send("Input.dispatchTouchEvent"; type, touchPoints=points)
-                    send("Emulation.setDeviceMetricsOverride"; width=412, height=915, deviceScaleFactor=2.625, mobile=true)
-                    send("Emulation.setTouchEmulationEnabled"; enabled=true)
-                    for theme in ("light", "dark")
-                        send("Emulation.setEmulatedMedia"; features=[(; name="prefers-color-scheme", value=theme)])
-                        @test open_page(b, "file://$page"; ready="window.htmxoToast")
-                        send("Emulation.setPageScaleFactor"; pageScaleFactor=0.87)
-                        @test wait_for(b, "Math.abs(innerWidth - 980) <= 1 && Math.abs(visualViewport.width - 474) < 2 && visualViewport.offsetLeft < 1")
-                        # Focus holds the toast while we move its visible corner.
-                        evaluate(b, """htmxoToast('Die Einkaufsliste hat sich geändert. Der Vorrat bleibt unverändert.', 'success')
-                            .querySelector('button').focus({preventScroll: true})""")
-                        @test wait_for(b, inside)
-                        touch("touchStart", (; x=400, y=900))
-                        for k in 1:10
-                            touch("touchMove", (; x=400-35k, y=900-60k))
-                        end
-                        # Rest before lifting. A fling consumes the next tap.
-                        for _ in 1:4
-                            sleep(0.04)
-                            touch("touchMove", (; x=50, y=300))
-                        end
-                        touch("touchEnd")
-                        @test wait_for(b, "visualViewport.offsetLeft > 50 && visualViewport.offsetTop > 50 && $inside")
-                        send("Emulation.setPageScaleFactor"; pageScaleFactor=1.65)
-                        @test wait_for(b, "visualViewport.width < 260 && $inside")
-                        xy = evaluate(b, """(() => {
-                            const r = document.querySelector('.htmxo-toast-close').getBoundingClientRect(), v = visualViewport;
-                            return [r.left + r.width / 2 - v.offsetLeft, r.top + r.height / 2 - v.offsetTop].join(' ');
-                        })()""")
-                        x, y = parse.(Float64, split(xy))
-                        touch("touchStart", (; x, y))
-                        touch("touchEnd")
-                        @test wait_for(b, "!document.querySelector('.htmxo-toast')")
+            with_browser(; options=`--hide-scrollbars`) do b
+                send(method; kw...) = TabsetBrowser.call(b, method, JSON.json((; kw...)))
+                touch(type, points...) = send("Input.dispatchTouchEvent"; type, touchPoints=points)
+                send("Emulation.setDeviceMetricsOverride"; width=412, height=915, deviceScaleFactor=2.625, mobile=true)
+                send("Emulation.setTouchEmulationEnabled"; enabled=true)
+                for theme in ("light", "dark")
+                    send("Emulation.setEmulatedMedia"; features=[(; name="prefers-color-scheme", value=theme)])
+                    @test open_page(b, "file://$page"; ready="window.htmxoToast")
+                    send("Emulation.setPageScaleFactor"; pageScaleFactor=0.87)
+                    @test wait_for(b, "Math.abs(innerWidth - 980) <= 1 && Math.abs(visualViewport.width - 474) < 2 && visualViewport.offsetLeft < 1")
+                    # Focus holds the toast while we move its visible corner.
+                    evaluate(b, """htmxoToast('Die Einkaufsliste hat sich geändert. Der Vorrat bleibt unverändert.', 'success')
+                        .querySelector('button').focus({preventScroll: true})""")
+                    @test wait_for(b, inside)
+                    touch("touchStart", (; x=400, y=900))
+                    for k in 1:10
+                        touch("touchMove", (; x=400-35k, y=900-60k))
                     end
+                    # Rest before lifting. A fling consumes the next tap.
+                    for _ in 1:4
+                        sleep(0.04)
+                        touch("touchMove", (; x=50, y=300))
+                    end
+                    touch("touchEnd")
+                    @test wait_for(b, "visualViewport.offsetLeft > 50 && visualViewport.offsetTop > 50 && $inside")
+                    send("Emulation.setPageScaleFactor"; pageScaleFactor=1.65)
+                    @test wait_for(b, "visualViewport.width < 260 && $inside")
+                    xy = evaluate(b, """(() => {
+                        const r = document.querySelector('.htmxo-toast-close').getBoundingClientRect(), v = visualViewport;
+                        return [r.left + r.width / 2 - v.offsetLeft, r.top + r.height / 2 - v.offsetTop].join(' ');
+                    })()""")
+                    x, y = parse.(Float64, split(xy))
+                    touch("touchStart", (; x, y))
+                    touch("touchEnd")
+                    @test wait_for(b, "!document.querySelector('.htmxo-toast')")
                 end
-            finally
-                process_exited(process) || kill(process)
-                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
-                wait(process)
             end
         end
     end

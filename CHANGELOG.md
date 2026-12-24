@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.1.335
+
+- New `copy_button(text)` copies a text to the clipboard and shows whether that
+  worked; `window.htmxoCopy(text)` does the same for a page's own scripts and
+  returns a promise. Both also work on a page opened over plain `http` from
+  another device, where `navigator.clipboard` does not exist, and in a modal
+  dialog. `htmx` pages carry the runtime (`copy_script`).
+
+- New `window.htmxoReveal(target, { open, scroll, address })` opens the tabs,
+  groups and details that hide an element or a table row, and scrolls to it. An
+  app no longer needs to look up the table's own buttons and click them. With
+  `scripts=:after_paint`, `url_anchor_script` now also runs on a page that shows
+  a table or a tabset without htmx.
+
+- New `script_json(x)` writes a value as JSON for a `<script>` element. The
+  result of a semantic page used to leave `<!--` in such an element, which can
+  swallow the rest of the page.
+
+- `fmt_bytes` writes one decimal below 10 and none above (`820 KB`, `15 MB`;
+  it was `820.0 KB`, and `1000.0 KB` for 1023 KB). `texts` gives the decimal
+  mark and `binary=true` the units `KiB` to `TiB`.
+
+- `nav_sidebar` marks the link to the page being read when the page opens, with
+  `active_class` and `aria-current="page"`. Every link used to be unmarked until
+  the first click.
+
+- `export_site` reports a page with a section that failed inside `safely` as
+  failed, with the error's id. It used to write the page with the error article
+  in the section's place and return normally. **A site build that passed with
+  such a page now stops** until the section works.
+
+- `EditorRoutes` refuses, when its form opens, a parent without a `@get index()`
+  of its own. Save and Restore then showed the page of the struct around it in
+  the editor's place, and Cancel and Back asked for an address without a route.
+
+- `configure_job_queue!` passes every option it does not know to
+  `DynamicObjects.configure_queue!`, so `worker_idle_timeout` and
+  `worker_reply_warn_bytes` work. With several workers, `system_load_panel`
+  shows each process, and the `worker_stall` watchdog restarts the stalled one;
+  it used to fail at the first stall.
+
+- A build or start of a service that ignores the request to stop is ended after
+  a second. `launch_service` and `replace_service!` used to wait for it without
+  a limit.
+
+- An empty `number_cell` (`missing`, `nothing`) stands last when a table is
+  sorted, upwards and downwards. **Sorted upwards it used to come first**, unlike
+  in Markdown tables and columns with several orders.
+
+- Error articles, failure toasts, loading words and the words of `choice_list`
+  follow the page's language: with `__lang__ = "de"` they are German without
+  `__error_texts__`. An app's own `__error_texts__`, and `texts=` or
+  `error_texts=` in a call, still win. A language other than German and English
+  gives English.
+
+- New `HTMXObjects.BrowserChecks` drives a headless Chrome from a test:
+  `with_browser`, `open_page`, `evaluate`, `wait_for`, `press`, `type_text`,
+  `mouse_click`, `screenshot`. Chrome ends with the block, also after an error.
+
+- New `final_answer(url)` and `final_answer(ask, target)` read a page as the
+  browser ends up showing it: they follow the poller of a slow page until its
+  finished answer.
+
+- New `quarto_render(source, output; options)` renders with a time limit and
+  gives Quarto's own message when it fails. It and `pdf_report` take
+  `wall_seconds` (600 by default); at the limit, Quarto and the programs it
+  started are stopped. `command_executor` stops such a group for every command
+  built with `Cmd(cmd; detach=true)`.
+
+- New date style `:numeric` (`2015-10-01`, German `01.10.2015`) and
+  `date_cell(d)`, a table cell that shows a date and sorts by the day.
+
+- The ids of glossary terms in a static export come from the page's address, so
+  exporting an unchanged page twice writes the same file.
+
+- `vitepress_theme_install(dir; parts=(:embed, :comparison))` also installs a
+  comparison of code blocks, as tabs or side by side
+  (`setupBackendComparisons`).
+
 ## 0.1.334
 
 - A Markdown table's number column sorts cells in different units of one kind

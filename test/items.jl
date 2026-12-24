@@ -6503,12 +6503,27 @@ end
     @test fmt_time(-0.001) == "-1.0ms"
 end
 
+@testitem "script_json is safe inside a script element and stays the same value" setup=[HTMXOTestImports] tags=[:unit] begin
+    value = Dict("a" => "</script><!--<script>", "b" => "x\u2028y\u2029z", "c" => [1.5, nothing])
+    s = script_json(value)
+    @test !contains(s, "<") && !contains(s, "\u2028") && !contains(s, "\u2029")
+    parsed = HTMXObjects.JSON.parse(s)
+    @test parsed["a"] == value["a"] && parsed["b"] == value["b"] && parsed["c"] == [1.5, nothing]
+    @test script_json([1, 2]) == "[1,2]"
+end
+
 @testitem "fmt_bytes" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     @test fmt_bytes(512) == "512 B"
     @test fmt_bytes(1536) == "1.5 KB"
     @test fmt_bytes(2 * 1024^2) == "2.0 MB"
     @test fmt_bytes(3.5 * 1024^3) == "3.5 GB"
     @test fmt_bytes(1.0 * 1024^4) == "1.0 TB"
+    # One decimal below 10, none above, in the unit the rounded number fits.
+    @test fmt_bytes.([820 * 1024, 14.6 * 1024^2, 1023 * 1024, 9.96 * 1024]) == ["820 KB", "15 MB", "1023 KB", "10 KB"]
+    @test fmt_bytes.([1024^2 - 1, 1023.7, 0, -1536]) == ["1.0 MB", "1.0 KB", "0 B", "-1.5 KB"]
+    @test fmt_bytes(1_500_000; texts=table_texts(:de)) == "1,4 MB"
+    @test fmt_bytes(1_500_000; texts=semantic_texts(:de), binary=true) == "1,4 MiB"
+    @test fmt_bytes(100; binary=true) == "100 B"
 end
 
 @testitem "fmt_number" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
@@ -6869,6 +6884,27 @@ end
     @test contains(repr("text/html", htmxo_breadcrumb(crumbs; preload=true)),
                    "preload=\"mouseover\"")
     @test !contains(repr("text/html", htmxo_breadcrumb(crumbs)), "preload")
+end
+
+@testitem "nav_sidebar marks the page being read" setup=[HTMXOTestImports] tags=[:unit] begin
+    items = ["Home" => "/", "Fits" => "/fit", "New fit" => "/fit/new", "About" => "/about"]
+    function marked(route; prefix="", mount=nothing)
+        meta = (; HTMXObjects._NO_PAGE_META..., route, prefix=mount)
+        s = HTMXObjects._with_page_meta(() -> repr("text/html", nav_sidebar(items; prefix)), meta)
+        links = [(m[1], m[2]) for m in eachmatch(r"<a ([^>]*)>([^<]*)</a>", s)]
+        current = [label for (attrs, label) in links if contains(attrs, "aria-current=\"page\"")]
+        @test current == [label for (attrs, label) in links if contains(attrs, "class=\"contrast\"")]
+        @test count(((attrs, _),) -> contains(attrs, "class=\"secondary\""), links) == length(links) - length(current)
+        current
+    end
+    @test marked("/fit") == ["Fits"]
+    @test marked("/fit?model=a") == ["Fits"]
+    @test marked("/fit/new") == ["New fit"]
+    @test marked("/fit/12/draws") == ["Fits"]
+    @test marked("/") == ["Home"]
+    @test marked("/other") == [] && marked(nothing) == []
+    @test marked("/p/app/fit"; prefix="/p/app", mount="/p/app") == ["Fits"]
+    @test marked("/p/app/other"; prefix="/p/app", mount="/p/app") == []
 end
 
 """
@@ -11758,6 +11794,40 @@ end
     fragment(path) = String(drive(path; headers=["HX-Request" => "true"]).body)
     @test fragment("/editor_routes") == fragment("/editor_routes/form")
     @test occursin("Known issues", fragment("/editor_routes"))
+end
+
+@testitem "EditorRoutes refuses a parent whose page is another struct's" setup=[HTMXOTestImports] tags=[:unit] begin
+    # `config` has the page with the editor as its index. `template` has none:
+    # its Save would answer the overview into the editor's place, and its
+    # Cancel would ask for an address without a route.
+    @htmx struct EditorParents
+        repo = GitRepo(mktempdir())
+        @get index() = h.p("overview")
+        @include config = begin
+            editor = repo.editor("config.md"; default_content="# Config\n")
+            container_id = "config-editor"
+            @include editor_routes = EditorRoutes()
+            @get index() = h.div(; id=container_id)("config page")
+        end
+        @include template = begin
+            editor = repo.editor("template.md"; default_content="# Template\n")
+            container_id = "template-editor"
+            @include editor_routes = EditorRoutes()
+        end
+    end
+    route!(EditorParents())
+    htmx = ["HX-Request" => "true"]
+    form = dispatch(:GET, "/config/editor_routes/form"; headers=htmx)
+    @test form.status == 200 && contains(String(form.body), "# Config")
+    # Cancel's address is the page.
+    @test contains(String(dispatch(:GET, "/config"; headers=htmx).body), "config page")
+    failure = try
+        HTMXObjects._check_editor_page(EditorParents().template); nothing
+    catch err
+        sprint(showerror, err)
+    end
+    @test failure !== nothing && contains(failure, "@get index()") && contains(failure, "/template")
+    @test HTTP.header(dispatch(:GET, "/template/editor_routes/form"; headers=htmx), "X-HTMXO-Error-Id") != ""
 end
 
 @testitem "GitRepo editor versions() lists that file's own revisions" setup=[HTMXOTestImports] tags=[:unit] begin

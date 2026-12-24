@@ -59,7 +59,7 @@ println(String(response.body))
 - **Days and missing values.** A module returns numbers, so it gives a day as
   milliseconds since 1970 (UTC), the unit of JavaScript dates and of a plot's
   temporal axis. `bound(fit.peak; date = :long)` writes it as `format_date`
-  does, `16 November 2019` (`:short` `16 Nov 2019`, `:month` `Nov 2019`, in
+  does, `16 November 2019` (`:short` `16 Nov 2019`, `:month` `Nov 2019`, `:numeric` `2019-11-16`, in
   the language of `texts`), and `ColumnSpec("Day"; date = :short)` a table
   column of them, sorted by the number and exported to CSV as `2019-11-16`.
   A `NaN` is no value: `–`, an empty cell in a table.

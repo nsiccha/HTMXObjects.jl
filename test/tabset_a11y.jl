@@ -1,63 +1,22 @@
 # A tabset reads as tabs to assistive technology and works from the keyboard,
 # and neither changes what opens a lazy tab or what the URL says.
 
-# Real key presses and mouse clicks, through the DevTools protocol: a script's
-# KeyboardEvent moves no focus and clicks no link, so only these reach the page's
-# Tab order and a link's Enter.
+# The package's own browser driver (`HTMXObjects.BrowserChecks`), with what the
+# items here share: `call` takes its parameters as JSON text and answers with
+# Chrome's, a script answers with plain text, and `open_page` waits for
+# hyperscript, which a default `htmx()` page loads last (`ready="true"` for a
+# page without it).
 @testmodule TabsetBrowser begin
-    using HTTP
-    export Browser, evaluate, press, mouse_click, wait_for, open_page, focused
+    using HTMXObjects.BrowserChecks
+    export Browser, with_browser, evaluate, press, mouse_click, wait_for, open_page, focused
 
-    struct Browser
-        ws::Any
-        next::Ref{Int}
-    end
     function call(b::Browser, method, params="{}")
-        id = b.next[] += 1
-        HTTP.WebSockets.send(b.ws, "{\"id\":$id,\"method\":\"$method\",\"params\":$params}")
-        while true
-            reply = String(HTTP.WebSockets.receive(b.ws))
-            startswith(reply, "{\"id\":$id,") || continue
-            contains(reply, "\"error\":") && error("$method: $reply")
-            return reply
-        end
+        reply = BrowserChecks._call(b, method, params)
+        contains(reply, "\"error\":") && error("$method: $reply")
+        reply
     end
-    # The scripts in the item answer with plain text: no quotes, no backslashes.
-    function evaluate(b::Browser, js)
-        source = replace(js, "\\" => "\\\\", "\"" => "\\\"", "\n" => " ")
-        reply = call(b, "Runtime.evaluate", "{\"expression\":\"$source\",\"returnByValue\":true,\"awaitPromise\":true}")
-        contains(reply, "\"exceptionDetails\"") && error("$js: $reply")
-        m = match(r"\"value\":\"([^\"]*)\"", reply)
-        isnothing(m) ? "" : String(m[1])
-    end
-    const KEYS = Dict("Tab" => (9, "Tab", "\\t"), "Enter" => (13, "Enter", "\\r"), " " => (32, "Space", " "),
-        "ArrowLeft" => (37, "ArrowLeft", ""), "ArrowRight" => (39, "ArrowRight", ""),
-        "Home" => (36, "Home", ""), "End" => (35, "End", ""))
-    # `modifiers`: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift.
-    function press(b::Browser, key; modifiers=0)
-        code, name, text = KEYS[key]
-        common = "\"key\":\"$key\",\"code\":\"$name\",\"windowsVirtualKeyCode\":$code,\"modifiers\":$modifiers"
-        call(b, "Input.dispatchKeyEvent", "{\"type\":\"$(isempty(text) ? "rawKeyDown" : "keyDown")\",$common" *
-            (isempty(text) ? "" : ",\"text\":\"$text\"") * "}")
-        call(b, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$common}")
-        nothing
-    end
-    function mouse_click(b::Browser, x, y)
-        for type in ("mousePressed", "mouseReleased")
-            call(b, "Input.dispatchMouseEvent", "{\"type\":\"$type\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"clickCount\":1}")
-        end
-        nothing
-    end
-    wait_for(b, js) = timedwait(() -> evaluate(b, "String(Boolean($js))") == "true", 15; pollint=0.05) === :ok
-    # `ready`: what the page has once it can be driven. The default waits for
-    # hyperscript, which a default `htmx()` page loads last; a page without it
-    # names something else (`ready="true"`).
-    function open_page(b::Browser, url; ready="window._hyperscript")
-        call(b, "Page.navigate", "{\"url\":\"$url\"}")
-        # The new document, loaded.
-        sleep(0.1)
-        wait_for(b, "document.readyState === 'complete' && $ready")
-    end
+    evaluate(b, js) = something(BrowserChecks.evaluate(b, js), "")
+    open_page(b, url; ready="window._hyperscript") = BrowserChecks.open_page(b, url; ready)
     focused(b) = evaluate(b, "document.activeElement.id")
 end
 
@@ -107,8 +66,6 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
 
         # Every tab of the tabset agrees with what the page shows: exactly one
         # selected, the selected one's panel the only one visible, each tab and
@@ -173,173 +130,158 @@ end
             HTTP.Response(404)
         end
         base = "http://127.0.0.1:$port"
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    @test open_page(b, "$base/")
+        with_browser(; options=`--hide-scrollbars`) do b
+            @test open_page(b, "$base/")
 
-                    # Tab reaches the open tab, not the first or every tab.
-                    @test stops(b, "ts") == "0,-1,-1"
+            # Tab reaches the open tab, not the first or every tab.
+            @test stops(b, "ts") == "0,-1,-1"
+            evaluate(b, "document.getElementById('before').focus(); ''")
+            press(b, "Tab")
+            @test focused(b) == "ts-tablink-1"
+
+            # The arrows move the focus and open nothing: no fetch, no URL.
+            press(b, "ArrowRight")
+            @test focused(b) == "ts-tablink-2"
+            @test selected(b, "ts") == "ts-tablink-1"
+            sleep(0.3)
+            @test lazy_loads[] == 0
+            @test evaluate(b, "location.search") == ""
+            @test consistent(b, "ts") == "ok"
+
+            # Enter opens a lazy tab: its one fetch, its name in the URL.
+            press(b, "Enter")
+            @test wait_for(b, "document.getElementById('lazy-zwei')")
+            @test selected(b, "ts") == "ts-tablink-2"
+            @test stops(b, "ts") == "-1,0,-1"
+            @test lazy_loads[] == 1
+            @test evaluate(b, "location.search") == "?tab=zwei"
+            @test focused(b) == "ts-tablink-2"
+            @test consistent(b, "ts") == "ok"
+
+            # Space opens too, and does not scroll the page.
+            press(b, "ArrowRight")
+            @test focused(b) == "ts-tablink-3"
+            press(b, " ")
+            @test selected(b, "ts") == "ts-tablink-3"
+            @test evaluate(b, "String(scrollY)") == "0"
+            @test evaluate(b, "location.search") == "?tab=drei"
+            @test consistent(b, "ts") == "ok"
+
+            # They wrap, and Home and End go to the ends.
+            press(b, "ArrowRight")
+            @test focused(b) == "ts-tablink-1"
+            press(b, "ArrowLeft")
+            @test focused(b) == "ts-tablink-3"
+            press(b, "Home")
+            @test focused(b) == "ts-tablink-1"
+            press(b, "End")
+            @test focused(b) == "ts-tablink-3"
+            @test selected(b, "ts") == "ts-tablink-3"
+
+            # A key held with a modifier is the browser's: Alt+Left is
+            # Back, Alt+Right Forward (with nowhere to go here).
+            evaluate(b, "window.addEventListener('keydown', e => { window.lastKey = e.key + ':' + e.defaultPrevented; }); ''")
+            press(b, "ArrowRight"; modifiers=1)
+            @test evaluate(b, "window.lastKey") == "ArrowRight:false"
+            @test focused(b) == "ts-tablink-3"
+            @test open_page(b, "$base/")
+
+            # Tab leaves the tab bar for the open panel and what is in
+            # it, and Shift+Tab comes back to the open tab.
+            evaluate(b, "document.getElementById('ts-tablink-3').click(); document.getElementById('ts-tablink-3').focus(); ''")
+            @test stops(b, "ts") == "-1,-1,0"
+            press(b, "Tab")
+            @test focused(b) == "ts-tab-3"
+            press(b, "Tab")
+            @test focused(b) == "in-drei"
+            press(b, "Tab"; modifiers=8)
+            press(b, "Tab"; modifiers=8)
+            @test focused(b) == "ts-tablink-3"
+
+            # A focus ring shows where the keyboard is, on a tab and on
+            # a panel; a mouse click on a panel's text shows none.
+            for path in ("/", "/plain")
+                @test open_page(b, base * path)
+                for id in ("ts-tablink-1", "ts-tab-1")
                     evaluate(b, "document.getElementById('before').focus(); ''")
                     press(b, "Tab")
-                    @test focused(b) == "ts-tablink-1"
-
-                    # The arrows move the focus and open nothing: no fetch, no URL.
-                    press(b, "ArrowRight")
-                    @test focused(b) == "ts-tablink-2"
-                    @test selected(b, "ts") == "ts-tablink-1"
-                    sleep(0.3)
-                    @test lazy_loads[] == 0
-                    @test evaluate(b, "location.search") == ""
-                    @test consistent(b, "ts") == "ok"
-
-                    # Enter opens a lazy tab: its one fetch, its name in the URL.
-                    press(b, "Enter")
-                    @test wait_for(b, "document.getElementById('lazy-zwei')")
-                    @test selected(b, "ts") == "ts-tablink-2"
-                    @test stops(b, "ts") == "-1,0,-1"
-                    @test lazy_loads[] == 1
-                    @test evaluate(b, "location.search") == "?tab=zwei"
-                    @test focused(b) == "ts-tablink-2"
-                    @test consistent(b, "ts") == "ok"
-
-                    # Space opens too, and does not scroll the page.
-                    press(b, "ArrowRight")
-                    @test focused(b) == "ts-tablink-3"
-                    press(b, " ")
-                    @test selected(b, "ts") == "ts-tablink-3"
-                    @test evaluate(b, "String(scrollY)") == "0"
-                    @test evaluate(b, "location.search") == "?tab=drei"
-                    @test consistent(b, "ts") == "ok"
-
-                    # They wrap, and Home and End go to the ends.
-                    press(b, "ArrowRight")
-                    @test focused(b) == "ts-tablink-1"
-                    press(b, "ArrowLeft")
-                    @test focused(b) == "ts-tablink-3"
-                    press(b, "Home")
-                    @test focused(b) == "ts-tablink-1"
-                    press(b, "End")
-                    @test focused(b) == "ts-tablink-3"
-                    @test selected(b, "ts") == "ts-tablink-3"
-
-                    # A key held with a modifier is the browser's: Alt+Left is
-                    # Back, Alt+Right Forward (with nowhere to go here).
-                    evaluate(b, "window.addEventListener('keydown', e => { window.lastKey = e.key + ':' + e.defaultPrevented; }); ''")
-                    press(b, "ArrowRight"; modifiers=1)
-                    @test evaluate(b, "window.lastKey") == "ArrowRight:false"
-                    @test focused(b) == "ts-tablink-3"
-                    @test open_page(b, "$base/")
-
-                    # Tab leaves the tab bar for the open panel and what is in
-                    # it, and Shift+Tab comes back to the open tab.
-                    evaluate(b, "document.getElementById('ts-tablink-3').click(); document.getElementById('ts-tablink-3').focus(); ''")
-                    @test stops(b, "ts") == "-1,-1,0"
-                    press(b, "Tab")
-                    @test focused(b) == "ts-tab-3"
-                    press(b, "Tab")
-                    @test focused(b) == "in-drei"
-                    press(b, "Tab"; modifiers=8)
-                    press(b, "Tab"; modifiers=8)
-                    @test focused(b) == "ts-tablink-3"
-
-                    # A focus ring shows where the keyboard is, on a tab and on
-                    # a panel; a mouse click on a panel's text shows none.
-                    for path in ("/", "/plain")
-                        @test open_page(b, base * path)
-                        for id in ("ts-tablink-1", "ts-tab-1")
-                            evaluate(b, "document.getElementById('before').focus(); ''")
-                            press(b, "Tab")
-                            id == "ts-tab-1" && press(b, "Tab")
-                            @test focused(b) == id
-                            @test evaluate(b, "(a => { const s = getComputedStyle(a); " *
-                                "return String(a.matches(':focus-visible') && (s.outlineStyle !== 'none' || s.boxShadow !== 'none')); })(document.activeElement)") == "true"
-                        end
-                        box = evaluate(b, "(r => r.left + 2 + ',' + (r.top + r.height / 2))(document.getElementById('eins-text').getBoundingClientRect())")
-                        x, y = split(box, ',')
-                        # From elsewhere: a click on what the keyboard already
-                        # focused leaves its ring, as any browser does.
-                        evaluate(b, "document.activeElement.blur(); ''")
-                        mouse_click(b, x, y)
-                        @test evaluate(b, "document.activeElement.id") == "ts-tab-1"
-                        @test evaluate(b, "String(document.activeElement.matches(':focus-visible'))") == "false"
-                    end
-
-                    # The URL's tab says so from the start, and a click keeps it so.
-                    @test open_page(b, "$base/?tab=drei")
-                    @test selected(b, "ts") == "ts-tablink-3"
-                    @test stops(b, "ts") == "-1,-1,0"
-                    @test consistent(b, "ts") == "ok"
-                    evaluate(b, "document.getElementById('ts-tablink-1').click(); ''")
-                    @test selected(b, "ts") == "ts-tablink-1"
-                    @test stops(b, "ts") == "0,-1,-1"
-                    @test consistent(b, "ts") == "ok"
-
-                    # A tabset's panels are its own: opening a tab of the outer
-                    # one leaves the inner one's open tab and panel as they were.
-                    evaluate(b, "document.getElementById('inner-tablink-2').click(); ''")
-                    @test consistent(b, "inner") == "ok"
-                    evaluate(b, "document.getElementById('outer-tablink-2').click(); ''")
-                    @test consistent(b, "outer") == "ok"
-                    evaluate(b, "document.getElementById('outer-tablink-1').click(); ''")
-                    @test consistent(b, "outer") == "ok"
-                    @test selected(b, "inner") == "inner-tablink-2"
-                    @test consistent(b, "inner") == "ok"
-
-                    # A tabset that arrives in a fragment works the same.
-                    @test wait_for(b, "document.getElementById('frag-tablink-1')")
-                    sleep(0.3)  # htmx settles it.
-                    evaluate(b, "document.getElementById('frag-tablink-1').focus(); ''")
-                    press(b, "ArrowRight")
-                    @test focused(b) == "frag-tablink-2"
-                    press(b, "Enter")
-                    @test selected(b, "frag") == "frag-tablink-2"
-                    @test consistent(b, "frag") == "ok"
-
-                    # So does a static export.
-                    @test open_page(b, "$base/export")
-                    evaluate(b, "document.getElementById('ts-tablink-1').focus(); ''")
-                    press(b, "End")
-                    @test focused(b) == "ts-tablink-3"
-                    press(b, "Enter")
-                    @test selected(b, "ts") == "ts-tablink-3"
-                    @test stops(b, "ts") == "-1,-1,0"
-                    @test consistent(b, "ts") == "ok"
-
-                    # Without the script nothing moves the focus along the tabs,
-                    # so every tab is a stop in the page's Tab order and opens
-                    # with Enter; the state still follows.
-                    @test open_page(b, "$base/scriptless")
-                    @test evaluate(b, "typeof window.htmxoTabset") == "undefined"
-                    @test stops(b, "ts") == ",,"
-                    @test stops(b, "outer") == ",,"
-                    evaluate(b, "document.getElementById('before').focus(); ''")
-                    press(b, "Tab")
-                    @test focused(b) == "ts-tablink-1"
-                    press(b, "Tab")
-                    @test focused(b) == "ts-tablink-2"
-                    press(b, "Tab")
-                    @test focused(b) == "ts-tablink-3"
-                    press(b, "Enter")
-                    @test selected(b, "ts") == "ts-tablink-3"
-                    @test stops(b, "ts") == ",,"
-                    @test consistent(b, "ts") == "ok"
-                    # Space is the page's here, which is what the runtime stops above.
-                    press(b, " ")
-                    @test wait_for(b, "scrollY > 0")
+                    id == "ts-tab-1" && press(b, "Tab")
+                    @test focused(b) == id
+                    @test evaluate(b, "(a => { const s = getComputedStyle(a); " *
+                        "return String(a.matches(':focus-visible') && (s.outlineStyle !== 'none' || s.boxShadow !== 'none')); })(document.activeElement)") == "true"
                 end
-            finally
-                kill(process)
-                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                box = evaluate(b, "(r => r.left + 2 + ',' + (r.top + r.height / 2))(document.getElementById('eins-text').getBoundingClientRect())")
+                x, y = parse.(Float64, split(box, ','))
+                # From elsewhere: a click on what the keyboard already
+                # focused leaves its ring, as any browser does.
+                evaluate(b, "document.activeElement.blur(); ''")
+                mouse_click(b, x, y)
+                @test evaluate(b, "document.activeElement.id") == "ts-tab-1"
+                @test evaluate(b, "String(document.activeElement.matches(':focus-visible'))") == "false"
             end
+
+            # The URL's tab says so from the start, and a click keeps it so.
+            @test open_page(b, "$base/?tab=drei")
+            @test selected(b, "ts") == "ts-tablink-3"
+            @test stops(b, "ts") == "-1,-1,0"
+            @test consistent(b, "ts") == "ok"
+            evaluate(b, "document.getElementById('ts-tablink-1').click(); ''")
+            @test selected(b, "ts") == "ts-tablink-1"
+            @test stops(b, "ts") == "0,-1,-1"
+            @test consistent(b, "ts") == "ok"
+
+            # A tabset's panels are its own: opening a tab of the outer
+            # one leaves the inner one's open tab and panel as they were.
+            evaluate(b, "document.getElementById('inner-tablink-2').click(); ''")
+            @test consistent(b, "inner") == "ok"
+            evaluate(b, "document.getElementById('outer-tablink-2').click(); ''")
+            @test consistent(b, "outer") == "ok"
+            evaluate(b, "document.getElementById('outer-tablink-1').click(); ''")
+            @test consistent(b, "outer") == "ok"
+            @test selected(b, "inner") == "inner-tablink-2"
+            @test consistent(b, "inner") == "ok"
+
+            # A tabset that arrives in a fragment works the same.
+            @test wait_for(b, "document.getElementById('frag-tablink-1')")
+            sleep(0.3)  # htmx settles it.
+            evaluate(b, "document.getElementById('frag-tablink-1').focus(); ''")
+            press(b, "ArrowRight")
+            @test focused(b) == "frag-tablink-2"
+            press(b, "Enter")
+            @test selected(b, "frag") == "frag-tablink-2"
+            @test consistent(b, "frag") == "ok"
+
+            # So does a static export.
+            @test open_page(b, "$base/export")
+            evaluate(b, "document.getElementById('ts-tablink-1').focus(); ''")
+            press(b, "End")
+            @test focused(b) == "ts-tablink-3"
+            press(b, "Enter")
+            @test selected(b, "ts") == "ts-tablink-3"
+            @test stops(b, "ts") == "-1,-1,0"
+            @test consistent(b, "ts") == "ok"
+
+            # Without the script nothing moves the focus along the tabs,
+            # so every tab is a stop in the page's Tab order and opens
+            # with Enter; the state still follows.
+            @test open_page(b, "$base/scriptless")
+            @test evaluate(b, "typeof window.htmxoTabset") == "undefined"
+            @test stops(b, "ts") == ",,"
+            @test stops(b, "outer") == ",,"
+            evaluate(b, "document.getElementById('before').focus(); ''")
+            press(b, "Tab")
+            @test focused(b) == "ts-tablink-1"
+            press(b, "Tab")
+            @test focused(b) == "ts-tablink-2"
+            press(b, "Tab")
+            @test focused(b) == "ts-tablink-3"
+            press(b, "Enter")
+            @test selected(b, "ts") == "ts-tablink-3"
+            @test stops(b, "ts") == ",,"
+            @test consistent(b, "ts") == "ok"
+            # Space is the page's here, which is what the runtime stops above.
+            press(b, " ")
+            @test wait_for(b, "scrollY > 0")
         end
         close(server)
     end

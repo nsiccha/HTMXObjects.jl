@@ -319,8 +319,6 @@ end
     if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
         @test_skip false
     else
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
         dir, _ = hand_bundle(; code=("julia",), fragment_code=())
         r = offline_site(dir; name="Bericht", icon="icon.svg")
 
@@ -344,90 +342,75 @@ end
         base = "http://127.0.0.1:$port/repo/"
         stopped = false
         try
-            mktempdir() do profile
-                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-                process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-                try
-                    active = joinpath(profile, "DevToolsActivePort")
-                    @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                    debug_port = strip(first(readlines(active)))
-                    targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                    target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                    HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                        b = Browser(ws, Ref(0))
-                        long(js) = timedwait(() -> evaluate(b, "String(Boolean($js))") == "true", 90; pollint=0.1) === :ok
-                        status = "document.querySelector('[data-htmxo-offline-status]').textContent"
-                        # While the worker still caches (the icon takes 5 s), the
-                        # status claims nothing.
-                        delay["icon.svg"] = 5.0
-                        @test open_page(b, base; ready="window.htmx")
-                        @test evaluate(b, "String(navigator.serviceWorker.controller === null && $status === '')") == "true"
-                        delete!(delay, "icon.svg")
-                        # Installed: the worker controls the page once every file is cached.
-                        @test long("navigator.serviceWorker.controller")
-                        @test long("$status === 'Saved for offline use'")
-                        # Chrome offers a prompt: no help line.
-                        @test evaluate(b, "String(document.querySelector('[data-htmxo-install-help]').hidden)") == "true"
-                        cached = evaluate(b, """(async () => {
-                            const k = (await caches.keys()).find(k => k.startsWith('workbox-precache-v2-'));
-                            return String((await (await caches.open(k)).keys()).length); })()""")
-                        @test cached == string(length(r.precache))
-                        @test evaluate(b, "String(document.querySelector('[data-htmxo-install]').hidden)") == "true"
+            with_browser() do b
+                long(js) = timedwait(() -> evaluate(b, "String(Boolean($js))") == "true", 90; pollint=0.1) === :ok
+                status = "document.querySelector('[data-htmxo-offline-status]').textContent"
+                # While the worker still caches (the icon takes 5 s), the
+                # status claims nothing.
+                delay["icon.svg"] = 5.0
+                @test open_page(b, base; ready="window.htmx")
+                @test evaluate(b, "String(navigator.serviceWorker.controller === null && $status === '')") == "true"
+                delete!(delay, "icon.svg")
+                # Installed: the worker controls the page once every file is cached.
+                @test long("navigator.serviceWorker.controller")
+                @test long("$status === 'Saved for offline use'")
+                # Chrome offers a prompt: no help line.
+                @test evaluate(b, "String(document.querySelector('[data-htmxo-install-help]').hidden)") == "true"
+                cached = evaluate(b, """(async () => {
+                    const k = (await caches.keys()).find(k => k.startsWith('workbox-precache-v2-'));
+                    return String((await (await caches.open(k)).keys()).length); })()""")
+                @test cached == string(length(r.precache))
+                @test evaluate(b, "String(document.querySelector('[data-htmxo-install]').hidden)") == "true"
 
-                        # Online, a page shows the current build.
-                        write(joinpath(dir, "index.html"), replace(read(joinpath(dir, "index.html"), String),
-                                                                   "<p id=\"mark\">v1</p>" => "<p id=\"mark\">v2</p>"))
-                        @test open_page(b, base; ready="window.htmx")
-                        @test long("document.getElementById('mark').textContent === 'v2'")
-                        @test long("$status === 'Saved for offline use'")
-                        # A slow answer: the cached copy answers after the timeout.
-                        write(joinpath(dir, "data.json"), "{\"v\":2}")
-                        delay["data.json"] = 12.0
-                        answer = evaluate(b, """(async () => { const t = performance.now();
-                            const j = await (await fetch('data.json')).json();
-                            return j.v + ',' + Math.round(performance.now() - t); })()""")
-                        v, ms = split(answer, ',')
-                        @test v == "1"
-                        @test 2500 <= parse(Int, ms) < 10000
-                        # and the page says it shows the saved copy.
-                        @test long("$status === 'Offline: showing the saved copy'")
+                # Online, a page shows the current build.
+                write(joinpath(dir, "index.html"), replace(read(joinpath(dir, "index.html"), String),
+                                                           "<p id=\"mark\">v1</p>" => "<p id=\"mark\">v2</p>"))
+                @test open_page(b, base; ready="window.htmx")
+                @test long("document.getElementById('mark').textContent === 'v2'")
+                @test long("$status === 'Saved for offline use'")
+                # A slow answer: the cached copy answers after the timeout.
+                write(joinpath(dir, "data.json"), "{\"v\":2}")
+                delay["data.json"] = 12.0
+                answer = evaluate(b, """(async () => { const t = performance.now();
+                    const j = await (await fetch('data.json')).json();
+                    return j.v + ',' + Math.round(performance.now() - t); })()""")
+                v, ms = split(answer, ',')
+                @test v == "1"
+                @test 2500 <= parse(Int, ms) < 10000
+                # and the page says it shows the saved copy.
+                @test long("$status === 'Offline: showing the saved copy'")
 
-                        # Offline: the page, its libraries, its fragment, its
-                        # highlighted code and typeset math, all from the cache.
-                        HTTP.forceclose(server)
-                        stopped = true
-                        @test open_page(b, base; ready="window.htmx")
-                        @test long("document.getElementById('mark').textContent === 'v2'")
-                        @test long("$status === 'Offline: showing the saved copy'")
-                        @test long("document.getElementById('loaded') && document.getElementById('loaded').textContent === 'part v1'")
-                        @test long("document.querySelector('code.language-julia .token')")
-                        @test long("document.querySelector('.htmxo-math[data-htmxo-math-done]')")
-                        @test open_page(b, base * "sub/deep.html"; ready="window.htmx")
-                        @test long("document.getElementById('mark').textContent === 'v1'")
+                # Offline: the page, its libraries, its fragment, its
+                # highlighted code and typeset math, all from the cache.
+                HTTP.forceclose(server)
+                stopped = true
+                @test open_page(b, base; ready="window.htmx")
+                @test long("document.getElementById('mark').textContent === 'v2'")
+                @test long("$status === 'Offline: showing the saved copy'")
+                @test long("document.getElementById('loaded') && document.getElementById('loaded').textContent === 'part v1'")
+                @test long("document.querySelector('code.language-julia .token')")
+                @test long("document.querySelector('.htmxo-math[data-htmxo-math-done]')")
+                @test open_page(b, base * "sub/deep.html"; ready="window.htmx")
+                @test long("document.getElementById('mark').textContent === 'v1'")
 
-                        # Where no prompt ever comes, one line says how to
-                        # install: an iPhone in desktop view names itself a
-                        # Mac with touch, a Mac without touch is Safari's File
-                        # menu, and a desktop Firefox cannot install. (A script
-                        # for each new document runs only with the Page domain on.)
-                        TabsetBrowser.call(b, "Page.enable")
-                        TabsetBrowser.call(b, "Page.addScriptToEvaluateOnNewDocument",
-                            "{\"source\":\"delete window.BeforeInstallPromptEvent;\"}")
-                        safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
-                        firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
-                        help = "document.querySelector('[data-htmxo-install-help]')"
-                        for (ua, touch, line) in ((safari, true, install_texts().ios), (safari, false, install_texts().mac_safari),
-                                                  (firefox, false, install_texts().other))
-                            TabsetBrowser.call(b, "Emulation.setUserAgentOverride", "{\"userAgent\":\"$ua\"}")
-                            TabsetBrowser.call(b, "Emulation.setTouchEmulationEnabled",
-                                "{\"enabled\":$touch,\"maxTouchPoints\":$(touch ? 5 : 1)}")
-                            @test open_page(b, base; ready="window.htmx")
-                            @test evaluate(b, "String(!$help.hidden && $help.textContent === $(repr(line)))") == "true"
-                        end
-                    end
-                finally
-                    kill(process)
-                    wait(process)
+                # Where no prompt ever comes, one line says how to
+                # install: an iPhone in desktop view names itself a
+                # Mac with touch, a Mac without touch is Safari's File
+                # menu, and a desktop Firefox cannot install. (A script
+                # for each new document runs only with the Page domain on.)
+                TabsetBrowser.call(b, "Page.enable")
+                TabsetBrowser.call(b, "Page.addScriptToEvaluateOnNewDocument",
+                    "{\"source\":\"delete window.BeforeInstallPromptEvent;\"}")
+                safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+                firefox = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
+                help = "document.querySelector('[data-htmxo-install-help]')"
+                for (ua, touch, line) in ((safari, true, install_texts().ios), (safari, false, install_texts().mac_safari),
+                                          (firefox, false, install_texts().other))
+                    TabsetBrowser.call(b, "Emulation.setUserAgentOverride", "{\"userAgent\":\"$ua\"}")
+                    TabsetBrowser.call(b, "Emulation.setTouchEmulationEnabled",
+                        "{\"enabled\":$touch,\"maxTouchPoints\":$(touch ? 5 : 1)}")
+                    @test open_page(b, base; ready="window.htmx")
+                    @test evaluate(b, "String(!$help.hidden && $help.textContent === $(repr(line)))") == "true"
                 end
             end
         finally

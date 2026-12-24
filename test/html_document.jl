@@ -83,11 +83,15 @@ end
     html_tag(page) = match(r"<html[^>]*>", repr("text/html", page)).match
     @test repr("text/html", htmx(h.p("x"))) == repr("text/html", htmx(h.p("x"); lang=nothing))
     @test html_tag(htmx(h.p("x"))) == "<html hx-ext=\"preload\">"
-    @test html_tag(htmx(h.p("x"); lang="de")) == "<html lang=\"de\" hx-ext=\"preload\">"
-    @test html_tag(htmx(h.p("x"); lang="de", preload_version=nothing)) == "<html lang=\"de\">"
-    @test startswith(html_tag(htmx(h.p("x"); lang="de", error_texts=error_texts(:de))),
-        "<html lang=\"de\" hx-ext=\"preload\" data-htmxo-error-texts=")
-    @test html_tag(HTMXObjects.pico_page(h.p("x"); lang="de-CH")) == "<html lang=\"de-CH\" hx-ext=\"preload\">"
+    @test html_tag(htmx(h.p("x"); lang="en")) == "<html lang=\"en\" hx-ext=\"preload\">"
+    @test html_tag(htmx(h.p("x"); lang="en", preload_version=nothing)) == "<html lang=\"en\">"
+    # A German page carries the German words of its failure messages, unless it
+    # is given others.
+    german = html_tag(htmx(h.p("x"); lang="de"))
+    @test startswith(german, "<html lang=\"de\" hx-ext=\"preload\" data-htmxo-error-texts=") && contains(german, "Anfrage fehlgeschlagen")
+    @test german == html_tag(htmx(h.p("x"); lang="de", error_texts=error_texts(:de)))
+    @test html_tag(htmx(h.p("x"); lang="de", error_texts=error_texts(:en))) == "<html lang=\"de\" hx-ext=\"preload\">"
+    @test startswith(html_tag(HTMXObjects.pico_page(h.p("x"); lang="de-CH")), "<html lang=\"de-CH\" hx-ext=\"preload\" data-htmxo-error-texts=")
     for tag in ("en", "de-AT", "zh-Hant-TW", "sr-Latn", "es-419", "de-DE-1996")
         @test contains(html_tag(htmx(h.p("x"); lang=tag)), "lang=\"$tag\"")
     end
@@ -180,7 +184,8 @@ end
     end
     route!(PageLangApp())
     full(path) = String(dispatch(:GET, path; headers=["Accept" => "text/html"]).body)
-    head(page) = (match(r"<html[^>]*>", page).match, [m.match for m in eachmatch(r"<title>[^<]*</title>", page)])
+    # The tag without the German pages' error texts.
+    head(page) = (replace(match(r"<html[^>]*>", page).match, r" data-htmxo-error-texts=\"[^\"]*\"" => ""), [m.match for m in eachmatch(r"<title>[^<]*</title>", page)])
     @test head(full("/extern/de")) == ("<html lang=\"de\" hx-ext=\"preload\">", ["<title>Präsentation</title>"])
     @test head(full("/extern/en")) == ("<html lang=\"en\" hx-ext=\"preload\">", ["<title>Presentation</title>"])
     @test head(full("/home")) == ("<html lang=\"en\" hx-ext=\"preload\">", ["<title>Workbench</title>"])

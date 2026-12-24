@@ -775,6 +775,28 @@ end
     @test contains(read(file, String), "id=\"term-registerzelle\"")
 end
 
+@testitem "exporting an unchanged page twice writes the same term ids, and a live answer new ones" setup=[GlossaryFixture] tags=[:unit] begin
+    using HTMXObjects, Test
+    import HTMXObjects: h
+    part() = link_terms(h.section(h.p("Die Registerzelle im Teil.")), GlossaryFixture.G)
+    @htmx struct GlossaryIdsApp
+        __glossary__ = GlossaryFixture.G
+        @get glossary_ids_page() = h.div(h.p("Die Registerzelle im Text."), part())
+        @get glossary_ids_part() = part()
+    end
+    route!(GlossaryIdsApp())
+    body(r) = String(HTMXObjects._message_body_bytes(r))
+    ids(s) = [m[1] for m in eachmatch(r" id=\"(htmxo-term-[^\"]*)\"", s)]
+    fetch(path; kw...) = body(dispatch(:GET, path; headers=["HX-Request" => "true"], operation_policy=:blocking, kw...))
+    export_one(path) = fetch(path; static=StaticExport(; runtime=:linked))
+    one, other = export_one("/glossary_ids_page"), export_one("/glossary_ids_page")
+    @test one == other && length(ids(one)) == 2 && allunique(ids(one))
+    @test all(id -> occursin(r"^htmxo-term-registerzelle-[0-9a-z]+-1$", id), ids(one))
+    @test isdisjoint(ids(one), ids(export_one("/glossary_ids_part")))
+    live = [ids(fetch("/glossary_ids_page")) for _ in 1:2]
+    @test isdisjoint(live...) && isdisjoint(live[1], ids(one))
+end
+
 @testitem "a report's term links point into the glossary it ends with" setup=[GlossaryFixture] tags=[:unit] begin
     using HTMXObjects, Test
     import HTMXObjects: h, to_markdown_string

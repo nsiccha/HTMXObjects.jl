@@ -721,15 +721,7 @@ end
             m === nothing && error("no poll URL in: " * body)
             replace(only(m.captures), "&amp;" => "&")
         end
-        function settle(target)
-            for _ in 1:400
-                response = ask(target, hx)
-                body = String(response.body)
-                running(body) || return response, body
-                sleep(0.025)
-            end
-            error("operation never settled: $target")
-        end
+        settle(target) = final_answer(ask, target; headers=hx, wall_seconds=30, pause=0.025)
 
         shell = ask("/slow_page", ["Accept" => "text/html"])
         @test shell.status == 200
@@ -745,18 +737,18 @@ end
         attached_body = String(attached.body)
         @test running(attached_body)
         notify(page_gate)
-        done, done_body = settle(poll_url(attached_body))
-        @test HTTP.header(done, "X-HTMXO-Service-Generation") == rf.generation
-        @test contains(done_body, "page-done")
+        done = settle(poll_url(attached_body))
+        @test HTTP.header(done.response, "X-HTMXO-Service-Generation") == rf.generation
+        @test contains(done.body, "page-done")
         @test page_runs[] == 1
 
         part = ask("/slow_part", hx)
         part_body = String(part.body)
         @test running(part_body)
         notify(part_gate)
-        finished, finished_body = settle(poll_url(part_body))
-        @test HTTP.header(finished, "X-HTMXO-Service-Generation") == rf.generation
-        @test contains(finished_body, "part-done")
+        finished = settle(poll_url(part_body))
+        @test HTTP.header(finished.response, "X-HTMXO-Service-Generation") == rf.generation
+        @test contains(finished.body, "part-done")
     finally
         close(front)
         close(rf_server)
