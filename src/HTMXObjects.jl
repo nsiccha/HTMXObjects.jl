@@ -2222,9 +2222,8 @@ a `String`, which `String(note)` returns unchanged. A submitted value's line
 breaks arrive as `\\n`, whether the browser sent `\\r\\n`, `\\r` or `\\n`.
 
 An optional argument needs a `MultilineText` default (`note::MultilineText =
-MultilineText()`), because Julia checks a keyword's declared type. A string
-literal default, `MultilineText("…")`, also prefills the textarea; any other
-default expression leaves it blank, and a blank submission uses the default.
+MultilineText()`), because Julia checks a keyword's declared type. The default
+prefills the textarea, and a blank submission uses it.
 """
 struct MultilineText <: AbstractString
     value::String
@@ -3710,6 +3709,8 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     reroute && _warn_redundant_req_decl!(struct_expr)
     reroute && _warn_hardcoded_url_in_attrs!(struct_expr)
     reroute && _inject_dunder_props!(struct_expr)
+    append!(struct_expr.args[3].args,
+            _route_argument_defaults(route_info, _struct_type_params(struct_expr)))
     _rewrite_bound!(struct_expr)
     own_params, own_relevance, own_resets, own_browser, own_controls = _convert_params!(struct_expr; parent_params)
     own_headers = _convert_headers!(struct_expr)
@@ -4118,6 +4119,41 @@ function _generate_route_keyword_fills(type_name, prop_name, verb, kw_params,
 end
 
 _route_keyword_fills(::Type, ::Val, ::Verb) = ()
+
+# The names an expression writes: its symbols, those of a property access
+# (`settings.start`, `__self__.start`) included.
+_expression_names!(names, x::Symbol) = push!(names, x)
+_expression_names!(names, x::QuoteNode) = _expression_names!(names, x.value)
+_expression_names!(names, x::Expr) = (foreach(arg -> _expression_names!(names, arg), x.args); names)
+_expression_names!(names, _) = names
+
+# A form shows an argument's default, and only the struct's own scope can
+# evaluate one that is an expression (`tags = String[]`, `limit = LIMIT`,
+# `rows = first(sizes)`). So each such default is also a member method,
+# `_route_argument_default(__self__, ::Val{route}, ::Verb{V}, ::Val{argument})`,
+# in whose body DynamicObjects reads a property's name as `__self__.<name>`,
+# as it does in the route's own signature. A default that names another
+# argument or a type parameter of the struct has none: only the route's call
+# binds those.
+function _route_argument_defaults(routes, type_params)
+    methods = Expr[]
+    for route in routes
+        bound = Set{Symbol}(Symbol[first.(route.kw_params)..., first.(route.pos_params)...,
+                                   type_params...])
+        for (name, _, has_default, default) in route.kw_params
+            has_default && default isa Union{Expr,Symbol,GlobalRef} || continue
+            isdisjoint(_expression_names!(Set{Symbol}(), default), bound) || continue
+            push!(methods, Expr(:(=),
+                Expr(:call, GlobalRef(@__MODULE__, :_route_argument_default), :__self__,
+                    :(::Val{$(QuoteNode(route.prop_name))}),
+                    :(::$(Expr(:curly, GlobalRef(@__MODULE__, :Verb), QuoteNode(_verb_short(route.verb))))),
+                    :(::Val{$(QuoteNode(name))})),
+                Expr(:block, default)))
+        end
+    end
+    methods
+end
+_route_argument_default(@nospecialize(_obj), ::Val, ::Verb, ::Val) = _NO_DEFAULT
 
 _route_keyword_fill(@nospecialize(_leaf), ::Nothing) = _NO_DEFAULT
 _route_keyword_fill(@nospecialize(_leaf), fill::_KwLiteral) = fill.value
@@ -38543,9 +38579,10 @@ function _semantic_request_names(submitted::_LazyParamSources, name, T)
         _submitted_raw(sources..., name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
-# Whether `param`'s control follows its computed default: a request `@param`
-# (an operation argument's default is no property) the request does not name.
+# Whether `param`'s control follows its computed default: an operation argument
+# whose default is an expression, or a request `@param` the request does not name.
 _semantic_follows_default(obj, param, submitted::_LazyParamSources) =
+    haskey(param, :argument_of) ||
     (_computed_default(param) || haskey(param, :resets)) &&
     !_semantic_fixed_context(param) &&
     _param_declaring_object(obj, param.name) !== nothing &&
@@ -38570,22 +38607,37 @@ end
 # The value a computed default takes for the request `obj` answers, or
 # `_NO_DEFAULT` when an input it reads is at fault (a caller fault, which that
 # input's field shows): the control then shows no value, and still sends none.
+# So does the control of an argument whose default names another argument.
 function _computed_default_value(obj, param)
-    source = _param_declaring_object(obj, param.name)
+    route = get(param, :argument_of, nothing)
     try
-        getproperty(source, param.name)
+        route === nothing && return getproperty(_param_declaring_object(obj, param.name), param.name)
+        # A control has no way to show `missing`, which only the route reads.
+        coalesce(Base.invokelatest(_route_argument_default, obj, route..., Val(param.name)), _NO_DEFAULT)
     catch err
         _caller_fault_title(unwrap_error(err), _EN_ERROR_TEXTS) === nothing && rethrow()
         _NO_DEFAULT
     end
 end
 
-# The names an expression writes: its symbols, those of a property access
-# (`settings.start`, `__self__.start`) included.
-_expression_names!(names, x::Symbol) = push!(names, x)
-_expression_names!(names, x::QuoteNode) = _expression_names!(names, x.value)
-_expression_names!(names, x::Expr) = (foreach(arg -> _expression_names!(names, arg), x.args); names)
-_expression_names!(names, _) = names
+# `param` of `route` with what its default is, where that is no value yet: the
+# route whose `_route_argument_default` evaluates an argument's expression, or
+# the mark of a quoted Symbol, which reflection gives as the bare one.
+function _with_argument_default(route, param)
+    _computed_default(param) && !get(param, :inherited, false) || return param
+    verb = Verb{route.verb}()
+    for (name, fill) in Base.invokelatest(_route_keyword_fills, route.owner, Val(route.name), verb)
+        name === param.name || continue
+        return merge(param, fill isa _KwLiteral ? (; literal_default=true) :
+                                                  (; argument_of=(Val(route.name), verb)))
+    end
+    param
+end
+
+# The default of an input no object declares as a property, an operation
+# argument's: its value, or `_NO_DEFAULT` where only the route can evaluate it.
+_argument_default(obj, param) = haskey(param, :argument_of) ? _computed_default_value(obj, param) :
+    param.default isa Expr ? _NO_DEFAULT : param.default
 
 # The dependency closure of the default of `T`'s `@param` `name`. The default
 # is one argument of the parameter's extractor call, which reads more than the
@@ -38609,6 +38661,13 @@ end
 function _with_default_reads(obj, param)
     param.type === Records && return _with_record_check_reads(obj, param)
     _computed_default(param) || return param
+    if haskey(param, :argument_of)
+        # An operation argument is no property: its default reads what the
+        # properties it names read.
+        T = typeof(obj)
+        closure = _dependency_closure(T, _expression_names!(Set{Symbol}(), param.default))
+        return _with_input_reads(T, param, closure)
+    end
     source = _param_declaring_object(obj, param.name)
     source === nothing && return param
     T = typeof(source)
@@ -38618,7 +38677,11 @@ function _with_default_reads(obj, param)
         declared = _reflect_local_param(T, param.name; unquote_default=false)
         declared.default isa QuoteNode && return merge(param, (; literal_default=true))
     end
-    closure = _default_closure(T, param.name, param.default)
+    _with_input_reads(T, param, _default_closure(T, param.name, param.default))
+end
+
+# `param` with the inputs of `T` in its default's `closure` as `default_reads`.
+function _with_input_reads(T, param, closure)
     isnothing(closure) && return param
     params = Set{Symbol}(Base.invokelatest(_param_names, T))
     reads = Symbol[name for name in closure if name in params && name !== param.name]
@@ -38682,7 +38745,7 @@ end
 function _semantic_choice_default(obj, param, values)
     param.required && return _NO_DEFAULT
     source = _param_declaring_object(obj, param.name)
-    source === nothing && return param.default isa Expr ? _NO_DEFAULT : param.default
+    source === nothing && return _argument_default(obj, param)
     view = _record_view(source, Dict(param.name => _NO_DEFAULT))
     closure = _dependency_closure(typeof(source), param.name)
     if closure !== nothing
@@ -39632,6 +39695,10 @@ function _semantic_default_control(control_obj, ControlT, param, label, value, v
     required_attrs = param.required ? (; required="true") : (;)
     param.type === Bool && return _typed_control(Bool, string(param.name), label, value,
         required_attrs; switch=_bool_switch(param, live))
+    # A number field without a value starts at 0, which its form sends. One that
+    # follows a default the form cannot evaluate sends nothing, so it stays blank.
+    value === nothing && param.type isa Type && param.type <: Number &&
+        param.name in _semantic_follows(values) && (value = "")
     _typed_control(param.type, string(param.name), label, value, required_attrs)
 end
 
@@ -40018,21 +40085,9 @@ _is_records_type(T) = T isa Type && T <: Records
 _upload_param_names(route) = Symbol[param.name for param in route.params
     if param.source !== :path && _is_upload_type(param.type)]
 
-# A submitted or stored value fills the textarea as-is. A route default is the
-# unevaluated source expression, and a `MultilineText` default can only be
-# written as a constructor call, so recover the string literal it wraps. Any
-# other default expression leaves the textarea blank; a blank submission is an
-# absent argument, so the route's own default still applies.
+# A blank textarea is an absent argument, so the route's own default applies.
 _multiline_text_value(value::AbstractString) = String(value)
-_multiline_text_value(value) = ""
-function _multiline_text_value(value::Expr)
-    Meta.isexpr(value, :call) && _is_multiline_text_ref(value.args[1]) || return ""
-    length(value.args) == 1 && return ""
-    length(value.args) == 2 && value.args[2] isa AbstractString || return ""
-    String(value.args[2])
-end
-_is_multiline_text_ref(callee) = callee === :MultilineText ||
-    Meta.isexpr(callee, :.) && callee.args[end] == QuoteNode(:MultilineText)
+_multiline_text_value(_value) = ""
 
 # The request context a generated submission carries as hidden inputs: values
 # of inputs that have no semantic control (inherited request `@param`s). One
@@ -40108,7 +40163,7 @@ function _semantic_runtime_param(obj, @nospecialize(param))
 end
 
 function _semantic_runtime_route(obj, route, param_cache=nothing)
-    params = Any[route.params...]
+    params = Any[_with_argument_default(route, param) for param in route.params]
     resolved_sources = Set{Symbol}()
     parent = _mount_parent(obj)
     while parent !== nothing
@@ -41784,7 +41839,12 @@ function _semantic_address_current(obj, route, current, names)
         query, submitted = _binding_queryparams(req), _held_param_sources(obj, req)
         for param in params
             value = _semantic_address_value(obj, param, query, submitted)
-            value === _NO_DEFAULT || (current[param.name] = value)
+            value === _NO_DEFAULT && continue
+            current[param.name] = value
+            # An argument the address names no longer follows its default. (A
+            # `@param` read the address before, and follows if that set a stale
+            # choice back.)
+            haskey(param, :argument_of) && delete!(current[_SEMANTIC_FOLLOWS], param.name)
         end
     end
     _semantic_normalize_choices!(obj, route, current)
@@ -41851,7 +41911,7 @@ function _semantic_input_default(obj, param, bare)
         unbound = get!(() -> _without_request(source), bare, source)
         return param.type === Records ? _editor_records(unbound, param.name) : getproperty(unbound, param.name)
     end
-    param.default isa Expr ? _NO_DEFAULT : param.default
+    _argument_default(obj, param)
 end
 _semantic_address_wire(::Nothing) = String[]
 _semantic_address_wire(value::AbstractVector) =
@@ -41886,7 +41946,8 @@ function _semantic_reset_follows(specs, routes, defaults)
             haskey(defaults, param.name) && !haskey(provided, param.name) || continue
             _computed_default(param) || haskey(param, :resets) || continue
             _semantic_fixed_context(param) && continue
-            _param_declaring_object(spec.mounted, param.name) === nothing && continue
+            haskey(param, :argument_of) ||
+                _param_declaring_object(spec.mounted, param.name) !== nothing || continue
             push!(names, param.name)
         end
     end
