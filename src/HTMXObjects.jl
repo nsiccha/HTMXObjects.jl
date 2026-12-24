@@ -42786,7 +42786,9 @@ show_when_script() = _dom_membership_script(raw"""
     return el.closest('form') || el.closest('[hx-target]') || document.body;
   }
   // The values the field `name` carries in `scope` as the form would submit
-  // them; [''] when it carries nothing, null when the scope has no such field.
+  // them, and 'false' for an unticked on/off box (value "true", outside a
+  // multiple choice); [''] when it carries nothing, null when the scope has no
+  // such field.
   function fieldValues(scope, name) {
     var controls = scope.tagName === 'FORM' ? scope.elements
                  : scope.querySelectorAll('input, select, textarea');
@@ -42797,6 +42799,7 @@ show_when_script() = _dom_membership_script(raw"""
       if (emptyMarker(c)) return;
       if (c.type === 'radio' || c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
+        else if (c.type === 'checkbox' && c.value === 'true' && !c.closest('[data-htmxo-multiple]')) values.push('false');
       } else if (c.type === 'select-multiple') {
         Array.prototype.forEach.call(c.selectedOptions, function(o) { values.push(o.value); });
       } else {
