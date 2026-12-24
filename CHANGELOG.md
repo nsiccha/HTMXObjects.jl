@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.335
+
+- Text typed into a `compose_box` while the form is being sent is no longer
+  deleted. A successful send emptied the box and its stored draft whatever they
+  held by then. It now takes out only the text that was sent: what the reader
+  typed after it stays, in the box and in the draft, also when the answer brings
+  the form or its inside again (for a box with a `draft_key`).
+
+- A second message sent before the first was answered went out empty. It now goes
+  out as typed.
+
 ## 0.1.334
 
 - A Markdown table's number column sorts cells in different units of one kind

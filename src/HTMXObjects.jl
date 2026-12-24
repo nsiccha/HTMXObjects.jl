@@ -50521,7 +50521,10 @@ Enter inserts a new line and Ctrl/Cmd+Enter sends, see `compose_box`'s
 elements (keyed by `data-draft-key`), and a submit guard on
 `.htmxo-compose-form` forms (clear drafts + reset on success; on a failure,
 network error or timeout, one toast saying the text is preserved, in place of
-the shell's generic failure toast). The guard follows the form's own request
+the shell's generic failure toast). A success clears only what was sent. The
+guard notes each box's text when the request goes out (`htmx:beforeRequest`),
+and text typed after that stays in the box and in its draft, without the sent
+text in front of it. The guard follows the form's own request
 only. A request from an element inside the form, such as a button with its own
 `hx-post`, leaves every box and draft as it is, and its failure raises the
 shell's toast, which gives the reason. It reads the outcome with
@@ -50553,11 +50556,11 @@ compose_box_script() = h.script(Raw(raw"""
             el.dataset.htmxoDraftBound = '1';
             var k = draftKey(el);
             if (!k) return;
+            var was = sentBox(el);
+            if (was && was.box) was.box = el;
             try { var saved = localStorage.getItem(k); if (saved && !el.value) el.value = saved; } catch (e) {}
             if (el.classList.contains('htmxo-compose-textarea')) autoGrow(el);
-            el.addEventListener('input', function() {
-                try { if (el.value) localStorage.setItem(k, el.value); else localStorage.removeItem(k); } catch (e) {}
-            });
+            el.addEventListener('input', function() { saveDraft(el, el.value); });
         });
     }
     function bindTextareas(root) {
@@ -50585,12 +50588,30 @@ compose_box_script() = h.script(Raw(raw"""
             });
         });
     }
-    function clearDraft(el) {
+    function saveDraft(el, text) {
         var k = draftKey(el); if (!k) return;
-        try { localStorage.removeItem(k); } catch (e) {}
+        try { if (text) localStorage.setItem(k, text); else localStorage.removeItem(k); } catch (e) {}
     }
-    function clearFormDrafts(form) {
-        form.querySelectorAll('.htmxo-compose-draft').forEach(clearDraft);
+    var BOXES = '.htmxo-compose-textarea, .htmxo-compose-draft';
+    // The last request of each compose form: its `config`, whether its success
+    // has been dealt with (`cleared`), and per box what it held when the
+    // request went out. A box rendered again meanwhile is known by its draft
+    // key.
+    var sent = new WeakMap();
+    function boxKey(box) { return draftKey(box) || box; }
+    function sentBox(box) {
+        var form = box.closest('.htmxo-compose-form'), request = form && sent.get(form);
+        return request && request.boxes.get(boxKey(box));
+    }
+    // The text in `box` that was not sent: '' for the text as sent, what
+    // follows it when the reader typed on, all of it when they replaced it.
+    // Text that only begins like the sent one ("yes", then "yesterday") is no
+    // continuation, so `replaced` is noted while the reader types.
+    function unsent(box, was) {
+        var now = box.value;
+        if (now === box.defaultValue || (was && now === was.text)) return '';
+        if (!was || !was.text || was.replaced || now.indexOf(was.text) !== 0) return now;
+        return now.slice(was.text.length).replace(/^\s+/, '');
     }
     // The compose form whose own request `evt` reports, or null for any other
     // sender. `requestConfig.elt` is the sender. The event's target is not
@@ -50606,7 +50627,7 @@ compose_box_script() = h.script(Raw(raw"""
     window.htmxoComposeClear = function(box) {
         if (!box) return;
         box.value = '';
-        clearDraft(box);
+        saveDraft(box, '');
         autoGrow(box);
     };
     function init() {
@@ -50619,10 +50640,10 @@ compose_box_script() = h.script(Raw(raw"""
         // element (dataset flags), so the settle pass is a no-op for boxes
         // the swap pass already bound.
         document.body.addEventListener('htmx:afterSwap', function(evt) {
-            // A sent form's answer can bring the same box again: drop the
-            // draft first, or the new box starts with the text just sent.
+            // A sent form's answer can bring the same box again: take the sent
+            // text out of the draft first, or the new box starts with it.
             var form = sentForm(evt);
-            if (form && window.htmxoRequestOutcome(evt).state === 'success') clearFormDrafts(form);
+            if (form && window.htmxoRequestOutcome(evt).state === 'success') clearSentDrafts(form, evt.detail.requestConfig);
             restoreDrafts(evt.detail && evt.detail.elt);
             bindTextareas(evt.detail && evt.detail.elt);
         });
@@ -50630,18 +50651,64 @@ compose_box_script() = h.script(Raw(raw"""
             restoreDrafts(evt.detail && evt.detail.elt);
             bindTextareas(evt.detail && evt.detail.elt);
         });
-        // The form's own request: success → clear drafts + reset the form. A
-        // failure → keep the text and say so, in place of the shell's generic
-        // failure toast (this
-        // listener runs first and claims the request's one failure message).
+        document.body.addEventListener('htmx:beforeRequest', function(evt) {
+            var form = sentForm(evt);
+            if (!form) return;
+            var request = { config: evt.detail.requestConfig, cleared: false, boxes: new Map() };
+            form.querySelectorAll(BOXES).forEach(function(box) {
+                request.boxes.set(boxKey(box), { box: box, text: box.value, replaced: false });
+            });
+            sent.set(form, request);
+        });
+        document.body.addEventListener('input', function(evt) {
+            var box = evt.target, was = box.closest && sentBox(box);
+            if (was && box.value.indexOf(was.text) !== 0) was.replaced = true;
+        });
+        // Takes the sent text out of the drafts when the answer is swapped in.
+        // After a delayed swap `clearSent` already did, and the drafts hold
+        // only newer text.
+        function clearSentDrafts(form, config) {
+            var request = sent.get(form);
+            if (!request) { form.querySelectorAll(BOXES).forEach(function(box) { saveDraft(box, ''); }); return; }
+            if (request.cleared || request.config !== config) return;
+            request.boxes.forEach(function(was) {
+                if (!was.box) return;
+                saveDraft(was.box, unsent(was.box, was));
+                // The answer took this box out of the form: whatever the one in
+                // its place holds, it was not sent.
+                if (!form.contains(was.box)) { was.box = null; was.text = ''; }
+            });
+        }
+        // Empties the boxes of a sent form and their drafts, and keeps in both
+        // what the reader typed after the request went out.
+        function clearSent(form, config) {
+            var request = sent.get(form);
+            if (request && request.config !== config) request = null;
+            var boxes = Array.from(form.querySelectorAll(BOXES)).map(function(box) {
+                var text = request ? unsent(box, request.boxes.get(boxKey(box))) : '', gone = box.value.length - text.length;
+                var caret = text && box === document.activeElement && box.selectionStart !== null
+                    ? [box.selectionStart, box.selectionEnd] : null;
+                return { box: box, text: text, caret: caret && caret.map(function(at) { return Math.max(0, at - gone); }) };
+            });
+            if (request) request.cleared = true;
+            form.reset();
+            boxes.forEach(function(b) {
+                saveDraft(b.box, b.text);
+                if (b.text) b.box.value = b.text;
+                if (b.caret) b.box.setSelectionRange(b.caret[0], b.caret[1]);
+                if (b.box.classList.contains('htmxo-compose-textarea')) autoGrow(b.box);
+            });
+        }
+        // The form's own request: success → clear what was sent. A failure →
+        // keep the text and say so, in place of the shell's generic failure
+        // toast (this listener runs first and claims the request's one
+        // failure message).
         function finished(evt) {
             var form = sentForm(evt);
             if (!form) return;
             var result = window.htmxoRequestOutcome(evt);
             if (result.state === 'success') {
-                clearFormDrafts(form);
-                form.reset();
-                form.querySelectorAll('.htmxo-compose-textarea').forEach(autoGrow);
+                clearSent(form, evt.detail.requestConfig);
             } else if (result.state === 'failure' && !evt.detail.htmxoFailureShown) {
                 evt.detail.htmxoFailureShown = true;
                 toast(evt.type === 'htmx:sendError'
@@ -51038,7 +51105,10 @@ Any other value throws an `ArgumentError`.
 For the draft-persistence and submit-feedback behaviour, the surrounding form
 should carry the `htmxo-compose-form` class — then a 2xx submit clears drafts +
 resets the box and a failed/again-unreachable submit raises a toast while
-preserving the typed text. Only the form's own request does this: a button
+preserving the typed text. A reader can type the next message while one is
+being sent: the success takes only the sent text out of the box and its draft.
+When the answer replaces the form itself, the new box gets that text through
+its `draft_key`. Only the form's own request does this: a button
 inside the form with its own `hx-post` leaves the boxes and drafts alone. Where
 such a button's success should empty a box, call
 `window.htmxoComposeClear(box)`, for example in its `hx-on::after-request`.
