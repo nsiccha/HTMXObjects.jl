@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.333
+
+- A form with the class `htmxo-compose-form` is cleared only by its own request.
+  A button inside it with its own `hx-post` also cleared it: every box went back
+  to the text it was rendered with, and its stored draft was gone, so a later
+  submit could send old text. A failed request of such a button now shows the
+  page's error message with the reason, not "send failed".
+
+- A compose form that its own answer replaces starts empty. The new box used to
+  get the text just sent back from the stored draft.
+
+- New `window.htmxoComposeClear(box)` empties one compose box and removes its
+  stored draft, for a button whose success should clear a box.
+
+- After a memoized read failed, a page that asked for it again showed the parts
+  the failed run had sent with `send_ahead`, in front of the new run's own. Each
+  run now starts without parts.
+
+- HTMXObjects needs DynamicObjects 0.5.83 or later. 0.5.80 and 0.5.81 change how
+  a failed property is polled and where a `remount` view reports its progress;
+  its changelog says what to change in code that does either itself.
+
 ## 0.1.332
 
 - A passage's mark in `pdf_panel` now covers words that read sideways or upside

@@ -289,7 +289,9 @@ end
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _clear_operation_polls!
 
+    # With Revise loaded, a server fault names its log file instead of its id.
     masked(body) = replace(body, r"Error ID: (<code>|`)[0-9a-f]+(</code>|`)" => "Error ID: <id>",
+        r"caught an error: (<code>|`)[^<`]+(</code>|`)" => "caught an error: <log>",
         r"pid=\d+" => "pid=<pid>")
     # A cold worker loads HTMXObjects and the fixture package first.
     function polled(path; seconds=240.0)

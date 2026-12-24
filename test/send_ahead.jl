@@ -76,7 +76,18 @@ using TestItemRunner
             send_ahead(() -> error("built an inline preview"))
             h.p("inline")
         end
+        "A slow memoized read whose first run fails after its part"
+        @get ahead_flaky(; key::String) = flaky(key)
         @get ahead_previews(; key::String) = preview_stages(key)
+    end
+
+    # Every run sends one part that names it. The first run then fails.
+    function flaky(key)
+        run = lock(() -> (counts[key] = get(counts, key, 0) + 1), ahead_lock)
+        send_ahead(h.p("run-$run-$key"; id="run-$run-$key"))
+        wait(gate("$key-$run"))
+        run == 1 && error("run 1 of $key failed")
+        h.p("final-$key"; id="final-$key")
     end
 
     function preview_stages(key)
@@ -566,6 +577,47 @@ end
         @test runs("c") == 1
         @test runs("preview-c") == 1
     finally
+        terminate()
+        HTMXObjects.OPERATION_LOG[] = operation_log
+    end
+end
+
+@testitem "a retry of a failed memoized read carries none of the failed run's parts" setup=[SentAheadFixtures, HTMXOTestPorts] tags=[:integration, :server] begin
+    using HTMXObjects, HTTP, Test
+
+    reset_ahead!()
+    route!(AheadSharedApp(); root_provider=RootProvider(scope=:job, key=_ -> "shared",
+        retention=RootRetention(max_entries=4, ttl=600)))
+    hx = ["HX-Request" => "true"]
+    port = free_port()
+    base = "http://127.0.0.1:$port"
+    operation_log = HTMXObjects.OPERATION_LOG[]
+    serve(; port, async=true, access_log=nothing, operation_log=nothing)
+    ask(path) = String(HTTP.get(base * path, hx; retry=false, status_exception=false).body)
+    # The first answer of `path`'s poller that carries a part.
+    function with_part(path)
+        page = ask(path)
+        url = poll_url(page)
+        @test timedwait(() -> !isempty(carriers(page)) || (page = ask(url); false),
+                        20.0; pollint=0.05) === :ok
+        url, page
+    end
+    try
+        url, page = with_part("/ahead_flaky?key=f")
+        @test carriers(page) == [1]
+        @test contains(page, "run-1-f")
+        release!("f-1")
+        @test timedwait(() -> !contains(ask(url), "treebar-poller-inner"), 20.0;
+                        pollint=0.05) === :ok
+        @test runs("f") == 1
+
+        _, page = with_part("/ahead_flaky?key=f")
+        @test runs("f") == 2
+        @test carriers(page) == [1]
+        @test contains(page, "run-2-f")
+        @test !contains(page, "run-1-f")
+    finally
+        foreach(release!, ("f-1", "f-2"))
         terminate()
         HTMXObjects.OPERATION_LOG[] = operation_log
     end

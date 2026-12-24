@@ -18602,6 +18602,8 @@ end
 
 DynamicObjects.getstatus(op::_FreshOperation; kwargs...) = op.status
 
+DynamicObjects.has_ended(op::_FreshOperation) = istaskdone(op.task)
+
 # Every in-flight operation handle the transport follows: a memoized
 # computation's `Pending` or a fresh invocation.
 const _OperationHandle = Union{DynamicObjects.Pending,_FreshOperation}
@@ -19184,7 +19186,8 @@ end
 # memoized computation (another request started it, or the two starts raced)
 # hands what its own list holds to that computation's, so whichever list the
 # body was bound to, its parts reach the one pages read. Computations that
-# have finished leave the registry here.
+# have ended leave the registry here. That includes failed ones, whose handle
+# is never `isready`: a retry has the same key and must start with an empty list.
 function _with_sent_ahead(start)
     mine = _SentAhead()
     started = ScopedValues.with(start, _SENT_AHEAD => mine, _PREVIEW_READER => mine)
@@ -19197,7 +19200,7 @@ end
 # `started`, or hand what it holds to the list that computation has.
 Base.@nospecializeinfer function _join_sent_ahead!(@nospecialize(started), mine::_SentAhead)
     key = _runtime_handle_key(started)
-    filter!(((_, (handle, _)),) -> !isready(handle), _sent_ahead_lists)
+    filter!(((_, (handle, _)),) -> !DynamicObjects.has_ended(handle), _sent_ahead_lists)
     kept = last(get!(_sent_ahead_lists, key, Pair{Any,_SentAhead}(started, mine)))
     kept === mine && return nothing
     lock(mine.lock) do
@@ -50506,7 +50509,10 @@ Enter inserts a new line and Ctrl/Cmd+Enter sends, see `compose_box`'s
 elements (keyed by `data-draft-key`), and a submit guard on
 `.htmxo-compose-form` forms (clear drafts + reset on success; on a failure,
 network error or timeout, one toast saying the text is preserved, in place of
-the shell's generic failure toast). It reads the outcome with
+the shell's generic failure toast). The guard follows the form's own request
+only. A request from an element inside the form, such as a button with its own
+`hx-post`, leaves every box and draft as it is, and its failure raises the
+shell's toast, which gives the reason. It reads the outcome with
 [`toast_script`](@ref)'s `window.htmxoRequestOutcome` and raises the toast
 through `window.htmxoToast`, so it needs that runtime on the page.
 Re-binds on `htmx:afterSwap` and
@@ -50514,7 +50520,8 @@ Re-binds on `htmx:afterSwap` and
 that never settle (one whose nodes an `afterSwap` listener detaches —
 the `:auto` terminal unwrap — fires afterSwap but never afterSettle;
 snag compose-afterswa-9ae50ac9). Exposes `window.htmxoComposeRebind(root)`
-for reuse. Body-listener
+for reuse, and `window.htmxoComposeClear(box)`, which empties one box and
+removes its stored draft (nothing happens without a box). Body-listener
 attachment is deferred to `DOMContentLoaded` so the script is safe to
 inject in `<head>`.
 """
@@ -50566,14 +50573,30 @@ compose_box_script() = h.script(Raw(raw"""
             });
         });
     }
+    function clearDraft(el) {
+        var k = draftKey(el); if (!k) return;
+        try { localStorage.removeItem(k); } catch (e) {}
+    }
     function clearFormDrafts(form) {
-        form.querySelectorAll('.htmxo-compose-draft').forEach(function(el) {
-            var k = draftKey(el); if (!k) return;
-            try { localStorage.removeItem(k); } catch (e) {}
-        });
+        form.querySelectorAll('.htmxo-compose-draft').forEach(clearDraft);
+    }
+    // The compose form whose own request `evt` reports, or null for any other
+    // sender. `requestConfig.elt` is the sender. The event's target is not
+    // always: when an answer removes its sender from the page, htmx repeats
+    // the event on the nearest element left, which for a button inside a form
+    // can be the form.
+    function sentForm(evt) {
+        var config = evt.detail && evt.detail.requestConfig, elt = config && config.elt;
+        return elt && elt.matches && elt.matches('.htmxo-compose-form') ? elt : null;
     }
     function toast(text, status) { window.htmxoToast(text, status); }
     window.htmxoComposeRebind = function(root) { restoreDrafts(root); bindTextareas(root); };
+    window.htmxoComposeClear = function(box) {
+        if (!box) return;
+        box.value = '';
+        clearDraft(box);
+        autoGrow(box);
+    };
     function init() {
         restoreDrafts(document);
         bindTextareas(document);
@@ -50584,6 +50607,10 @@ compose_box_script() = h.script(Raw(raw"""
         // element (dataset flags), so the settle pass is a no-op for boxes
         // the swap pass already bound.
         document.body.addEventListener('htmx:afterSwap', function(evt) {
+            // A sent form's answer can bring the same box again: drop the
+            // draft first, or the new box starts with the text just sent.
+            var form = sentForm(evt);
+            if (form && window.htmxoRequestOutcome(evt).state === 'success') clearFormDrafts(form);
             restoreDrafts(evt.detail && evt.detail.elt);
             bindTextareas(evt.detail && evt.detail.elt);
         });
@@ -50591,12 +50618,13 @@ compose_box_script() = h.script(Raw(raw"""
             restoreDrafts(evt.detail && evt.detail.elt);
             bindTextareas(evt.detail && evt.detail.elt);
         });
-        // Success → clear drafts + reset the form. A failure → keep the text
-        // and say so, in place of the shell's generic failure toast (this
+        // The form's own request: success → clear drafts + reset the form. A
+        // failure → keep the text and say so, in place of the shell's generic
+        // failure toast (this
         // listener runs first and claims the request's one failure message).
         function finished(evt) {
-            var form = evt.target && evt.target.closest && evt.target.closest('.htmxo-compose-form');
-            if (!form || !evt.detail) return;
+            var form = sentForm(evt);
+            if (!form) return;
             var result = window.htmxoRequestOutcome(evt);
             if (result.state === 'success') {
                 clearFormDrafts(form);
@@ -50954,7 +50982,11 @@ Any other value throws an `ArgumentError`.
 For the draft-persistence and submit-feedback behaviour, the surrounding form
 should carry the `htmxo-compose-form` class — then a 2xx submit clears drafts +
 resets the box and a failed/again-unreachable submit raises a toast while
-preserving the typed text. Pass `draft_key` to persist the in-progress text to
+preserving the typed text. Only the form's own request does this: a button
+inside the form with its own `hx-post` leaves the boxes and drafts alone. Where
+such a button's success should empty a box, call
+`window.htmxoComposeClear(box)`, for example in its `hx-on::after-request`.
+Pass `draft_key` to persist the in-progress text to
 `localStorage` under that key (the box also gets the `htmxo-compose-draft`
 class). All behaviour is driven by [`compose_box_assets`](@ref), injected by
 `htmx(...; compose=true)` by default.
