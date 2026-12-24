@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.327
+
+- `render_markdown` keeps the number an ordered list starts at. `33. a` followed
+  by `34. b` renders as `<ol start="33">` and reads `33. a`, `34. b` in Markdown
+  (`?plain`) and plain text. Every such list used to start at 1 again, so a
+  reference to "item 34" named the wrong item. A list that starts at 1 renders
+  as before. HTML that a caller matched exactly now has the `start` attribute on
+  the other lists.
+
 ## 0.1.326
 
 - Several slow requests at once no longer block the app when they get no poller:

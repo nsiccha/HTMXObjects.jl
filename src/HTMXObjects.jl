@@ -6524,12 +6524,15 @@ end
 # so the default `Item` renderer (which wraps each Paragraph in `<p>`) would
 # render every list loose — even one the author wrote tight. In a tight list
 # each item's Paragraph contributes its inline content with NO `<p>`, matching
-# the stock CommonMark HTML writer.
+# the stock CommonMark HTML writer. An ordered list keeps its first number as
+# `start`, as that writer does; 1 is the default and gets no attribute.
 markdown_node(r::MarkdownRenderer, t::CommonMark.List, n, rules, context) =
     (t.list_data.type === :ordered ? h.ol : h.ul)(
         (t.list_data.tight ? _md_tight_item(r, c, rules, context) :
             markdown_node(r, c, rules, context)
-         for c in _md_children(n))...)
+         for c in _md_children(n))...; _md_list_attrs(t.list_data)...)
+_md_list_attrs(list) =
+    list.type === :ordered && list.start != 1 ? (; start=list.start) : (;)
 
 # One item in a TIGHT list. A `Paragraph` child contributes its inline content
 # directly (no `<p>` wrapper); any other block child (a nested sublist, a code
@@ -6824,6 +6827,10 @@ input tree. To render without generated IDs, parse with a `CommonMark.Parser`
 without that rule and pass its tree. Heading text keeps its ordinary markup;
 no extra permalink link is inserted. Ordinary node-to-Markdown serialization
 retains the IDs as heading attributes; `SemanticProse` keeps its source.
+
+An ordered list keeps the number it starts at, as CommonMark specifies: `33. a`
+renders as `<ol start="33">` and reads `33. a` in Markdown and plain text. The
+items after it count up from there, whatever numbers they were written with.
 
 In a pipe-table cell, `\\|` is a literal `|` everywhere, code spans and math
 included, as GFM specifies: ``| `(1 \\| g)` |`` renders the code `(1 | g)`,
