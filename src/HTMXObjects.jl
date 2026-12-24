@@ -39,9 +39,11 @@ export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts, de
 export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
-export hx_link, htmx_or, modifier_click_script, copy_button, copy_script
+export hx_link, htmx_or, modifier_click_script, copy_button, copy_script, content_digest
 export wants_markdown, wants_errors, markdown_response, pdf_report, quarto_render, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, date_cell, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
 export comparison_view, comparison_js, comparison_styles
+export dialog_box, dialog_script, dialog_styles, morph_rules_script
+export alternate_button, alternate_script, alternate_styles
 export html_only, markdown_only, HtmlOnly, MarkdownOnly, HTMLSnapshot, report_view
 export locale_texts, fill_text
 export CaptionTexts, caption_texts
@@ -70,6 +72,7 @@ export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_work
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export ServiceSettings, service_settings
 export service_peer, switch_service_peer!, drain_service_peer!
+export relay_request
 export ServiceFront, ReadBound, front_target, switch_front_target!, drain_front_target!,
     drain_front!, front_observations, front_activity, mount_front_route!, mount_front_monitor!,
     mount_front_admin!
@@ -88,7 +91,7 @@ export Resource, ResourceItem, ResourcePolicy, resource_descriptor
 export Verb
 export ResourceEnvelope, CapabilityPolicy, Executor, ExecutionResult, execute, execution_availability
 export BoundedCommand, command_executor
-export BrowserChecks
+export BrowserChecks, CompileTraces
 export ApplicationWorkload, application_workloads, run_workload
 export OperationContext, RootProvider, RootRetention, retained_roots, OperationPolicy, send_ahead
 export SSEStream, last_event_id, sse_region
@@ -132,6 +135,7 @@ import ScopedValues
 # (`ColumnSummary`): the group row shows the range its summary lies in.
 import IntervalSets
 import DynamicObjects: @persist, fetchindex, getstatus, _nested_struct_type
+using DynamicObjects.Treebars: replace_file
 using HTMX
 import HTMX: h, auto, Node, @__str, HyperscriptString, Raw
 
@@ -668,8 +672,8 @@ function _fallback_middleware(handler)
             return response isa HTTP.Response ? response : to_response(response)
         catch err
             # A streamed answer cut after its first part must reach HTTP.jl,
-            # which then leaves the body unterminated (`_KeptStreamCut`).
-            err isa Union{_WebSocketClosed,_KeptStreamCut} && rethrow()
+            # which then leaves the body unterminated (`_KeptStreamCut`, `_RelayBroken`).
+            err isa Union{_WebSocketClosed,_KeptStreamCut,_RelayBroken} && rethrow()
             @error "Unhandled error serving $(req.method) $(req.target)" exception=(err, catch_backtrace())
             body = "500: Internal Server Error"
             return HTTP.Response(500, ["Content-Type" => "text/plain; charset=utf-8",
@@ -4278,6 +4282,7 @@ const _HTMX_VERSION = "2.0.8"
 const _HTMX_SSE_VERSION = "2.2.4"
 const _HTMX_WS_VERSION = "2.0.4"
 const _HTMX_PRELOAD_VERSION = "2.1.2"
+const _IDIOMORPH_VERSION = "0.8.0"
 const _HYPERSCRIPT_VERSION = "0.9.14"
 # Vendor pin only: the CDN surface stays `nothing` (`htmx()`) / floating
 # `"2"` (`pico_page`), so vendor mode serves pico solely at this exact pin.
@@ -4325,6 +4330,8 @@ const _VENDOR_ASSETS = (
         file="ws.min.js", version=_HTMX_WS_VERSION),
     preload=(relpath=joinpath("package", "dist", "preload.min.js"),
         file="preload.min.js", version=_HTMX_PRELOAD_VERSION),
+    idiomorph=(relpath=joinpath("package", "dist", "idiomorph-ext.min.js"),
+        file="idiomorph-ext.min.js", version=_IDIOMORPH_VERSION),
     hyperscript=(relpath=joinpath("package", "dist", "_hyperscript.min.js"),
         file="_hyperscript.min.js", version=_HYPERSCRIPT_VERSION),
     pico=(relpath=joinpath("package", "css", "pico.min.css"),
@@ -4339,6 +4346,7 @@ _vendor_artifact(::Val{:htmx}) = artifact"htmx"
 _vendor_artifact(::Val{:sse}) = artifact"htmx-ext-sse"
 _vendor_artifact(::Val{:ws}) = artifact"htmx-ext-ws"
 _vendor_artifact(::Val{:preload}) = artifact"htmx-ext-preload"
+_vendor_artifact(::Val{:idiomorph}) = artifact"idiomorph"
 _vendor_artifact(::Val{:hyperscript}) = artifact"hyperscript"
 _vendor_artifact(::Val{:pico}) = artifact"pico"
 _vendor_artifact(::Val{:katex}) = artifact"katex"
@@ -4424,7 +4432,7 @@ end
 
 # htmx extensions register themselves against a loaded htmx, so they need
 # htmx loaded before them.
-const _VENDOR_EXTENSIONS = (:sse, :ws, :preload)
+const _VENDOR_EXTENSIONS = (:sse, :ws, :preload, :idiomorph)
 
 # The requested vendored packages, validated and put in load order (the
 # `_VENDOR_ASSETS` order: htmx before its extensions). An unknown name is a
@@ -4758,10 +4766,11 @@ prefix such as `"assets/vendor"` addresses files [`copy_vendorfiles`](@ref)
 wrote next to the page, and a rooted one (`"/vendor"`) matches a
 [`vendorfiles`](@ref) mount. Splat the result into a hand-built `h.head(…)`.
 
-An extension (`:sse`, `:ws`, `:preload`) without `:htmx` is an
+An extension (`:sse`, `:ws`, `:preload`, `:idiomorph`) without `:htmx` is an
 `ArgumentError`. The tags load the libraries only: `:preload` still needs
 `hx-ext="preload"` on an ancestor and [`preload_runtime_js`](@ref), which the
-[`htmx`](@ref) shell adds for you. `:katex` loads nothing by itself: it is the
+[`htmx`](@ref) shell adds for you, and `:idiomorph` needs `hx-ext="morph"` and
+[`morph_rules_script`](@ref). `:katex` loads nothing by itself: it is the
 inert `<template id="htmxo-katex">` naming `<base>/katex/`, from which
 [`math_script`](@ref) loads KaTeX once the page shows math, so a hand-built
 head that wants typeset math adds `math_script()` and `math_styles()` too.
@@ -4802,7 +4811,7 @@ _runtime_mount(::Val{R}, assets) where {R} =
     error("htmx: unknown runtime mode $(repr(R)) — use :inline or :linked.")
 
 """
-    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, overlay=false, kb_ask=false, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
+    htmx(body...; htmx_version="2.0.8", sse_version="2.2.4", ws_version="2.0.4", hyperscript_version="0.9.14", preload_version="2.1.2", idiomorph_version=nothing, pico_version=nothing, pico_color=nothing, theme=nothing, html_attrs=(;), katex_version="0.19.0", prism_version="1.30.0", assets=:cdn, runtime=:inline, scripts=:blocking, feedback=true, thread=true, tables=true, overlay=false, kb_ask=false, extra_head=(), error_texts=nothing, lang=nothing, title=nothing)
 
 Generate a full HTML page with HTMX and optionally Hyperscript/PicoCSS loaded from CDN.
 Pass `nothing` to any version kwarg to skip that library.
@@ -4880,6 +4889,12 @@ element carries a `preload` attribute — see the `preload` keyword of
 [`nav_sidebar`](@ref), [`htmx_tabset`](@ref), [`tabset`](@ref),
 [`htmxo_breadcrumb`](@ref) and [`hx_link`](@ref) — and speculative requests do
 work only on routes marked `@preload`.
+
+`idiomorph_version="0.8.0"` loads [idiomorph](https://github.com/bigskysoftware/idiomorph)
+and enables its `morph` swaps page-wide: `hx_swap="morph:outerHTML"` changes the
+elements on the page to match the answer instead of replacing them. With it
+come [`morph_rules_script`](@ref)'s rules, which keep what the reader opened and
+the text being typed. Off by default (`nothing`).
 
 `pico_color` is the page's accent colour, as the name of one of Pico's 20
 colour builds: `:amber`, `:azure` (Pico's default), `:blue`, `:cyan`,
@@ -5013,6 +5028,7 @@ function htmx(args...;
     ws_version          = _HTMX_WS_VERSION,
     hyperscript_version = _HYPERSCRIPT_VERSION,
     preload_version     = _HTMX_PRELOAD_VERSION,
+    idiomorph_version   = nothing,
     pico_version        = nothing,
     pico_color          = nothing,
     theme               = nothing,
@@ -5059,6 +5075,10 @@ function htmx(args...;
     preload && push!(cdn,
         library(:preload, _head_asset_node(Val(:preload), _head_asset_src(:preload, preload_version, "https://cdn.jsdelivr.net/npm/htmx-ext-preload@$(preload_version)/dist/preload.min.js", assets; versioned))),
         _runtime_head(:preload_runtime, mount))
+    morph = !isnothing(htmx_version) && !isnothing(idiomorph_version)
+    morph && push!(cdn,
+        library(:idiomorph, _head_asset_node(Val(:idiomorph), _head_asset_src(:idiomorph, idiomorph_version, "https://cdn.jsdelivr.net/npm/idiomorph@$(idiomorph_version)/dist/idiomorph-ext.min.js", assets; versioned))),
+        _runtime_head(:morph_rules, mount))
     isnothing(hyperscript_version) || push!(cdn, library(:hyperscript, _head_asset_node(Val(:hyperscript), _head_asset_src(:hyperscript, hyperscript_version, "https://unpkg.com/hyperscript.org@$(hyperscript_version)", assets; versioned))))
     isnothing(pico_version) && !isnothing(pico_color) && throw(ArgumentError(string(
         "htmx: pico_color=", repr(pico_color), " picks a Pico colour build, but the page ",
@@ -5074,7 +5094,8 @@ function htmx(args...;
     assets === :cdn               || push!(cdn, _head_asset_node(Val(:pdfjs), _head_asset_src(:pdfjs, _PDFJS_VERSION, "", assets; versioned)))
     # `hx-ext` on `<html>` rather than `<body>`: htmx collects extensions from
     # every ancestor, and a caller-supplied `body` keeps its own `hx-ext`.
-    shell_attrs = (; _lang_attrs(lang)..., (preload ? (; hx_ext="preload") : (;))...,
+    extensions = join((name for (name, on) in ("preload" => preload, "morph" => morph) if on), ", ")
+    shell_attrs = (; _lang_attrs(lang)..., (isempty(extensions) ? (;) : (; hx_ext=extensions))...,
         _error_texts_attrs(error_texts)...)
     html = _page_html(shell_attrs, html_attrs)
     # The runtime blocks the shell carries, before and after the overlay
@@ -5094,12 +5115,16 @@ function htmx(args...;
     page_blocks = (:utility_styles, :tabset_styles,
         # A tabset's open tab follows the page URL; inert without one.
         :tabset_script,
-        :comparison_styles, :editor_styles,
+        :comparison_styles, :editor_styles, :dialog_styles, :alternate_styles,
         # Route-named success toasts and `window.htmxoToast`; inert
         # until a response or a script raises one.
         :toast_styles, :toast_script,
         # `copy_button` and `window.htmxoCopy`; inert until a click.
         :copy,
+        # `hx_link(url; dialog=true)` and `dialog_box`; inert until a click.
+        :dialog,
+        # `alternate_button`: a second action by Ctrl/Cmd-click or long press.
+        :alternate,
         # Comparison panes and master/detail rows share the lazy runtime.
         :comparison,
         # A refused stream hides its HTTP status: this probe lets an auth
@@ -5165,7 +5190,7 @@ function htmx(args...;
         # Treebars), ahead of `extra_head` so apps can still override.
         # A manual install alongside stays harmless but redundant.
         _operation_page_blocks(treebars_assets)...)
-    carried = ((preload ? (:preload_runtime,) : ())..., shell_blocks..., page_blocks...)
+    carried = ((preload ? (:preload_runtime,) : ())..., (morph ? (:morph_rules,) : ())..., shell_blocks..., page_blocks...)
     assets_head = (
         cdn...,
         _runtime_heads(mount, shell_blocks...)...,
@@ -11828,7 +11853,7 @@ _preload_attrs(preload::Bool) = preload ? (preload="mouseover",) : (;)
 _preload_attrs(preload::Union{AbstractString,Symbol}) = (preload=String(preload),)
 
 """
-    hx_link(url; preload=nothing, kwargs...)
+    hx_link(url; preload=nothing, dialog=nothing, kwargs...)
 
 Create an `h.a` with both `href` and `hx-get` set to `url`. Extra kwargs
 (`hx_target`, `hx_swap`, `class`, etc.) are forwarded to `h.a`. A click swaps
@@ -11841,9 +11866,18 @@ such as `"mousedown"` picks another trigger of htmx's
 loads). The route decides what a preload does: a route marked `@preload`
 starts its operation so the click finds it done or running; any other route
 answers without doing work.
+
+`dialog=true` opens the link's page in a modal box over this one, titled with
+the link's text; `dialog="Edit invoice"` gives another title. The route is asked
+as for any htmx request, so it answers with the content alone. Escape and the
+close button close the box, Tab stays inside it, and the focus goes back to the
+link. A form in it closes it with `hx_response(…; trigger="htmxo:dialog-close")`.
+Without JavaScript the link opens its page. See [`dialog_script`](@ref), which
+[`htmx`](@ref) pages carry, and [`dialog_box`](@ref) for content the page already
+has.
 """
-hx_link(url; preload=nothing, kwargs...) =
-    h.a(; href=url, hx_get=url, _preload_attrs(preload)..., kwargs...)
+hx_link(url; preload=nothing, dialog=nothing, kwargs...) =
+    h.a(; href=url, hx_get=url, _preload_attrs(preload)..., _dialog_attrs(dialog)..., kwargs...)
 
 """
     htmx_or(full_page_fn, req, fragment)
@@ -19174,11 +19208,7 @@ function _publish_preview_deadline!(path::String, deadline::Float64)
     if iszero(deadline)
         rm(path; force=true)
     else
-        mktemp(dirname(path)) do tmp, io
-            write(io, deadline)
-            close(io)
-            Base.Filesystem.rename(tmp, path)
-        end
+        replace_file(tmp -> write(tmp, deadline), path)
     end
     nothing
 end
@@ -21067,6 +21097,7 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # A Markdown read on a live connection gets the parts the route
             # keeps (`send_ahead(…; keep=true)`) the moment it keeps them.
             kept = _open_kept_stream!(req, record_dir)
+            req.context[_RELAY_ROUTE_KEY] = true
             # The declared page language holds while the operation runs, so a
             # poller it renders writes in it (`page_lang`).
             operation = _with_page_meta(page_meta) do
@@ -21104,7 +21135,7 @@ function _register_route_handler(RootT, LeafT, chain::Vector, method, name,
             # call, not route errors to render. A cut streamed answer ends the
             # connection (`_KeptStreamCut`).
             err isa Union{_RecordDestinationCollision,StaticExportRefused,
-                          PrivateContentEscaped,_KeptStreamCut} && rethrow()
+                          PrivateContentEscaped,_KeptStreamCut,_RelayBroken} && rethrow()
             bt = catch_backtrace()
             page_chain = is_included ?
                 _collect_page_chain(root, chain, req, root_segs) :
@@ -25736,7 +25767,7 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
                 "Quarto's output:\n$log")
             _pdf_repair_text_layer!(pdf)
             mkpath(dirname(abspath(pdf_path)))
-            mv(pdf, pdf_path; force=true)
+            replace_file(tmp -> mv(pdf, tmp), pdf_path)
         finally
             rm(qmd; force=true)
             rm(pdf; force=true)
@@ -27891,7 +27922,10 @@ function htmxoTreeRow(row, event) {
 // own call: a <tbody data-htmxo-row-update>. Each row replaces its namesake
 // in place and keeps what the user did to it (open branch and detail,
 // selection, search, focus) but takes the update's content, its detail's
-// too, except elements marked hx-preserve (below); a leaf that moves to
+// too, except elements marked hx-preserve (below); the rows of a table inside
+// that detail stay open or closed as they were, and a text field keeps its
+// caret; a row whose `data-htmxo-digest` is the page's is left as it is, with
+// its detail (`content_digest`); a leaf that moves to
 // another group takes its open detail and the focus along, its new groups
 // opening if the reader had it open in view; a row new to the table, or
 // whose place among its siblings changed, goes where the table's own render
@@ -27985,9 +28019,16 @@ function htmxoUpdateRows(update, origin) {
     const asides = htmxoAsides(Array.from(tbody.rows));
     const byId = new Map(masters().map(r => [r.id, r]));
     const own = id => { const el = document.getElementById(id); return el && el.parentElement === tbody ? el : null; };
+    // The rows that say they have not changed, and their details.
+    const same = new Set(incoming.filter(r => {
+        const old = isDetail(r) ? null : byId.get(r.id);
+        return old && r.dataset.htmxoDigest && r.dataset.htmxoDigest === old.dataset.htmxoDigest &&
+            old.dataset.htmxoParent === r.dataset.htmxoParent;
+    }).flatMap(r => [r.id, detailId(r)]));
+    const changed = incoming.filter(r => !same.has(r.id));
     const under = (r, set) => { for (let p = r; p; p = byId.get(p.dataset.htmxoParent)) if (set.has(p.id)) return true; return false; };
     const parentOf = r => r.dataset.htmxoParent || '';
-    const detailOpen = r => Boolean(own(detailId(r))) && (r.dataset.htmxoDetailOpen ?? r.getAttribute('aria-expanded')) === 'true';
+    const detailOpen = r => Boolean(own(detailId(r))) && htmxoDetailOpen(r);
     // A row the reader has open in view: shown, with its detail open.
     const openInView = r => !r.hidden && detailOpen(r);
     // Focus in a row being replaced returns to the same control (or the row)
@@ -27998,6 +28039,7 @@ function htmxoUpdateRows(update, origin) {
     const focusMaster = focusRow && isDetail(focusRow) ? masters().find(m => detailId(m) === focusRow.id) : focusRow;
     const focus = focusRow ? {id: (focusMaster || focusRow).id, inDetail: Boolean(focusMaster) && focusMaster !== focusRow,
         index: htmxoFocusables(focusRow).indexOf(active)} : null;
+    const caret = focus && htmxoCaret(active);
     // Rows of the scope that the update no longer lists leave, with their
     // detail rows and child rows; their parents' toggles name fewer rows.
     const listed = new Set(incoming.filter(r => !isDetail(r)).map(r => r.id));
@@ -28011,8 +28053,9 @@ function htmxoUpdateRows(update, origin) {
     const leaving = new Map();
     doomed.forEach(r => {
         if (!('htmxoLeaf' in r.dataset)) return;
-        const was = leaving.get(r.dataset.htmxoLeaf) || {open: false, inView: false, focus: false};
+        const was = leaving.get(r.dataset.htmxoLeaf) || {open: false, inView: false, focus: false, nested: []};
         leaving.set(r.dataset.htmxoLeaf, {open: was.open || detailOpen(r), inView: was.inView || openInView(r),
+            nested: [...was.nested, ...htmxoNestedRows(own(detailId(r)))],
             focus: was.focus || (focus !== null && focus.id === r.id)});
     });
     const details = new Map(incoming.filter(isDetail).map(r => [r.id, r]));
@@ -28024,7 +28067,7 @@ function htmxoUpdateRows(update, origin) {
     // to claim them; a moved leaf's go to its first new copy (as `handed`
     // below). Meanwhile they stay off the rows that leave.
     const claimed = new Map(), parked = new Map();
-    incoming.forEach(r => htmxoPreservedIn(r).forEach(p => {
+    changed.forEach(r => htmxoPreservedIn(r).forEach(p => {
         const el = document.getElementById(p.id);
         if (el && !claimed.has(el) && !update.contains(el) && !el.contains(tbody)) claimed.set(el, p);
     }));
@@ -28033,7 +28076,7 @@ function htmxoUpdateRows(update, origin) {
             htmxoPreservedIn(from).forEach(el => { if (!claimed.has(el)) parked.set(el, to); });
     };
     const arriving = new Map();
-    incoming.forEach(r => {
+    changed.forEach(r => {
         if (isDetail(r)) return;
         if (byId.has(r.id)) handOver(own(detailId(byId.get(r.id))), details.get(detailId(r)));
         else if ('htmxoLeaf' in r.dataset && !arriving.has(r.dataset.htmxoLeaf)) arriving.set(r.dataset.htmxoLeaf, details.get(detailId(r)));
@@ -28095,12 +28138,19 @@ function htmxoUpdateRows(update, origin) {
     // The rows to keep in view, with whether to open their detail; the row
     // the focus returns to, and whether it moved to another group.
     const follow = [];
-    let focusTo = focus && focus.id, focusMoved = false;
+    let focusTo = focus && focus.id, focusMoved = false, reordered = false;
     const incomingById = new Map(incoming.map(r => [r.id, r]));
     incoming.filter(r => !isDetail(r)).forEach(row => {
         const detail = details.get(detailId(row)) || null;
         const old = byId.get(row.id);
         const at = placeOf(row);
+        if (same.has(row.id)) {
+            if (at && place(old, at)) {
+                reordered = true;
+                if (byId.has(parentOf(old))) touched.add(byId.get(parentOf(old)));
+            }
+            return;
+        }
         // The copy a moved leaf arrives as (the first, for a leaf listed in
         // several groups) takes its open detail and the focus, and stays in
         // view if the reader had the leaf open in view.
@@ -28132,6 +28182,7 @@ function htmxoUpdateRows(update, origin) {
             if (last) last.after(row); else tbody.append(row);
             if (detail) row.after(detail);
             if (handed && handed.open && detail) htmxoMdShow(row, detail, true);
+            if (handed && detail) htmxoNestedKeep(handed.nested, detail);
         }
         byId.set(row.id, row);
         const shifted = Boolean(at) && place(row, at);
@@ -28152,7 +28203,7 @@ function htmxoUpdateRows(update, origin) {
     }
     // A sorted table re-applies its sort to the rows the update placed or
     // changed, before focus returns (moving a row drops its focus).
-    if (fresh.length) htmxoResort(table);
+    if (fresh.length || reordered) htmxoResort(table);
     htmxoTallyScale(table);
     // The columns fit the rows that replaced stand-ins; other updates keep them.
     if (standInsLeft) htmxoColumnsSizeSoon(table);
@@ -28190,7 +28241,7 @@ function htmxoUpdateRows(update, origin) {
     if (focus && ownSelect) htmxoSelectionOf(select).refocus = null;
     if (ownRoot) htmxoFilterTable(root);
     else if (ownSelect) htmxoSelectionUpdate(select);
-    fresh.forEach(d => { if (isDetail(d) && !d.hidden) htmxoLoadSlot(d.querySelector('[data-loaded]')); });
+    fresh.forEach(d => { if (isDetail(d) && !d.hidden) htmxoLoadShown(d); });
     // To the same control, in the row's replacement or in the copy a moved
     // leaf arrived as, scrolled into view if it moved to another group; while
     // that control is not there (a lazy detail loads again), to the row or its
@@ -28212,6 +28263,8 @@ function htmxoUpdateRows(update, origin) {
         return target;
     };
     const placed = focus && lost() ? focusAt(focusTo, focusMoved) : null;
+    // A field that kept the focus lost its caret in the move.
+    if (caret && (placed || document.activeElement === active)) caret(document.activeElement);
     later.forEach(f => (async () => {
         for (const p of above(f.id)) {
             const r = own(p);
@@ -28240,9 +28293,57 @@ function htmxoCarryRow(old, row, oldDetail, detail) {
     ['aria-selected', 'tabindex'].forEach(a => { if (old.hasAttribute(a)) row.setAttribute(a, old.getAttribute(a)); });
     if ('htmxoActive' in old.dataset) row.dataset.htmxoActive = '';
     if (oldDetail && detail) {
-        htmxoMdShow(row, detail, (old.dataset.htmxoDetailOpen ?? old.getAttribute('aria-expanded')) === 'true');
+        htmxoMdShow(row, detail, htmxoDetailOpen(old));
         if (row.hidden) detail.hidden = true;
+        htmxoNestedKeep(htmxoNestedRows(oldDetail), detail);
     }
+}
+function htmxoDetailOpen(row) {
+    return (row.dataset.htmxoDetailOpen ?? row.getAttribute('aria-expanded')) === 'true';
+}
+
+// The rows of the tables inside a detail, with what the reader opened there. A
+// detail that has not loaded since an earlier update holds what waits for it.
+function htmxoNestedRows(detail) {
+    if (!detail) return [];
+    if (detail.htmxoNested) return detail.htmxoNested;
+    return Array.from(detail.querySelectorAll('tr[id]')).filter(r => !r.id.startsWith('detail-'))
+        .map(r => ({id: r.id, open: htmxoDetailOpen(r), tree: r.dataset.htmxoTreeOpen}));
+}
+// Give the same rows in the new detail that state: at once, or when a lazy
+// detail has loaded them (`htmxoMdReady`).
+function htmxoNestedKeep(rows, detail) {
+    if (!rows.length) return;
+    const slot = detail.querySelector('.htmxo-md-detail-slot');
+    if (slot && slot.closest('tr') === detail && slot.dataset.loaded !== '1') detail.htmxoNested = rows;
+    else htmxoNestedCarry(rows, detail);
+}
+// A group whose rows are still to load stays closed.
+function htmxoNestedCarry(rows, detail) {
+    const find = id => detail.querySelector('[id="' + CSS.escape(id) + '"]');
+    rows.forEach(was => {
+        const row = find(was.id), d = row && find('detail-' + was.id.slice(was.id.indexOf('-') + 1));
+        if (!row) return;
+        if (was.tree !== undefined && 'htmxoTreeOpen' in row.dataset && !('htmxoLazyRows' in row.dataset)) row.dataset.htmxoTreeOpen = was.tree;
+        if (d) htmxoMdShow(row, d, was.open);
+    });
+}
+// Load what an open detail shows: its own content, and that of the rows open in
+// the tables inside it.
+function htmxoLoadShown(detail) {
+    Array.from(detail.querySelectorAll('[data-loaded]')).forEach(slot => { if (!slot.closest('tr[hidden]')) htmxoLoadSlot(slot); });
+}
+// A text field's caret or selection, as a function that puts it back into a
+// field with the same text; `null` for a field without one (a number, a
+// checkbox), where reading it gives null or throws.
+function htmxoCaret(field) {
+    const read = f => {
+        try {
+            return typeof f.selectionStart === 'number' ? [f.selectionStart, f.selectionEnd, f.selectionDirection || 'none'] : null;
+        } catch (e) { return null; }
+    };
+    const at = read(field), text = field.value;
+    return at && (f => { if (read(f) && f.value === text) f.setSelectionRange(...at); });
 }
 
 function htmxoFocusables(row) {
@@ -28265,9 +28366,12 @@ function htmxoMove(parent, el, before) {
     else parent.insertBefore(el, before);
 }
 // Hold preserved elements off the page's rows, hidden, while a row update
-// replaces those rows, noting where each was.
+// replaces those rows, noting where each was, and which of them, or of the
+// elements inside, waits for an answer: htmx binds it again in its new place
+// and forgets that it asked.
 function htmxoPreserveHold(els) {
     if (!els.length) return null;
+    els.forEach(el => [el, ...el.querySelectorAll('*')].forEach(x => { if (htmxoAsked.has(x)) htmxoKeptAsking.add(x); }));
     const homes = new Map(els.map(el => [el, [el.parentNode, el.nextSibling]]));
     const pantry = Object.assign(document.createElement('div'), {hidden: true});
     document.body.append(pantry);
@@ -28344,8 +28448,24 @@ function htmxoPartRowUpdates(html, origin) {
     return htmxoHasNodes(template.content) ? template.innerHTML : null;
 }
 
+// The address each element waits for an answer from, and the waiting elements a
+// row update has kept: these do not ask for the same again meanwhile.
+var htmxoAsked = window.htmxoAsked || new WeakMap(), htmxoKeptAsking = window.htmxoKeptAsking || new WeakSet();
 if (!window.htmxoRowUpdateBound) {
     window.htmxoRowUpdateBound = true;
+    const asksFor = e => { const d = e.detail; return d.requestConfig && d.requestConfig.verb === 'get' && d.pathInfo ? d.pathInfo.finalRequestPath : null; };
+    document.addEventListener('htmx:beforeRequest', e => {
+        const elt = e.detail.elt, path = asksFor(e);
+        if (path === null || !htmxoKeptAsking.has(elt) || htmxoAsked.get(elt) !== path) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+    }, true);
+    document.addEventListener('htmx:beforeSend', e => { const path = asksFor(e); if (path !== null) htmxoAsked.set(e.detail.elt, path); }, true);
+    document.addEventListener('htmx:afterRequest', e => {
+        const elt = (e.detail.requestConfig || {}).elt || e.detail.elt;
+        htmxoAsked.delete(elt);
+        htmxoKeptAsking.delete(elt);
+    }, true);
     document.addEventListener('htmx:beforeSwap', e => {
         const d = e.detail;
         if (!d.shouldSwap || typeof d.serverResponse !== 'string' || !d.serverResponse.includes('data-htmxo-row-update')) return;
@@ -32572,7 +32692,9 @@ An idiomorph `hx-swap="morph:*"` re-imposes the server's child order on the
 `<tbody>` and strips any attribute the server did not render — so a user's
 client-side sort (rows *and* caret) is silently wiped by the next morph, and
 that swap is idiomorph's worst case, since a client-sorted DOM is maximally
-divergent from the server's order. Ride the sort state out with the request and
+divergent from the server's order. (Opened details stay with
+`htmx(...; idiomorph_version)`, whose rules are [`morph_rules_script`](@ref).)
+Ride the sort state out with the request and
 hand it back as `default_sort`, which writes the rows in that order:
 
 ```julia
@@ -34253,6 +34375,12 @@ function htmxoMdReady(s, event) {
     Array.from(s.children).forEach(function(child) {
         htmx.process(child);
     });
+    // A row update replaced this detail before it had loaded again.
+    var detail = s.closest('tr'), rows = detail && detail.htmxoNested;
+    if (!rows) return;
+    delete detail.htmxoNested;
+    htmxoNestedCarry(rows, detail);
+    htmxoLoadShown(detail);
 }
 var htmxoMdRetryDelays = [1000, 3000];
 function htmxoMdTransient(s, event) {
@@ -35040,6 +35168,12 @@ and the default row click handler ignores clicks on controls inside the row.
   focus along, and if its detail was open in view the groups above it open.
   A row new to the page, or whose place among its siblings changed, goes where
   the full table puts it, and a sorted table re-applies its sort.
+  A table that refreshes itself can leave the rows that have not changed alone,
+  with everything in them, a loaded detail included: give each row a digest of
+  what it shows, `master_attrs = t -> (; data_htmxo_digest=content_digest(t.status,
+  t.amount))` ([`content_digest`](@ref)). A row whose digest is the one on the
+  page keeps its element. The answer to an action on a row should redraw it, so
+  its call leaves the digest out.
   A key no longer among `items` removes its rows. Use it from the route of a
   per-row action: it renders the same call with `update_rows=key`. A route slow
   enough to answer first with an `:auto` poller keeps that poller in the
@@ -52206,6 +52340,9 @@ include("content_units.jl")
 include("numbering.jl")
 
 include("comparison.jl")
+include("dialog.jl")
+include("morph.jl")
+include("alternate.jl")
 include("semantic_browser.jl")
 include("semantic_report.jl")
 
@@ -52473,7 +52610,7 @@ Render a Pico CSS sidebar `<aside>` with HTMX-enabled navigation links.
 Each item is a `"Label" => "/path"` pair. The link to the page being read has
 `active_class` and `aria-current="page"`, the others `inactive_class`: the link
 with the page's own path, else the longest path above it, as in
-[`pico_page`](@ref)'s `nav`. A click moves the mark to its link, also on a page
+`pico_page`'s `nav`. A click moves the mark to its link, also on a page
 without hyperscript. A click swaps the page into `target` and records its address; a Ctrl/Cmd-,
 Shift- or middle-click opens it in a new tab or window instead (on an
 [`htmx`](@ref) page, see [`modifier_click_script`](@ref)).
@@ -53551,38 +53688,15 @@ function _walked_versions(repo, relpath)
     out
 end
 
-# Replace the file at `path` with `content` without ever exposing a partial
-# file: write a sibling temp file, then rename it over `path`. A concurrent
-# reader opens either the old file or the new one, each complete. Writing in
-# place truncated the file first, so a plain `read`/`YAML.load_file` racing a
-# write saw a cut-off document (snag `gitrepo-editor-w-0ed7cd16`).
-#
-# The temp file sits in the target's directory (a rename is atomic only within
-# one filesystem), is hidden and ends in `.tmp`, so a reader listing `*.yml`
-# or `*.md` never picks one up, and takes over an existing file's permissions.
+# Write `content` to the file `path`, creating its directory. A concurrent reader
+# opens the old file or the new one, each complete: writing in place truncated
+# the file first, so a plain `read`/`YAML.load_file` racing a write saw a
+# cut-off document (snag `gitrepo-editor-w-0ed7cd16`).
 function _replace_file!(path::AbstractString, content)
-    dir = dirname(path)
-    mkpath(isempty(dir) ? "." : dir)
-    tmp = joinpath(dir, "." * basename(path) * "." *
-                        Random.randstring(Random.RandomDevice(), 12) * ".tmp")
-    try
-        write(tmp, content)
-        isfile(path) && chmod(tmp, filemode(path) & 0o7777)
-        _rename_over!(tmp, path)
-    catch
-        rm(tmp; force=true)
-        rethrow()
-    end
+    mkpath(dirname(abspath(path)))
+    replace_file(tmp -> write(tmp, content), path)
     nothing
 end
-
-# rename(2) replaces `dst` atomically on POSIX. Windows refuses to replace a
-# file another handle holds open, Julia's own readers included, so retry there
-# for a few reads' worth of time (≈3 s in all) before the error propagates.
-_rename_over!(src, dst) = Sys.iswindows() ?
-    retry(() -> Base.Filesystem.rename(src, dst);
-          delays=ExponentialBackOff(; n=12, first_delay=0.005, max_delay=0.5, factor=2.0))() :
-    Base.Filesystem.rename(src, dst)
 
 # Commit `relpath` as it stands in the working tree of the repository at `path`.
 function _commit_file(path, relpath, message, signature)
@@ -53728,11 +53842,13 @@ end
 include("routes/editor_routes.jl")
 include("services.jl")
 include("service_methods.jl")
+include("compile_traces.jl")
 include("service_manifests.jl")
 include("service_settings.jl")
 include("service_tasks.jl")
 include("service_events.jl")
 include("routes/service_topology_view.jl")
+include("relay.jl")
 include("service_front.jl")
 include("service_launch.jl")
 

@@ -2013,7 +2013,7 @@ end
                 preload_version=nothing, hyperscript_version=nothing,
                 pico_version=nothing, feedback=false, compose=false,
                 overlay=false,
-                extra_head=(h.script(""; src="https://unpkg.com/idiomorph@0.7.3/dist/idiomorph-ext.min.js"),)))
+                extra_head=(h.script(""; src="https://cdn.jsdelivr.net/npm/idiomorph@$(HTMXObjects._IDIOMORPH_VERSION)/dist/idiomorph-ext.min.js"),)))
         socket = listen(Sockets.localhost, 0)
         port = Int(getsockname(socket)[2])
         close(socket)

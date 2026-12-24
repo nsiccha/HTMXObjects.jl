@@ -12,6 +12,16 @@ using TestItemRunner
         Tuple{Ref{T} where T<:Real,Vector{T} where T<:Integer}
     @test type("Tuple{NamedTuple{(:a, :b), Tuple{Int64, String}}, Base.Val{(1, 'c', -2, true)}}") ==
         Tuple{NamedTuple{(:a, :b),Tuple{Int,String}},Val{(1, 'c', -2, true)}}
+    # Julia's trace writes a character by its bytes and some values as calls.
+    @test type("Tuple{Base.Val{Char(0x79000000)}, Base.Val{Char(0xc39f0000)}}") == Tuple{Val{'y'},Val{'ß'}}
+    @test type("Tuple{Base.Val{Int8(-3)}, Base.Val{Int32(3)}, Base.Val{Float16(1.0000)}, Base.Val{1.5000000000000000}}") ==
+        Tuple{Val{Int8(-3)},Val{Int32(3)},Val{Float16(1)},Val{1.5}}
+    @test type("Tuple{Base.Val{Base.Missing()}, Base.Val{(a=1, b=:c)}, Base.Val{Base.sin}}") ==
+        Tuple{Val{missing},Val{(a=1, b=:c)},Val{sin}}
+    for text in ("Tuple{Base.Val{Char(0x79000000)}}", "Tuple{Base.Val{Int8(-3)}}", "Tuple{Base.Val{(a=1,)}}", "Tuple{Base.Val{Base.Missing()}}")
+        ex = _methods_statement("precompile($text)")
+        @test _methods_statement(_methods_text(ex)) == ex
+    end
     # A symbol that is no identifier is written in one form and printed in another.
     for text in ("Tuple{Base.Multimedia.MIME{:var\"text/html\"}}", "Tuple{Base.Multimedia.MIME{Symbol(\"text/html\")}}")
         @test type(text) == Tuple{MIME"text/html"}
@@ -21,7 +31,9 @@ using TestItemRunner
     # Everything else is refused before a name is looked up.
     for line in ("run(`x`)", "precompile(run(`x`))", "precompile(Tuple{typeof(f()), Int64})",
             "precompile(Tuple{typeof(sin), Int64}); exit()", "precompile(begin exit() end)",
-            "precompile(Tuple{Base.@show(1)})", "precompile(Tuple{Symbol(1)})",
+            "precompile(Tuple{Base.@show(1)})", "precompile(Tuple{Symbol(1)})", "precompile(Tuple{exit()})",
+            "precompile(Tuple{Char(1)})", "precompile(Tuple{Int8(f())})", "precompile(Tuple{Base.Val{Base.exit(3)}})",
+            "precompile(Tuple{Base.Val{(a=1, 2)}})", "precompile(Tuple{Base.Val{(a=exit(),)}})",
             "precompile(Tuple{typeof(Base.sin), Int", "\xff")
         @test _methods_statement(line) === nothing
     end
@@ -118,6 +130,31 @@ using TestItemRunner
     @test both.changed && _methods_read(both.list).statements == [known, cosine, "precompile(Tuple{typeof(Base.sin), Float64})"]
     @test _methods_answer(built, ""; inherited=[cosine]).changed
     @test !_methods_answer(built, ""; inherited=[known; built.skipped]).changed
+end
+
+@testitem "CompileTraces replays a trace in another process's names" setup=[HTMXOTestImports] tags=[:unit] begin
+    using HTMXObjects.CompileTraces
+    closures = trace_closures()
+    @test count("\tHTMXObjects\t", closures) > 100
+    known = "precompile(Tuple{typeof(HTMXObjects._methods_path), Symbol})"
+    list = translate_trace([known, "", "# note", "precompile(Tuple{typeof(Base.exit)", "precompile(Tuple{typeof(HTMXObjects._gone), Int64})", known], closures)
+    @test [s.text for s in list.statements] == [known, "precompile(Tuple{typeof(HTMXObjects._gone), Int64})"]
+    @test [s.index for s in list.statements] == [1, 3] && list.gone == 0 && list.rejected == 1
+    @test compile_statement.(list.statements) == [:compiled, :unresolved]
+    # A call of a method that does not exist resolves, and Julia does not compile it.
+    none = only(translate_trace("precompile(Tuple{typeof(HTMXObjects._methods_path), Int64, Int64})").statements)
+    @test compile_statement(none) === :refused
+    # A call `Base.exit()` names no value: it is not run.
+    @test compile_statement(only(translate_trace("precompile(Tuple{typeof(Base.sin), Base.Val{Base.exit()}})").statements)) === :unresolved
+    # The closures of a build whose numbers were others, as after an edit.
+    later(name) = replace(name, r"\d+" => d -> string(parse(Int, d) + 900_000))
+    names = [split(l, '\t')[3] for l in eachsplit(closures, '\n') if startswith(l, "# closure\tHTMXObjects\t#")]
+    old = replace(closures, r"(?<=\tHTMXObjects\t)#[^\t]*" => later)
+    using_(name) = "precompile(Tuple{typeof(Base.identity), HTMXObjects.var\"$name\"})"
+    asked = names[1:100:end]
+    moved = translate_trace(using_.(later.(asked)), old)
+    @test length(asked) > 10 && [s.text for s in moved.statements] == using_.(asked)
+    @test all(s -> s.renamed, moved.statements) && moved.gone == 0
 end
 
 @testitem "a replacement is built with the methods the old process compiled, also after an edit" setup=[HTMXOTestImports] tags=[:integration, :server] begin

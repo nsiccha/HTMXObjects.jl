@@ -139,7 +139,7 @@ using TestItemRunner
     # parts; then the same for a refresh of a live element holding a result.
     const BROWSER_DRIVER = h.script(Raw(raw"""
     (function () {
-    window.addEventListener('load', async function () {
+    const start = async function () {
       const sleep = ms => new Promise(r => setTimeout(r, ms));
       const beacon = text => fetch('/ahead_beacon?text=' + encodeURIComponent(text));
       const until = async (test, n) => { for (let i = 0; i < n; i++) { if (test()) return true; await sleep(25); } return false; };
@@ -156,7 +156,9 @@ using TestItemRunner
         'live-frame:' + !!document.querySelector('#old') : 'no-live-frame');
       await beacon(await until(() => document.querySelector('#live #final-live'), 1200) ?
         'live-final:' + regions() + ':' + runs('live') : 'no-live-final');
-    });
+    };
+    // A page whose route still compiles arrives after `load`, in place of its progress.
+    if (document.readyState === 'complete') start(); else window.addEventListener('load', start);
     })();
     """))
 
@@ -221,7 +223,7 @@ using TestItemRunner
       return error.apply(console, arguments);
     };
     window.addEventListener('error', e => errors.push(String(e.message)));
-    window.addEventListener('load', async function () {
+    const start = async function () {
       const sleep = ms => new Promise(r => setTimeout(r, ms));
       const beacon = text => fetch('/ahead_rows_beacon?text=' + encodeURIComponent(text));
       const until = async (test, n) => { for (let i = 0; i < n; i++) { if (test()) return true; await sleep(25); } return false; };
@@ -243,7 +245,9 @@ using TestItemRunner
         !!document.querySelector('#live table') + ':' + regions('#live'));
       await beacon((await until(() => text('cell-x') === 'final-x', 2400) ? '' : 'no-') +
         'live-final:' + text('cell-x') + ':' + regions('body') + ':' + JSON.stringify(errors));
-    });
+    };
+    // A page whose route still compiles arrives after `load`, in place of its progress.
+    if (document.readyState === 'complete') start(); else window.addEventListener('load', start);
     })();
     """))
 

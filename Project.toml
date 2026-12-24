@@ -1,7 +1,7 @@
 name = "HTMXObjects"
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.1.336"
+version = "0.1.337"
 
 [deps]
 Base64 = "2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"
@@ -55,6 +55,7 @@ SHA = "0.7, 1"
 ScopedValues = "1.6"
 SelectiveTests = "0.1.2"
 Sockets = "1"
+Treebars = "0.1.18"
 julia = "1"
 TestItemRunner = "1"
 
@@ -78,7 +79,7 @@ rev = "e1198b45970f68eb507df5088696ce49684c7eff"
 
 [sources.Treebars]
 url = "https://github.com/nsiccha/Treebars.jl"
-rev = "1e52b7845eb8033697e6a3884210ceba47ddc5c2"
+rev = "94ba74162f54d1fbe55d26ff72bfb14479179f1c"
 
 [sources.SelectiveTests]
 url = "https://github.com/nsiccha/SelectiveTests.jl.git"

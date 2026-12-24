@@ -14,3 +14,8 @@ Modules = [HTMXObjects]
 Private = false
 Filter = value -> Main.DocSupport.belongs(value, :testing)
 ```
+
+```@autodocs
+Modules = Main.DocSupport.submodules(:testing)
+Private = false
+```

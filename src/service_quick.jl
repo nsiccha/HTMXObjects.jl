@@ -568,7 +568,8 @@ function answer(announce, changes, refused)
         foreach(c -> println(io, "change ", escape_string(c)), changes)
         foreach(r -> println(io, "refused ", escape_string(r)), refused)
     end
-    mv(path * ".tmp", path; force=true)
+    # Not Treebars' `replace_file`: this runs before any package is loaded.
+    Base.Filesystem.rename(path * ".tmp", path)
 end
 
 function refusing(f, announce)

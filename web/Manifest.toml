@@ -136,7 +136,7 @@ version = "1.4.13"
 deps = ["Base64", "CodecZlib", "CodecZstd", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
 path = ".."
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.336"
+version = "0.1.337"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]
@@ -508,11 +508,11 @@ version = "0.11.3"
 
 [[deps.Treebars]]
 deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
-git-tree-sha1 = "e59e54fc4ff6f8547b0c066e0f3a34e8ba026356"
-repo-rev = "120058163d25121aceab322424f2981ea3842ea9"
+git-tree-sha1 = "c7caf68f7e023205eec1c4521f43f65526c5470c"
+repo-rev = "94ba74162f54d1fbe55d26ff72bfb14479179f1c"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.16"
+version = "0.1.18"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]

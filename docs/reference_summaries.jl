@@ -22,18 +22,45 @@ function reference_summary(binding, original::Markdown.MD)
     Markdown.MD(blocks, copy(original.meta))
 end
 
+# HTMXObjects and the modules it exports, such as `BrowserChecks`.
+reference_modules() = Module[HTMXObjects; [value for value in
+    (getfield(HTMXObjects, name) for name in names(HTMXObjects) if isdefined(HTMXObjects, name))
+    if value isa Module && value !== HTMXObjects && parentmodule(value) === HTMXObjects]]
+
+# The names a part of a summary links to with `@ref`; headings are not checked.
+reference_links(x) = Symbol[]
+reference_links(xs::AbstractVector) = reduce(vcat, map(reference_links, xs); init=Symbol[])
+reference_links(x::Union{Markdown.MD,Markdown.Paragraph,Markdown.Admonition}) = reference_links(x.content)
+reference_links(x::Union{Markdown.Bold,Markdown.Italic}) = reference_links(x.text)
+function reference_links(link::Markdown.Link)
+    m = match(r"^@ref(?:\s+`?([^\"`]+)`?)?$", link.url)
+    m === nothing && return Symbol[]
+    code = something(m[1], only(link.text) isa Markdown.Code ? only(link.text).code : "")
+    target = Meta.parse(code; raise=false)
+    while target isa Expr && target.head in (:call, :., :curly, :macrocall)
+        target = target.args[target.head === :. ? 2 : 1]
+    end
+    target isa QuoteNode && (target = target.value)
+    target isa Symbol ? [target] : Symbol[]
+end
+
 function reference_summaries()
     summaries = IdDict{Base.Docs.DocStr,Markdown.MD}()
-    exported = names(HTMXObjects)
-    for (binding, multidoc) in Base.Docs.meta(HTMXObjects)
-        (binding.var in exported || binding.var === :SchemaInherited) || continue
+    links = Pair{Base.Docs.Binding,Vector{Symbol}}[]
+    documented = Set{Symbol}()
+    for mod in reference_modules(), (binding, multidoc) in Base.Docs.meta(mod)
+        (binding.var in names(mod) || binding.var === :SchemaInherited) || continue
+        push!(documented, binding.var)
         for doc in values(multidoc.docs)
             haskey(summaries, doc) && continue
             # parsedoc caches its result on the DocStr. Keep the shared help entry intact.
             original = Base.Docs.parsedoc(Base.Docs.DocStr(doc.text, doc.object, doc.data))
             original isa Markdown.MD || continue
             summaries[doc] = reference_summary(binding, original)
+            push!(links, binding => reference_links(summaries[doc]))
         end
     end
+    lost = [string(binding, " links to ", name) for (binding, names) in links for name in names if !(name in documented)]
+    isempty(lost) || error("No reference entry: ", join(sort!(unique!(lost)), "; "))
     summaries
 end

@@ -34,11 +34,8 @@ compiles = Pair{String,Float64}[]
 mark!(name) = (push!(stamps, name => time()); push!(compiles, name => compile_s()))
 mark!("script")
 
-function receipt(name, value)
-    temporary = joinpath(DIR, name * ".tmp")
-    write(temporary, HTMXObjects.JSON.json(value))
-    mv(temporary, joinpath(DIR, name); force=true)
-end
+receipt(name, value) = HTMXObjects.DynamicObjects.Treebars.replace_file(
+    tmp -> write(tmp, HTMXObjects.JSON.json(value)), joinpath(DIR, name))
 
 using HTMXObjects
 import SharedCore

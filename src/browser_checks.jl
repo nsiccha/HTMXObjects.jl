@@ -25,7 +25,8 @@ or your own.
   `"Enter"`, `" "`, `"Escape"`, an arrow (`"ArrowLeft"`), `"Home"`, `"End"` or
   one character. `modifiers` adds 1 for Alt, 2 for Ctrl, 4 for Meta, 8 for Shift.
 - `type_text(b, text)` enters `text` where the focus is.
-- `mouse_click(b, x, y)` clicks at a place in the window.
+- `mouse_click(b, x, y; modifiers=0, hold=0)` clicks at a place in the window, with
+  the button down for `hold` seconds.
 - `screenshot(b, path; whole_page=false)` writes a PNG and returns `path`.
 - `devtools(b, method; params...)` calls any method of Chrome's DevTools protocol
   and returns its result: `devtools(b, "Emulation.setDeviceMetricsOverride";
@@ -186,7 +187,8 @@ const _KEYS = Dict("Tab" => (9, "Tab", "\t"), "Enter" => (13, "Enter", "\r"), " 
 """
     press(b, key; modifiers=0)
 
-Press and release a key, as the keyboard does.
+Press and release a key, as the keyboard does. `modifiers` adds the keys held
+meanwhile: Alt 1, Ctrl 2, Cmd 4, Shift 8.
 """
 function press(b::Browser, key::AbstractString; modifiers::Integer=0)
     number, code, text = get(_KEYS, key) do
@@ -209,14 +211,17 @@ Enter `text` where the focus is, as a paste or an input method does.
 type_text(b::Browser, text::AbstractString) = (devtools(b, "Input.insertText"; text); nothing)
 
 """
-    mouse_click(b, x, y)
+    mouse_click(b, x, y; modifiers=0, hold=0)
 
-Click with the left button at a place in the window.
+Click with the left button at a place in the window. `modifiers` adds the keys
+held meanwhile, as in [`press`](@ref): Alt 1, Ctrl 2, Cmd 4, Shift 8. `hold` is
+how many seconds the button stays down.
 """
-function mouse_click(b::Browser, x::Real, y::Real)
-    for type in ("mousePressed", "mouseReleased")
-        devtools(b, "Input.dispatchMouseEvent"; type, x, y, button="left", clickCount=1)
-    end
+function mouse_click(b::Browser, x::Real, y::Real; modifiers::Integer=0, hold::Real=0)
+    click(type) = devtools(b, "Input.dispatchMouseEvent"; type, x, y, button="left", clickCount=1, modifiers)
+    click("mousePressed")
+    hold > 0 && sleep(hold)
+    click("mouseReleased")
     nothing
 end
 

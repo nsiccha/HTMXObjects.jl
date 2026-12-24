@@ -332,18 +332,12 @@ _service_manifest_value(m::ServiceManifest) = (; schema=_SERVICE_MANIFEST_SCHEMA
 """
     write_service_manifest(path, manifest) -> path
 
-Write `manifest` as JSON (`htmxobjects.service-manifest/v1`) through a
-temporary file and an atomic rename, so a reader never sees a partial file.
+Write `manifest` as JSON (`htmxobjects.service-manifest/v1`) in one step: a
+reader sees the old file or the new one, never a missing or a partial one.
 """
 function write_service_manifest(path::AbstractString, manifest::ServiceManifest)
     path = String(path)
-    temporary = path * ".tmp-" * Random.randstring(8)
-    try
-        write(temporary, _schema_json(_service_manifest_value(manifest)))
-        mv(temporary, path; force=true)
-    finally
-        isfile(temporary) && rm(temporary; force=true)
-    end
+    replace_file(tmp -> write(tmp, _schema_json(_service_manifest_value(manifest))), path)
     path
 end
 

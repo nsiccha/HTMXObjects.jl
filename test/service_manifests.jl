@@ -89,6 +89,29 @@ end
     @test document["contract"] == manifest.contract
     @test read_service_manifest(path) == manifest
 
+    # Written again, it keeps its permission bits, and no reader finds it
+    # missing or half-written. Needs a second thread to read during a write.
+    chmod(path, 0o640)
+    if Threads.nthreads() > 1
+        text = read(path, String)
+        stop, caught = Threads.Atomic{Bool}(false), Threads.Atomic{Int}(0)
+        reader = Threads.@spawn while !stop[]
+            seen = try read(path, String) catch err; err isa SystemError || rethrow(); "" end
+            seen == text || Threads.atomic_add!(caught, 1)
+        end
+        try
+            foreach(_ -> write_service_manifest(path, manifest), 1:500)
+        finally
+            stop[] = true
+            wait(reader)
+        end
+        @test caught[] == 0
+    else
+        write_service_manifest(path, manifest)
+    end
+    Sys.iswindows() || @test filemode(path) & 0o777 == 0o640
+    @test readdir(dir) == ["writer.json"]
+
     # The contract follows the interface, not the HTMXObjects version or root name.
     same = service_manifest(ManifestWriter; name=:writer,
         routes=[:status, :append, :rows, :export_rows], internal=[:assess],

@@ -713,7 +713,7 @@ const live_morph_interims = Ref(0)
 reset_live_morph!() = (live_morph_interims[] = 0; nothing)
 
 const _LIVE_MORPH_EXT =
-    "https://unpkg.com/idiomorph@0.7.3/dist/idiomorph-ext.min.js"
+    "https://cdn.jsdelivr.net/npm/idiomorph@$(HTMXObjects._IDIOMORPH_VERSION)/dist/idiomorph-ext.min.js"
 
 function live_morph_driver(; flip_swap::Bool=false, slow_cycles::Int=1)
     h.script(Raw("""
@@ -5470,7 +5470,7 @@ end
 @testitem "vendorfiles() serves the pinned library bytes" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     vendorfiles()
     for (f, marker) in ("htmx.min.js" => "2.0.8", "sse.min.js" => "sse",
-            "ws.min.js" => "ws", "preload.min.js" => "preload",
+            "ws.min.js" => "ws", "preload.min.js" => "preload", "idiomorph-ext.min.js" => "Idiomorph",
             "_hyperscript.min.js" => "_hyperscript", "pico.min.css" => "Pico")
         r = dispatch(:GET, "/vendor/$f")
         @test r.status == 200
@@ -5502,14 +5502,14 @@ end
         # Copies are writable, so a re-copy overwrites in place; the runtime
         # is skipped on request.
         @test copy_vendorfiles(out; packages=["htmx"], runtime=false) == [joinpath(out, "htmx.min.js")]
-        # The default copies all nine pins: six library files and Pico's 19
+        # The default copies all ten pins: seven library files and Pico's 19
         # colour builds, KaTeX's stylesheet, script and 60 fonts, PrismJS's
         # core, autoloader and 297 language grammars, and PDF.js's module,
         # worker, 169 character-map files and 16 font files, KaTeX, PrismJS
         # and PDF.js each in its own directory.
         copied = copy_vendorfiles(joinpath(dir, "all"); runtime=false)
-        @test length(filter(isfile, copied)) == 6 + 19 + 2 + 60 + 2 + 297 + 2 + 169 + 16
-        @test count(f -> dirname(f) == joinpath(dir, "all"), copied) == 6 + 19
+        @test length(filter(isfile, copied)) == 7 + 19 + 2 + 60 + 2 + 297 + 2 + 169 + 16
+        @test count(f -> dirname(f) == joinpath(dir, "all"), copied) == 7 + 19
         @test_throws ArgumentError copy_vendorfiles(dir; packages=(:jquery,))
     end
 
@@ -5539,7 +5539,7 @@ end
     using Artifacts, TOML
     toml = joinpath(pkgdir(HTMXObjects), "Artifacts.toml")
     meta = TOML.parsefile(toml)
-    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "hyperscript", "pico", "katex", "prismjs",
+    names = ("htmx", "htmx-ext-sse", "htmx-ext-ws", "htmx-ext-preload", "idiomorph", "hyperscript", "pico", "katex", "prismjs",
              "pdfjs-dist", "workbox-core", "workbox-routing", "workbox-strategies", "workbox-precaching")
     # Every table carries the flag: one unflagged entry downloads at install.
     @test Set(keys(meta)) == Set(names)
@@ -11816,18 +11816,19 @@ end
         end
     end
     route!(EditorParents())
-    htmx = ["HX-Request" => "true"]
-    form = dispatch(:GET, "/config/editor_routes/form"; headers=htmx)
+    # Blocking: on a slow runner the first request outlasts the grace period.
+    ask(path) = dispatch(:GET, path; headers=["HX-Request" => "true"], operation_policy=:blocking)
+    form = ask("/config/editor_routes/form")
     @test form.status == 200 && contains(String(form.body), "# Config")
     # Cancel's address is the page.
-    @test contains(String(dispatch(:GET, "/config"; headers=htmx).body), "config page")
+    @test contains(String(ask("/config").body), "config page")
     failure = try
         HTMXObjects._check_editor_page(EditorParents().template); nothing
     catch err
         sprint(showerror, err)
     end
     @test failure !== nothing && contains(failure, "@get index()") && contains(failure, "/template")
-    @test HTTP.header(dispatch(:GET, "/template/editor_routes/form"; headers=htmx), "X-HTMXO-Error-Id") != ""
+    @test HTTP.header(ask("/template/editor_routes/form"), "X-HTMXO-Error-Id") != ""
 end
 
 @testitem "GitRepo editor versions() lists that file's own revisions" setup=[HTMXOTestImports] tags=[:unit] begin

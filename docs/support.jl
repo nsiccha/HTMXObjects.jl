@@ -18,6 +18,9 @@ belongs(value, group) = any(EXPORTS[group]) do name
     isdefined(HTMXObjects, name) && getfield(HTMXObjects, name) === value
 end
 
+# The modules a group exports, whose own functions stand on its page too.
+submodules(group) = filter(mod -> nameof(mod) in EXPORTS[group], reference_modules())
+
 function export_index(group)
     rows = ["| Export | Definition |", "| --- | --- |"]
     docs = Base.Docs.meta(HTMXObjects)

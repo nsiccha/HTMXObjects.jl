@@ -4,6 +4,7 @@
 started = time()
 include("application.jl")
 using HTMXObjects
+using HTMXObjects.DynamicObjects.Treebars: replace_file
 import HTTP
 import JSON
 
@@ -47,11 +48,7 @@ mount_front_monitor!(front; middleware=[demo_only], timeout=30)
 mount_front_admin!(front)
 server = serve(front; port, async=true)
 
-function receipt(name, value)
-    temporary = joinpath(control, name * ".tmp")
-    write(temporary, JSON.json(value))
-    mv(temporary, joinpath(control, name); force=true)
-end
+receipt(name, value) = replace_file(tmp -> write(tmp, JSON.json(value)), joinpath(control, name))
 receipt("ready.json", (; pid=getpid(), id=front.id, startup_seconds=time() - started))
 try
     while !isfile(joinpath(control, "drain"))

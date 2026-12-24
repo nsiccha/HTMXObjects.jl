@@ -8,6 +8,7 @@
 # the other services' code, then serves ROLE until CONTROL_DIR/drain appears.
 # ROLE is writer or reader. Set HTMXO_SERVICE_TOKEN in the environment.
 using HTMXObjects
+using HTMXObjects.DynamicObjects.Treebars: replace_file
 import JSON
 
 const PACKAGES = Dict("writer" => :WriterService, "reader" => :ReaderService)
@@ -17,11 +18,7 @@ const package = PACKAGES[role]
 @eval using $package
 const service = getfield(Main, package)
 
-function receipt(dir, name, value)
-    temporary = joinpath(dir, name * ".tmp")
-    write(temporary, JSON.json(value))
-    mv(temporary, joinpath(dir, name); force=true)
-end
+receipt(dir, name, value) = replace_file(tmp -> write(tmp, JSON.json(value)), joinpath(dir, name))
 
 if mode == "manifest"
     write_service_manifest(joinpath(ARGS[3], role * ".json"), service.manifest())

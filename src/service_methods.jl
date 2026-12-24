@@ -33,13 +33,26 @@ _service_methods_binding(service) = Symbol("__service_methods_", service)
 
 # --- Statements ----------------------------------------------------------------
 
+# A number without a literal of its own, which a trace writes as a call.
+const _METHODS_NUMBERS = (; Int8, Int16, Int32, Int64, Float16)
+
 # Only forms that build a type. A list is data: nothing in it is evaluated, and
-# `_methods_resolve` knows no call besides `typeof`.
+# `_methods_resolve` knows no call besides `typeof`, a number's type, `Char` on
+# the character's bytes (`Char(0x79000000)` is 'y') and a type's only instance
+# (`Base.Missing()`).
 function _methods_type_form(ex)
     ex isa Union{Symbol,QuoteNode,Number,Char,Bool,Nothing} && return true
     ex isa Expr || return false
-    ex.head === :call && return length(ex.args) == 2 && ex.args[1] === :typeof &&
-        _methods_type_form(ex.args[2])
+    if ex.head === :call
+        f = ex.args[1]
+        length(ex.args) == 1 && return f isa Expr && f.head in (:., :curly) && _methods_type_form(f)
+        length(ex.args) == 2 || return false
+        x = ex.args[2]
+        return f === :typeof ? _methods_type_form(x) : f === :Char ? x isa UInt32 :
+            f isa Symbol && haskey(_METHODS_NUMBERS, f) && x isa Union{Integer,AbstractFloat}
+    end
+    ex.head === :tuple && any(a -> a isa Expr && a.head === :(=), ex.args) &&
+        return all(a -> a isa Expr && a.head === :(=) && a.args[1] isa Symbol && _methods_type_form(a.args[2]), ex.args)
     ex.head === :. && return length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
         ex.args[2].value isa Symbol && _methods_type_form(ex.args[1])
     ex.head in (:curly, :where, :tuple, :<:, :>:, :comparison) && all(_methods_type_form, ex.args)
@@ -91,7 +104,10 @@ function _methods_resolve(ex, roots, vars=())
     if ex.head === :.
         return getglobal(_methods_resolve(ex.args[1], roots, vars)::Module, ex.args[2].value)
     elseif ex.head === :call
-        return typeof(_methods_resolve(ex.args[2], roots, vars))
+        return _methods_call(ex.args[1], ex.args[2:end], roots, vars)
+    elseif ex.head === :tuple && any(a -> a isa Expr && a.head === :(=), ex.args)
+        return NamedTuple{Tuple(a.args[1] for a in ex.args)}(
+            Tuple(_methods_resolve(a.args[2], roots, vars) for a in ex.args))
     elseif ex.head === :where
         bound = TypeVar[]
         for spec in ex.args[2:end]
@@ -105,6 +121,19 @@ function _methods_resolve(ex, roots, vars=())
         ex.head === :tuple ? tuple(args...) : throw(ArgumentError("not a type: $ex"))
 end
 
+function _methods_call(f, args, roots, vars)
+    if isempty(args)
+        T = _methods_resolve(f, roots, vars)
+        Base.issingletontype(T) || throw(ArgumentError("not one value: $f()"))
+        return T.instance
+    end
+    x = only(args)
+    f === :typeof && return typeof(_methods_resolve(x, roots, vars))
+    f === :Char && return reinterpret(Char, x)
+    N = _METHODS_NUMBERS[f]
+    x isa Integer && N <: Integer ? x % N : N(x)
+end
+
 function _methods_typevar(spec, roots, vars)
     spec isa Symbol && return TypeVar(spec)
     bound(x) = _methods_resolve(x, roots, vars)
@@ -116,23 +145,32 @@ function _methods_typevar(spec, roots, vars)
     throw(ArgumentError("not a type variable: $spec"))
 end
 
-# Whether `ex` compiled. A name this build lacks, or a type it cannot form, is
-# an ordinary outcome for a list recorded from other code.
+# The module each qualified name of a list starts at.
+_methods_roots() = Dict{Symbol,Module}(nameof(m) => m for m in Base.loaded_modules_array())
+
+# `:compiled`, `:refused` by Julia, or `:unresolved`: a name this build lacks, or
+# a type it cannot form, is an ordinary outcome for a list recorded from other code.
 function _methods_compile(ex, roots)
-    try
-        T = _methods_resolve(ex, roots)
-        T isa Type && T <: Tuple && precompile(T)
+    T = try
+        _methods_resolve(ex, roots)
     catch err
         err isa InterruptException && rethrow()
-        false
+        return :unresolved
+    end
+    T isa Type && T <: Tuple || return :unresolved
+    try
+        precompile(T) ? :compiled : :refused
+    catch err
+        err isa InterruptException && rethrow()
+        :refused
     end
 end
 
 # --- Closures ------------------------------------------------------------------
 
-# The package being built and every loaded one that is not part of Julia.
-function _methods_packages(pkg::Module)
-    packages = Module[pkg]
+# The package being built, if any, and every loaded one that is not part of Julia.
+function _methods_packages(pkg::Union{Module,Nothing}=nothing)
+    packages = pkg === nothing ? Module[] : Module[pkg]
     for m in Base.loaded_modules_array()
         m === pkg && continue
         dir = pkgdir(m)
@@ -294,6 +332,8 @@ end
 
 # --- The stored list -------------------------------------------------------------
 
+_methods_site_line(s) = join((_METHODS_CLOSURE, s.mod, s.name, s.file, s.line, s.shape), '\t')
+
 # Closures come first, so a list that was cut off loses statements and never the
 # positions that say what a remaining statement means.
 function _methods_write(statements, sites)
@@ -306,7 +346,7 @@ function _methods_write(statements, sites)
     # A closure is found again by its place among its file's closures.
     files = Set((s.mod, s.file) for s in sites if (s.mod, s.name) in named)
     for s in sites
-        (s.mod, s.file) in files && println(io, join((_METHODS_CLOSURE, s.mod, s.name, s.file, s.line, s.shape), '\t'))
+        (s.mod, s.file) in files && println(io, _methods_site_line(s))
     end
     foreach(s -> println(io, s), statements)
     String(take!(io))
@@ -330,16 +370,16 @@ function _methods_read(text)
 end
 
 # The statements of the list `text` in the names of the build whose closures are
-# `now`, each once. `gone` counts those of a closure it lacks, `rejected` the
-# lines that are no statement.
+# `now`, each once, with the number it has among the list's statements. `gone`
+# counts those of a closure it lacks, `rejected` the lines that are no statement.
 function _methods_translate(text, now)
     (; statements, sites) = _methods_read(text)
     names = _methods_names(sites, now)
     listed = Set(s.mod for s in sites)
-    translated = @NamedTuple{ex::Any, text::String, renamed::Bool}[]
+    translated = @NamedTuple{ex::Any, text::String, renamed::Bool, index::Int}[]
     seen = Set{String}()
     gone = rejected = 0
-    for line in statements
+    for (index, line) in enumerate(statements)
         ex = _methods_statement(line)
         if ex === nothing
             rejected += 1
@@ -360,7 +400,7 @@ function _methods_translate(text, now)
         s = _methods_text(ex)
         s in seen && continue
         push!(seen, s)
-        push!(translated, (; ex, text=s, renamed=moved))
+        push!(translated, (; ex, text=s, renamed=moved, index))
     end
     (; statements=translated, gone, rejected)
 end
@@ -369,13 +409,13 @@ end
 function _methods_build(pkg::Module, text; packages=_methods_packages(pkg))
     now = _methods_sites(packages)
     (; statements, gone, rejected) = _methods_translate(text, now)
-    roots = Dict{Symbol,Module}(nameof(m) => m for m in Base.loaded_modules_array())
+    roots = _methods_roots()
     roots[nameof(pkg)] = pkg
     compiled = String[]
     skipped = String[]
     renamed = 0
     for s in statements
-        if _methods_compile(s.ex, roots)
+        if _methods_compile(s.ex, roots) === :compiled
             push!(compiled, s.text)
             renamed += s.renamed
         else
