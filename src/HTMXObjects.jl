@@ -25131,7 +25131,7 @@ function _pdf_report_link_targets(exe, document)
     proc = run(pipeline(ignorestatus(`$exe pandoc -f $_PDF_REPORT_READER -t $_PDF_REPORT_LINK_TARGETS_WRITER --eol=lf`);
                         stdin=IOBuffer(document), stdout=output, stderr=errors))
     success(proc) || error("pdf_report: Pandoc could not list the report's links for `url_map` " *
-        "(exit code $(proc.exitcode)):\n$(String(take!(errors)))")
+        "(exit code $(_process_exit_code(proc))):\n$(String(take!(errors)))")
     String[t for t in split(String(take!(output)), '\n') if !isempty(t)]
 end
 
@@ -25442,7 +25442,7 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
                                 stdout=output, stderr=output))
             log = replace(String(take!(output)), r"\e\[[0-9;]*m" => "")
             success(proc) && isfile(pdf) ||
-                error("pdf_report: Quarto could not render the report (exit code $(proc.exitcode))" *
+                error("pdf_report: Quarto could not render the report (exit code $(_process_exit_code(proc)))" *
                       _pdf_report_archival_hint(archival, log) * ":\n$log")
             bytes = read(pdf, String)
             occursin(_PDFUA1_MARKER, bytes) || error(

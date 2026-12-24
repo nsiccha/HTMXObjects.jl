@@ -336,7 +336,7 @@ function _service_run_logged(cmd, log, timeout)
         wait(process)
         return nothing
     end
-    process.exitcode
+    _process_exit_code(process)
 end
 
 # Build the launch's project. `methods` is the old process's answer, whose list
@@ -546,7 +546,7 @@ function _service_await_announcement(spawned, timeout)
         return record
     end
     process_exited(spawned.process) && throw(ServiceLaunchError(:bind,
-        "the process exited with code $(spawned.process.exitcode) before announcing its origin", spawned.log))
+        "the process exited with code $(_process_exit_code(spawned.process)) before announcing its origin", spawned.log))
     kill(spawned.process)
     throw(ServiceLaunchError(:bind, "the process announced no origin within $(timeout) s", spawned.log))
 end
