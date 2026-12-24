@@ -1385,22 +1385,7 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   // goes back to its place, still open, when the dialog closes or goes; a
   // comment marks that place meanwhile. Something that replaces the dialog's
   // content leaves the panel in it.
-  function modalOf(el) {
-    try {
-      for (var d = el && el.closest ? el.closest('dialog') : null; d; d = d.parentElement && d.parentElement.closest('dialog'))
-        if (d.matches(':modal')) return d;
-      var all = document.querySelectorAll('dialog:modal');
-      return all.length ? all[all.length - 1] : null;
-    } catch (e) { return null; }
-  }
-  // Move `el` keeping its state where the browser can (moveBefore), and the
-  // panel's place in its document.
-  function moveTo(parent, el, next) {
-    if (typeof parent.moveBefore === 'function' && el.isConnected && parent.isConnected) {
-      try { parent.moveBefore(el, next || null); return; } catch (e) {}
-    }
-    parent.insertBefore(el, next || null);
-  }
+""" * _MODAL_DIALOG_JS * raw"""
   // The place the panel is at, as it is shown (else as it was last shown:
   // a detached or hidden panel has none), kept across `act`.
   function keepPlace(aside, act) {

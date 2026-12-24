@@ -5355,6 +5355,21 @@ end
     end
 end
 
+@testitem "the recording page waits for slow pages and gives the app its own policy back" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:integration, :server] begin
+    import HTMXObjects: _operation_policies, OperationPolicy, RecordingState
+
+    mktempdir() do dir
+        route!(SlowRecordApp(); operation_policy=OperationPolicy(:auto; poll_interval="700ms"))
+        out = joinpath(dir, "recording")
+        RecordingState().record(SlowRecordApp, ("/", "/slowrec"), out, "")
+        recorded = read(joinpath(out, "hx", "slowrec.html"), String)
+        @test contains(recorded, "<p>finished</p>")
+        @test !contains(recorded, "treebar-poller")
+        live = _operation_policies[SlowRecordApp]
+        @test live.mode === :auto && live.poll_interval == "700ms"
+    end
+end
+
 @testitem ":index -> / routing" setup=[HTMXOTestFixtures, HTMXOTestImports] tags=[:unit] begin
     app = IndexApp()
     info = DynamicObjects.metafirst(IndexApp, :index)

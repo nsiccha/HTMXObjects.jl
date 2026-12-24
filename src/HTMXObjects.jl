@@ -484,9 +484,9 @@ one while other threads stood idle.
 
 With exactly one interactive thread, which is thread 1, `false` (on HTTP.jl 2)
 and `:interactive` both handle requests one at a time on it; with none,
-`:interactive` requests run on `:default`. `serve` warns about both
-`:interactive` cases. Julia 1.12 and later start one interactive thread by
-default, so `julia -t 8` is such a process.
+`:interactive` requests run on `:default`. `serve` warns about both. Julia 1.12
+and later start one interactive thread by default, so `julia -t 8` is such a
+process.
 
 A route's background operation (see [`OperationPolicy`](@ref)) starts on a free
 `:default` thread other than thread 1, so several slow pages at once hold up
@@ -513,9 +513,9 @@ the function at hand, and on Julia 1.10 a garbage collection stops every thread 
 Compile an app's routes in a package image ([`prewarm_workload!`](@ref)) to avoid
 both.
 
-Without interactive threads (`julia -t 4` before Julia 1.12) requests run beside
-application code and can land on thread 1, so `serve` warns when it starts that
-way with several threads.
+Without interactive threads (`julia` or `julia -t 4` before Julia 1.12) requests
+run beside application code and can land on thread 1, so `serve` warns when it
+starts that way.
 
 **Footgun:** `julia -tauto,auto` and `JULIA_NUM_THREADS=auto,auto` both resolve the
 second slot to `1`, not "match default" — `:interactive` stays at 1 thread even
@@ -878,12 +878,13 @@ end
 # second interactive thread, `false` spawns each request too, so that
 # `_spawn_placed` keeps it off thread 1. HTTP.jl 1.x serves every connection on
 # the listener's thread.
+const _ONE_REQUEST_THREAD =
+    "Only 1 interactive thread available, so requests are handled one at a time, on thread 1, which also runs Julia's I/O loop: a request that computes or blocks in a file call there delays every other request, its timers and subprocesses. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
 function _request_threadpool(parallel, interactive::Integer, default::Integer, http::VersionNumber)
     if parallel === :interactive
         interactive == 0 && return :interactive,
             "`parallel=:interactive` without interactive threads: requests run on the :default threadpool. Launch julia with e.g. \"julia -t 8,4\" to add interactive threads for request handling."
-        interactive == 1 && return :interactive,
-            "Only 1 interactive thread available, so requests are handled one at a time, on thread 1, which also runs Julia's I/O loop: a request that blocks in a file call there delays every other request's timers and subprocesses. Launch julia with e.g. \"julia -t 8,4\" to add more interactive threads for request handling."
+        interactive == 1 && return :interactive, _ONE_REQUEST_THREAD
         return :interactive, nothing
     elseif parallel === true
         return :default, default <= 1 ?
@@ -893,6 +894,9 @@ function _request_threadpool(parallel, interactive::Integer, default::Integer, h
     http < v"2" && interactive > 1 && return nothing,
         "HTTP.jl $http handles every request on one thread with `parallel=false`, leaving $interactive interactive threads unused. Pass `parallel=:interactive`, or use HTTP.jl 2, which runs connections across the interactive threadpool."
     http >= v"2" && interactive > 1 && return :interactive, nothing
+    http >= v"2" && interactive == 1 && return nothing, _ONE_REQUEST_THREAD
+    http >= v"2" && default <= 1 && return nothing,
+        "Only 1 thread: it handles requests one at a time and also runs Julia's I/O loop and all other work, so a slow request holds up every other one. Launch julia with e.g. \"julia -t 4,2\" to give requests threads of their own."
     http >= v"2" && interactive == 0 && default > 1 && return nothing,
         "No interactive threads: requests share $default threads with application code, and one of them, thread 1, also runs Julia's I/O loop. A request or `@queued` job that computes or compiles there delays every other request's timers, progress pollers included. Launch julia with e.g. \"julia -t $default,4\" to handle requests on threads of their own."
     return nothing, nothing
@@ -6899,9 +6903,10 @@ A column sorts by date when at least two cells and at least half of its
 non-blank cells start with a date (`2026-11-30`, `2026-11`, `30.11.2026`,
 `30 Nov 2026`, `Nov 30, 2026`, with English or German month names).
 Otherwise the same threshold applies to numbers (`€1.2M`, `450k`, `2,5 Mio`,
-`1.234,5`, `12 %`). Blanks and unparsed values in typed columns such as
-`TBD` sort last in both directions. A `TableCell` override can supply its
-own `data-sort-value`.
+`1.234,5`, `12 %`, `0.9s`). Cells in different units of one kind (times, bytes,
+masses, lengths, volumes) sort by size: `450 ms` before `1.2 s`. Blanks and
+unparsed values in typed columns such as `TBD` sort last in both directions. A
+`TableCell` override can supply its own `data-sort-value`.
 
 CommonMark keeps each blank cell and the delimiter row's alignment. The
 Markdown projection (`?plain`, [`pdf_report`](@ref)) omits the controls.
@@ -24372,7 +24377,10 @@ Generate a new HTMXObjects app at `path` with the standard package + app structu
 If `setup=true` (default), runs `Pkg.develop` and `Pkg.instantiate` to make the
 app immediately runnable. Then start with:
 
-    cd path && julia -i --project=app app/main.jl
+    cd path && julia -t 4,2 -i --project=app app/main.jl
+
+The app listens on this computer only. `<MODULENAME>_HOST=0.0.0.0` in the
+environment opens it to every device that reaches this one.
 """
 function create_app(path::AbstractString; port::Int=8000, module_name::Union{Nothing,AbstractString}=nothing, setup::Bool=true)
     path = abspath(path)
@@ -24380,6 +24388,7 @@ function create_app(path::AbstractString; port::Int=8000, module_name::Union{Not
     if isnothing(module_name)
         module_name = replace(basename_raw, r"\.jl$" => "")
     end
+    host_variable = uppercase(module_name) * "_HOST"
     app_uuid = string(Base.UUID(rand(UInt128)))
 
     isdir(path) && error("Directory already exists: $path")
@@ -24437,7 +24446,10 @@ using $module_name
 begin
     $module_name.terminate()
     port = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : $port
-    $module_name.serve(; host=\"0.0.0.0\", revise=:lazy, port, async=true)
+    # This computer only, unless $host_variable names another address
+    # (\"0.0.0.0\": every device that reaches this one).
+    host = get(ENV, \"$host_variable\", \"127.0.0.1\")
+    $module_name.serve(; host, revise=:lazy, port, async=true)
 end
 ")
 
@@ -24455,9 +24467,9 @@ end
         Pkg.instantiate()
         """
         run(`$(Base.julia_cmd()) --project=$app_dir -e $setup_code`)
-        @info "Ready! Run with:" cmd="cd $path && julia -i --project=app app/main.jl $port"
+        @info "Ready! Run with:" cmd="cd $path && julia -t 4,2 -i --project=app app/main.jl $port"
     else
-        @info "Next steps:" setup="cd $(joinpath(path, "app")) && julia --project=. -e 'using Pkg; Pkg.develop([Pkg.PackageSpec(path=\"$htmxobjects_path\"), Pkg.PackageSpec(path=\"..\")]); Pkg.instantiate()'" run="cd $path && julia -i --project=app app/main.jl $port"
+        @info "Next steps:" setup="cd $(joinpath(path, "app")) && julia --project=. -e 'using Pkg; Pkg.develop([Pkg.PackageSpec(path=\"$htmxobjects_path\"), Pkg.PackageSpec(path=\"..\")]); Pkg.instantiate()'" run="cd $path && julia -t 4,2 -i --project=app app/main.jl $port"
     end
     path
 end
@@ -50700,6 +50712,28 @@ toast_styles() = h.style(Raw(raw"""
 @media (prefers-reduced-motion: reduce) { .htmxo-toast { transition: none; transform: none; } }
 """))
 
+# `modalOf(el)`: the modal dialog around `el`, else the last one of the page, or
+# null. A modal dialog (`showModal()`) puts itself in the top layer and the rest
+# of the page out of reach, so what must stay usable moves into it.
+# `moveTo(parent, el, next)` moves `el`, keeping its state where the browser can
+# (`moveBefore`).
+const _MODAL_DIALOG_JS = raw"""
+  function modalOf(el) {
+    try {
+      for (var d = el && el.closest ? el.closest('dialog') : null; d; d = d.parentElement && d.parentElement.closest('dialog'))
+        if (d.matches(':modal')) return d;
+      var all = document.querySelectorAll('dialog:modal');
+      return all.length ? all[all.length - 1] : null;
+    } catch (e) { return null; }
+  }
+  function moveTo(parent, el, next) {
+    if (typeof parent.moveBefore === 'function' && el.isConnected && parent.isConnected) {
+      try { parent.moveBefore(el, next || null); return; } catch (e) {}
+    }
+    parent.insertBefore(el, next || null);
+  }
+"""
+
 """
     toast_script()
 
@@ -50711,7 +50745,9 @@ The page shell's notification runtime, which [`htmx`](@ref) includes:
   `"info"` (default) or `"error"`). Toasts stack in one polite live region
   (`role="status"`); an error toast is also `role="alert"`. Each has a
   Dismiss button and leaves after 4 s (8 s for an error), paused while
-  hovered or focused.
+  hovered or focused. While a modal dialog (`showModal()`) is open, the region
+  sits inside it, since the dialog covers the rest of the page and puts it out
+  of reach; it goes back to the page when the dialog closes or goes.
 - **A route names its success toast** with the `X-HTMXO-Toast` response header
   (percent-encoded text; [`hx_response`](@ref)`(value; toast="Saved")` sets
   it). It is shown once, after a successful request: a polled `:auto` mutation
@@ -50790,10 +50826,27 @@ toast_script() = h.script(Raw(raw"""
         view.addEventListener('resize', placeToasts);
         view.addEventListener('scroll', placeToasts);
     }
+""" * _MODAL_DIALOG_JS * raw"""
+    // While toasts show or the region sits in a dialog, it follows the modal
+    // dialogs: into the one in front, out of one that closes or goes, and back
+    // into one whose content was replaced. `live` is the region, which its
+    // dialog may have taken out of the page.
+    var live = null, inDialog = false, watch = null;
+    function follow() {
+        if (!live || !live.isConnected && !inDialog) return;
+        var dialog = modalOf(document.activeElement);
+        if (dialog ? live.parentNode !== dialog : inDialog) moveTo(dialog || document.body, live, null);
+        inDialog = !!dialog;
+        var busy = inDialog || !!live.firstElementChild;
+        if (busy && !watch && typeof MutationObserver === 'function') {
+            watch = new MutationObserver(follow);
+            watch.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'] });
+        } else if (!busy && watch) { watch.disconnect(); watch = null; }
+    }
     // The live region exists before the first message, so screen readers
     // announce it; a swap that replaced the body gets a fresh one.
     function region() {
-        var r = document.getElementById('htmxo-toasts');
+        var r = document.getElementById('htmxo-toasts') || (inDialog ? live : null);
         if (!r && document.body) {
             r = document.createElement('div');
             r.id = 'htmxo-toasts';
@@ -50801,7 +50854,9 @@ toast_script() = h.script(Raw(raw"""
             r.setAttribute('role', 'status');
             r.setAttribute('aria-live', 'polite');
             document.body.appendChild(r);
+            inDialog = false;
         }
+        live = r;
         return r;
     }
     // An error toast whose text is already on screen counts the repeat instead
@@ -50828,7 +50883,7 @@ toast_script() = h.script(Raw(raw"""
             clearTimeout(timer);
             if (shownErrors[text] && shownErrors[text].node === t) delete shownErrors[text];
             t.classList.remove('htmxo-toast-show');
-            setTimeout(function() { t.remove(); }, 300);
+            setTimeout(function() { t.remove(); follow(); }, 300);
         }
         function arm() { clearTimeout(timer); if (!held) timer = setTimeout(dismiss, DURATION[status] || 4000); }
         function hold() { held = true; clearTimeout(timer); }
@@ -50844,6 +50899,7 @@ toast_script() = h.script(Raw(raw"""
             arm();
         } };
         region().appendChild(t);
+        follow();
         placeToasts();
         void t.offsetWidth;
         t.classList.add('htmxo-toast-show');

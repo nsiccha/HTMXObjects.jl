@@ -1,17 +1,22 @@
 using TestItemRunner
 
-@testitem "serve(; parallel) picks the request threadpool and warns only when threads sit unused" tags=[:unit] begin
+@testitem "serve(; parallel) picks the request threadpool and warns when threads sit unused or one handles every request" tags=[:unit] begin
     pool(parallel, interactive, default, http) =
         HTMXObjects._request_threadpool(parallel, interactive, default, VersionNumber(http))
 
     # HTTP.jl 2 already runs each connection on `:interactive`: the default uses a
     # sized interactive pool, so it must not warn that the pool is unused. With a
     # second interactive thread it spawns each request too, which keeps the
-    # request off thread 1; with one or none there is nowhere else to go.
+    # request off thread 1; with one or none there is nowhere else to go, and
+    # thread 1 handles one request at a time.
     @test pool(false, 32, 32, "2.8.0") == (:interactive, nothing)
     @test pool(false, 2, 8, "2.8.0") == (:interactive, nothing)
-    @test pool(false, 1, 8, "2.8.0") == (nothing, nothing)
-    @test pool(false, 0, 1, "2.8.0") == (nothing, nothing)
+    p, w = pool(false, 1, 8, "2.8.0")
+    @test p === nothing
+    @test w !== nothing && occursin("one at a time", w) && occursin("julia -t 8,4", w)
+    p, w = pool(false, 0, 1, "2.8.0")
+    @test p === nothing
+    @test w !== nothing && occursin("one at a time", w) && occursin("julia -t 4,2", w)
 
     # Several threads but no interactive one: requests share thread 1, the I/O
     # loop's, with application code (snag cold-route-body-09f5f874).

@@ -17,10 +17,13 @@
         isdir(record_dir) && rm(record_dir; recursive=true)
         mkpath(record_dir)
         # Install recording closures once; restore live (non-recording)
-        # routes via the `finally` so subsequent live requests don't
-        # keep writing to disk.
+        # routes, with the app's own operation policy, via the `finally` so
+        # subsequent live requests don't keep writing to disk. A recording
+        # waits for every page, as `record!` does: with a deferring policy a
+        # slow page's file would hold its loading placeholder.
         app = app_type()
-        route!(app; record_dir, record_base)
+        live_policy = get(_operation_policies, app_type, OperationPolicy())
+        route!(app; record_dir, record_base, operation_policy=OperationPolicy(:blocking))
         try
             router = ROUTER
             for (p, phase) in zip(paths, phases)
@@ -30,7 +33,7 @@
                 end
             end
         finally
-            route!(app)
+            route!(app; operation_policy=live_policy)
         end
         n_html = n_js = n_json = n_other = 0
         for (_, _, files) in walkdir(record_dir)
