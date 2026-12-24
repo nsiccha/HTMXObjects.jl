@@ -17,8 +17,8 @@
 The words of a [`pdf_panel`](@ref): its accessible name and
 [`pdf_toggle`](@ref)'s text (`label`), the document chooser's name
 (`documents`) and, for a long list of documents, its search field (`search`,
-and `no_match` when no document matches), the page line (`page`, with
-`{page}` and `{pages}`), the bar's buttons (`previous_page`, `next_page`,
+and `no_match` when no document matches), the page line and each PDF page's
+accessible name (`page`, with `{page}` and `{pages}`), the bar's buttons (`previous_page`, `next_page`,
 `colours`, `colours_help`, `open_file`, `close`), the status line
 (`loading`, `failed`, `not_found` on a PDF's page, `not_in_document` in an
 HTML document, `empty`), and where the panel stands: the placement switch
@@ -31,7 +31,7 @@ struct PdfPanelTexts
     documents::String       # the document chooser's accessible name
     search::String          # a long chooser's search field
     no_match::String        # ... when no document matches the search
-    page::String            # the page line: "{page}" of "{pages}"
+    page::String            # the page line, and a page's accessible name: "{page}" of "{pages}"
     previous_page::String
     next_page::String
     colours::String         # the switch that colours every passage
@@ -246,6 +246,10 @@ script from the page ([`htmxo_utility_styles`](@ref),
   the panel was at in the file before. The moment another file is chosen or
   referenced, the pages, the page line and the place of the one shown go,
   and the panel says it is loading until the new file is shown.
+
+Each page of a PDF is an image to a screen reader, named by its place in the
+file in the panel's `page` text ("page 2 of 5"). The words on it are not read
+out: the link that opens the file itself leads to them.
 
 While the panel goes to a page, its pages (the element marked
 `data-htmxo-pdf-pages`) carry `aria-busy="true"`: a browser test waits for
@@ -959,6 +963,8 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   }
   function visible(el) { return el.getClientRects().length > 0; }
   function text(aside, name) { return aside.dataset['text' + name] || ''; }
+  // "page 2 of 5" in the panel's words: the page line, and each page's name.
+  function pageName(aside, n, count) { return text(aside, 'Page').replace('{page}', n).replace('{pages}', count); }
   function note(aside, words) { aside.querySelector('[data-htmxo-pdf-note]').textContent = words; }
   function failed(aside, error) { note(aside, text(aside, 'Failed') + ': ' + (error && error.message || error)); }
 
@@ -1610,12 +1616,14 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
       pages.forEach(function (page, i) {
         var viewport = page.getViewport({scale: width / page.getViewport({scale: 1}).width});
         var box = document.createElement('div'), layer = document.createElement('div');
+        // a canvas says nothing to a screen reader: it is an image of its page
+        var canvas = make('canvas', {role: 'img', 'aria-label': pageName(aside, i + 1, pages.length)});
         box.className = 'htmxo-pdf-page';
         box.dataset.htmxoPdfPage = String(i + 1);
         box.style.width = viewport.width + 'px';
         box.style.height = viewport.height + 'px';
         layer.className = 'htmxo-pdf-marks';
-        box.append(document.createElement('canvas'), layer);
+        box.append(canvas, layer);
         view.append(box);
         file.boxes.push({box: box, page: page, viewport: viewport, drawn: new Set()});
         file.observer.observe(box);
@@ -2022,8 +2030,7 @@ pdf_panel_script() = _dom_membership_script(replace(raw"""
   function info(aside) {
     var file = aside.htmxoPdfFile;
     if (!file || !file.boxes.length) return;
-    aside.querySelector('[data-htmxo-pdf-page-info]').textContent =
-      text(aside, 'Page').replace('{page}', current(aside)).replace('{pages}', file.boxes.length);
+    aside.querySelector('[data-htmxo-pdf-page-info]').textContent = pageName(aside, current(aside), file.boxes.length);
   }
   function wire(aside) {
     if (aside.htmxoPdfWired) return;
