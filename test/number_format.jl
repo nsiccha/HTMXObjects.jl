@@ -283,12 +283,15 @@ end
     # A custom cell renderer gets no value as it is.
     custom = html(render_table(t; cell=(v, c, i) -> v === missing ? "n/a" : string(v)))
     @test contains(custom, "<td>n/a</td>") && contains(custom, "<td>nothing</td>") && !contains(custom, "–")
-    # default_sort orders the empty rows as the browser does: in a column of
-    # one order an empty sort text comes first ascending (as any empty
-    # `number_cell` does), in a column of several orders last both ways.
+    # default_sort orders the empty rows as the browser does: last both ways,
+    # in a column of one order as in one of several.
     order(s) = [m[1] for m in eachmatch(r"<tr><th scope=\"row\">(\w)</th>", s)]
     sorted(dir) = html(render_table((n=["a", "b", "c", "d"], x=[2.0, missing, 1.0, nothing]); default_sort=(col="x", dir=dir)))
-    @test order(sorted(:asc)) == ["b", "d", "c", "a"] && order(sorted(:desc)) == ["a", "c", "b", "d"]
+    @test order(sorted(:asc)) == ["c", "a", "b", "d"] && order(sorted(:desc)) == ["a", "c", "b", "d"]
+    # A sort value of the cell's own still places it.
+    placed = html(sortable_table(["n", "x"], [h.tr(h.th(n; scope="row"), c) for (n, c) in
+        (("a", number_cell(2.0)), ("b", number_cell(missing; data_sort_value="0")), ("c", number_cell(missing)))]; default_sort=2))
+    @test order(placed) == ["b", "a", "c"]
     iv = (n=["a", "b", "c"], e=[IntervalEstimate(2.0, 1.0, 3.0), missing, IntervalEstimate(1.0, 0.5, 4.0)])
     ivsorted(key, dir) = html(render_table(iv; default_sort=(col="e", key=key, dir=dir)))
     @test order(ivsorted("Upper bound", :desc)) == ["c", "a", "b"] && order(ivsorted("Estimate", :asc)) == ["c", "a", "b"]

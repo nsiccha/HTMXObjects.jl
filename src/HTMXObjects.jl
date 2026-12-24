@@ -39,14 +39,14 @@ export safely, record_error, ERROR_DIR, CallerFault, ErrorTexts, error_texts, de
 export ErrorRecorder, record_error!
 export is_htmx, hx_target, hx_trigger, hx_current_url, hx_boosted, hx_prompt
 export hx_response, redirect_to, redirect_history_script
-export hx_link, htmx_or, modifier_click_script
-export wants_markdown, wants_errors, markdown_response, pdf_report, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
+export hx_link, htmx_or, modifier_click_script, copy_button, copy_script
+export wants_markdown, wants_errors, markdown_response, pdf_report, quarto_render, e, filter_errors, render_table, sortable_table, RelativeTo, sortable_table_js, sortable_table_styles, download_table_js, master_detail_table, master_detail_pair, master_detail_js, table_texts, TableTexts, format_number, date_cell, format_date, number_cell, IntervalEstimate, format_interval, interval_cell, CaptionSpec, ColumnSpec, sort_values, interval_sort_keys, interval_sort_values, ColumnIndex, ColumnSummary, summary_cell, render_caption, with_caption, caption_style
 export comparison_view, comparison_js, comparison_styles
 export html_only, markdown_only, HtmlOnly, MarkdownOnly, HTMLSnapshot, report_view
 export locale_texts, fill_text
 export CaptionTexts, caption_texts
 export numbered, contents, ref, numbering_texts, NumberingTexts
-export fmt_time, fmt_bytes, fmt_number, query_url, route_url, hidden_inputs, post_form, get_form, @query_url
+export fmt_time, fmt_bytes, fmt_number, script_json, query_url, route_url, hidden_inputs, post_form, get_form, @query_url
 export Long, option_wire_value, ainput, sinput, sinput_custom, soption, linput, rinput, ninput, cinput, tinput, radio_group, choice_list, choice_options, choice_list_script, loading_indicator_script, request_feedback, request_feedback_style, request_feedback_script, preload_runtime_js, show_when_script, tabset, tabset_styles, tabset_script, htmx_tabset, status_badge, nav_sidebar, app_layout, htmxo_breadcrumb, lazy, editor_form, editor_styles, GitRepo, EditorRoutes, htmxo_utility_styles, escape_html, html_escape, compose_box, compose_box_assets, compose_box_styles, compose_box_script, toast_styles, toast_script
 export live_thread, live_thread_page, live_thread_tail, live_thread_unchanged, live_thread_refresh, live_thread_assets, live_thread_styles, live_thread_script, live_thread_texts, LiveThreadTexts
 export pdf_panel, pdf_ref, pdf_toggle, pdf_beside, pdf_overlay, pdf_panel_texts, PdfPanelTexts, pdf_panel_assets, pdf_panel_styles, pdf_panel_script
@@ -66,7 +66,7 @@ export RuntimeRoutes, RuntimeTracker, RuntimeRequest, RuntimeJob, runtime_tracke
     configure_job_queue!, RequestTrace, request_traces, request_trace
 export poll_trigger, process_rss_bytes, system_load_panel,
     collect_and_measure!, last_memory_collection, memory_collect_panel
-export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, dispatch, dispatch_parent, route_handler!
+export reflect, select_routes, precompile_routes!, prewarm_routes!, prewarm_workload!, final_answer, dispatch, dispatch_parent, route_handler!
 export ServiceSlice, ServicePlan, ServiceRuntime, service_plan, service_owns, drain_service!
 export ServiceSettings, service_settings
 export service_peer, switch_service_peer!, drain_service_peer!
@@ -88,6 +88,7 @@ export Resource, ResourceItem, ResourcePolicy, resource_descriptor
 export Verb
 export ResourceEnvelope, CapabilityPolicy, Executor, ExecutionResult, execute, execution_availability
 export BoundedCommand, command_executor
+export BrowserChecks
 export ApplicationWorkload, application_workloads, run_workload
 export OperationContext, RootProvider, RootRetention, retained_roots, OperationPolicy, send_ahead
 export SSEStream, last_event_id, sse_region
@@ -2833,8 +2834,8 @@ Defaults:
   `_default_error_render`); defining it once on the root `@htmx struct` body
   propagates it to every route — including `@include`d upstream structs the app
   cannot edit. `__error_texts__` is the [`ErrorTexts`](@ref) the error articles
-  are written in (`nothing` = English); `__error_texts__ = error_texts(:de)` on
-  the root reaches every route the same way.
+  are written in (`nothing` = the page's language, `__lang__`, where the package
+  has it, else English); a value on the root reaches every route the same way.
 - `__route__ = ""` — defaults to empty; `_register_route_handler` sets it to
   the current request's path (query string stripped, **mount-prefix-aware**:
   the request `__prefix__` is prepended when a path-stripping proxy removed it,
@@ -4843,9 +4844,10 @@ still lists them does not ship them twice. A changed or attributed copy stays.
 `error_texts`, an [`ErrorTexts`](@ref) such as `error_texts(:de)`, is the
 language of the failed-request toasts ([`toast_script`](@ref)) and of the
 status line over a part that a running request will replace
-([`request_feedback_script`](@ref)); pass the root's `__error_texts__` from
-`__page__` so they match the error articles.
-`nothing` (the default) keeps them English.
+([`request_feedback_script`](@ref)). `nothing` (the default) writes them in the
+page's language, `lang` or the route's `__lang__`, German or else English. An
+app with words of its own passes the root's `__error_texts__` from `__page__`,
+so they match the error articles.
 `katex_version` is the KaTeX release that typesets Markdown math
 ([`render_markdown`](@ref) marks it, [`math_script`](@ref) renders it). The
 shell never loads KaTeX itself: it carries an inert template naming KaTeX's
@@ -5036,6 +5038,7 @@ function htmx(args...;
     declared = _page_meta()
     isnothing(lang) && (lang = declared.lang)
     isnothing(title) && (title = declared.title)
+    isnothing(error_texts) && (error_texts = _lang_entry(_LANG_ERROR_TEXTS, get(_lang_attrs(lang), :lang, nothing)))
     titles = _title_nodes(title)
     isempty(titles) || (any(_is_title_node, extra_head) && throw(ArgumentError(string(
         "htmx: the page has a title (", repr(title), ", from `title=` or a `__title__` ",
@@ -5095,6 +5098,8 @@ function htmx(args...;
         # Route-named success toasts and `window.htmxoToast`; inert
         # until a response or a script raises one.
         :toast_styles, :toast_script,
+        # `copy_button` and `window.htmxoCopy`; inert until a click.
+        :copy,
         # Comparison panes and master/detail rows share the lazy runtime.
         :comparison,
         # A refused stream hides its HTTP status: this probe lets an auth
@@ -5453,10 +5458,9 @@ text or stylesheet link as `theme` to style the whole page. For a light-only
 design, add `html_attrs=(; data_theme="light")`. Every other keyword (`extra_head`, `runtime`, `tables`,
 `error_texts`, `title`, the library versions, …) goes to [`htmx`](@ref):
 `pico_page(content; assets=:vendor, runtime=:linked)` is an offline page
-with a cacheable head, and `pico_page(content; lang="de",
-error_texts=__error_texts__)` a German one. Left out, `lang` and `title` come
-from the route's `__lang__` / `__title__` declarations, as for
-[`htmx`](@ref).
+with a cacheable head, and `pico_page(content; lang="de")` a German one. Left
+out, `lang` and `title` come from the route's `__lang__` / `__title__`
+declarations, as for [`htmx`](@ref).
 """
 function pico_page(content; brand=nothing, nav=(), nav_label=nothing, footer=nothing,
         skip_link=true, class="container", assets=:cdn, pico_version=_pico_page_version(assets),
@@ -6218,19 +6222,6 @@ _semantic_artifact_href(artifact::SemanticArtifact) =
 _semantic_artifact_format(artifact::SemanticArtifact) =
     uppercase(lstrip(last(splitext(artifact.name)), '.'))
 
-# A byte count written short, 1024 bytes to a KB, with one decimal below 10:
-# `512 B`, `820 KB`, `1.4 MB`.
-function _semantic_artifact_size_text(bytes::Int, texts::SemanticTexts)
-    bytes < 1024 && return string(bytes, " B")
-    value, unit = bytes / 1024, 1
-    while value >= 1024 && unit < length(_SEMANTIC_ARTIFACT_UNITS)
-        value, unit = value / 1024, unit + 1
-    end
-    digits = round(value; digits=1) < 10 ? 1 : 0
-    string(_format_fixed(value, digits, texts.decimal, ""), " ", _SEMANTIC_ARTIFACT_UNITS[unit])
-end
-const _SEMANTIC_ARTIFACT_UNITS = ("KB", "MB", "GB", "TB")
-
 # What every peer says about the file besides its label: its format and its
 # size. A name without an extension has no format to name; the text peers name
 # the MIME type instead (`mime`, already in their spelling), while HTML keeps it
@@ -6239,7 +6230,7 @@ function _semantic_artifact_facts(artifact::SemanticArtifact, mime)
     format = _semantic_artifact_format(artifact)
     facts = String[]
     isempty(format) ? isnothing(mime) || push!(facts, mime) : push!(facts, format)
-    isnothing(artifact.size) || push!(facts, _semantic_artifact_size_text(artifact.size, artifact.texts))
+    isnothing(artifact.size) || push!(facts, fmt_bytes(artifact.size; artifact.texts))
     facts
 end
 
@@ -8210,8 +8201,7 @@ _built(build::Function) = build()
 
 # The nav entries as list items, the link to the page being read marked.
 function _site_nav_items(nav)
-    meta = _page_meta()
-    current = _site_nav_current(nav, get(meta, :route, nothing), get(meta, :prefix, nothing))
+    current = _site_nav_current(nav)
     Any[_site_nav_item(entry, current) for entry in nav]
 end
 
@@ -8227,6 +8217,9 @@ _site_nav_item(entry, current) = entry
 # The path of the entry that names the page being read: of the entries whose
 # path is `route` or above it, the longest; the app's home (its mount prefix,
 # `/` without one) names only itself. `nothing` outside a request.
+_site_nav_current(nav) = let meta = _page_meta()
+    _site_nav_current(nav, get(meta, :route, nothing), get(meta, :prefix, nothing))
+end
 _site_nav_current(nav, ::Nothing, prefix) = nothing
 function _site_nav_current(nav, route::AbstractString, prefix)
     here = _site_nav_path(route)
@@ -8263,6 +8256,17 @@ end
 # `@queued` work; `pdf_report` and `to_markdown_string` set their own while
 # they render a value.
 const _AUDIENCE = ScopedValues.ScopedValue{Symbol}(:public)
+
+# What the ids of a static export's answer are made from (`_term_token`): its
+# address, and how many walks of the answer have taken one. An answer made
+# inside it, such as a `dispatch` in the route, counts on.
+struct _ExportIds
+    address::String
+    walks::Threads.Atomic{Int}
+end
+const _EXPORT_IDS = ScopedValues.ScopedValue{Union{Nothing,_ExportIds}}(nothing)
+_export_ids(req::HTTP.Request) = isnothing(static_export(req)) ? _EXPORT_IDS[] :
+    _ExportIds(String(req.target), Threads.Atomic{Int}(1))
 _ambient_audience() = _AUDIENCE[]
 _with_audience(f, audience::Symbol) = ScopedValues.with(f, _AUDIENCE => audience)
 
@@ -9977,6 +9981,12 @@ end
 _SiteLog() = _SiteLog(Tuple{String,String,Bool}[], Dict{String,Int}(), Tuple{String,String,Symbol}[],
                       String[], ReentrantLock())
 
+# The log of the page `export_site` is rendering, for code that no `_SiteMap`
+# reaches (`safely`), and a problem noted in it, which fails the page.
+const _SITE_LOG = ScopedValues.ScopedValue{Union{Nothing,_SiteLog}}(nothing)
+_site_problem!(::Nothing, text) = nothing
+_site_problem!(log::_SiteLog, text) = (lock(() -> push!(log.problems, text), log.lock); nothing)
+
 # The `url_map` of one dispatch in the crawl: `base` is the address being
 # rendered, against which a relative address resolves.
 struct _SiteMap
@@ -10266,7 +10276,9 @@ function _site_render(crawl::_SiteCrawl, e::_SiteEntry, run::_SiteRun)
         known = lock(() -> length(crawl.private), crawl.lock)
         log = _SiteLog()
         answer = try
-            _site_fetch(crawl, e, log, run.controls, run.parent, run.audience)
+            ScopedValues.with(_SITE_LOG => log) do
+                _site_fetch(crawl, e, log, run.controls, run.parent, run.audience)
+            end
         catch err
             err isa PrivateContentEscaped || rethrow()
             err
@@ -13659,7 +13671,7 @@ function _register_handler(method, path, handler; resume_only::Bool=false,
         # The whole answer renders for the request's audience (`private`), and
         # for a report when the request is one's (`page_report`).
         _with_report(_request_report(req)) do
-            ScopedValues.with(_AUDIENCE => export_audience(req)) do
+            ScopedValues.with(_AUDIENCE => export_audience(req), _EXPORT_IDS => _export_ids(req)) do
                 operation && !answered[] && _answers_first_elsewhere(req) ?
                     _answer_first(handler, req, answered) : handler(req)
             end
@@ -15568,6 +15580,17 @@ browser made for a link to an `#id` on it keeps the page as it is: both show
 the same content, so htmx restores nothing and the tabs their addresses name
 show. htmx restores an entry whose content the page no longer shows, as before.
 
+A script reaches an element the same way with `htmxoReveal`:
+
+    htmxoReveal(target, { open: true, scroll: true, address: false })
+
+`target` is an element, or a text naming one as the address's `#id` does: an id,
+or a table row by its item's key. The call opens the tabs, groups and details
+that hide it and, unless `open` is `false`, the detail of a table row it names;
+what is open stays open. It scrolls to the element unless `scroll` is `false`.
+With `address: true` a table row's own link goes into the page address, as when
+a reader opens the row. It returns the element, or `null` when the page has none.
+
 It scrolls after a fresh navigation and whenever the `#id` changes on the open
 page, as a fresh navigation would: a link followed on the page (one to the
 address the page already has too), a script setting `location.hash`, an address
@@ -15593,22 +15616,32 @@ url_anchor_script() = h.script(Raw(raw"""
   var hash = '', id = '', pending = false, reached = false, queued = false, first = true;
   // The element with that id, else a table row named by its item's key
   // (`#<key>`, `#row-<key>`) in whatever grouping its table shows.
-  function find() {
+  function named(id) {
     if (id === '') return null;
     return document.getElementById(id) ||
       (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
   }
+  function find() { return named(id); }
   // Open what holds the target: the tabs whose panels hide it
   // (`htmxoTabReveal`, `tabset_script`), the groups and details around it,
   // and a row's own detail. `landing` (the page lands on the target) opens
   // every tab on the way; a reload, Back or Forward keeps a tab its address
-  // names.
-  function open(target, landing) {
+  // names. `closed` leaves the row's own detail as it is.
+  function open(target, landing, closed) {
     var opened = typeof htmxoTabReveal === 'function' && htmxoTabReveal(target, landing);
     if (typeof htmxoMdReveal === 'function' && htmxoMdReveal(target)) opened = true;
-    if (typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
+    if (!closed && typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
+  window.htmxoReveal = function (target, options) {
+    var el = target instanceof Element ? target : named(String(target));
+    if (!el) return null;
+    options = options || {};
+    open(el, true, options.open === false);
+    if (options.address && typeof htmxoMdAddress === 'function' && el.localName === 'tr') htmxoMdAddress(el, true);
+    if (options.scroll !== false) el.scrollIntoView();
+    return el;
+  };
   var stop = function () { pending = false; };
   // The reader has taken over, or (a history entry of its own) the page shows
   // something else; a new `#id` is followed below.
@@ -16749,7 +16782,9 @@ and a `Label: value` line for each input; a checkbox's value in it is
 `shown_yes` or `shown_no`). Build one with
 [`error_texts`](@ref).
 
-Set it once on the root `@htmx` struct, `__error_texts__ = error_texts(:de)`:
+A page declared German (`__lang__ = "de"` on the root `@htmx` struct) has the
+German texts without more. For words of your own, or a language that is not the
+page's, set them once on the root, `__error_texts__ = error_texts(:de; …)`:
 `@htmx` threads `__error_texts__` down the `__parent__` chain like
 `__on_error__`, so every `@include`d struct, `safely` panel and polled
 operation of the app answers in it. Pass the same value to the page shell,
@@ -16969,7 +17004,7 @@ names and keeps the locale's others:
 
 ```julia
 @htmx struct App
-    __error_texts__ = error_texts(:de)   # inherited by every @include'd struct
+    __error_texts__ = error_texts(:de; dismiss="Schließen")   # inherited by every @include'd struct
     __page__(content) = pico_page(content; error_texts=__error_texts__)
     # ...
 end
@@ -16990,16 +17025,18 @@ function error_texts(locale::Symbol=:en; texts...)
     t
 end
 
-const _EN_ERROR_TEXTS = error_texts(:en)
+const _LANG_ERROR_TEXTS = map(error_texts, NamedTuple{keys(_ERROR_TEXT_LOCALES)}(keys(_ERROR_TEXT_LOCALES)))
+const _EN_ERROR_TEXTS = _LANG_ERROR_TEXTS.en
 
 # The texts an error answer for `obj` is written in: its `__error_texts__`,
-# which `@htmx` threads down the `__parent__` chain, or English for an object
-# without one (`safely(f)` with no `obj`, a plain struct) or set to `nothing`.
+# which `@htmx` threads down the `__parent__` chain, or the page's language for
+# an object without one (`safely(f)` with no `obj`, a plain struct) or set to
+# `nothing`.
 _error_texts(obj) = hasproperty(obj, :__error_texts__) ?
-    _error_texts_value(getproperty(obj, :__error_texts__)) : _EN_ERROR_TEXTS
-_error_texts(::Nothing) = _EN_ERROR_TEXTS
+    _error_texts_value(getproperty(obj, :__error_texts__)) : _error_texts(nothing)
+_error_texts(::Nothing) = _lang_entry(_LANG_ERROR_TEXTS, page_lang())
 _error_texts_value(texts::ErrorTexts) = texts
-_error_texts_value(::Nothing) = _EN_ERROR_TEXTS
+_error_texts_value(::Nothing) = _error_texts(nothing)
 _error_texts_value(texts) = throw(ArgumentError(string(
     "__error_texts__ must be an ErrorTexts, e.g. error_texts(:de); got ", repr(texts))))
 
@@ -17260,11 +17297,11 @@ it is not itself an article or a route response.
 default_error() = _DefaultError()
 
 """
-    _default_error_render(uid, path, texts=_EN_ERROR_TEXTS)
+    _default_error_render(uid, path, texts)
 
 Default rendering for a caught error — a small article pointing at the recorded
-error id, in `texts` (an [`ErrorTexts`](@ref); the app sets it once as
-`__error_texts__ = error_texts(:de)` on its root struct). Override by defining
+error id, in `texts` (an [`ErrorTexts`](@ref): the root struct's
+`__error_texts__`, else the page's language). Override by defining
 `__error__` on the route's enclosing struct (or, to disable catching entirely,
 set `__error__ = rethrow`); a hook that takes two arguments,
 `__error__(err, uid)`, also receives the recorded error id.
@@ -17289,7 +17326,7 @@ With `cause`, the exception of an app that shows its errors' causes
 (`__show_error_cause__ = true`), the article also shows it and its log entry
 (`_error_cause_parts`).
 """
-function _default_error_render(uid, path, texts::ErrorTexts=_EN_ERROR_TEXTS; cause=nothing)
+function _default_error_render(uid, path, texts::ErrorTexts=_error_texts(nothing); cause=nothing)
     line = _revise_module() !== nothing ?
         h.p("HTMXObjects caught an error: ", h.code(path)) :
         _error_id_line(texts.server_fault, uid)
@@ -17549,6 +17586,9 @@ whole page.
 
 If `obj` defines `__error__`, that hook is used. If it returns [`default_error()`](@ref),
 or no hook is defined, the default article with the recorded uid is returned.
+
+[`export_site`](@ref) does not write a page with a failed section: it lists the
+page and the error among the failed addresses.
 """
 function safely(f; obj=nothing, req=nothing)
     try
@@ -17556,6 +17596,8 @@ function safely(f; obj=nothing, req=nothing)
     catch err
         bt = catch_backtrace()
         uid, path = _record_error(err, bt, req)
+        _site_problem!(_SITE_LOG[], string("a section in `safely` failed: error ", uid, " (",
+            first(eachsplit(sprint(showerror, unwrap_error(err)), '\n')), ")"))
         return _invoke_error_handler(obj, err, uid, path)
     end
 end
@@ -22912,6 +22954,70 @@ function _prewarm_resolve(url::AbstractString, next::AbstractString)
     (origin === nothing ? "" : origin.match) * next
 end
 
+"""
+    final_answer(ask, target; headers=[], wall_seconds=600, pause=0.25)
+    final_answer(url; headers=[], wall_seconds=600, pause=0.25)
+
+Read a page or fragment the way a browser ends up showing it, for a test or a
+script that talks to a running app.
+
+A route that takes longer than its grace period answers first with a page whose
+content is still loading, or with a progress poller. `final_answer` follows
+either until the operation ends, and joins that one operation: it never runs the
+route again.
+
+    page = final_answer("http://127.0.0.1:8080/results")
+    page.final_status in (200, 286) && contains(page.body, "Scores")
+
+`ask(target, headers)` makes one GET request and returns its `HTTP.Response`,
+for an app reached another way: `(target, headers) -> dispatch(:GET, target;
+headers)`, or a request with credentials. `headers` go with every request; add
+`"HX-Request" => "true"` to read a fragment instead of a page.
+
+The result has `body` (with the final answer in the place of the loading
+content), `answer` (the last response's own body), `status` (of the first
+response), `final_status` (of the last: 286 when a followed operation ended),
+`error_id` (of a failed route, `""` when none), `requests` (how many were made)
+and `response` (the last one). An operation still running after `wall_seconds`
+is an error. A `?plain` read is never deferred, and `dispatch(…;
+operation_policy=:blocking)` waits by itself: neither needs this function.
+"""
+function final_answer(ask, target::AbstractString; headers=Pair{String,String}[],
+                      wall_seconds::Real=600, pause::Real=0.25)
+    response = ask(String(target), _final_answer_headers(headers))
+    page = answer = String(_message_body_bytes(response))
+    slot, status, requests, started = match(_OPERATION_PAGE_LOAD, page), Int(response.status), 1, time()
+    next = isnothing(slot) ? _final_answer_poll(response, answer) :
+        replace(match(r"\bhx-get=\"([^\"]+)\"", slot.match)[1], "&amp;" => "&")
+    while !isnothing(next)
+        time() - started < wall_seconds || error("final_answer: $target was still running after " *
+            "$(round(Int, time() - started)) s ($requests requests)")
+        requests > 1 && sleep(pause)
+        response = ask(next, ["HX-Request" => "true"; _final_answer_headers(headers)])
+        answer = String(_message_body_bytes(response))
+        requests += 1
+        next = _final_answer_poll(response, answer)
+    end
+    body = isnothing(slot) ? answer : string(SubString(page, 1, prevind(page, slot.offset)), answer,
+        SubString(page, slot.offset + ncodeunits(slot.match)))
+    (; body, answer, status, final_status=Int(response.status), requests,
+       error_id=HTTP.header(response, "X-HTMXO-Error-Id", ""), response)
+end
+final_answer(url::AbstractString; kwargs...) = final_answer(url; kwargs...) do target, headers
+    HTTP.request("GET", _prewarm_resolve(url, target), headers; status_exception=false, retry=false)
+end
+
+# The loading content of a page whose route is still running
+# (`_operation_page_load`), and the address a running poller asks next. A 286
+# ends an operation, whatever pollers of its own the answer holds.
+const _OPERATION_PAGE_LOAD = r"<div\b[^>]*\bdata-htmxo-operation-load\b[^>]*>\s*</div>"
+function _final_answer_poll(response, body)
+    next = response.status == 200 ? _prewarm_next(body) : nothing
+    isnothing(next) || !occursin("__htmxo_poll=1", next) ? nothing : next
+end
+_final_answer_headers(headers) =
+    any(h -> lowercase(first(h)) == "accept", headers) ? collect(headers) : ["Accept" => "text/html"; collect(headers)]
+
 # Drive one route through `transport` the way a browser does when the answer
 # is deferred: request it, then follow the page-load placeholder and the live
 # poller until the final answer. The prewarm token makes a server in this
@@ -25079,6 +25185,59 @@ _pdf_report_archival_hint(archival, log) =
 # it created it; one render per process at a time keeps that safe.
 const _PDF_REPORT_LOCK = ReentrantLock()
 
+# One `quarto render`: Quarto starts Deno, which starts Typst, Pandoc or TeX, so
+# it leads a process group that the time limit ends as a whole. `failure` says
+# what went wrong, or is empty; `log` is what the programs wrote, without colors.
+const _QUARTO_WALL_SECONDS = 600
+function _quarto_run(exe, source, options; dir, wall_seconds)
+    limit = 2^24
+    command = BoundedCommand(Cmd(`$exe render $source $options`; dir, detach=true), UInt8[]; response_bytes=limit)
+    result = execute(command_executor(), command; capability=CapabilityPolicy(Returns(true)), context=nothing,
+        envelope=ResourceEnvelope(; wall_seconds, stdout_bytes=limit, stderr_bytes=limit))
+    written = isnothing(result.value) ? result.stdout : String(copy(result.value))
+    failure = result.status === :ok ? "" :
+        result.status === :timeout ? "stopped, since it had not ended after $wall_seconds s" :
+        isnothing(result.exit_code) ? "ended by signal $(result.signal)" : "exit code $(result.exit_code)"
+    (; failure, log=replace(result.stderr * written, r"\e\[[0-9;]*m" => ""))
+end
+function _quarto_program(quarto, needed, caller)
+    exe = Sys.which(quarto)
+    isnothing(exe) && error("$caller: Quarto not found (`quarto=$(repr(quarto))`); $needed or pass its path as `quarto=`")
+    exe
+end
+
+"""
+    quarto_render(source, output; options=``, dir=dirname(abspath(source)), wall_seconds=600, quarto="quarto")
+
+Run `quarto render` on the file `source` and return what Quarto wrote to its log.
+
+    quarto_render("letter/letter.qmd", "letter/letter.pdf"; options=`--to pdf`)
+
+`output` is the file the render must leave: Quarto writes `name.pdf` beside
+`name.qmd`, or into `--output-dir` when `options` has one. `options` are the
+arguments after the source, `dir` is the folder Quarto runs in.
+
+An error that carries Quarto's log is thrown when Quarto is not found, fails,
+leaves no `output`, or runs longer than `wall_seconds` (`nothing` for no limit).
+Then Quarto is stopped with the programs it started (TeX, Typst, Pandoc), so a
+TeX run that waits forever does not block the next render. Renders in one folder
+share Quarto's cache and intermediate files: put a lock of your own around calls
+that can overlap there.
+
+For a report from an app's page or Markdown, use [`pdf_report`](@ref).
+"""
+function quarto_render(source::AbstractString, output::AbstractString; options::Cmd=``,
+                       dir::AbstractString=dirname(abspath(source)),
+                       wall_seconds::Union{Nothing,Real}=_QUARTO_WALL_SECONDS, quarto::AbstractString="quarto")
+    isfile(source) || throw(ArgumentError("quarto_render: no file $(repr(source))"))
+    isdir(dir) || throw(ArgumentError("quarto_render: `dir` is not a directory: $(repr(dir))"))
+    exe = _quarto_program(quarto, "install it", "quarto_render")
+    (; failure, log) = _quarto_run(exe, abspath(source), options; dir, wall_seconds)
+    isempty(failure) || error("quarto_render: Quarto could not render $(repr(source)) ($failure):\n$log")
+    isfile(output) || error("quarto_render: Quarto rendered $(repr(source)) but left no file $(repr(output)):\n$log")
+    log
+end
+
 _yaml_string(s) = "\"" * escape_string(s, '"') * "\""
 
 # Regions that use US Letter (Unicode CLDR supplementalData `paperSize`); every
@@ -25200,7 +25359,7 @@ end
 
 Which lines of `markdown` are fenced code, the lines of the fences included: one
 element for each line of `split(markdown, '\\n')`. Use it to change or search a
-document's text and leave its code as written:
+document's text and leave its code as written.
 
 ```julia
 lines = split(markdown, '\\n')
@@ -25456,7 +25615,8 @@ a YAML metadata block in the Markdown, a missing `resources` directory, an
 `audience` other than `:public` and `:private` or an `archival` that is no level
 above, all before running Quarto, a `url_map` answer that is neither an absolute URL nor
 `nothing` before rendering, and an error carrying Quarto's output when
-Quarto is not found, fails (for example `PDF/UA-1 error: missing alt text` with
+Quarto is not found, takes longer than `wall_seconds` (600 unless given; `nothing` for
+no limit) and is stopped, fails (for example `PDF/UA-1 error: missing alt text` with
 the offending source line, or a rule of PDF/A alone with what to do about it), or
 writes a PDF that does not declare PDF/UA-1 and the `archival` level. The
 temporary `.qmd`, Quarto's intermediate files and its `.quarto` cache are removed
@@ -25537,7 +25697,8 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
                     base_url::Union{Nothing,AbstractString}=nothing, url_map=nothing,
                     resources::AbstractString=dirname(abspath(pdf_path)),
                     quarto::AbstractString="quarto", audience=:public,
-                    glossary=_page_glossary(), archival=_PDF_REPORT_ARCHIVAL_DEFAULT)
+                    glossary=_page_glossary(), archival=_PDF_REPORT_ARCHIVAL_DEFAULT,
+                    wall_seconds::Union{Nothing,Real}=_QUARTO_WALL_SECONDS)
     archival = _pdf_report_archival(archival)
     _check_audience(audience, "pdf_report") === :public && _check_public(markdown, "the report's Markdown")
     markdown = _with_report(true) do
@@ -25551,9 +25712,7 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
     document = _pdf_report_qmd(markdown; title, lang, metadata, base_url, archival)
     isdir(resources) ||
         throw(ArgumentError("pdf_report: `resources` is not a directory: $(repr(resources))"))
-    exe = Sys.which(quarto)
-    isnothing(exe) && error("pdf_report: Quarto not found (`quarto=$(repr(quarto))`); " *
-        "install a Quarto whose Typst supports PDF/UA-1 (verified: 1.10.18) or pass its path as `quarto=`")
+    exe = _quarto_program(quarto, "install one whose Typst supports PDF/UA-1 (verified: 1.10.18)", "pdf_report")
     urls = _pdf_report_urls(url_map, exe, document)
     isnothing(urls) || (document = _pdf_report_qmd(markdown; title, lang, metadata, base_url, urls, archival))
     lock(_PDF_REPORT_LOCK) do
@@ -25563,12 +25722,9 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
         qmd, pdf = base * ".qmd", base * ".pdf"
         try
             write(qmd, document)
-            output = IOBuffer()
-            proc = run(pipeline(ignorestatus(Cmd(`$exe render $(basename(qmd)) --to typst`; dir=resources));
-                                stdout=output, stderr=output))
-            log = replace(String(take!(output)), r"\e\[[0-9;]*m" => "")
-            success(proc) && isfile(pdf) ||
-                error("pdf_report: Quarto could not render the report (exit code $(_process_exit_code(proc)))" *
+            (; failure, log) = _quarto_run(exe, basename(qmd), `--to typst`; dir=resources, wall_seconds)
+            isempty(failure) && isfile(pdf) ||
+                error("pdf_report: Quarto could not render the report ($(isempty(failure) ? "it wrote no PDF" : failure))" *
                       _pdf_report_archival_hint(archival, log) * ":\n$log")
             bytes = read(pdf, String)
             occursin(_PDFUA1_MARKER, bytes) || error(
@@ -26159,10 +26315,10 @@ reader compares stays in full unless it says `compact = true`.
 
 # Days: `date`
 
-`date = :long`, `:short` or `:month` writes each value of the column as a
-day, as [`format_date`](@ref) writes it in the table's `texts`: `16 November
-2019`, `16 Nov 2019` or `Nov 2019` (`16. Nov. 2019` with `texts =
-table_texts(:de)`). A value is a `Dates.Date`, or a number of milliseconds
+`date = :long`, `:short`, `:month` or `:numeric` writes each value of the column
+as a day, as [`format_date`](@ref) writes it in the table's `texts`: `16
+November 2019`, `16 Nov 2019`, `Nov 2019` or `2019-11-16` (`16. Nov. 2019` and
+`16.11.2019` with `texts = table_texts(:de)`). A value is a `Dates.Date`, or a number of milliseconds
 since 1 January 1970, UTC, as JavaScript dates and a plot's temporal axis
 count them (AlgebraOfVega's `type = "temporal"`): its day is the UTC
 calendar day of that instant, so one output of a browser module can draw a
@@ -26203,8 +26359,8 @@ every value; `labels` takes no `date`. A single value is `bound(x; labels)`
 
 The tables whose cells you build ([`sortable_table`](@ref),
 [`master_detail_table`](@ref)) refuse these keywords: write those cells with
-`number_cell(x; digits, sigdigits, percent)`, with `format_date` and a
-`data_sort_value`, or with the label and a `data_sort_value`.
+`number_cell(x; digits, sigdigits, percent)`, with [`date_cell`](@ref)`(d; style)`,
+or with the label and a `data_sort_value`.
 """
 struct ColumnSpec
     label::String
@@ -26223,8 +26379,8 @@ struct ColumnSpec
     # `true`: its numbers in the unit of their size (`format_number(x; compact)`);
     # `false`: an interval column in full too; `nothing`: each value's default.
     compact::Union{Nothing,Bool}
-    # `:long`, `:short` or `:month`: `render_table` writes the column's values
-    # as days (`format_date`); `nothing` for none.
+    # One of `_DATE_STYLES`: `render_table` writes the column's values as days
+    # (`format_date`); `nothing` for none.
     date::Union{Nothing,Symbol}
     # The texts `render_table` writes for the column's values
     # (`ColumnSpec(…; labels)`); `nothing` for none.
@@ -26248,11 +26404,12 @@ end
 
 # How a column's or a bound value's days are written: one of `format_date`'s
 # styles, and never as numbers too.
-const _DATE_STYLES = (:long, :short, :month)
+const _DATE_STYLES = (:long, :short, :month, :numeric)
+const _DATE_STYLE_LIST = join(repr.(_DATE_STYLES), ", ", " or ")
 function _date_style(date, what, digits=nothing, sigdigits=nothing, percent=false)
     isnothing(date) && return nothing
-    date in _DATE_STYLES || throw(ArgumentError(string(what, ": `date` is :long, :short or :month ",
-        "(the styles of format_date); got ", repr(date))))
+    date in _DATE_STYLES || throw(ArgumentError(string(what, ": `date` is ", _DATE_STYLE_LIST,
+        " (the styles of format_date); got ", repr(date))))
     digits === sigdigits === nothing && !percent || throw(ArgumentError(string(what, ": `date = ", repr(date),
         "` writes days, so it takes no `digits`, `sigdigits` or `percent`")))
     date
@@ -26978,8 +27135,10 @@ function htmxoSortOrder(col, th, asc) {
         if (!keyed.has(row)) {
             const cell = htmxoCellAt(row, col);
             if (keys) keyed.set(row, htmxoSortValue(cell, key, keys.length, sortKey));
-            // A compared cell without a ratio (`RelativeTo`) sorts last.
-            else if ('htmxoMissing' in cell.dataset) keyed.set(row, {missing: true});
+            // No value sorts last in both directions: a compared cell
+            // without a ratio (`RelativeTo`), and a number cell of `missing`,
+            // whose CSV number is empty.
+            else if ('htmxoMissing' in cell.dataset || (cell.dataset.sortValue === undefined && cell.dataset.htmxoNumber === '')) keyed.set(row, {missing: true});
             else {
                 const text = sortKey(cell);
                 const explicit = cell.dataset.sortValue ?? cell.dataset.htmxoNumber;
@@ -28928,7 +29087,7 @@ function htmxoRelativeCurrent(cell) {
 function htmxoRelativeValue(cell) {
     if (!cell || 'htmxoSortKeys' in cell.dataset || 'htmxoInterval' in cell.dataset) return undefined;
     const s = htmxoRelativeCurrent(cell) ? cell.dataset.htmxoAbsoluteNumber : cell.dataset.htmxoNumber;
-    return s === undefined ? undefined : Number(s);
+    return s === undefined ? undefined : s === '' ? NaN : Number(s);
 }
 function htmxoRelativePair(a, b) {
     if ('htmxoIncomparable' in a.dataset || 'htmxoIncomparable' in b.dataset) return false;
@@ -30917,9 +31076,10 @@ the text of an estimate with its interval ([`format_interval`](@ref):
 in when a leaf gives its value as bounds ([`ColumnSummary`](@ref): `range`,
 `9–100`, and `range_signed` for a negative end, `-8 to -2`), and the words of
 the dates [`format_date`](@ref) writes (`months` and `months_short`, twelve
-names each, January first, and the layouts `date_long`, `date_short` and
-`date_month`: `1 October 2015`, `1 Oct 2015`, `Oct 2015`, German
-`1. Oktober 2015`, `1. Okt. 2015`, `Okt. 2015`). Build one with
+names each, January first, and the layouts `date_long`, `date_short`,
+`date_month` and `date_numeric`: `1 October 2015`, `1 Oct 2015`, `Oct 2015`,
+`2015-10-01`, German `1. Oktober 2015`, `1. Okt. 2015`, `Okt. 2015`,
+`01.10.2015`). Build one with
 [`table_texts`](@ref) and pass it as `texts=` to [`sortable_table`](@ref),
 [`render_table`](@ref), [`master_detail_table`](@ref) or
 [`master_detail_pair`](@ref).
@@ -30938,9 +31098,9 @@ texts take `{name}` (the grouping), `group_level` also `{level}`;
 column's name) and `{reference}` (the column it is divided by);
 `sort_ascending` and `sort_descending` take `{name}` (the sort key); `interval` and `interval_signed` take
 `{estimate}`, `{lower}` and `{upper}`; `range` and `range_signed` take
-`{lower}` and `{upper}`; `date_long`, `date_short` and `date_month` take
-`{day}`, `{month}` (from `months`), `{month_short}` (from `months_short`) and
-`{year}`, so `table_texts(; date_long = "{month} {day}, {year}")` writes
+`{lower}` and `{upper}`; the four date layouts take `{day}`, `{month}` (from
+`months`), `{month_short}` (from `months_short`), `{year}`, and `{dd}` and
+`{mm}`, the day and the month in two digits, so `table_texts(; date_long = "{month} {day}, {year}")` writes
 American English. A number in a text is written with
 `thousands`, like a group row's own count: `"1.672 von 1.672 Messstellen"`
 under `table_texts(:de)`, `"1,672 of 1,672 rows match"` under `table_texts(:en)`.
@@ -31014,6 +31174,7 @@ struct TableTexts
     date_long::String           # `format_date(d; style=:long)`: 1 October 2015
     date_short::String          #   `style=:short`: 1 Oct 2015
     date_month::String          #   `style=:month`: Oct 2015
+    date_numeric::String        #   `style=:numeric`: 2015-10-01
 end
 
 # The texts only `format_date` reads. They stay out of the texts a table
@@ -31021,7 +31182,7 @@ end
 # without days is the same with them or without; a bound mark or a bound
 # table column that writes days in the browser carries the words of its
 # style itself (`_date_words`).
-const _TABLE_DATE_TEXTS = (:months, :months_short, :date_long, :date_short, :date_month)
+const _TABLE_DATE_TEXTS = (:months, :months_short, :date_long, :date_short, :date_month, :date_numeric)
 # The words `htmxoDateText` writes a day of `style` with: its layout, and the
 # month names the layout names.
 function _date_words(texts::TableTexts, style::Symbol)
@@ -31033,8 +31194,9 @@ function _date_words(texts::TableTexts, style::Symbol)
 end
 
 # What a date layout may name: the day of the month and the year (digits
-# alone, without a thousands mark), the month's name and its abbreviation.
-const _DATE_PLACEHOLDERS = (:day, :month, :month_short, :year)
+# alone, without a thousands mark), the month's name and its abbreviation, and
+# the day and the month in two digits.
+const _DATE_PLACEHOLDERS = (:day, :month, :month_short, :year, :dd, :mm)
 
 const _TABLE_TEXT_PLACEHOLDERS = (
     count = (:shown, :total), count_collapsed = (:count,), toggle_children_of = (:name,),
@@ -31050,6 +31212,7 @@ const _TABLE_TEXT_PLACEHOLDERS = (
     compact_thousand = (:number,), compact_million = (:number,), compact_billion = (:number,),
     compact_trillion = (:number,),
     date_long = _DATE_PLACEHOLDERS, date_short = _DATE_PLACEHOLDERS, date_month = _DATE_PLACEHOLDERS,
+    date_numeric = _DATE_PLACEHOLDERS,
 )
 
 const _TABLE_TEXT_LOCALES = (
@@ -31122,6 +31285,7 @@ const _TABLE_TEXT_LOCALES = (
         date_long = "{day} {month} {year}",
         date_short = "{day} {month_short} {year}",
         date_month = "{month_short} {year}",
+        date_numeric = "{year}-{mm}-{dd}",
     ),
     de = (
         search = "Suche",
@@ -31195,6 +31359,7 @@ const _TABLE_TEXT_LOCALES = (
         date_long = "{day}. {month} {year}",
         date_short = "{day}. {month_short} {year}",
         date_month = "{month_short} {year}",
+        date_numeric = "{dd}.{mm}.{year}",
     ),
 )
 
@@ -31606,12 +31771,12 @@ _render_value(table, value) = value
 # its milliseconds since 1970), with the ISO day for the ⬇ CSV; no day is the
 # empty cell `–`, as a number column writes `missing`. The browser runtime's
 # `boundCell` writes the same cells.
-function _date_cell(value, texts, style, empty_align)
-    day = _date_day(value)
-    isnothing(day) && return isnothing(empty_align) ? number_cell(nothing; texts) :
-        number_cell(nothing; texts, data_htmxo_align=empty_align)
-    h.td(; data_sort_value=_date_sort_key(value), data_htmxo_number=string(day))(
-        _format_date(day, texts, _date_layout(texts, style)))
+function _date_cell(value, texts, style, empty_align; attrs...)
+    layout, day = _date_layout(texts, style), _date_day(value)
+    isnothing(day) && return isnothing(empty_align) ? number_cell(nothing; texts, attrs...) :
+        number_cell(nothing; texts, data_htmxo_align=empty_align, attrs...)
+    h.td(; data_sort_value=_date_sort_key(value), data_htmxo_number=string(day), attrs...)(
+        _format_date(day, texts, layout))
 end
 _date_sort_key(x::Real) = _number_key(_number_value(x))
 _date_sort_key(d::Dates.Date) = string(Dates.value(Dates.DateTime(d)) - Dates.UNIXEPOCH)
@@ -31789,9 +31954,10 @@ function _RowSortKey(row, col::Int, key::Int, nkeys::Int)
     cell = _cell_in_column(_row_cells(row), col)
     has_cell = !isnothing(cell)
     if nkeys == 0
-        # A compared cell without a ratio (`RelativeTo`) has no value: it
-        # sorts last in either direction (`text === nothing`).
-        has_cell && !isnothing(_node_attr(cell, "data-htmxo-missing")) &&
+        # A compared cell without a ratio (`RelativeTo`) and a number cell of
+        # `missing` have no value: they sort last in either direction
+        # (`text === nothing`).
+        has_cell && _cell_without_value(cell) &&
             return _RowSortKey(_row_pinned(row), true, nothing, NaN, false, nothing, nothing, nothing)
         text = has_cell ? _cell_sort_text(cell) : ""
         _RowSortKey(_row_pinned(row), has_cell, text, _js_parse_float(text), _cell_sort_numeric(cell, text), text, nothing, nothing)
@@ -31801,6 +31967,8 @@ function _RowSortKey(row, col::Int, key::Int, nkeys::Int)
         _RowSortKey(_row_pinned(row), has_cell, value, NaN, false, text, nothing, nothing)
     end
 end
+_cell_without_value(cell) = !isnothing(_node_attr(cell, "data-htmxo-missing")) ||
+    isnothing(_node_attr(cell, "data-sort-value")) && _node_attr(cell, "data-htmxo-number") == ""
 # A row compares by text unless its value is a number on both sides.
 _compares_text(k::_RowSortKey, nkeys::Int) = k.has_cell && (nkeys == 0 ? isnan(k.number) : k.value isa String)
 _collated(k::_RowSortKey) = isnothing(k.text) ? k :
@@ -31814,8 +31982,7 @@ _numbers_tie(ks) = !allunique(k.number + 0.0 for k in ks if !k.numeric && !isnan
 # `sortTable`'s comparison of two rows, `asc` or not, as -1, 0 or 1: pinned
 # rows first; with one order, numbers by value when both texts start with
 # one; at the same number, numeric keys tie and precede text, two texts use
-# natural collation; a missing value (several orders, or a compared cell
-# without a ratio) last in either direction.
+# natural collation; a missing value last in either direction.
 function _compare_rows(a::_RowSortKey, b::_RowSortKey, asc::Bool, nkeys::Int)
     pin = Int(b.pinned) - Int(a.pinned)
     pin == 0 || return pin
@@ -33866,9 +34033,10 @@ function htmxoDateKey(ms) {
 function htmxoDateText(ms, d) {
     const t = htmxoDay(ms);
     if (!t) return '–';
-    const m = t.getUTCMonth();
-    return d.layout.replace(/[{](day|month_short|month|year)[}]/g, (x, k) =>
-        k === 'day' ? String(t.getUTCDate()) : k === 'year' ? String(t.getUTCFullYear()) :
+    const m = t.getUTCMonth(), day = String(t.getUTCDate());
+    return d.layout.replace(/[{](day|month_short|month|year|dd|mm)[}]/g, (x, k) =>
+        k === 'day' ? day : k === 'year' ? String(t.getUTCFullYear()) :
+        k === 'dd' ? day.padStart(2, '0') : k === 'mm' ? String(m + 1).padStart(2, '0') :
         k === 'month' ? d.months[m] : d.months_short[m]);
 }
 """
@@ -35794,7 +35962,7 @@ h.tr(h.td(p.name), number_cell(p.mean; uncertainty=p.sd), number_cell(p.sd; unce
 ```
 
 `missing` and `nothing` show `–` or the supplied content, with no sort value
-and an empty CSV field. Pass `missing` for nonfinite values you want to
+and an empty CSV field: they sort after the numbers in both directions. Pass `missing` for nonfinite values you want to
 treat as absent, or `Int(flag)` for a boolean that represents 0 or 1.
 `attrs` are further attributes of the `<td>`. An explicit `data_sort_value`
 overrides the sort key independently of the CSV value.
@@ -35827,7 +35995,7 @@ _number_value(x) = throw(ArgumentError(string(
 """
     format_date(d; texts=table_texts(), style=:long) -> String
 
-Write a date in the language of a table's texts, with its month names.
+Write a date in the language of a table's texts, with month names or in digits.
 
 Write the day `d` (a `Dates.Date`) with the month names and date layouts of
 `texts` (a [`TableTexts`](@ref)), the date counterpart of
@@ -35838,13 +36006,15 @@ Write the day `d` (a `Dates.Date`) with the month names and date layouts of
 | `:long` (the default) | `1 October 2015` | `1. Oktober 2015` |
 | `:short` | `1 Oct 2015` | `1. Okt. 2015` |
 | `:month` | `Oct 2015` | `Okt. 2015` |
+| `:numeric` | `2015-10-01` | `01.10.2015` |
 
 The names are those browsers write (Unicode CLDR): German abbreviates
 `Jan.`, `Feb.`, `März`, `Apr.`, `Mai`, `Juni`, `Juli`, `Aug.`, `Sept.`,
 `Okt.`, `Nov.`, `Dez.`; English writes `Jan` to `Dec` with `Sep`. English puts
 the day first. Each style's layout is a text of `texts` with the placeholders
-`{day}`, `{month}`, `{month_short}` and `{year}`, and the names are its
-`months` and `months_short`, so an app changes them by keyword:
+`{day}`, `{month}`, `{month_short}`, `{year}`, and `{dd}` and `{mm}` (two
+digits), and the names are its `months` and `months_short`, so an app changes
+them by keyword:
 
 ```julia
 format_date(Date(2015, 10, 1); texts = table_texts(; date_long = "{month} {day}, {year}"))  # "October 1, 2015"
@@ -35856,7 +36026,7 @@ format_date(Date(2015, 10, 1); texts = table_texts(:de; date_month = "{month} {y
 `Date(x)` to write its day.
 
 A table column writes its days this way with `ColumnSpec(label; date = style)`,
-and a value a page computes in the browser with `bound(x; date = style)`;
+a cell you build with [`date_cell`](@ref), and a value a page computes in the browser with `bound(x; date = style)`;
 both also take a number of milliseconds since 1970, UTC, and the browser
 writes the same text.
 """
@@ -35865,14 +36035,33 @@ format_date(d; texts::TableTexts=_EN_TABLE_TEXTS, style::Symbol=:long) =
 
 _date_layout(texts::TableTexts, style::Symbol) =
     style === :long ? texts.date_long : style === :short ? texts.date_short :
-    style === :month ? texts.date_month : throw(ArgumentError(string(
-        "format_date: unknown style ", repr(style), "; styles are :long, :short, :month")))
+    style === :month ? texts.date_month : style === :numeric ? texts.date_numeric :
+    throw(ArgumentError(string("format_date: unknown style ", repr(style), "; styles are ", _DATE_STYLE_LIST)))
+
+"""
+    date_cell(d; texts=table_texts(), style=:long, attrs...)
+
+A table cell with the day `d` that sorts by date, whatever the day looks like.
+
+    date_cell(Date(2024, 10, 2); texts=table_texts(:de), style=:numeric)   # 02.10.2024
+
+`style` and `texts` are [`format_date`](@ref)'s. A cell that holds only the
+text sorts by the number it starts with, so `02.10.2024` would come before
+`15.03.2024`. `d` is a `Date` or a number of milliseconds since 1970, UTC;
+`missing`, `nothing` and `NaN` give an empty cell, as in [`number_cell`](@ref).
+The ⬇ CSV writes the day as `2024-10-02`. Use it in the tables whose cells you
+build ([`sortable_table`](@ref), [`master_detail_table`](@ref)); a
+[`render_table`](@ref) column takes `ColumnSpec(label; date = style)`.
+"""
+date_cell(d; texts::TableTexts=_EN_TABLE_TEXTS, style::Symbol=:long, attrs...) =
+    _date_cell(d, texts, style, nothing; attrs...)
 
 _format_date(::Union{Nothing,Missing}, texts, layout) = "–"
 function _format_date(d::Dates.Date, texts, layout)
     m = Dates.month(d)
     _fill_text(layout; day=string(Dates.day(d)), month=texts.months[m],
-        month_short=texts.months_short[m], year=string(Dates.year(d)))
+        month_short=texts.months_short[m], year=string(Dates.year(d)),
+        dd=lpad(Dates.day(d), 2, '0'), mm=lpad(m, 2, '0'))
 end
 _format_date(d::Dates.DateTime, texts, layout) = throw(ArgumentError(string(
     "format_date: ", d, " is a DateTime; it writes a day, so pass Date(x) (its time of day is not written)")))
@@ -37245,18 +37434,43 @@ function fmt_time(t)
 end
 
 """
-    fmt_bytes(n) -> String
+    fmt_bytes(n; texts=table_texts(), binary=false) -> String
 
-Format a byte count `n` with appropriate binary units (B, KB, MB, GB, TB).
+Write a byte count short, with one decimal below 10: `512 B`, `1.4 MB`,
+`820 KB`.
+
+1 KB is 1024 bytes. `binary=true` writes the units as `KiB`, `MiB`, `GiB` and
+`TiB`. `texts` ([`table_texts`](@ref), [`semantic_texts`](@ref)) gives the
+decimal mark: `fmt_bytes(n; texts=table_texts(:de))` writes `1,4 MB`.
 """
-function fmt_bytes(n)
-    n < 0 && return "-" * fmt_bytes(-n)
-    n < 1024 && return string(Int(n)) * " B"
-    n < 1024^2 && return string(round(n / 1024; sigdigits=2)) * " KB"
-    n < 1024^3 && return string(round(n / 1024^2; sigdigits=2)) * " MB"
-    n < 1024^4 && return string(round(n / 1024^3; sigdigits=2)) * " GB"
-    return string(round(n / 1024^4; sigdigits=2)) * " TB"
+function fmt_bytes(n; texts=_EN_TABLE_TEXTS, binary::Bool=false)
+    n < 0 && return "-" * fmt_bytes(-n; texts, binary)
+    round(n) < 1024 && return string(round(Int, n), " B")
+    value, unit = n / 1024, 1
+    while round(value) >= 1024 && unit < length(_BYTE_UNITS)
+        value, unit = value / 1024, unit + 1
+    end
+    digits = round(value; digits=1) < 10 ? 1 : 0
+    string(_format_fixed(Float64(value), digits, texts.decimal, ""), " ",
+           _BYTE_UNITS[unit], binary ? "iB" : "B")
 end
+const _BYTE_UNITS = ("K", "M", "G", "T")
+
+"""
+    script_json(x) -> String
+
+Write a value as JSON for a `<script>` element of the page.
+
+    h.script(Raw("const points = " * script_json(points) * ";"))
+    h.script(Raw(script_json(config)); type="application/json", id="config")
+
+The browser ends a script at `</script>`, also inside a string, and reads
+`<!--<script>` in one as the start of a script inside the script. Every `<`,
+and the two line separators U+2028 and U+2029, which old browsers refuse in a
+script's string, are therefore written as `\\u` escapes. `JSON.parse` and
+JavaScript read the same value.
+"""
+script_json(x) = replace(JSON.json(x), '<' => "\\u003c", '\u2028' => "\\u2028", '\u2029' => "\\u2029")
 
 """
     fmt_number(x; sigdigits=2) -> String
@@ -37277,6 +37491,7 @@ function fmt_number(x; sigdigits=2)
 end
 
 include("test_items.jl")
+include("browser_checks.jl")
 
 include("routes/test_routes.jl")
 
@@ -38375,7 +38590,7 @@ end
 
 """
     choice_list(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing,
-                required=false, multiple=false, texts=error_texts())
+                required=false, multiple=false, texts=nothing)
 
 A single choice among many options: a field showing the chosen option that
 opens a list of them with a search field. Typing filters the list (ignoring
@@ -38410,8 +38625,9 @@ By default the list holds one radio button per option, so the choice submits
 with its form, validates and drives `show_when` like a radio group, and a
 `?plain` read shows the chosen option's label. The list opens as a popover, so
 no scroll box or table clips it. `texts` gives the search field's words
-(`choice_search`, `choice_no_match`, `choice_selected` of [`ErrorTexts`](@ref)); pass the app's
-`__error_texts__` for a page in another language:
+(`choice_search`, `choice_no_match`, `choice_selected` of [`ErrorTexts`](@ref)); left out,
+they are in the page's language. Pass the app's `__error_texts__` when it has
+words of its own:
 
     choice_list((; compound), compounds; label="Compound", texts=__error_texts__)
 
@@ -38427,7 +38643,8 @@ several forms, loads them from an address instead:
 [`choice_list(nv, url)`](@ref choice_list).
 """
 choice_list(nv, options; label=Long(nv), value=_avalue(nv), show_when=nothing,
-        required::Bool=false, multiple::Bool=false, texts::ErrorTexts=_EN_ERROR_TEXTS) = begin
+        required::Bool=false, multiple::Bool=false, texts::Union{Nothing,ErrorTexts}=nothing) = begin
+    texts = something(texts, _error_texts(nothing))
     entries = _choice_entries(_option_records(options))
     selected = isnothing(value) ? nothing : multiple ? _option_wire_string.(value) : _option_wire_string(value)
     _choice_list(_aname(nv), label, entries, selected; required, multiple, texts,
@@ -38438,7 +38655,7 @@ _choice_entries(records) = [merge(option, (; value=_option_wire_string(option.va
 
 """
     choice_list(nv, url::AbstractString; label=Long(nv), value=_avalue(nv), show_when=nothing,
-                required=false, multiple=false, texts=error_texts())
+                required=false, multiple=false, texts=nothing)
 
 A [`choice_list`](@ref) whose options load from `url`, an address of the app
 that answers with [`choice_options`](@ref). Use it for a list too long to send
@@ -38481,7 +38698,8 @@ never a poller (the page's `mutation_poll_script()` says so); the route needs
 no `@direct`.
 """
 choice_list(nv, url::AbstractString; label=Long(nv), value=_avalue(nv), show_when=nothing,
-        required::Bool=false, multiple::Bool=false, texts::ErrorTexts=_EN_ERROR_TEXTS) = begin
+        required::Bool=false, multiple::Bool=false, texts::Union{Nothing,ErrorTexts}=nothing) = begin
+    texts = something(texts, _error_texts(nothing))
     chosen = _choice_entries(_chosen_records(value, multiple))
     _choice_list(_aname(nv), label, chosen, [option.value for option in chosen]; required, multiple,
                  texts, url, attrs=_show_when_attrs(show_when))
@@ -39001,7 +39219,7 @@ choice; it opens as a popover, so no scroll box clips it. `texts` gives the
 control's words.
 """
 function _choice_list(name, label, options, selected; required=false, multiple=false,
-        texts::ErrorTexts=_EN_ERROR_TEXTS, attrs=(;), url=nothing)
+        texts::ErrorTexts, attrs=(;), url=nothing)
     selected_values = Set(selected isa AbstractVector ? selected : (selected,))
     chosen = [option for option in options if option.value in selected_values &&
               !get(option, :disabled, false)]
@@ -39528,7 +39746,7 @@ function _semantic_choice_table(name, label, domain, selected; required=false,
                class="htmxo-choice-table", data_htmxo_choice_table="")
 end
 
-_semantic_choice_list(name, label, domain, selected; required=false, texts=_EN_ERROR_TEXTS) =
+_semantic_choice_list(name, label, domain, selected; required=false, texts=_error_texts(nothing)) =
     _choice_list(name, label, get(domain, :options, NamedTuple[]), selected;
                  required, texts, multiple=get(domain, :multiple, false))
 
@@ -43931,7 +44149,7 @@ _opening_element_js() = raw"""
     html:1, frameset:1, plaintext:1, textarea:1, xmp:1, iframe:1, noembed:1, noframes:1, noscript:1
   };
   var COMMENT_END_RE = /--!?>/g;
-  // Built dynamically so an inline `<script>` never contains a literal end-script tag.
+  // Built dynamically, so that an inline script never contains its own end tag.
   var SCRIPT_CLOSE_RE = new RegExp('<' + '/script(?=[\\t\\n\\f\\r \\/>])', 'gi');
   var RAW_CLOSE_RES = {};
   Object.keys(RAW_TAGS).forEach(function(k) {
@@ -48540,9 +48758,9 @@ Contains `htmxo-embed.ts`, the canonical theme module that powers
 vitepress_asset_dir() = abspath(_VITEPRESS_ASSETS_DIR)
 
 """
-    vitepress_theme_install(theme_dir; force=true) -> String
+    vitepress_theme_install(theme_dir; parts=(:embed,), force=true) -> String
 
-Install the package’s HTMX embedding runtime into a VitePress theme directory before building the documentation.
+Install the package’s VitePress modules into a theme directory before building the documentation.
 
 Copy the bundled `htmxo-embed.ts` into a VitePress theme directory.
 Call from `make.jl` before DocumenterVitepress runs:
@@ -48555,22 +48773,43 @@ Then in the theme's `index.ts`:
     // …inside enhanceApp({ router }):
     setupHtmxoEmbed(router);
 
-Returns the destination path. Overwrites by default so the asset stays in
-sync with the installed HTMXObjects version.
+`parts` names what to install:
+
+- `:embed`: the module above, with its gallery and syntax styles.
+- `:comparison`: `backend-comparison.ts` and its styles, for several versions of
+  one program in tabs with a "Compare" button that shows them side by side. A
+  page writes them as `<div data-backend-comparison>` around its code blocks, with
+  their names in `data-pane-labels="A|B"`, or as a fence of the site's own that
+  heads the blocks. In `index.ts`:
+
+      import { setupBackendComparisons } from './backend-comparison';
+      // …inside setup():
+      onMounted(() => setupBackendComparisons({
+        fence: 'model-comparison', labels: { a: 'Version A', b: 'Version B' }, defaultPanes: ['a', 'b'],
+      }));
+
+Returns the path of the first part's module. Overwrites by default so the
+files stay in sync with the installed HTMXObjects version.
 """
-function vitepress_theme_install(theme_dir::AbstractString; force::Bool=true)
+function vitepress_theme_install(theme_dir::AbstractString; parts=(:embed,), force::Bool=true)
+    parts = parts isa Symbol ? (parts,) : Tuple(parts)
+    isempty(parts) && throw(ArgumentError("vitepress_theme_install: `parts` names nothing to install"))
+    for part in parts
+        haskey(_VITEPRESS_PARTS, part) || throw(ArgumentError(string("vitepress_theme_install: unknown part ",
+            repr(part), "; the parts are ", join(repr.(keys(_VITEPRESS_PARTS)), ", "))))
+    end
     isdir(theme_dir) || mkpath(theme_dir)
     asset_dir = vitepress_asset_dir()
     dst_dir = abspath(theme_dir)
-    # All sibling assets in `assets/vitepress/` get mirrored — currently
-    # `htmxo-embed.ts` (the embed wiring) and `htmxo-gallery.css` (the
-    # canonical gallery layout). Both load together because
-    # `htmxo-embed.ts` does a side-effect `import './htmxo-gallery.css'`.
-    for f in ("htmxo-embed.ts", "htmxo-gallery.css", "htmxo-syntax.css")
+    for part in parts, f in _VITEPRESS_PARTS[part]
         cp(joinpath(asset_dir, f), joinpath(dst_dir, f); force)
     end
-    joinpath(dst_dir, "htmxo-embed.ts")
+    joinpath(dst_dir, first(_VITEPRESS_PARTS[first(parts)]))
 end
+
+# The files of each part, its module first; a module imports its styles.
+const _VITEPRESS_PARTS = (embed=("htmxo-embed.ts", "htmxo-gallery.css", "htmxo-syntax.css"),
+                          comparison=("backend-comparison.ts", "backend-comparison.css"))
 
 """
     htmxo_embed_html(; base, swap="innerHTML", placeholder="Loading…", class_="htmxo-embed")
@@ -50717,7 +50956,7 @@ toast_styles() = h.style(Raw(raw"""
 # of the page out of reach, so what must stay usable moves into it.
 # `moveTo(parent, el, next)` moves `el`, keeping its state where the browser can
 # (`moveBefore`).
-const _MODAL_DIALOG_JS = raw"""
+const _MODAL_OF_JS = raw"""
   function modalOf(el) {
     try {
       for (var d = el && el.closest ? el.closest('dialog') : null; d; d = d.parentElement && d.parentElement.closest('dialog'))
@@ -50726,6 +50965,8 @@ const _MODAL_DIALOG_JS = raw"""
       return all.length ? all[all.length - 1] : null;
     } catch (e) { return null; }
   }
+"""
+const _MODAL_DIALOG_JS = _MODAL_OF_JS * raw"""
   function moveTo(parent, el, next) {
     if (typeof parent.moveBefore === 'function' && el.isConnected && parent.isConnected) {
       try { parent.moveBefore(el, next || null); return; } catch (e) {}
@@ -50733,6 +50974,102 @@ const _MODAL_DIALOG_JS = raw"""
     parent.insertBefore(el, next || null);
   }
 """
+
+const _COPY_TEXTS = (en = (copy="Copy", copied="Copied", refused="Not copied"),
+                     de = (copy="Kopieren", copied="Kopiert", refused="Nicht kopiert"))
+
+"""
+    copy_button(text; label, copied, refused, attrs...)
+
+A button that copies `text` to the clipboard and then shows for two seconds
+whether that worked.
+
+    copy_button("julia -t 4,2 --project=app app/main.jl")
+    copy_button(url; label="Copy link", class="outline secondary")
+
+`label`, `copied` and `refused` are the button's words: before the click, after
+a copy, and when the browser refused it. By default they are written in the
+page's language ([`HTMXObjects.page_lang`](@ref)), English or German. Extra
+attributes go to the `<button>`. It needs [`copy_script`](@ref), which
+[`htmx`](@ref) pages carry. A script copies with `window.htmxoCopy(text)`.
+"""
+function copy_button(text::AbstractString; label=nothing, copied=nothing, refused=nothing, attrs...)
+    texts = _lang_entry(_COPY_TEXTS, page_lang())
+    h.button(something(label, texts.copy); type="button", aria_live="polite", data_htmxo_copy=text,
+        data_htmxo_copied=something(copied, texts.copied),
+        data_htmxo_copy_refused=something(refused, texts.refused), attrs...)
+end
+
+"""
+    copy_script()
+
+Client runtime of [`copy_button`](@ref), and `window.htmxoCopy(text)` for a
+page's own scripts: it copies `text` and returns a promise that resolves once
+the text is on the clipboard and rejects when the browser refused.
+
+    htmxoCopy(link).then(() => htmxoToast('Link copied'), () => prompt('Copy the link:', link))
+
+It also works on a page opened over plain `http` from another device, where the
+browser offers no clipboard interface, and in a modal dialog. Call it from the
+reader's click: browsers refuse a copy long after one.
+
+Safe to include more than once. Auto-included by [`htmx`](@ref); include it
+yourself only on pages built without the shell.
+"""
+copy_script() = h.script(Raw(raw"""
+(function () {
+  'use strict';
+  if (window.htmxoCopy) return;
+""" * _MODAL_OF_JS * raw"""
+  // Copy from a field of the page's own, selected for it. The field stands in
+  // the modal dialog in front, if one is open: the rest of the page takes no
+  // focus. The reader's focus and selection stay as they were.
+  function copySelected(text) {
+    var focused = document.activeElement, selection = window.getSelection();
+    var range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+    var field = document.createElement('textarea'), done = false;
+    field.value = text;
+    field.readOnly = true;
+    field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+    (modalOf(focused) || document.body).appendChild(field);
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(0, field.value.length);
+    try { done = document.execCommand('copy'); } catch (e) {}
+    field.remove();
+    if (range) { selection.removeAllRanges(); selection.addRange(range); }
+    if (focused && focused.focus) focused.focus({ preventScroll: true });
+    return done ? Promise.resolve() : Promise.reject(new Error('The browser refused to copy the text.'));
+  }
+  window.htmxoCopy = function (text) {
+    text = String(text);
+    // `navigator.clipboard` exists only on https and localhost.
+    if (!window.isSecureContext || !navigator.clipboard || !navigator.clipboard.writeText) return copySelected(text);
+    return navigator.clipboard.writeText(text).catch(function () { return copySelected(text); });
+  };
+  var labels = new WeakMap();
+  function show(button, text) {
+    var kept = labels.get(button);
+    if (kept) clearTimeout(kept.timer);
+    else {
+      labels.set(button, kept = { nodes: Array.from(button.childNodes), width: button.style.minWidth });
+      button.style.minWidth = button.offsetWidth + 'px';
+    }
+    button.textContent = text;
+    kept.timer = setTimeout(function () {
+      button.replaceChildren.apply(button, kept.nodes);
+      button.style.minWidth = kept.width;
+      labels.delete(button);
+    }, 2000);
+  }
+  document.addEventListener('click', function (e) {
+    var button = e.target instanceof Element ? e.target.closest('button[data-htmxo-copy]') : null;
+    if (!button || button.disabled) return;
+    window.htmxoCopy(button.dataset.htmxoCopy).then(
+      function () { show(button, button.dataset.htmxoCopied); },
+      function () { show(button, button.dataset.htmxoCopyRefused); });
+  });
+})();
+"""))
 
 """
     toast_script()
@@ -51978,7 +52315,8 @@ end
 
 # How `htmx_tabset` and `nav_sidebar` move their active mark in the browser:
 # the clicked link takes the classes in its row's `data-active-class`, and
-# every other link of the row those in `data-inactive-class`. The row holds
+# every other link of the row those in `data-inactive-class`; in a `nav`, the
+# clicked link also becomes the row's one `aria-current="page"`. The row holds
 # this one click handler as its `onclick` attribute, so the mark moves without
 # hyperscript or a page script, and in markup swapped in later. A handler on
 # each link would be replaced by a caller's own `onclick` (`htmx_tabset`'s
@@ -51990,7 +52328,10 @@ const _LINK_ROW_MARK = "const a = event.target instanceof Element ? event.target
     "const off = this.dataset.inactiveClass.split(/\\s+/).filter(Boolean);" *
     "this.querySelectorAll('a').forEach(l => { l.classList.remove(...on); l.classList.add(...off); });" *
     "a.classList.remove(...off);" *
-    "a.classList.add(...on);"
+    "a.classList.add(...on);" *
+    "if (this.localName !== 'nav') return;" *
+    "this.querySelectorAll('[aria-current]').forEach(l => l.removeAttribute('aria-current'));" *
+    "a.setAttribute('aria-current', 'page');"
 
 _link_row_mark_attrs(active_class, inactive_class) =
     (; data_active_class=active_class, data_inactive_class=inactive_class, onclick=_LINK_ROW_MARK)
@@ -52059,8 +52400,10 @@ end
     nav_sidebar(items::Vector{<:Pair}; prefix="", target="#content", active_class="contrast", inactive_class="secondary", preload=nothing)
 
 Render a Pico CSS sidebar `<aside>` with HTMX-enabled navigation links.
-Each item is a `"Label" => "/path"` pair. A click marks its link with
-`active_class` and the other links with `inactive_class`, also on a page
+Each item is a `"Label" => "/path"` pair. The link to the page being read has
+`active_class` and `aria-current="page"`, the others `inactive_class`: the link
+with the page's own path, else the longest path above it, as in
+[`pico_page`](@ref)'s `nav`. A click moves the mark to its link, also on a page
 without hyperscript. A click swaps the page into `target` and records its address; a Ctrl/Cmd-,
 Shift- or middle-click opens it in a new tab or window instead (on an
 [`htmx`](@ref) page, see [`modifier_click_script`](@ref)).
@@ -52070,21 +52413,26 @@ Shift- or middle-click opens it in a new tab or window instead (on an
     nav_sidebar(["Overview" => "/overview", "Settings" => "/settings"]; prefix="/app")
 """
 function nav_sidebar(items::Union{AbstractVector{<:Pair}, Tuple{Vararg{Pair}}}; prefix="", target="#content", active_class="contrast", inactive_class="secondary", preload=nothing)
+    links = [label => prefix * path for (label, path) in items]
+    current = _site_nav_current(links)
     h.aside(
         h.nav(; _link_row_mark_attrs(active_class, inactive_class)...)(
             h.ul(
                 [h.li(h.a(label;
-                    href=prefix * path,
-                    hx_get=prefix * path,
+                    href=path,
+                    hx_get=path,
                     hx_target=target,
-                    hx_push_url=prefix * path,
-                    class=inactive_class,
+                    hx_push_url=path,
+                    _nav_link_mark(path, current, active_class, inactive_class)...,
                     _preload_attrs(preload)...,
-                )) for (label, path) in items]...
+                )) for (label, path) in links]...
             )
         )
     )
 end
+_nav_link_mark(path, current, active_class, inactive_class) =
+    !isnothing(current) && _site_nav_path(path) == current ?
+        (; class=active_class, aria_current="page") : (; class=inactive_class)
 
 """
     htmxo_breadcrumb(items; target="#content", preload=nothing)

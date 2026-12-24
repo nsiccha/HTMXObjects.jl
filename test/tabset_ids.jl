@@ -99,8 +99,6 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
 
         form(kind, mode) = h.form(; id="$kind-$mode")(h.select(; name="profile")(h.option("$kind $mode")))
         composer(kind) = h.div(; id="kind-$kind")(tabset("One report" => form(kind, "one"), "Several reports" => form(kind, "several");
@@ -139,120 +137,105 @@ end
             HTTP.Response(404)
         end
         base = "http://127.0.0.1:$port"
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,4000 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    click(sel) = evaluate(b, "document.querySelector('$sel').click(); ''")
-                    seen(sel) = evaluate(b, "String(document.querySelector('$sel').checkVisibility())") == "true"
-                    # The element ids of the tabsets inside `sel`, and those of them used twice.
-                    repeated(sel) = evaluate(b, "(ids => ids.filter((x, i) => ids.indexOf(x) !== i).join(','))(" *
-                        "Array.from(document.querySelectorAll('$sel .tabset, $sel .tabset > nav [role=tab], $sel .tabset > .tab-panel')).map(e => e.id))")
-                    # Each tab of the tabsets inside `sel` names a panel of its own tabset.
-                    crossed(sel) = evaluate(b, "Array.from(document.querySelectorAll('$sel .tabset > nav [role=tab]')).filter(t => " *
-                        "document.getElementById(t.getAttribute('aria-controls')).parentElement !== t.closest('.tabset') || " *
-                        "document.getElementById(document.getElementById(t.getAttribute('aria-controls')).getAttribute('aria-labelledby')) !== t).map(t => t.id).join(',')")
-                    tab(kind, mode) = "#kind-$kind a[data-tab-name=$mode]"
-                    panel(root, n) = "#$root .tab-panel[data-panel=tab-$n]"
-                    tabof(root, n) = "#$root a[data-panel=tab-$n]"
-                    settled() = sleep(0.3)
-                    # Everything on the page but the twins, who share their ids by design.
-                    OWN = "#main > :not([id^=twin]):not([id^=lazy])"
+        with_browser(; window_size=(1200, 4000), options=`--hide-scrollbars`) do b
+            click(sel) = evaluate(b, "document.querySelector('$sel').click(); ''")
+            seen(sel) = evaluate(b, "String(document.querySelector('$sel').checkVisibility())") == "true"
+            # The element ids of the tabsets inside `sel`, and those of them used twice.
+            repeated(sel) = evaluate(b, "(ids => ids.filter((x, i) => ids.indexOf(x) !== i).join(','))(" *
+                "Array.from(document.querySelectorAll('$sel .tabset, $sel .tabset > nav [role=tab], $sel .tabset > .tab-panel')).map(e => e.id))")
+            # Each tab of the tabsets inside `sel` names a panel of its own tabset.
+            crossed(sel) = evaluate(b, "Array.from(document.querySelectorAll('$sel .tabset > nav [role=tab]')).filter(t => " *
+                "document.getElementById(t.getAttribute('aria-controls')).parentElement !== t.closest('.tabset') || " *
+                "document.getElementById(document.getElementById(t.getAttribute('aria-controls')).getAttribute('aria-labelledby')) !== t).map(t => t.id).join(',')")
+            tab(kind, mode) = "#kind-$kind a[data-tab-name=$mode]"
+            panel(root, n) = "#$root .tab-panel[data-panel=tab-$n]"
+            tabof(root, n) = "#$root a[data-panel=tab-$n]"
+            settled() = sleep(0.3)
+            # Everything on the page but the twins, who share their ids by design.
+            OWN = "#main > :not([id^=twin]):not([id^=lazy])"
 
-                    for path in ("/", "/export")
-                        @test open_page(b, base * path)
-                        @test repeated("#kinds") == ""
-                        @test crossed("#kinds") == ""
+            for path in ("/", "/export")
+                @test open_page(b, base * path)
+                @test repeated("#kinds") == ""
+                @test crossed("#kinds") == ""
 
-                        # The second kind's own pair works, there and back.
-                        @test seen("#alpha-one") && !seen("#beta-one")
-                        click("#kinds > nav a[data-tab-name=beta]")
-                        @test wait_for(b, "document.getElementById('beta-one').checkVisibility()")
-                        click(tab("beta", "several"))
-                        @test wait_for(b, "document.getElementById('beta-several').checkVisibility()")
-                        @test !seen("#beta-one")
-                        click(tab("beta", "one"))
-                        @test wait_for(b, "document.getElementById('beta-one').checkVisibility()")
-                        @test !seen("#beta-several")
-                        click(tab("beta", "several"))
-                        @test wait_for(b, "document.getElementById('beta-several').checkVisibility()")
+                # The second kind's own pair works, there and back.
+                @test seen("#alpha-one") && !seen("#beta-one")
+                click("#kinds > nav a[data-tab-name=beta]")
+                @test wait_for(b, "document.getElementById('beta-one').checkVisibility()")
+                click(tab("beta", "several"))
+                @test wait_for(b, "document.getElementById('beta-several').checkVisibility()")
+                @test !seen("#beta-one")
+                click(tab("beta", "one"))
+                @test wait_for(b, "document.getElementById('beta-one').checkVisibility()")
+                @test !seen("#beta-several")
+                click(tab("beta", "several"))
+                @test wait_for(b, "document.getElementById('beta-several').checkVisibility()")
 
-                        # The other kinds keep what they showed.
-                        click("#kinds > nav a[data-tab-name=alpha]")
-                        @test wait_for(b, "document.getElementById('alpha-one').checkVisibility()")
-                        @test !seen("#alpha-several")
-                        @test evaluate(b, "document.querySelector('$(tab("gamma", "one"))').getAttribute('aria-selected')") == "true"
+                # The other kinds keep what they showed.
+                click("#kinds > nav a[data-tab-name=alpha]")
+                @test wait_for(b, "document.getElementById('alpha-one').checkVisibility()")
+                @test !seen("#alpha-several")
+                @test evaluate(b, "document.querySelector('$(tab("gamma", "one"))').getAttribute('aria-selected')") == "true"
 
-                        # Tabsets with nothing to tell them apart keep to themselves.
-                        @test seen(panel("twin-1", 1)) && seen(panel("twin-2", 1))
-                        click(tabof("twin-2", 2))
-                        @test wait_for(b, "document.querySelector('$(panel("twin-2", 2))').checkVisibility()")
-                        @test !seen(panel("twin-2", 1))
-                        @test seen(panel("twin-1", 1)) && !seen(panel("twin-1", 2))
-                        click(tabof("twin-2", 1))
-                        @test wait_for(b, "document.querySelector('$(panel("twin-2", 1))').checkVisibility()")
-                        @test seen(panel("twin-1", 1)) && !seen(panel("twin-1", 2))
+                # Tabsets with nothing to tell them apart keep to themselves.
+                @test seen(panel("twin-1", 1)) && seen(panel("twin-2", 1))
+                click(tabof("twin-2", 2))
+                @test wait_for(b, "document.querySelector('$(panel("twin-2", 2))').checkVisibility()")
+                @test !seen(panel("twin-2", 1))
+                @test seen(panel("twin-1", 1)) && !seen(panel("twin-1", 2))
+                click(tabof("twin-2", 1))
+                @test wait_for(b, "document.querySelector('$(panel("twin-2", 1))').checkVisibility()")
+                @test seen(panel("twin-1", 1)) && !seen(panel("twin-1", 2))
 
-                        # Labelled twins have ids of their own, and each tab names its own panel.
-                        @test repeated("#main > [id^=named]") == ""
-                        @test crossed("#main > [id^=named]") == ""
-                        click(tabof("named-2", 2))
-                        @test wait_for(b, "document.querySelector('$(panel("named-2", 2))').checkVisibility()")
-                        @test seen(panel("named-1", 1)) && !seen(panel("named-1", 2))
-                    end
-
-                    # A fragment that arrives later with the same labels is no different.
-                    @test open_page(b, "$base/")
-                    @test wait_for(b, "document.getElementById('delta-one')")
-                    @test repeated(OWN) == ""
-                    @test crossed(OWN) == ""
-                    # The fragment's tabs answer once hyperscript has processed
-                    # it, which can come after its elements appear; a click before
-                    # that is lost, so click until the tab opens (opening the open
-                    # tab again changes nothing).
-                    @test wait_for(b, "(document.querySelector('$(tab("delta", "several"))').click(), " *
-                        "document.getElementById('delta-several').checkVisibility())")
-                    @test !seen("#delta-one") && seen("#alpha-one") && !seen("#alpha-several")
-
-                    # A shared parameter opens the named tab of every tabset that has it.
-                    @test open_page(b, "$base/?new=beta&reports=several")
-                    @test seen("#beta-several") && !seen("#beta-one")
-                    for kind in ("alpha", "gamma")
-                        @test evaluate(b, "document.querySelector('$(tab(kind, "several"))').getAttribute('aria-selected')") == "true"
-                    end
-
-                    # A lazy tab loads into its own panel: from its first click, the
-                    # shown tab by itself, and a default tab the URL hid.
-                    loaded(root, n) = "document.querySelector('$(panel(root, n)) .loaded')"
-                    @test open_page(b, "$base/")
-                    @test wait_for(b, "$(loaded("lazy-1", 1)) && $(loaded("lazy-2", 1))")
-                    click(tabof("lazy-2", 2))
-                    @test wait_for(b, loaded("lazy-2", 2))
-                    @test seen(panel("lazy-2", 2)) && !seen(panel("lazy-2", 1))
-                    settled()
-                    @test evaluate(b, "String(Boolean($(loaded("lazy-1", 2))))") == "false"
-                    @test seen(panel("lazy-1", 1)) && !seen(panel("lazy-1", 2))
-
-                    @test open_page(b, "$base/?lz=b")
-                    @test wait_for(b, "$(loaded("lazy-1", 2)) && $(loaded("lazy-2", 2))")
-                    click(tabof("lazy-2", 1))
-                    @test wait_for(b, loaded("lazy-2", 1))
-                    @test seen(panel("lazy-2", 1)) && !seen(panel("lazy-2", 2))
-                    settled()
-                    @test evaluate(b, "String(Boolean($(loaded("lazy-1", 1))))") == "false"
-                    @test seen(panel("lazy-1", 2))
-                end
-            finally
-                kill(process)
-                timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                # Labelled twins have ids of their own, and each tab names its own panel.
+                @test repeated("#main > [id^=named]") == ""
+                @test crossed("#main > [id^=named]") == ""
+                click(tabof("named-2", 2))
+                @test wait_for(b, "document.querySelector('$(panel("named-2", 2))').checkVisibility()")
+                @test seen(panel("named-1", 1)) && !seen(panel("named-1", 2))
             end
+
+            # A fragment that arrives later with the same labels is no different.
+            @test open_page(b, "$base/")
+            @test wait_for(b, "document.getElementById('delta-one')")
+            @test repeated(OWN) == ""
+            @test crossed(OWN) == ""
+            # The fragment's tabs answer once hyperscript has processed
+            # it, which can come after its elements appear; a click before
+            # that is lost, so click until the tab opens (opening the open
+            # tab again changes nothing).
+            @test wait_for(b, "(document.querySelector('$(tab("delta", "several"))').click(), " *
+                "document.getElementById('delta-several').checkVisibility())")
+            @test !seen("#delta-one") && seen("#alpha-one") && !seen("#alpha-several")
+
+            # A shared parameter opens the named tab of every tabset that has it.
+            @test open_page(b, "$base/?new=beta&reports=several")
+            @test seen("#beta-several") && !seen("#beta-one")
+            for kind in ("alpha", "gamma")
+                @test evaluate(b, "document.querySelector('$(tab(kind, "several"))').getAttribute('aria-selected')") == "true"
+            end
+
+            # A lazy tab loads into its own panel: from its first click, the
+            # shown tab by itself, and a default tab the URL hid.
+            loaded(root, n) = "document.querySelector('$(panel(root, n)) .loaded')"
+            @test open_page(b, "$base/")
+            @test wait_for(b, "$(loaded("lazy-1", 1)) && $(loaded("lazy-2", 1))")
+            click(tabof("lazy-2", 2))
+            @test wait_for(b, loaded("lazy-2", 2))
+            @test seen(panel("lazy-2", 2)) && !seen(panel("lazy-2", 1))
+            settled()
+            @test evaluate(b, "String(Boolean($(loaded("lazy-1", 2))))") == "false"
+            @test seen(panel("lazy-1", 1)) && !seen(panel("lazy-1", 2))
+
+            @test open_page(b, "$base/?lz=b")
+            @test wait_for(b, "$(loaded("lazy-1", 2)) && $(loaded("lazy-2", 2))")
+            click(tabof("lazy-2", 1))
+            @test wait_for(b, loaded("lazy-2", 1))
+            @test seen(panel("lazy-2", 1)) && !seen(panel("lazy-2", 2))
+            settled()
+            @test evaluate(b, "String(Boolean($(loaded("lazy-1", 1))))") == "false"
+            @test seen(panel("lazy-1", 2))
         end
         close(server)
     end

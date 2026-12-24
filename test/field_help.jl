@@ -275,16 +275,7 @@ end
     started = hx("/slow?n=2")
     url = replace(only(match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body(started)).captures), "&amp;" => "&")
     notify(gate)
-    # The poll that ends the operation (a function, so the loop sets `answer`).
-    function settled(url)
-        for _ in 1:400
-            answer = hx(url)
-            contains(body(answer), "hx-trigger=\"every ") || return answer
-            sleep(0.025)
-        end
-        error("the operation did not end: $url")
-    end
-    failed = settled(url)
+    failed = final_answer((target, headers) -> hx(target), url; wall_seconds=30, pause=0.025).response
     @test HTTP.header(failed, "X-HTMXO-Error-Param") == "n"
     @test contains(body(failed), "data-htmxo-param=\"n\"")
 end

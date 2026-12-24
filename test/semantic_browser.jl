@@ -1535,7 +1535,7 @@ end
         "months_short" => collect(table_texts().months_short))
     # Refused: an unknown style, a day written with digits, a DateTime, text, days in a table.
     refused(x; kw...) = try; b(x; kw...); nothing; catch err; err; end
-    for (kw, phrase) in (((; date = :weekday), "`date` is :long, :short or :month"), ((; date = "long"), "`date` is :long"),
+    for (kw, phrase) in (((; date = :weekday), "`date` is :long, :short, :month or :numeric"), ((; date = "long"), "`date` is :long"),
                          ((; date = :long, digits = 1), "takes no `digits`"), ((; date = :long, percent = true), "takes no `digits`"))
         e = refused(day; kw...)
         @test e isa ArgumentError && occursin(phrase, e.msg)
@@ -1746,7 +1746,7 @@ end
             push!(cases, string("[", js(x), ",", JSON.json(HTMXObjects._date_words(texts, style)), ",",
                 JSON.json(format_date(day; texts, style)), ",", JSON.json(isnothing(day) ? nothing : string(day)), "]"))
         end
-        for m in 1:12, d in (1, 28), style in (:long, :short, :month), texts in (table_texts(), table_texts(:de), american)
+        for m in 1:12, d in (1, 28), style in (:long, :short, :month, :numeric), texts in (table_texts(), table_texts(:de), american)
             case(ms(Dates.Date(2021, m, d)) + 43_200_000, style, texts)
         end
         for x in (-0.5, -1.0, -1.5, 86_399_999.9, 8.64e15, -8.64e15, 8.64e15 + 1, NaN, Inf, -Inf, ms(Dates.Date(9, 3, 1)))

@@ -549,8 +549,6 @@ end
         @test_skip false
     else
         using Sockets, Treebars
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
         route!(UnitSiteApp())
         vendorfiles()
         shell(x; kw...) = htmx(h.main(; id="main")(h.h1("Bericht"), x, h.div(; style="height: 3000px")); assets=:vendor,
@@ -598,216 +596,205 @@ end
             HTTP.Response(404)
         end
         base = "http://127.0.0.1:$port"
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    load(url) = begin
-                        TabsetBrowser.call(b, "Page.navigate", "{\"url\":\"$url\"}")
-                        sleep(0.1)
-                        wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
-                    end
-                    opened(id) = evaluate(b, "String(document.getElementById('$id').open)")
-                    seen(id) = evaluate(b, "(el => String(el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible' && el.offsetHeight > 0))(document.getElementById('$id'))")
-                    closed_around(id) = evaluate(b, "(() => { let n = 0; for (let d = document.getElementById('$id').parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS' && !d.open) n++; return String(n); })()")
-                    in_view(id) = evaluate(b, "(r => String(r.top >= -1 && r.top < innerHeight))(document.getElementById('$id').getBoundingClientRect())")
-                    address() = evaluate(b, "location.pathname + location.search + location.hash")
-                    wait_seen(id) = wait_for(b, "(el => el && el.getClientRects().length > 0)(document.getElementById('$id'))")
-
-                    for (name, page) in (("live", "$base/"), ("linked bundle", "$base/bundle/index.html"), ("inline export", "$base/export"))
-                        @testset "$name" begin
-                            # The first layer is what a reader starts with.
-                            @test load(page)
-                            @test seen("c2--notes") == "true" && opened("c2--short") == "false" && opened("c2--deep") == "false"
-                            @test closed_around("formel") == "1"
-                            # A direct link to a layer four levels down opens the chain, and lands.
-                            @test load("$page#grenzen--deep")
-                            @test wait_seen("grenzen--deep")
-                            @test closed_around("grenzen--deep") == "0"
-                            @test opened("grenzen--deep") == "true"
-                            @test opened("grenzen--short") == "false"
-                            @test wait_for(b, "(r => r.top >= -1 && r.top < innerHeight)(document.getElementById('grenzen--deep').getBoundingClientRect())")
-                            # A reload keeps it.
-                            TabsetBrowser.call(b, "Page.reload")
-                            sleep(0.2)
-                            @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
-                            @test wait_seen("grenzen--deep")
-                            @test closed_around("grenzen--deep") == "0"
-                            # In-page links, then Back and Forward through them.
-                            @test load(page)
-                            evaluate(b, "document.querySelector('a[href=\"#faktoren\"]').click(); ''")
-                            @test wait_for(b, "location.hash === '#faktoren'")
-                            @test wait_seen("faktoren")
-                            evaluate(b, "location.hash = '#formel--deep'; ''")
-                            @test wait_for(b, "document.getElementById('formel--deep').getClientRects().length > 0")
-                            @test closed_around("formel--deep") == "0"
-                            evaluate(b, "document.querySelector('#c2 details.htmxo-unit-children').open = false; ''")
-                            evaluate(b, "history.back(); ''")
-                            @test wait_for(b, "location.hash === '#faktoren'")
-                            evaluate(b, "history.forward(); ''")
-                            @test wait_for(b, "location.hash === '#formel--deep'")
-                            # Forward to a target the reader closed since opens it again.
-                            @test wait_for(b, "document.querySelector('#c2 details.htmxo-unit-children').open")
-                        end
-                    end
-
-                    # Keyboard: a real key on a summary opens in place and writes the
-                    # address; closing writes the unit's.
-                    @test load("$base/")
-                    evaluate(b, "document.querySelector('#c2--short > summary').focus(); ''")
-                    press(b, "Enter")
-                    @test wait_for(b, "document.getElementById('c2--short').open")
-                    @test address() == "/#c2--short"
-                    press(b, " ")
-                    @test wait_for(b, "!document.getElementById('c2--short').open")
-                    @test address() == "/#c2"
-                    # The address names what is open, and a reload has it.
-                    press(b, "Enter")
-                    @test wait_for(b, "document.getElementById('c2--short').open")
-                    TabsetBrowser.call(b, "Page.reload")
-                    sleep(0.2)
-                    @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
-                    @test wait_for(b, "document.getElementById('c2--short').open")
-                    # Tab reaches a closed layer, then the link beside its label.
-                    @test load("$base/")
-                    evaluate(b, "document.querySelector('#c2--short > summary').focus(); ''")
-                    press(b, "Tab")
-                    @test evaluate(b, "document.activeElement.getAttribute('href')") == "#c2--short"
-
-                    # The layer switch: the arrow keys choose; one layer alone, and all back.
-                    @test load("$base/")
-                    evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').focus(); ''")
-                    press(b, "ArrowRight")
-                    press(b, "ArrowRight")
-                    @test wait_for(b, "window.htmxoUnits.view() === 'short'")
-                    @test address() == "/?layer=short"
-                    @test seen("c2--short") == "true" && seen("grenzen--short") == "true" && seen("intern--short") == "true"
-                    @test seen("c2--notes") == "false" && seen("c2--deep") == "false"
-                    @test seen("rechenkern") == "false" && seen("ap2") == "false"
-                    TabsetBrowser.call(b, "Page.reload")
-                    sleep(0.2)
-                    @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits && window.htmxoUnits.view() === 'short'")
-                    @test seen("grenzen--short") == "true" && evaluate(b, "document.querySelector('[data-htmxo-unit-view] input:checked').value") == "short"
-                    # A link to what the chosen layer hides leaves that layer.
-                    evaluate(b, "location.hash = '#c2--deep'; ''")
-                    @test wait_for(b, "window.htmxoUnits.view() === null")
-                    @test evaluate(b, "location.search") == "" && closed_around("c2--deep") == "0"
-                    # Choosing all again closes only what the view opened.
-                    @test load("$base/?layer=deep")
-                    @test wait_for(b, "window.htmxoUnits.view() === 'deep'")
-                    evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').click(); ''")
-                    @test wait_for(b, "window.htmxoUnits.view() === null")
-                    @test opened("c2--deep") == "false" && seen("c2--notes") == "true" && seen("rechenkern") == "true"
-                    @test evaluate(b, "location.search") == ""
-                    # An unknown layer in an address is the default view.
-                    @test load("$base/?layer=nichts")
-                    @test evaluate(b, "String(window.htmxoUnits.view())") == "null" && seen("c2--notes") == "true"
-
-                    # Two documents side by side, each with a scope and a parameter
-                    # of its own: choosing in one leaves the other, and a reload has both.
-                    @test load("$base/scopes")
-                    second = "document.querySelector('[data-htmxo-unit-view=zweite]')"
-                    evaluate(b, "$second.querySelector('input[value=short]').click(); ''")
-                    @test wait_for(b, "window.htmxoUnits.view(document.getElementById('b-eins')) === 'short'")
-                    @test address() == "/scopes?zweite=short"
-                    @test evaluate(b, "String(window.htmxoUnits.view(document.getElementById('a-eins')))") == "null"
-                    @test seen("b-eins--short") == "true" && seen("b-eins--notes") == "false"
-                    @test seen("a-eins--notes") == "true" && opened("a-eins--short") == "false"
-                    @test evaluate(b, "document.querySelector('[data-htmxo-unit-view=erste] input:checked').value") == "all"
-                    @test load("$base/scopes?zweite=short&erste=deep")
-                    @test wait_for(b, "window.htmxoUnits.view(document.getElementById('a-eins')) === 'deep'")
-                    @test seen("a-eins--deep") == "true" && seen("b-eins--short") == "true" && seen("a-eins--notes") == "false"
-                    # A link to what one scope's layer hides clears that scope only.
-                    evaluate(b, "location.hash = '#a-eins--notes'; ''")
-                    @test wait_for(b, "window.htmxoUnits.view(document.getElementById('a-eins')) === null")
-                    @test address() == "/scopes?zweite=short#a-eins--notes"
-                    @test evaluate(b, "window.htmxoUnits.view(document.getElementById('b-eins'))") == "short"
-
-                    # A panel several layers share: the layer view keeps it, and a link
-                    # to a layer sharing it, which has no element of its own, lands there.
-                    @test load("$base/shared?layer=short")
-                    @test wait_for(b, "window.htmxoUnits.view() === 'short'")
-                    @test seen("geteilt--notes") == "true"
-                    @test load("$base/shared#geteilt--deep")
-                    @test wait_for(b, "document.getElementById('geteilt--notes').getClientRects().length > 0")
-                    @test closed_around("geteilt--notes") == "0" && closed_around("kind") == "1"
-                    @test load("$base/shared#kind--deep")
-                    @test wait_for(b, "document.getElementById('kind--deep').open")
-
-                    # A wide Markdown table scrolls in its own box, inside a closed-off
-                    # layer's border and the page; its text is all still there.
-                    @test load("$base/wide#breit--short")
-                    @test wait_for(b, "document.getElementById('breit--short').open")
-                    @test evaluate(b, "(d => String(d.scrollWidth <= d.clientWidth))(document.getElementById('breit--short'))") == "true"
-                    @test evaluate(b, "String(document.documentElement.scrollWidth <= innerWidth)") == "true"
-                    @test evaluate(b, "(w => String(w.classList.contains('table-wrap') && w.scrollWidth > w.clientWidth))(document.querySelector('#breit--short table').parentElement)") == "true"
-
-                    # A heading only for units with the deep layer: there among all
-                    # layers, gone under a layer they lack, through a reload, and back.
-                    @test load("$base/wrapped")
-                    @test evaluate(b, "String(!!document.querySelector('[data-htmxo-unit-wrap] h2'))") == "true"
-                    @test seen("nur-tief") == "true"
-                    wrap_shown() = evaluate(b, "(w => String(w.getClientRects().length > 0))(document.querySelector('[data-htmxo-unit-wrap]'))")
-                    @test wrap_shown() == "true"
-                    evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=short]').click(); ''")
-                    @test wait_for(b, "window.htmxoUnits.view() === 'short'")
-                    @test wrap_shown() == "false" && seen("anderes--short") == "true"
-                    TabsetBrowser.call(b, "Page.reload")
-                    sleep(0.2)
-                    @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits && window.htmxoUnits.view() === 'short'")
-                    @test wrap_shown() == "false"
-                    evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=deep]').click(); ''")
-                    @test wait_for(b, "window.htmxoUnits.view() === 'deep'")
-                    @test wrap_shown() == "true"
-                    evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').click(); ''")
-                    @test wait_for(b, "window.htmxoUnits.view() === null")
-                    @test wrap_shown() == "true"
-
-                    # The events a page uses to make way: before the lookup on the
-                    # document, then on the target before anything opens.
-                    @test load("$base/")
-                    evaluate(b, """(() => {
-                        window.seen = [];
-                        const held = document.querySelector('[data-htmxo-unit=intern]');
-                        const place = held.parentElement, after = held.nextSibling;
-                        held.remove();
-                        document.addEventListener('htmxo:unit-before-reveal', e => {
-                            window.seen.push('before:' + e.detail.id + ':' + e.detail.layer + ':' + !!document.getElementById('intern--deep'));
-                            if (e.detail.id === 'intern') place.insertBefore(held, after);
-                        });
-                        document.addEventListener('htmxo:unit-reveal', e => {
-                            window.seen.push('reveal:' + e.detail.id + ':' + e.detail.layer + ':' + e.target.id + ':' + e.target.open);
-                        });
-                        return '';
-                    })()""")
-                    evaluate(b, "location.hash = '#intern--deep'; ''")
-                    @test wait_for(b, "window.seen.length >= 2")
-                    @test evaluate(b, "window.seen.join(',')") == "before:intern:deep:false,reveal:intern:deep:intern--deep:false"
-                    @test wait_for(b, "document.getElementById('intern--deep').open")
-                    @test evaluate(b, "typeof window.htmxoUnits.reveal") == "function"
-
-                    # A swap that brings the address's target opens it.
-                    @test load("$base/frag#spaeter--deep")
-                    @test wait_for(b, "document.getElementById('spaeter--deep') && document.getElementById('spaeter--deep').open")
-
-                    # A public page has nothing to open or switch and runs inert.
-                    @test load("$base/public")
-                    @test evaluate(b, "String(document.querySelectorAll('details, fieldset').length)") == "0"
-                    @test seen("c2--notes") == "true"
-                    @test load("$base/public#intern--deep")
-                    @test evaluate(b, "String(document.getElementById('intern--deep'))") == "null"
+        try
+            with_browser(; options=`--hide-scrollbars`) do b
+                load(url) = begin
+                    TabsetBrowser.call(b, "Page.navigate", "{\"url\":\"$url\"}")
+                    sleep(0.1)
+                    wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
                 end
-            finally
-                kill(process)
-                close(server)
+                opened(id) = evaluate(b, "String(document.getElementById('$id').open)")
+                seen(id) = evaluate(b, "(el => String(el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible' && el.offsetHeight > 0))(document.getElementById('$id'))")
+                closed_around(id) = evaluate(b, "(() => { let n = 0; for (let d = document.getElementById('$id').parentElement; d; d = d.parentElement) if (d.tagName === 'DETAILS' && !d.open) n++; return String(n); })()")
+                in_view(id) = evaluate(b, "(r => String(r.top >= -1 && r.top < innerHeight))(document.getElementById('$id').getBoundingClientRect())")
+                address() = evaluate(b, "location.pathname + location.search + location.hash")
+                wait_seen(id) = wait_for(b, "(el => el && el.getClientRects().length > 0)(document.getElementById('$id'))")
+
+                for (name, page) in (("live", "$base/"), ("linked bundle", "$base/bundle/index.html"), ("inline export", "$base/export"))
+                    @testset "$name" begin
+                        # The first layer is what a reader starts with.
+                        @test load(page)
+                        @test seen("c2--notes") == "true" && opened("c2--short") == "false" && opened("c2--deep") == "false"
+                        @test closed_around("formel") == "1"
+                        # A direct link to a layer four levels down opens the chain, and lands.
+                        @test load("$page#grenzen--deep")
+                        @test wait_seen("grenzen--deep")
+                        @test closed_around("grenzen--deep") == "0"
+                        @test opened("grenzen--deep") == "true"
+                        @test opened("grenzen--short") == "false"
+                        @test wait_for(b, "(r => r.top >= -1 && r.top < innerHeight)(document.getElementById('grenzen--deep').getBoundingClientRect())")
+                        # A reload keeps it.
+                        TabsetBrowser.call(b, "Page.reload")
+                        sleep(0.2)
+                        @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
+                        @test wait_seen("grenzen--deep")
+                        @test closed_around("grenzen--deep") == "0"
+                        # In-page links, then Back and Forward through them.
+                        @test load(page)
+                        evaluate(b, "document.querySelector('a[href=\"#faktoren\"]').click(); ''")
+                        @test wait_for(b, "location.hash === '#faktoren'")
+                        @test wait_seen("faktoren")
+                        evaluate(b, "location.hash = '#formel--deep'; ''")
+                        @test wait_for(b, "document.getElementById('formel--deep').getClientRects().length > 0")
+                        @test closed_around("formel--deep") == "0"
+                        evaluate(b, "document.querySelector('#c2 details.htmxo-unit-children').open = false; ''")
+                        evaluate(b, "history.back(); ''")
+                        @test wait_for(b, "location.hash === '#faktoren'")
+                        evaluate(b, "history.forward(); ''")
+                        @test wait_for(b, "location.hash === '#formel--deep'")
+                        # Forward to a target the reader closed since opens it again.
+                        @test wait_for(b, "document.querySelector('#c2 details.htmxo-unit-children').open")
+                    end
+                end
+
+                # Keyboard: a real key on a summary opens in place and writes the
+                # address; closing writes the unit's.
+                @test load("$base/")
+                evaluate(b, "document.querySelector('#c2--short > summary').focus(); ''")
+                press(b, "Enter")
+                @test wait_for(b, "document.getElementById('c2--short').open")
+                @test address() == "/#c2--short"
+                press(b, " ")
+                @test wait_for(b, "!document.getElementById('c2--short').open")
+                @test address() == "/#c2"
+                # The address names what is open, and a reload has it.
+                press(b, "Enter")
+                @test wait_for(b, "document.getElementById('c2--short').open")
+                TabsetBrowser.call(b, "Page.reload")
+                sleep(0.2)
+                @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits")
+                @test wait_for(b, "document.getElementById('c2--short').open")
+                # Tab reaches a closed layer, then the link beside its label.
+                @test load("$base/")
+                evaluate(b, "document.querySelector('#c2--short > summary').focus(); ''")
+                press(b, "Tab")
+                @test evaluate(b, "document.activeElement.getAttribute('href')") == "#c2--short"
+
+                # The layer switch: the arrow keys choose; one layer alone, and all back.
+                @test load("$base/")
+                evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').focus(); ''")
+                press(b, "ArrowRight")
+                press(b, "ArrowRight")
+                @test wait_for(b, "window.htmxoUnits.view() === 'short'")
+                @test address() == "/?layer=short"
+                @test seen("c2--short") == "true" && seen("grenzen--short") == "true" && seen("intern--short") == "true"
+                @test seen("c2--notes") == "false" && seen("c2--deep") == "false"
+                @test seen("rechenkern") == "false" && seen("ap2") == "false"
+                TabsetBrowser.call(b, "Page.reload")
+                sleep(0.2)
+                @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits && window.htmxoUnits.view() === 'short'")
+                @test seen("grenzen--short") == "true" && evaluate(b, "document.querySelector('[data-htmxo-unit-view] input:checked').value") == "short"
+                # A link to what the chosen layer hides leaves that layer.
+                evaluate(b, "location.hash = '#c2--deep'; ''")
+                @test wait_for(b, "window.htmxoUnits.view() === null")
+                @test evaluate(b, "location.search") == "" && closed_around("c2--deep") == "0"
+                # Choosing all again closes only what the view opened.
+                @test load("$base/?layer=deep")
+                @test wait_for(b, "window.htmxoUnits.view() === 'deep'")
+                evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').click(); ''")
+                @test wait_for(b, "window.htmxoUnits.view() === null")
+                @test opened("c2--deep") == "false" && seen("c2--notes") == "true" && seen("rechenkern") == "true"
+                @test evaluate(b, "location.search") == ""
+                # An unknown layer in an address is the default view.
+                @test load("$base/?layer=nichts")
+                @test evaluate(b, "String(window.htmxoUnits.view())") == "null" && seen("c2--notes") == "true"
+
+                # Two documents side by side, each with a scope and a parameter
+                # of its own: choosing in one leaves the other, and a reload has both.
+                @test load("$base/scopes")
+                second = "document.querySelector('[data-htmxo-unit-view=zweite]')"
+                evaluate(b, "$second.querySelector('input[value=short]').click(); ''")
+                @test wait_for(b, "window.htmxoUnits.view(document.getElementById('b-eins')) === 'short'")
+                @test address() == "/scopes?zweite=short"
+                @test evaluate(b, "String(window.htmxoUnits.view(document.getElementById('a-eins')))") == "null"
+                @test seen("b-eins--short") == "true" && seen("b-eins--notes") == "false"
+                @test seen("a-eins--notes") == "true" && opened("a-eins--short") == "false"
+                @test evaluate(b, "document.querySelector('[data-htmxo-unit-view=erste] input:checked').value") == "all"
+                @test load("$base/scopes?zweite=short&erste=deep")
+                @test wait_for(b, "window.htmxoUnits.view(document.getElementById('a-eins')) === 'deep'")
+                @test seen("a-eins--deep") == "true" && seen("b-eins--short") == "true" && seen("a-eins--notes") == "false"
+                # A link to what one scope's layer hides clears that scope only.
+                evaluate(b, "location.hash = '#a-eins--notes'; ''")
+                @test wait_for(b, "window.htmxoUnits.view(document.getElementById('a-eins')) === null")
+                @test address() == "/scopes?zweite=short#a-eins--notes"
+                @test evaluate(b, "window.htmxoUnits.view(document.getElementById('b-eins'))") == "short"
+
+                # A panel several layers share: the layer view keeps it, and a link
+                # to a layer sharing it, which has no element of its own, lands there.
+                @test load("$base/shared?layer=short")
+                @test wait_for(b, "window.htmxoUnits.view() === 'short'")
+                @test seen("geteilt--notes") == "true"
+                @test load("$base/shared#geteilt--deep")
+                @test wait_for(b, "document.getElementById('geteilt--notes').getClientRects().length > 0")
+                @test closed_around("geteilt--notes") == "0" && closed_around("kind") == "1"
+                @test load("$base/shared#kind--deep")
+                @test wait_for(b, "document.getElementById('kind--deep').open")
+
+                # A wide Markdown table scrolls in its own box, inside a closed-off
+                # layer's border and the page; its text is all still there.
+                @test load("$base/wide#breit--short")
+                @test wait_for(b, "document.getElementById('breit--short').open")
+                @test evaluate(b, "(d => String(d.scrollWidth <= d.clientWidth))(document.getElementById('breit--short'))") == "true"
+                @test evaluate(b, "String(document.documentElement.scrollWidth <= innerWidth)") == "true"
+                @test evaluate(b, "(w => String(w.classList.contains('table-wrap') && w.scrollWidth > w.clientWidth))(document.querySelector('#breit--short table').parentElement)") == "true"
+
+                # A heading only for units with the deep layer: there among all
+                # layers, gone under a layer they lack, through a reload, and back.
+                @test load("$base/wrapped")
+                @test evaluate(b, "String(!!document.querySelector('[data-htmxo-unit-wrap] h2'))") == "true"
+                @test seen("nur-tief") == "true"
+                wrap_shown() = evaluate(b, "(w => String(w.getClientRects().length > 0))(document.querySelector('[data-htmxo-unit-wrap]'))")
+                @test wrap_shown() == "true"
+                evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=short]').click(); ''")
+                @test wait_for(b, "window.htmxoUnits.view() === 'short'")
+                @test wrap_shown() == "false" && seen("anderes--short") == "true"
+                TabsetBrowser.call(b, "Page.reload")
+                sleep(0.2)
+                @test wait_for(b, "document.readyState === 'complete' && window.htmxoUnits && window.htmxoUnits.view() === 'short'")
+                @test wrap_shown() == "false"
+                evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=deep]').click(); ''")
+                @test wait_for(b, "window.htmxoUnits.view() === 'deep'")
+                @test wrap_shown() == "true"
+                evaluate(b, "document.querySelector('[data-htmxo-unit-view] input[value=all]').click(); ''")
+                @test wait_for(b, "window.htmxoUnits.view() === null")
+                @test wrap_shown() == "true"
+
+                # The events a page uses to make way: before the lookup on the
+                # document, then on the target before anything opens.
+                @test load("$base/")
+                evaluate(b, """(() => {
+                    window.seen = [];
+                    const held = document.querySelector('[data-htmxo-unit=intern]');
+                    const place = held.parentElement, after = held.nextSibling;
+                    held.remove();
+                    document.addEventListener('htmxo:unit-before-reveal', e => {
+                        window.seen.push('before:' + e.detail.id + ':' + e.detail.layer + ':' + !!document.getElementById('intern--deep'));
+                        if (e.detail.id === 'intern') place.insertBefore(held, after);
+                    });
+                    document.addEventListener('htmxo:unit-reveal', e => {
+                        window.seen.push('reveal:' + e.detail.id + ':' + e.detail.layer + ':' + e.target.id + ':' + e.target.open);
+                    });
+                    return '';
+                })()""")
+                evaluate(b, "location.hash = '#intern--deep'; ''")
+                @test wait_for(b, "window.seen.length >= 2")
+                @test evaluate(b, "window.seen.join(',')") == "before:intern:deep:false,reveal:intern:deep:intern--deep:false"
+                @test wait_for(b, "document.getElementById('intern--deep').open")
+                @test evaluate(b, "typeof window.htmxoUnits.reveal") == "function"
+
+                # A swap that brings the address's target opens it.
+                @test load("$base/frag#spaeter--deep")
+                @test wait_for(b, "document.getElementById('spaeter--deep') && document.getElementById('spaeter--deep').open")
+
+                # A public page has nothing to open or switch and runs inert.
+                @test load("$base/public")
+                @test evaluate(b, "String(document.querySelectorAll('details, fieldset').length)") == "0"
+                @test seen("c2--notes") == "true"
+                @test load("$base/public#intern--deep")
+                @test evaluate(b, "String(document.getElementById('intern--deep'))") == "null"
             end
+        finally
+            close(server)
         end
     end
 end

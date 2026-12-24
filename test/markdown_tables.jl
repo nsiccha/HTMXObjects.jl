@@ -290,8 +290,6 @@ end
     if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
         @test_skip false
     else
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires Chrome")
         page = repr("text/html", htmx(h.main(h.button("before"; id="before"),
                 h.div(render_markdown(MarkdownTableFixtures.TENDERS); id="md"));
             feedback=false, compose=false, thread=false, treebars_assets=false, preload_version=nothing))
@@ -303,76 +301,61 @@ end
         server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
             HTTP.URI(req.target).path == "/" ? HTTP.Response(200, ["Content-Type" => "text/html"], page) : HTTP.Response(404)
         end
-        mktempdir() do profile
-            cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-            process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-            try
-                active = joinpath(profile, "DevToolsActivePort")
-                @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                debug_port = strip(first(readlines(active)))
-                targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                    b = Browser(ws, Ref(0))
-                    @test open_page(b, "http://127.0.0.1:$port/"; ready="window.sortTable && window.htmxoFilterTable")
-                    written = order(b)
-                    @test written == "DFG|AvH|x|y|BMBF|EU x"
+        with_browser(; options=`--hide-scrollbars`) do b
+            @test open_page(b, "http://127.0.0.1:$port/"; ready="window.sortTable && window.htmxoFilterTable")
+            written = order(b)
+            @test written == "DFG|AvH|x|y|BMBF|EU x"
 
-                    # Tab goes from the button before the table to its search
-                    # field, the *Columns* button, then the first header's button.
-                    evaluate(b, "document.getElementById('before').focus(); ''")
-                    press(b, "Tab")
-                    @test evaluate(b, "document.activeElement.type") == "search"
-                    press(b, "Tab")
-                    @test startswith(focused_text(b), "secondary outline htmxo-column-menu-toggle")
-                    press(b, "Tab")
-                    @test focused_text(b) == "htmxo-sort-control:Rank"
+            # Tab goes from the button before the table to its search
+            # field, the *Columns* button, then the first header's button.
+            evaluate(b, "document.getElementById('before').focus(); ''")
+            press(b, "Tab")
+            @test evaluate(b, "document.activeElement.type") == "search"
+            press(b, "Tab")
+            @test startswith(focused_text(b), "secondary outline htmxo-column-menu-toggle")
+            press(b, "Tab")
+            @test focused_text(b) == "htmxo-sort-control:Rank"
 
-                    # Enter sorts by rank, as numbers (10 after 5); again, the other way.
-                    press(b, "Enter")
-                    @test order(b) == "DFG|AvH|BMBF|EU x|y|x"
-                    @test aria(b, 0) == "ascending"
-                    press(b, "Enter")
-                    @test order(b) == "x|y|EU x|BMBF|AvH|DFG"
-                    @test aria(b, 0) == "descending"
-                    @test focused_text(b) == "htmxo-sort-control:Rank"
+            # Enter sorts by rank, as numbers (10 after 5); again, the other way.
+            press(b, "Enter")
+            @test order(b) == "DFG|AvH|BMBF|EU x|y|x"
+            @test aria(b, 0) == "ascending"
+            press(b, "Enter")
+            @test order(b) == "x|y|EU x|BMBF|AvH|DFG"
+            @test aria(b, 0) == "descending"
+            @test focused_text(b) == "htmxo-sort-control:Rank"
 
-                    # Space sorts the deadline column by date; `rolling` has no
-                    # date and stays last in both directions.
-                    press(b, "Tab"); press(b, "Tab")
-                    @test focused_text(b) == "htmxo-sort-control:Deadline"
-                    press(b, " ")
-                    @test order(b) == "AvH|DFG|BMBF|y|EU x|x"
-                    @test aria(b, 2) == "ascending" && aria(b, 0) == ""
-                    press(b, " ")
-                    @test order(b) == "EU x|y|BMBF|DFG|AvH|x"
-                    @test evaluate(b, "String(scrollY)") == "0"
+            # Space sorts the deadline column by date; `rolling` has no
+            # date and stays last in both directions.
+            press(b, "Tab"); press(b, "Tab")
+            @test focused_text(b) == "htmxo-sort-control:Deadline"
+            press(b, " ")
+            @test order(b) == "AvH|DFG|BMBF|y|EU x|x"
+            @test aria(b, 2) == "ascending" && aria(b, 0) == ""
+            press(b, " ")
+            @test order(b) == "EU x|y|BMBF|DFG|AvH|x"
+            @test evaluate(b, "String(scrollY)") == "0"
 
-                    # Amounts by value, `TBD` last both ways.
-                    press(b, "Tab")
-                    @test focused_text(b) == "htmxo-sort-control:EUR volume"
-                    press(b, "Enter")
-                    @test order(b) == "EU x|AvH|DFG|BMBF|x|y"
-                    press(b, "Enter")
-                    @test order(b) == "x|BMBF|DFG|AvH|EU x|y"
+            # Amounts by value, `TBD` last both ways.
+            press(b, "Tab")
+            @test focused_text(b) == "htmxo-sort-control:EUR volume"
+            press(b, "Enter")
+            @test order(b) == "EU x|AvH|DFG|BMBF|x|y"
+            press(b, "Enter")
+            @test order(b) == "x|BMBF|DFG|AvH|EU x|y"
 
-                    # The search field filters the rows and says how many match.
-                    evaluate(b, "document.querySelector('#md input[type=search]').focus(); ''")
-                    TabsetBrowser.call(b, "Input.insertText", "{\"text\":\"bmbf\"}")
-                    @test wait_for(b, "document.querySelector('#md [data-htmxo-table-count]').textContent === '1 of 6 rows match'")
-                    @test order(b) == "BMBF"
-                    # Once the typing pauses, the query is in the page address.
-                    @test wait_for(b, "location.search === '?q=bmbf'")
-                    TabsetBrowser.call(b, "Input.insertText", "{\"text\":\"zz\"}")
-                    @test wait_for(b, "!document.querySelector('#md [data-htmxo-table-empty]').hidden")
-                    @test order(b) == ""
-                    evaluate(b, "htmxoTableSearch(document.querySelector('#md table'), ''); ''")
-                    @test order(b) == "x|BMBF|DFG|AvH|EU x|y"
-                end
-            finally
-                kill(process)
-                wait(process)
-            end
+            # The search field filters the rows and says how many match.
+            evaluate(b, "document.querySelector('#md input[type=search]').focus(); ''")
+            TabsetBrowser.call(b, "Input.insertText", "{\"text\":\"bmbf\"}")
+            @test wait_for(b, "document.querySelector('#md [data-htmxo-table-count]').textContent === '1 of 6 rows match'")
+            @test order(b) == "BMBF"
+            # Once the typing pauses, the query is in the page address.
+            @test wait_for(b, "location.search === '?q=bmbf'")
+            TabsetBrowser.call(b, "Input.insertText", "{\"text\":\"zz\"}")
+            @test wait_for(b, "!document.querySelector('#md [data-htmxo-table-empty]').hidden")
+            @test order(b) == ""
+            evaluate(b, "htmxoTableSearch(document.querySelector('#md table'), ''); ''")
+            @test order(b) == "x|BMBF|DFG|AvH|EU x|y"
         end
         close(server)
     end

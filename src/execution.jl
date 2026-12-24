@@ -343,19 +343,41 @@ function _settle_command_worker(task::Task)
     nothing
 end
 
-# Ask the child to stop, then force it. A launcher has the interval between
-# the two signals to remove what it started.
-function _stop_command(process)
+# Ask the child to stop, force it after `seconds`, and wait until it has ended.
+# A launcher has the interval between the two signals to remove what it started.
+# The programs a group's leader started get the same two signals, also when the
+# leader ends before them.
+function _stop_command(process; seconds=_COMMAND_STOP_SECONDS)
+    group = _command_group(process)
     process_running(process) || return nothing
-    kill(process)
-    force = Timer(_ -> kill(process, Base.SIGKILL), _COMMAND_STOP_SECONDS)
+    send(signal) = (kill(process, signal); _signal_group(group, signal))
+    send(Base.SIGTERM)
+    force = Timer(_ -> send(Base.SIGKILL), seconds)
     try
         wait(process)
+        isnothing(group) || timedwait(() -> !_signal_group(group, 0), seconds; pollint=0.05)
     finally
         close(force)
+        _signal_group(group, Base.SIGKILL)
     end
     nothing
 end
+
+# A command built with `detach=true` leads a process group of its own (not on
+# Windows), named by its process id; `nothing` for any other, or one that ended.
+function _command_group(process)
+    (Sys.iswindows() || iszero(process.cmd.flags & Base.UV_PROCESS_DETACHED)) && return nothing
+    try
+        Int(getpid(process))
+    catch e
+        e isa Base.IOError || rethrow()
+        nothing
+    end
+end
+
+# Whether a program of the group was there to receive `signal` (0 only asks).
+_signal_group(::Nothing, signal) = false
+_signal_group(group::Int, signal) = iszero(ccall(:kill, Cint, (Cint, Cint), -group, signal))
 
 # An ended process's exit code as a shell reports it: 128 plus the signal for one
 # a signal killed. Julia puts that signal in a field of its own and leaves
@@ -456,7 +478,9 @@ deadline, or when the calling task is interrupted, the child receives
 once); a stream that another process still holds open is abandoned a second
 after that.
 
-Only the started process is signaled. The executor does not limit memory or
+Only the started process is signaled, unless the command was built with
+`Cmd(cmd; detach=true)`: then it leads a process group (not on Windows), and the
+programs it started get the same signals. The executor does not limit memory or
 tasks and does not isolate the child, so an envelope that requests
 `memory_bytes` or `tasks` is `:unavailable`. A sandbox or resource-limiting
 launcher belongs in the command. The envelope's `input_bytes` limit applies to

@@ -20,11 +20,25 @@ function _check_editor(editor, route::Symbol, needed)
           ". Fix the `editor` local the parent passes to `@include … = EditorRoutes(…)`.")
 end
 
+# Save, Restore, Cancel and Back show the parent's page, its `@get index()`.
+# An inline parent (`@include config = begin … end`) without one still reads
+# `index` from the struct around it, whose page would land in the editor's
+# place. A name read from there carries no verb in the parent's own table.
+function _check_editor_page(parent)
+    T = typeof(parent)
+    any(((name, info),) -> name === :index && Symbol("@get") in info.macros,
+        Base.invokelatest(DynamicObjects.meta, T)) && return nothing
+    error("EditorRoutes: the struct that mounts it (`$(nameof(T))`, at `$(parent.__prefix__)`) needs a " *
+          "`@get index()` of its own: Save, Restore, Cancel and Back show that page. " *
+          "Make the page with the editor the index of the `@include` block that holds `editor` and `container_id`.")
+end
+
 """
     EditorRoutes
 
 Git-backed inline editor `@htmx` struct. Mount as an `@include` under a
-parent that exposes `editor` (a per-file handle, normally
+parent that has the page with the editor as its own `@get index()` (Save,
+Restore, Cancel and Back show that page) and that exposes `editor` (a per-file handle, normally
 `GitRepo(path).editor(relpath)`) and `container_id::String` (HTML id of the
 wrapper) as locals. All URLs forward the parent's `@param` values via
 `query_url(path, __parent__)`, so a parameterised parent
@@ -144,6 +158,7 @@ end
 function _editor_surface(self, parent, editor, route::Symbol, container_id;
                          input, rows, placeholder, label)
     _check_editor(editor, route, (:current_content, :current_version))
+    _check_editor_page(parent)
     editor_form(;
         id          = container_id,
         post_url    = query_url(self / "save", parent),

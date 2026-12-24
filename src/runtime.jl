@@ -959,8 +959,7 @@ const _ROUTE_QUEUE_SCOPE = :htmxo_route_queue_scope
 
 """
     configure_job_queue!(; max_running=nothing, abandon_after=nothing, workers=nothing,
-        worker_stall=nothing, worker_exeflags=nothing, worker_start=nothing,
-        worker_preload=nothing) -> NamedTuple
+        worker_stall=nothing, queue_options...) -> NamedTuple
 
 Bound how many `@queued` (heavy) computations run at once. Off by default
 (`max_running=0`): a `@queued` computation starts on `:default` immediately. With
@@ -994,9 +993,10 @@ With `workers=1`, every `@queued` computation runs in a worker process instead
 of on a `:default` thread of this one, so a heavy first-call compile, a GC pause
 or a deadlock in heavy work never stalls the pages, pollers and exports this
 process serves (the frontend/backend process split; design in brief
-HTMXObjects:process-split `wworuo`). DynamicObjects 0.5.10 runs one worker per
-process (`workers` is `0` or `1`): it addresses the request root by its
-construction inputs, the request's `@param` values among them, keeps a body
+HTMXObjects:process-split `wworuo`). `workers=n` runs up to `n` such processes:
+each computation goes to the one with the fewest, and the further ones start on
+demand and end when idle (`worker_idle_timeout`, 300 s). A worker addresses the
+request root by its construction inputs, the request's `@param` values among them, keeps a body
 that reads `__req__` in this process with one warning (pass what such a body
 needs as arguments), rebuilds the worker's progress tree under the
 computation's node so the operation's poller shows it unchanged, brings
@@ -1005,8 +1005,8 @@ and audience around the computation, so `page_lang()` and `private` read in the
 worker as they do here. The default `0` keeps every computation in this
 process.
 
-By default the worker starts on its first computation (`worker_start=:lazy`).
-Set `worker_start=:now` with `workers=1` to start it in the background.
+By default a worker starts on its first computation (`worker_start=:lazy`).
+Set `worker_start=:now` to start it in the background.
 `worker_preload=[AppModule]` loads the listed packages (modules or
 `Base.PkgId`s) at startup, including after an explicit restart. An early
 computation waits for loading to finish. Pass `worker_preload=[]` to clear
@@ -1026,21 +1026,21 @@ cross answers 500 and its log says why: it serializes to more than 1 MiB, holds
 a DynamicObjects object or something else that cannot be serialized, or has a
 type from a package this process has not loaded.
 
-`worker_stall=s` (default `Inf`, off) has a watchdog restart the worker when a
-computation has been in flight for `s` seconds with no progress frame, no
-message and no CPU time moved meanwhile, failing those computations with
-`ComputeAbandoned` and recording the event in the error log; a stuck fit then
-costs a failed fit, not a frozen app. A heavy fit's first-call compile can run
+`worker_stall=s` (default `Inf`, off) has a watchdog restart a worker process
+when a computation has been in flight there for `s` seconds with no progress
+frame, no message and no CPU time moved meanwhile, failing the computations of
+that process with `ComputeAbandoned` and recording the event in the error log; a
+stuck fit then costs a failed fit, not a frozen app. A heavy fit's first-call compile can run
 for tens of minutes without a frame, so set `s` well above that.
 
-The queue is DynamicObjects' (`DynamicObjects.configure_queue!`, which this
-forwards `max_running`, `workers` and the worker launch options to). Returns the
+The queue is DynamicObjects': `max_running`, `workers` and every option not
+named above, such as `worker_idle_timeout` and `worker_reply_warn_bytes`, go to
+`DynamicObjects.configure_queue!`, whose docstring lists them. Returns the
 current settings; omitted settings are unchanged. Setting `max_running=0`
 starts everything still queued.
 """
 function configure_job_queue!(; max_running=nothing, abandon_after=nothing,
-        workers=nothing, worker_stall=nothing, worker_exeflags=nothing,
-        worker_start=nothing, worker_preload=nothing)
+        workers=nothing, worker_stall=nothing, queue_options...)
     max_running === nothing || max_running >= 0 ||
         throw(ArgumentError("max_running must be non-negative"))
     workers === nothing || workers >= 0 ||
@@ -1053,11 +1053,9 @@ function configure_job_queue!(; max_running=nothing, abandon_after=nothing,
         worker_stall > 0 || throw(ArgumentError("worker_stall must be positive (Inf turns the watchdog off)"))
         worker_stall = Float64(worker_stall)
     end
-    queue_options = (;
+    queue_kw = (; (k => v for (k, v) in pairs((;
         max_running = max_running === nothing ? nothing : Int(max_running),
-        workers = workers === nothing ? nothing : Int(workers),
-        worker_exeflags, worker_start, worker_preload)
-    queue_kw = (; (k => v for (k, v) in pairs(queue_options) if v !== nothing)...)
+        workers = workers === nothing ? nothing : Int(workers), queue_options...)) if v !== nothing)...)
     isempty(queue_kw) || DynamicObjects.configure_queue!(; queue_kw...)
     abandon_after === nothing || (_QUEUE_ABANDON_AFTER[] = abandon_after)
     worker_stall === nothing || (_WORKER_STALL[] = worker_stall)
@@ -1073,7 +1071,11 @@ function job_queue_settings()
        queue.queued, queue.running)
 end
 
-# --- The worker process: status for the panels, a watchdog for a stall -------
+# --- The worker processes: status for the panels, a watchdog for a stall -----
+
+# One status per worker process: a pool's `processes`, else the one worker's own.
+_worker_processes(status) = hasproperty(status, :processes) ? status.processes :
+    status.workers == 0 ? () : (status,)
 
 const _WORKER_STALL = Ref(Inf)
 const _WORKER_WATCHDOG = Threads.Atomic{Bool}(false)
@@ -1110,11 +1112,27 @@ function _start_worker_watchdog!()
     nothing
 end
 
-# Runs while `worker_stall` is finite. A worker is stalled when, for longer
-# than `worker_stall`, it has had computations in flight and neither sent a
-# frame or message nor used CPU time (where that can be read).
+# The stalled of `processes`: a process is stalled when, for longer than `stall`
+# seconds, it has had computations in flight and neither sent a frame or message
+# nor used CPU time (where `ticks` can read that). `seen` holds, per busy pid,
+# the CPU time read last and when it last moved.
+function _stalled_workers!(seen::Dict, processes, stall, now; ticks=_process_cpu_ticks)
+    busy = [p for p in processes if p.running && p.in_flight > 0]
+    filter!(((pid, _),) -> any(p -> p.pid == pid, busy), seen)
+    stalled = @NamedTuple{pid::Int, in_flight::Int, quiet::Float64}[]
+    for p in busy
+        cpu, last = ticks(p.pid), get(seen, p.pid, nothing)
+        moved_at = last === nothing || (cpu !== nothing && cpu != last.cpu) ? now : last.moved_at
+        seen[p.pid] = (; cpu, moved_at)
+        since = maximum(Float64(t) for t in (moved_at, p.last_message_at, p.started_at) if t isa Real)
+        now - since > stall && push!(stalled, (; p.pid, p.in_flight, quiet=now - since))
+    end
+    stalled
+end
+
+# Runs while `worker_stall` is finite and restarts each stalled process.
 function _worker_watchdog()
-    last_pid, last_ticks, moved_at = nothing, nothing, time()
+    seen = Dict{Any,Any}()
     while true
         stall = _WORKER_STALL[]
         if !isfinite(stall)
@@ -1122,25 +1140,11 @@ function _worker_watchdog()
             return nothing
         end
         sleep(clamp(stall / 4, 1.0, 60.0))
-        status = DynamicObjects.worker_status()
-        if !status.running || status.in_flight == 0
-            last_pid = nothing
-            continue
+        for p in _stalled_workers!(seen, _worker_processes(DynamicObjects.worker_status()), stall, time())
+            record_error(_WorkerStalled(p.pid, p.in_flight, p.quiet), backtrace(), nothing)
+            DynamicObjects.restart_worker!(; p.pid)
+            delete!(seen, p.pid)
         end
-        ticks = _process_cpu_ticks(status.pid)
-        if status.pid !== last_pid || (ticks !== nothing && ticks != last_ticks)
-            moved_at = time()
-        end
-        last_pid, last_ticks = status.pid, ticks
-        since = moved_at
-        for t in (status.last_message_at, status.started_at)
-            t isa Real && (since = max(since, Float64(t)))
-        end
-        quiet = time() - since
-        quiet > stall || continue
-        record_error(_WorkerStalled(status.pid, status.in_flight, quiet), backtrace(), nothing)
-        DynamicObjects.restart_worker!()
-        last_pid = nothing
     end
 end
 

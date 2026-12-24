@@ -323,3 +323,58 @@ end
         end
     end
 end
+
+@testitem "htmxoReveal opens what hides an element, and only that" setup=[HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        rows = [(; id="one", group="North"), (; id="two", group="South")]
+        table = master_detail_table(["Issue"], rows; key=r -> r.id,
+            master=r -> (h.td(r.id),), detail=r -> h.p("Detail of " * r.id; id="text-" * r.id),
+            groupings=["Region" => r -> r.group], group_by="Region", id="issues")
+        probe = h.script(Raw(raw"""
+        window.addEventListener('load', () => setTimeout(() => {
+            const found = [], check = (name, ok) => found.push(name + ':' + ok);
+            const seen = el => !!el && el.getClientRects().length > 0;
+            const row = key => document.querySelector('tr[data-htmxo-leaf="' + key + '"]');
+            const text = key => document.getElementById('text-' + key);
+            check('starts-closed', !seen(row('one')) && !seen(row('two')) && scrollY === 0);
+            // Only what hides the row: its tab and its group.
+            const one = htmxoReveal('one', { open: false, scroll: false });
+            check('returns-row', one === row('one') && seen(one));
+            check('detail-stays-closed', !seen(text('one')));
+            check('other-group-stays-closed', !seen(row('two')));
+            check('no-scroll', scrollY === 0);
+            check('address-stays', location.hash === '');
+            // An element, with its own detail, its address and the scroll.
+            check('row-opens', htmxoReveal(row('two'), { address: true }) === row('two') && seen(text('two')));
+            check('row-address', location.hash === '#two');
+            check('scrolls', scrollY > 0);
+            // What is open stays open.
+            htmxoReveal('two');
+            check('stays-open', seen(text('two')));
+            // An element inside a closed detail.
+            check('inside-detail', htmxoReveal('text-one') === text('one') && seen(text('one')));
+            check('unknown', htmxoReveal('nowhere') === null);
+            const result = document.createElement('output');
+            result.id = 'checks';
+            result.textContent = found.join(',');
+            document.body.appendChild(result);
+        }, 100));
+        """))
+        page = htmx(h.main(h.div(style="height: 2000px"),
+            tabset("Start" => h.p("start"), "Issues" => table; id="ts", url_param=nothing),
+            h.div(style="height: 2000px"), probe); assets="vendor")
+        mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"))
+            file = joinpath(dir, "page.html")
+            write(file, repr("text/html", static_transform(page, StaticExport())))
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=4000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$file`)
+            result = match(r"<output id=\"checks\">([^<]*)</output>", dom)
+            @test !isnothing(result)
+            isnothing(result) || @test filter(!endswith(":true"), split(result[1], ',')) == []
+            isnothing(result) || @test length(split(result[1], ',')) == 12
+        end
+    end
+end

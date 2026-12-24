@@ -40,8 +40,6 @@ end
         @test_skip false
     else
         using Sockets
-        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"), Some(nothing))
-        isnothing(chrome) && error("HTMXO_BROWSER_TESTS=1 requires google-chrome or chromium")
 
         # Each link of the rows `sel` names, as its label and `+` (it has the
         # active classes and none of the inactive ones), `-` (the reverse) or
@@ -53,12 +51,13 @@ end
             return a.textContent + (all(on) && !any(off) ? '+' : all(off) && !any(on) ? '-' : '?');
         }).join(''))
         """
+        CURRENT = "(sel => Array.from(document.querySelectorAll(sel)).filter(a => a.getAttribute('aria-current') === 'page').map(a => a.textContent).join(','))"
         marks(b, sel, on="contrast", off="secondary") = evaluate(b, "$MARKS(\"$sel\", \"$on\", \"$off\")")
         loaded(b) = evaluate(b, "document.getElementById(\"content\").textContent")
         # A real click in the middle of the element, as a reader's.
         function click(b, sel)
             box = evaluate(b, "(r => (r.left + r.width / 2) + ',' + (r.top + r.height / 2))(document.querySelector(\"$sel\").getBoundingClientRect())")
-            x, y = split(box, ',')
+            x, y = parse.(Float64, split(box, ','))
             mouse_click(b, x, y)
         end
 
@@ -106,72 +105,61 @@ end
         end
         base = "http://127.0.0.1:$port"
         try
-            mktempdir() do profile
-                cmd = `$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars --window-size=1200,900 --remote-debugging-port=0 '--remote-allow-origins=*' --user-data-dir=$profile about:blank`
-                process = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
-                try
-                    active = joinpath(profile, "DevToolsActivePort")
-                    @test timedwait(() -> isfile(active) && countlines(active) >= 2, 30; pollint=0.05) === :ok
-                    debug_port = strip(first(readlines(active)))
-                    targets = String(HTTP.get("http://127.0.0.1:$debug_port/json/list").body)
-                    target = match(r"\"webSocketDebuggerUrl\"\s*:\s*\"(ws://[^\"]*/page/[^\"]*)\"", targets)[1]
-                    HTTP.WebSockets.open(target; suppress_close_error=true) do ws
-                        b = Browser(ws, Ref(0))
-                        for (path, hyperscript) in (("/", false), ("/hyperscript", true))
-                            @test open_page(b, base * path; ready=hyperscript ? "window._hyperscript && window.htmx" : "window.htmx")
-                            @test (evaluate(b, "typeof window._hyperscript") != "undefined") == hyperscript
-                            @test wait_for(b, "document.querySelector(\"#later aside a\")")
-                            @test marks(b, "main > aside a") == "One-Two-"
-                            @test marks(b, "main > .tab-row a") == "A+B-"
-                            @test marks(b, "#custom a", "primary", "outline secondary") == "C+D-E-"
+            with_browser(; options=`--hide-scrollbars`) do b
+                for (path, hyperscript) in (("/", false), ("/hyperscript", true))
+                    @test open_page(b, base * path; ready=hyperscript ? "window._hyperscript && window.htmx" : "window.htmx")
+                    @test (evaluate(b, "typeof window._hyperscript") != "undefined") == hyperscript
+                    @test wait_for(b, "document.querySelector(\"#later aside a\")")
+                    @test marks(b, "main > aside a") == "One-Two-"
+                    @test marks(b, "main > .tab-row a") == "A+B-"
+                    @test marks(b, "#custom a", "primary", "outline secondary") == "C+D-E-"
 
-                            # A tab: its content loads and the mark moves to it.
-                            click(b, "main > .tab-row a:nth-child(2)")
-                            @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded b\"")
-                            @test marks(b, "main > .tab-row a") == "A-B+"
-                            # The other rows keep their marks.
-                            @test marks(b, "main > aside a") == "One-Two-"
-                            @test marks(b, "#custom a", "primary", "outline secondary") == "C+D-E-"
-                            # The button classes stay on every tab.
-                            @test evaluate(b, "String(Array.from(document.querySelectorAll(\"main > .tab-row a\")).every(a => a.classList.contains(\"outline\") && a.classList.contains(\"btn-xs\")))") == "true"
+                    # A tab: its content loads and the mark moves to it.
+                    click(b, "main > .tab-row a:nth-child(2)")
+                    @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded b\"")
+                    @test marks(b, "main > .tab-row a") == "A-B+"
+                    # The other rows keep their marks.
+                    @test marks(b, "main > aside a") == "One-Two-"
+                    @test marks(b, "#custom a", "primary", "outline secondary") == "C+D-E-"
+                    # The button classes stay on every tab.
+                    @test evaluate(b, "String(Array.from(document.querySelectorAll(\"main > .tab-row a\")).every(a => a.classList.contains(\"outline\") && a.classList.contains(\"btn-xs\")))") == "true"
 
-                            # A sidebar link.
-                            click(b, "main > aside li:nth-child(2) a")
-                            @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded two\"")
-                            @test marks(b, "main > aside a") == "One-Two+"
-                            click(b, "main > aside li:nth-child(1) a")
-                            @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded one\"")
-                            @test marks(b, "main > aside a") == "One+Two-"
-                            @test marks(b, "main > .tab-row a") == "A-B+"
+                    # A sidebar link.
+                    click(b, "main > aside li:nth-child(2) a")
+                    @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded two\"")
+                    @test marks(b, "main > aside a") == "One-Two+"
+                    @test evaluate(b, "$CURRENT(\"main > aside a\")") == "Two"
+                    click(b, "main > aside li:nth-child(1) a")
+                    @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded one\"")
+                    @test marks(b, "main > aside a") == "One+Two-"
+                    @test evaluate(b, "$CURRENT(\"main > aside a\")") == "One"
+                    # A row of tabs has no current page.
+                    @test evaluate(b, "$CURRENT(\".tab-row a\")") == ""
+                    @test marks(b, "main > .tab-row a") == "A-B+"
 
-                            # The caller's classes move, and the caller's own
-                            # handler on the tab still runs.
-                            click(b, "#custom a:nth-child(3)")
-                            @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded e\"")
-                            @test marks(b, "#custom a", "primary", "outline secondary") == "C-D-E+"
-                            @test evaluate(b, "String(window.ownClicks)") == "1"
-                            @test evaluate(b, "String(Array.from(document.querySelectorAll(\"#custom a\")).every(a => a.classList.contains(\"btn-xs\")))") == "true"
+                    # The caller's classes move, and the caller's own
+                    # handler on the tab still runs.
+                    click(b, "#custom a:nth-child(3)")
+                    @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded e\"")
+                    @test marks(b, "#custom a", "primary", "outline secondary") == "C-D-E+"
+                    @test evaluate(b, "String(window.ownClicks)") == "1"
+                    @test evaluate(b, "String(Array.from(document.querySelectorAll(\"#custom a\")).every(a => a.classList.contains(\"btn-xs\")))") == "true"
 
-                            # A sidebar swapped in after the page loaded.
-                            @test marks(b, "#later a") == "Three-Four-"
-                            click(b, "#later li:nth-child(2) a")
-                            @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded four\"")
-                            @test marks(b, "#later a") == "Three-Four+"
-                            @test marks(b, "main > aside a") == "One+Two-"
+                    # A sidebar swapped in after the page loaded.
+                    @test marks(b, "#later a") == "Three-Four-"
+                    click(b, "#later li:nth-child(2) a")
+                    @test wait_for(b, "document.getElementById(\"content\").textContent === \"loaded four\"")
+                    @test marks(b, "#later a") == "Three-Four+"
+                    @test marks(b, "main > aside a") == "One+Two-"
 
-                            # A Ctrl-click opens the link elsewhere: the page,
-                            # and its mark, stay as they are.
-                            evaluate(b, "document.querySelector(\"main > aside li:nth-child(2) a\").dispatchEvent(new MouseEvent(\"click\", {bubbles: true, cancelable: true, ctrlKey: true})); \"\"")
-                            sleep(0.3)
-                            @test marks(b, "main > aside a") == "One+Two-"
-                            @test loaded(b) == "loaded four"
+                    # A Ctrl-click opens the link elsewhere: the page,
+                    # and its mark, stay as they are.
+                    evaluate(b, "document.querySelector(\"main > aside li:nth-child(2) a\").dispatchEvent(new MouseEvent(\"click\", {bubbles: true, cancelable: true, ctrlKey: true})); \"\"")
+                    sleep(0.3)
+                    @test marks(b, "main > aside a") == "One+Two-"
+                    @test loaded(b) == "loaded four"
 
-                            @test evaluate(b, "window.errors.join(\";\")") == ""
-                        end
-                    end
-                finally
-                    kill(process)
-                    timedwait(() -> process_exited(process), 5; pollint=0.05) === :ok || kill(process, Base.SIGKILL)
+                    @test evaluate(b, "window.errors.join(\";\")") == ""
                 end
             end
         finally

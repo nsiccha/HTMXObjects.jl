@@ -332,8 +332,7 @@ end
 function _service_run_logged(cmd, log, timeout)
     process = open(io -> run(pipeline(cmd; stdout=io, stderr=io); wait=false), log, "w")
     if timedwait(() -> process_exited(process), timeout; pollint=0.05) !== :ok
-        kill(process)
-        wait(process)
+        _stop_command(process)
         return nothing
     end
     _process_exit_code(process)
@@ -443,8 +442,7 @@ function _service_standby(launch, script, config, timeout, idle_timeout)
             "preparing the standby took longer than $timeout s", spawned.log))
         ServiceStandby(spec, spawned, time() - started, ReentrantLock(), false)
     catch
-        process_exited(spawned.process) || kill(spawned.process)
-        wait(spawned.process)
+        _stop_command(spawned.process)
         rethrow()
     end
 end
@@ -452,9 +450,7 @@ end
 function Base.close(standby::ServiceStandby)
     lock(standby.lock) do
         standby.used && return
-        process = standby.spawned.process
-        process_exited(process) || kill(process)
-        wait(process)
+        _stop_command(standby.spawned.process)
         standby.used = true
     end
     nothing
@@ -540,14 +536,14 @@ function _service_await_announcement(spawned, timeout)
         record = JSON.parse(read(spawned.announce, String))
         record isa AbstractDict && all(k -> haskey(record, k), _SERVICE_ANNOUNCEMENT_KEYS) &&
             record["schema"] == _SERVICE_LAUNCH_SCHEMA || begin
-                kill(spawned.process)
+                _stop_command(spawned.process)
                 throw(ServiceLaunchError(:bind, "the announcement $(spawned.announce) is not a service launch record", spawned.log))
             end
         return record
     end
     process_exited(spawned.process) && throw(ServiceLaunchError(:bind,
         "the process exited with code $(_process_exit_code(spawned.process)) before announcing its origin", spawned.log))
-    kill(spawned.process)
+    _stop_command(spawned.process)
     throw(ServiceLaunchError(:bind, "the process announced no origin within $(timeout) s", spawned.log))
 end
 
@@ -899,8 +895,7 @@ function _replace_stop_candidate!(ctx, spawned, origin; timeout, wait_timeout)
         _replace_exit(ctx, origin; timeout, stream_grace=min(1.0, timeout), wait_timeout).stopped &&
             process_exited(spawned.process) && return true
     end
-    kill(spawned.process)
-    timedwait(() -> process_exited(spawned.process), 10; pollint=0.05)
+    _stop_command(spawned.process; seconds=10)
     origin === nothing || lock(() -> delete!(_SERVICE_LAUNCHED, origin), _SERVICE_LAUNCHED_LOCK)
     process_exited(spawned.process)
 end
@@ -1350,8 +1345,7 @@ function stop_service!(service::LaunchedService; token, contract, headers=[], ti
     exited = _replace_exit(ctx, service.origin; timeout, stream_grace, wait_timeout).stopped &&
         process_exited(service.process)
     exited && return true
-    kill(service.process)
-    timedwait(() -> process_exited(service.process), 10; pollint=0.05)
+    _stop_command(service.process; seconds=10)
     lock(() -> delete!(_SERVICE_LAUNCHED, service.origin), _SERVICE_LAUNCHED_LOCK)
     false
 end

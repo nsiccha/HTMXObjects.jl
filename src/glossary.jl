@@ -594,8 +594,14 @@ end
 _separate_runs(w::_TermWalk) = !isnothing(w.paper) && w.paper !== w.seen
 function _TermWalk(g::Glossary)
     seen = Set{String}()
-    _TermWalk(g, seen, seen, string(rand(UInt32); base=36), 0)
+    _TermWalk(g, seen, seen, _term_token(_EXPORT_IDS[]), 0)
 end
+
+# A live answer's token is new each time, since a page can hold the same answer
+# twice. A static export takes it from its address and the walk's number in the
+# answer, so exporting an unchanged page again writes the same file.
+_term_token(::Nothing) = string(rand(UInt32); base=36)
+_term_token(ids::_ExportIds) = string(bytes2hex(SHA.sha256(ids.address))[1:8], "n", Threads.atomic_add!(ids.walks, 1))
 
 """
     link_terms(value, glossary::Glossary)

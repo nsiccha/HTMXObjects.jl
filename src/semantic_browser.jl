@@ -135,7 +135,7 @@ writes `–`, as `missing` and `nothing` do (`format_number` itself writes
 `NaN`); `Inf` writes `∞`. `unit = "years"` follows a number with a no-break
 space (`12.3 years`), never a label, a day, a `Bool`, text or `–`.
 
-`date = :long`, `:short` or `:month` writes a day, as [`format_date`](@ref)
+`date = :long`, `:short`, `:month` or `:numeric` writes a day, as [`format_date`](@ref)
 writes it in the language of `texts`: `16 November 2019`, `16 Nov 2019` or
 `Nov 2019` (`16. November 2019` with `table_texts(:de)`). The value is a
 number of milliseconds since 1 January 1970, UTC, as JavaScript dates and a
@@ -231,7 +231,7 @@ function _bound(path::Tuple, value; digits=nothing, sigdigits=nothing, percent::
         k === nothing || k isa Integer || throw(ArgumentError("bound: `$name` must be an integer, got $(repr(k))"))
     end
     date === nothing || date isa Symbol || throw(ArgumentError(
-        "bound: `date` is :long, :short or :month (the styles of format_date); got $(repr(date))"))
+        "bound: `date` is $(_DATE_STYLE_LIST) (the styles of format_date); got $(repr(date))"))
     _date_style(date, "bound", digits, sigdigits, percent)
     isnothing(date) || !compact || throw(ArgumentError("bound: `date` writes a day, so it takes no `compact`"))
     table = _labels_format(labels, string("bound(", _bound_label(path), "; labels)"), digits, sigdigits, percent, date,
@@ -596,8 +596,6 @@ function _browser_render(url::AbstractString; static=nothing)
        error=HTTP.header(resp, "X-HTMXO-Error-Id"))
 end
 
-_browser_json(x) = replace(JSON.json(x), "</" => "<\\/")
-
 function _browser_variant_key(names, values)
     Dict{String,Any}(string(n) => _option_wire_string(values[n]) for n in names)
 end
@@ -820,7 +818,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         at_current = all(n -> isequal(get(current, n, nothing), values[n]), names)
         rendered = at_current && first_view !== nothing ? first_view : view_at(values)
         key_dict = _browser_variant_key(names, values)
-        push!(views, (; values, key_dict, key_json=_browser_json(key_dict),
+        push!(views, (; values, key_dict, key_json=script_json(key_dict),
                         body=rendered.body, at_current))
     end
     # The current values may be none of the finite ones (a value the address
@@ -863,9 +861,9 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
             else
                 slot_num += 1
                 slot_id = string(slot_num)
-                inputs_json = _browser_json(string.(deps_c))
+                inputs_json = script_json(string.(deps_c))
                 sub_key_dict(m) = Dict{String,Any}(string(n) => views[m].key_dict[string(n)] for n in deps_c)
-                shown_sub_json = _browser_json(sub_key_dict(shown))
+                shown_sub_json = script_json(sub_key_dict(shown))
                 shown_c = _browser_stamp_slot(children[shown][c][2], slot_id, shown_sub_json, inputs_json)
                 if !initial_open
                     shown_c, ch = _browser_empty_bound_tbodies(shown_c)
@@ -874,7 +872,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
                 shown_marked[c] = _marked_html(shown_c)
                 seen_keys = Set{String}()
                 for m in eachindex(views)
-                    sub_json = _browser_json(sub_key_dict(m))
+                    sub_json = script_json(sub_key_dict(m))
                     sub_json in seen_keys && continue
                     push!(seen_keys, sub_json)
                     tmpl_c = _browser_stamp_slot(children[m][c][2], slot_id, sub_json, inputs_json)
@@ -896,7 +894,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
         end
         view = _MarkedHtml(view_parts)
         names = effective_names
-        shown_key_json = _browser_json(Dict{String,Any}(string(n) => views[shown].key_dict[string(n)] for n in names))
+        shown_key_json = script_json(Dict{String,Any}(string(n) => views[shown].key_dict[string(n)] for n in names))
     else
         shown_body = views[shown].body
         if !initial_open
@@ -929,7 +927,7 @@ function _browser_region(page::_BrowserPage, spec, route, current, target, sent,
     append!(nodes, _browser_scripts!(page, bindings))
     h.div(nodes...; attrs..., data_htmxo_browser=join(bindings, ' '),
           (hydrate ? (; data_htmxo_browser_hydrate="") : (;))...,
-          data_htmxo_browser_inputs=_browser_json(Dict("names" => string.(names),
+          data_htmxo_browser_inputs=script_json(Dict("names" => string.(names),
                                                        "defaults" => defaults)))
 end
 
@@ -974,7 +972,7 @@ function _browser_binding!(page::_BrowserPage, obj, name::Symbol)
         argument = Dict{String,Any}("name" => input, "type" => type)
         push!(inputs, argument)
         value = _browser_data(getproperty(obj, sym), input)
-        text = _browser_json(value)
+        text = script_json(value)
         if ncodeunits(text) < _BROWSER_SHARED_MIN
             argument["value"] = value
         else
@@ -986,7 +984,7 @@ function _browser_binding!(page::_BrowserPage, obj, name::Symbol)
     id = string(page.id, "-browser-", name)
     binding = Dict{String,Any}("property" => string(name), "module" => first(scripts).id,
                                "entry" => m.entry, "inputs" => inputs)
-    push!(scripts, h.script(Raw(_browser_json(binding)); type="application/json", id,
+    push!(scripts, h.script(Raw(script_json(binding)); type="application/json", id,
                             data_htmxo_browser_binding=""))
     page.bindings[name] = id
     page.scripts[id] = scripts

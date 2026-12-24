@@ -474,6 +474,27 @@ end
     end
 end
 
+@testitem "a command started as a group leader is stopped with what it started" setup=[CommandFixtures] tags=[:integration, :execution] begin
+    if Sys.isunix()
+        ex = command_executor()
+        running(pid) = ccall(:kill, Cint, (Cint, Cint), pid, 0) == 0
+        ended(pid) = timedwait(() -> !running(pid), 10; pollint=0.05) === :ok
+        # The leader ends at the first signal, before a child that ignores it.
+        script = `sh -c '(trap "" TERM; exec sleep 60) & echo $! >&2; wait'`
+        grouped = run_command(ex, Cmd(script; detach=true); wall_seconds=1)
+        @test grouped.status === :timeout && grouped.elapsed < 20
+        @test ended(parse(Int, grouped.stderr))
+        # Without `detach` only the leader is stopped, as before.
+        alone = run_command(ex, script; wall_seconds=1)
+        left = parse(Int, alone.stderr)
+        @test alone.status === :timeout && running(left)
+        ccall(:kill, Cint, (Cint, Cint), left, Base.SIGKILL)
+        # A group leader that finishes keeps its answer.
+        @test run_command(ex, Cmd(`sh -c 'printf done'`; detach=true); wall_seconds=60).value == codeunits("done")
+        @test released(ex)
+    end
+end
+
 @testitem "the command executor claims only the limit it enforces" setup=[CommandFixtures] tags=[:integration, :execution] begin
     ex = command_executor()
     mktempdir() do dir
@@ -491,4 +512,23 @@ end
         @test isfile(marker)
     end
     @test released(ex)
+end
+
+@testitem "a service's child that ignores the request to stop is ended" tags=[:integration, :execution] begin
+    if Sys.isunix()
+        stubborn = `sh -c 'trap "" TERM; echo started; exec sleep 20'`
+        dir = mktempdir()
+        started = time()
+        @test HTMXObjects._service_run_logged(stubborn, joinpath(dir, "build.log"), 1.0) === nothing
+        @test time() - started < 12
+        @test read(joinpath(dir, "build.log"), String) == "started\n"
+        # The same for a child that never announces its address.
+        log = joinpath(dir, "start.log")
+        process = open(io -> run(pipeline(stubborn; stdout=io); wait=false), log, "w")
+        started = time()
+        @test_throws ServiceLaunchError HTMXObjects._service_await_announcement(
+            (; process, announce=joinpath(dir, "announced"), log), 1.0)
+        @test time() - started < 12 && process_exited(process)
+        process_exited(process) || kill(process, Base.SIGKILL)
+    end
 end

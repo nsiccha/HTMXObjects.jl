@@ -217,11 +217,11 @@ end
              blocks=["htmx"], check="!!document.getElementById('frag-plain')"),
             (name="hyperscript", body=(Raw("<div id=\"hs\" _=\"init add .hs-ok to me\">hs</div>"),), head=(), query="",
              blocks=["hyperscript"], check="document.getElementById('hs').classList.contains('hs-ok')"),
-            (name="tabset", body=(tabs(),), head=(), query="?tab=two", blocks=["tabset_script"],
+            (name="tabset", body=(tabs(),), head=(), query="?tab=two", blocks=["tabset_script", "url_anchor"],
              check="(a => a && a.dataset.tabName === 'two' && a.getAttribute('tabindex') === '0' && " *
                    "!document.querySelector('.tabset > nav [role=tab]:not([tabindex])'))" *
                    "(document.querySelector('.tabset > nav [aria-selected=\"true\"]'))"),
-            (name="table", body=(table(),), head=(), query="", blocks=["table_runtime", "download_table"],
+            (name="table", body=(table(),), head=(), query="", blocks=["table_runtime", "download_table", "url_anchor"],
              check="window.htmxoStickyBound === true && typeof downloadTableCsv === 'function'"),
             (name="deck", body=(card_deck([("a", h.p("A")), ("b", h.p("B"))]; id="deck", view=:carousel, assets=false),),
              head=card_deck_assets(), query="", blocks=["card_deck_script"],
@@ -245,7 +245,7 @@ end
             (name="later", body=(h.p("later"), h.script(Raw("addEventListener('load', () => setTimeout(() => {" *
                 "document.body.insertAdjacentHTML('beforeend', " * repr(html(table())) * ");" *
                 "htmxoReady(() => { window.laterReady = window.htmxoStickyBound === true; }); }, 100));"))),
-             head=(), query="", blocks=["table_runtime", "download_table"], check="window.laterReady === true"),
+             head=(), query="", blocks=["table_runtime", "download_table", "url_anchor"], check="window.laterReady === true"),
             # Shown while a batch still runs: a head script inserts math, and
             # asks for the runtime while a later script of that batch loads.
             (name="nested", body=(h.p("nested"),), query="", blocks=["math_script"],
@@ -316,7 +316,7 @@ end
         end
         always = sort([name for (name, attrs) in entries if !isempty(name) &&
             !haskey(attrs, "data-htmxo-uses") && !haskey(attrs, "data-htmxo-with")])
-        @test always == ["comparison", "toast_script"]
+        @test always == ["comparison", "copy", "toast_script"]
         with_htmx = [name for (name, attrs) in entries if get(attrs, "data-htmxo-with", "") == "htmx"]
         expected(blocks) = sort(unique([always; (b == "htmx" ? with_htmx : [b] for b in blocks)...]))
 

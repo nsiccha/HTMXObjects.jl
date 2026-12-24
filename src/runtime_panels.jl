@@ -46,20 +46,20 @@ function system_load_panel(load_url; interval="2s", attrs...)
         hx_swap="outerHTML", attrs...)
 end
 
-# The job queue's worker process (`configure_job_queue!(; workers=1)`), when
-# one is configured: its pid, what it has in flight and how fresh its last
+# The job queue's worker processes (`configure_job_queue!(; workers)`), when any
+# are configured: each one's pid, what it has in flight and how fresh its last
 # message is, so a stall shows here before the watchdog acts.
-function _worker_dl_items()
-    status = DynamicObjects.worker_status()
+function _worker_dl_items(status=DynamicObjects.worker_status(), now=time())
     status.workers == 0 && return ()
-    text = if status.running
-        age = status.last_message_at isa Real ?
-            string(", last message ", round(Int, time() - status.last_message_at), " s ago") : ""
-        string("pid ", status.pid, ", ", status.in_flight, " in flight", age)
-    else
-        "configured, not running"
-    end
-    (h.dt("Worker"), h.dd(text))
+    running = filter(p -> p.running, collect(_worker_processes(status)))
+    idle = status.workers - length(running)
+    texts = String[_worker_text(p, now) for p in running]
+    idle == 0 || push!(texts, isempty(running) ? "configured, not running" : string(idle, " more not running"))
+    (h.dt(status.workers == 1 ? "Worker" : "Workers"), (h.dd(text) for text in texts)...)
+end
+function _worker_text(p, now)
+    age = p.last_message_at isa Real ? string(", last message ", round(Int, now - p.last_message_at), " s ago") : ""
+    string("pid ", p.pid, ", ", p.in_flight, " in flight", age)
 end
 
 const _MEMORY_COLLECTION_LOCK = ReentrantLock()

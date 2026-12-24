@@ -326,6 +326,40 @@ end
     end
 end
 
+@testitem "a Quarto that never ends is stopped with the programs it started, and the next render runs" tags=[:unit] begin
+    using HTMXObjects
+    if Sys.isunix()
+        mktempdir() do dir
+            program(name, body) = (path = joinpath(dir, name); write(path, "#!/bin/sh\n" * body); chmod(path, 0o755); path)
+            hung = program("hung", "sleep 60 &\necho \$! > '$dir/child'\necho 'tex waits' >&2\nwait\n")
+            # Quarto writes beside the source, or into `--output-dir`.
+            works = program("works", "[ \"\$1\" = render ] && printf '\\033[32mdone\\033[0m %s' \"\$*\" && printf pdf > \"\${2%.qmd}.pdf\"\n")
+            fails = program("fails", "echo 'no such font' >&2\nexit 3\n")
+            silent = program("silent", "exit 0\n")
+            source, output = joinpath(dir, "letter.qmd"), joinpath(dir, "letter.pdf")
+            write(source, "Hello")
+            message(f) = try f(); "" catch e; e isa ErrorException ? e.msg : rethrow() end
+            started = time()
+            text = message(() -> quarto_render(source, output; quarto=hung, wall_seconds=1))
+            @test contains(text, "after 1 s") && contains(text, "tex waits") && time() - started < 20
+            child = parse(Int, read(joinpath(dir, "child"), String))
+            @test timedwait(() -> ccall(:kill, Cint, (Cint, Cint), child, 0) == -1, 10; pollint=0.05) === :ok
+            @test contains(message(() -> quarto_render(source, output; quarto=fails)), r"exit code 3.*no such font"s)
+            @test contains(message(() -> quarto_render(source, output; quarto=silent)), "left no file")
+            @test contains(message(() -> quarto_render(source, output; quarto="htmxo-no-such-quarto")), "Quarto not found")
+            @test_throws ArgumentError quarto_render(joinpath(dir, "none.qmd"), output; quarto=works)
+            log = quarto_render(source, output; options=`--to pdf`, quarto=works)
+            @test read(output, String) == "pdf" && startswith(log, "done render ") && endswith(log, "letter.qmd --to pdf")
+            # `pdf_report` has the same limit and leaves its lock and folder free.
+            report = joinpath(mkdir(joinpath(dir, "out")), "report.pdf")
+            text = message(() -> pdf_report("# R", report; title="R", lang="de-DE", quarto=hung, wall_seconds=1))
+            @test contains(text, "after 1 s") && contains(text, "tex waits")
+            text = message(() -> pdf_report("# R", report; title="R", lang="de-DE", quarto=fails))
+            @test contains(text, "exit code 3") && isempty(readdir(dirname(report)))
+        end
+    end
+end
+
 @testitem "pdf_report writes a PDF/UA-1 report through Quarto" tags=[:quarto] begin
     if get(ENV, "HTMXO_QUARTO_TESTS", "") != "1"
         @test_skip true

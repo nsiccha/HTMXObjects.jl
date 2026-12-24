@@ -48,6 +48,7 @@ names = [
     "drain_service!",
     "drain_service_peer!",
     "event_feed",
+    "final_answer",
     "formdata",
     "formparams",
     "front_activity",
@@ -259,6 +260,7 @@ names = [
     "comparison_js",
     "comparison_styles",
     "comparison_view",
+    "date_cell",
     "download_table_js",
     "fmt_bytes",
     "fmt_number",
@@ -299,6 +301,8 @@ names = [
     "code_editor_assets",
     "code_editor_script",
     "code_editor_styles",
+    "copy_button",
+    "copy_script",
     "htmx_tabset",
     "htmxo_breadcrumb",
     "htmxo_theme",
@@ -447,8 +451,10 @@ names = [
     "parse_gallery_metadata",
     "pdf_report",
     "private",
+    "quarto_render",
     "record!",
     "save_response",
+    "script_json",
     "section_items",
     "static_export",
     "static_file_name",
@@ -470,6 +476,7 @@ names = [
 
 [testing]
 names = [
+    "BrowserChecks",
     "TestItemInfo",
     "TestRoutes",
     "discover_test_items",
