@@ -1268,9 +1268,11 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
             if r.unreachable
                 stopped_old = :unreachable
             elseif r.status == 404
-                running = old_snapshot === nothing ? true :
+                # Not `running`: that is the process this call was given, which the
+                # rollback reads.
+                old_runs_tasks = old_snapshot === nothing ? true :
                     any(t -> t["state"] in ("running", "stopping"), old_snapshot["tasks"])
-                running && fail("the old process runs tasks and takes no control requests")
+                old_runs_tasks && fail("the old process runs tasks and takes no control requests")
                 stopped_old = :none
             elseif r.status == 200 && r.value isa AbstractDict
                 stopped_old = r.value["stopped"] === true ? :stopped : :stopping
