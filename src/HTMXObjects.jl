@@ -53447,6 +53447,100 @@ function _parent_shas(repo, sha::AbstractString)
     out
 end
 
+const _FileVersion = NamedTuple{(:sha,:timestamp,:author,:message,:blob_sha),
+                                Tuple{String,Int64,String,String,String}}
+
+# The revisions of the file `relpath` in the repository at `path`, newest first:
+# the commits reachable from HEAD where the file exists and its blob differs
+# from EVERY parent's. A commit that only deletes it, changes its mode, or
+# merges a side that already had its content is none.
+#
+# `git log` for the one path finds them in one pass, and with a commit graph
+# skips most commits. The walk below reads the file's blob at every commit of
+# the repository and at each of its parents. It gives the same answer, and
+# serves where no `git` program is installed: `GitRepo` needs none otherwise.
+function _file_versions(path, relpath)
+    repo = LibGit2.GitRepo(path)
+    try
+        head = try
+            string(LibGit2.head_oid(repo))
+        catch err
+            err isa LibGit2.GitError || rethrow()
+            return _FileVersion[] # No commit yet.
+        end
+        git = Sys.which("git")
+        found = git === nothing ? nothing :
+            _git_log_versions(git, path, LibGit2.gitdir(repo), head, relpath)
+        found === nothing ? _walked_versions(repo, relpath) : found
+    finally
+        close(repo)
+    end
+end
+
+# As `git log` lists them, or `nothing` (with a warning) when it fails.
+#
+# `--full-history` keeps the commits of a merged side branch, which the plain
+# log leaves out where the merge took the other side's content. It lists some
+# commits that are no revision, and the `--raw` line tells: it holds the file's
+# blob in each parent and then in the commit (zeros where it does not exist),
+# and `-c` writes one for a merge only when the file differs from all parents.
+# The settings a user's configuration could change are given here.
+function _git_log_versions(git, path, gitdir, head, relpath)
+    format = "--format=%x00%H%x00%at%x00%an <%ae>%x00%B%x00"
+    command = Cmd(`$git --git-dir=$gitdir --literal-pathspecs --no-replace-objects
+        -c log.follow=false -c log.showSignature=false
+        log --full-history -c --raw --no-abbrev --no-renames --no-color --encoding=UTF-8
+        $format $head -- $relpath`; dir=path)
+    output, errors = IOBuffer(), IOBuffer()
+    process = run(pipeline(ignorestatus(command); stdin=devnull, stdout=output, stderr=errors))
+    if !success(process)
+        @warn "GitRepo: `git log` failed, so versions() reads the whole history instead" path relpath exit_code=_process_exit_code(process) error=String(take!(errors)) maxlog=1
+        return nothing
+    end
+    # A commit holds no NUL: sha, author time, author, message and raw line.
+    fields = split(String(take!(output)), '\0')[2:end]
+    out = _FileVersion[]
+    for (sha, timestamp, author, message, raw) in Iterators.partition(fields, 5)
+        line = strip(raw)
+        isempty(line) && continue
+        # `:` for each parent, then a mode and then a blob for each parent and
+        # the commit itself.
+        parents = findfirst(!=(':'), line) - 1
+        blobs = split(line, ' ')[parents+2:2parents+2]
+        blob = pop!(blobs)
+        (all(==('0'), blob) || blob in blobs) && continue
+        push!(out, (; sha=String(sha), timestamp=parse(Int64, timestamp), author=String(author),
+                    message=String(lstrip(==('\n'), message)), blob_sha=String(blob)))
+    end
+    out
+end
+
+function _walked_versions(repo, relpath)
+    out = _FileVersion[]
+    walker = LibGit2.GitRevWalker(repo)
+    try
+        LibGit2.push_head!(walker)
+        for oid in walker
+            sha = string(oid)
+            blob = _blob_sha_at(repo, sha, relpath)
+            # Not there yet, or deleted: no content to restore.
+            isempty(blob) && continue
+            any(p -> _blob_sha_at(repo, p, relpath) == blob, _parent_shas(repo, sha)) && continue
+            commit = LibGit2.GitCommit(repo, oid)
+            try
+                sig = LibGit2.author(commit)
+                push!(out, (; sha, timestamp=Int64(sig.time), author=sig.name * " <" * sig.email * ">",
+                            message=LibGit2.message(commit), blob_sha=blob))
+            finally
+                close(commit)
+            end
+        end
+    finally
+        close(walker)
+    end
+    out
+end
+
 # Replace the file at `path` with `content` without ever exposing a partial
 # file: write a sibling temp file, then rename it over `path`. A concurrent
 # reader opens either the old file or the new one, each complete. Writing in
@@ -53578,67 +53672,10 @@ content, never a partial one. No lock is needed to read.
             end
         end
 
-        # Revisions OF THIS FILE, newest first: the commits where `relpath`
-        # exists and its blob differs from EVERY parent's — git's own
-        # `log -- <path>` simplification, so the result is independent of the
-        # order the repo-wide walker happens to yield commits in.
-        #
-        # This used to compare each commit's blob against the PREVIOUS
-        # ITERATION's and record the current (older) commit on a difference.
-        # The walk is repo-WIDE and reverse-chronological, so that neighbour is
-        # another file's commit as often as not: every entry came out one
-        # recorded change too old, and HEAD was listed for every file whatever
-        # it touched. The entry COUNT stayed right, which is what made it look
-        # correct on a single-file repo (snag `editorroutes-the`).
+        # Revisions OF THIS FILE, newest first (`_file_versions`).
         @fresh versions() = begin
             _ensure()
-            Base.lock(_lock) do
-                repo = LibGit2.GitRepo(path)
-                try
-                    out = NamedTuple{(:sha,:timestamp,:author,:message,:blob_sha),
-                                     Tuple{String,Int64,String,String,String}}[]
-                    walker = try
-                        LibGit2.GitRevWalker(repo)
-                    catch err
-                        err isa LibGit2.GitError || rethrow()
-                        return out
-                    end
-                    try
-                        try
-                            LibGit2.push_head!(walker)
-                        catch err
-                            err isa LibGit2.GitError || rethrow()
-                            return out
-                        end
-                        for oid in walker
-                            sha = string(oid)
-                            blob = _blob_sha_at(repo, sha, relpath)
-                            # Unborn or deleted here — no content to restore.
-                            isempty(blob) && continue
-                            any(p -> _blob_sha_at(repo, p, relpath) == blob,
-                                _parent_shas(repo, sha)) && continue
-                            commit = LibGit2.GitCommit(repo, oid)
-                            try
-                                sig = LibGit2.author(commit)
-                                push!(out, (
-                                    sha       = sha,
-                                    timestamp = Int64(sig.time),
-                                    author    = sig.name * " <" * sig.email * ">",
-                                    message   = LibGit2.message(commit),
-                                    blob_sha  = blob,
-                                ))
-                            finally
-                                close(commit)
-                            end
-                        end
-                    finally
-                        close(walker)
-                    end
-                    out
-                finally
-                    close(repo)
-                end
-            end
+            Base.lock(() -> _file_versions(path, relpath), _lock)
         end
 
         read_version(sha) = __parent__.read_blob(sha * ":" * relpath)
