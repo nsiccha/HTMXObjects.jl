@@ -71,8 +71,7 @@ end
 # cites the result at the page's inputs, as on the page. Fenced code is left
 # as written.
 function _state_copy_ids(markdown::AbstractString, n::Integer)
-    lines = split(markdown, '\n')
-    join(map(lines, _fenced_lines(lines)) do line, fenced
+    join(map(split(markdown, '\n'), fenced_code_lines(markdown)) do line, fenced
         fenced ? line : replace(line, r"\{#([^\s}]+)" => SubstitutionString("{#\\1-state-$n"))
     end, '\n')
 end

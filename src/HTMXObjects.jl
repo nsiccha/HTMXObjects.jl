@@ -30,7 +30,7 @@ export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnit, SemanticUnitLayer, SemanticUnits, UnitTexts, unit_texts, unit_tree, unit_ids, unit_reference, unit_references,
     unit_view_control, unit_script, unit_styles,
     semantic_card, SemanticTexts, semantic_texts
-export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, math_script, math_styles, syntax_script, syntax_styles
+export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, fenced_code_lines, math_script, math_styles, syntax_script, syntax_styles
 export MarkdownRenderer, DefaultMarkdownRenderer, markdown_node,
     markdown_children, markdown_text_run, markdown_parser
 export decorated_link
@@ -25170,7 +25170,7 @@ end
 # override the front matter `pdf_report` writes above it.
 function _markdown_metadata_block(markdown)
     lines = split(markdown, '\n')
-    fenced = _fenced_lines(lines)
+    fenced = fenced_code_lines(markdown)
     for (i, line) in enumerate(lines)
         !fenced[i] && rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
             i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
@@ -25180,19 +25180,31 @@ function _markdown_metadata_block(markdown)
     nothing
 end
 
-# Which of a Markdown document's `lines` are fenced code, the fences included.
-function _fenced_lines(lines)
-    fenced = falses(length(lines))
-    fence = nothing
-    for (i, line) in enumerate(lines)
-        m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        fenced[i] = !isnothing(fence) || !isnothing(m)
-        isnothing(m) && continue
-        if isnothing(fence)
-            fence = m.captures[1]
-        elseif startswith(m.captures[1], fence)
-            fence = nothing
-        end
+"""
+    fenced_code_lines(markdown) -> BitVector
+
+Which lines of `markdown` are fenced code, the lines of the fences included: one
+element for each line of `split(markdown, '\\n')`. Use it to change or search a
+document's text and leave its code as written:
+
+```julia
+lines = split(markdown, '\\n')
+prose = lines[.!fenced_code_lines(markdown)]
+```
+
+CommonMark decides, as in [`render_markdown`](@ref): a line such as
+```` ```julia ```` inside a block does not close it, a line of inline code such as
+```` ```x``` ```` opens none, a block nobody closes runs to the end of the document
+or of the list item or quote it is in, and fences in lists and quotes count.
+Indented code has no fence and does not. Pandoc's `:::` lines are plain text here,
+so a block between them is found too.
+"""
+function fenced_code_lines(markdown::AbstractString)
+    fenced = falses(count(==('\n'), markdown) + 1)
+    for (node, entering) in CommonMark.Parser()(String(markdown))
+        entering && node.t isa CommonMark.CodeBlock && node.t.is_fenced || continue
+        (first_line, _), (last_line, _) = node.sourcepos
+        fenced[first_line:min(last_line, end)] .= true
     end
     fenced
 end

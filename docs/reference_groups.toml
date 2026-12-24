@@ -156,6 +156,7 @@ names = [
     "contents",
     "decorated_link",
     "escape_html",
+    "fenced_code_lines",
     "fill_text",
     "generic_html",
     "glossary_script",
