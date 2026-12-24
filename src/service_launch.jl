@@ -336,7 +336,7 @@ function _service_run_logged(cmd, log, timeout)
         wait(process)
         return nothing
     end
-    process.exitcode
+    _process_exit_code(process)
 end
 
 # Build the launch's project. `methods` is the old process's answer, whose list
@@ -546,7 +546,7 @@ function _service_await_announcement(spawned, timeout)
         return record
     end
     process_exited(spawned.process) && throw(ServiceLaunchError(:bind,
-        "the process exited with code $(spawned.process.exitcode) before announcing its origin", spawned.log))
+        "the process exited with code $(_process_exit_code(spawned.process)) before announcing its origin", spawned.log))
     kill(spawned.process)
     throw(ServiceLaunchError(:bind, "the process announced no origin within $(timeout) s", spawned.log))
 end
@@ -1268,9 +1268,11 @@ function replace_service!(targets, name; launch::Union{ServiceLaunch,ServiceStan
             if r.unreachable
                 stopped_old = :unreachable
             elseif r.status == 404
-                running = old_snapshot === nothing ? true :
+                # Not `running`: that is the process this call was given, which the
+                # rollback reads.
+                old_runs_tasks = old_snapshot === nothing ? true :
                     any(t -> t["state"] in ("running", "stopping"), old_snapshot["tasks"])
-                running && fail("the old process runs tasks and takes no control requests")
+                old_runs_tasks && fail("the old process runs tasks and takes no control requests")
                 stopped_old = :none
             elseif r.status == 200 && r.value isa AbstractDict
                 stopped_old = r.value["stopped"] === true ? :stopped : :stopping

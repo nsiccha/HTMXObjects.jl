@@ -136,6 +136,54 @@ using TestItemRunner
     end
 end
 
+# `serve` alone answers no control request, so nothing can ask the old process
+# to stop its tasks. The rollback used to throw a field error instead of
+# returning its receipt, and left a launched candidate running.
+@testitem "replace_service! rolls back when the old process runs tasks but takes no control requests" setup=[HTMXOTestImports] tags=[:integration, :server] begin
+    import JSON
+    import Random
+
+    example = joinpath(@__DIR__, "..", "examples", "service_replace")
+    include(joinpath(example, "application.jl"))
+    token = Random.randstring(32)
+    actor = ["X-Actor" => "test"]
+    dir = mktempdir()
+    tasks = [:compactor => () -> while service_task_sleep(0.05) end]
+    old = ReplaceExample.runtime(:counter; data_dir=dir, token)
+    old_server = serve(old; port=0, async=true)
+    old_origin = "http://127.0.0.1:$(HTTP.port(old_server))"
+    start_service_tasks!(old, tasks)
+    pages = ReplaceExample.runtime(:pages; data_dir=dir, token, endpoints=Dict(:counter => old_origin))
+    replace(launch) = replace_service!(pages, :counter; launch, headers=actor, timeout=60)
+    function rolled_back(receipt)
+        @test (receipt.outcome, receipt.failed_phase) == (:rolled_back, :handover)
+        @test occursin("takes no control requests", receipt.error)
+        @test only(receipt.rollback.switched_back).switched
+        @test receipt.rollback.candidate_stopped
+        @test service_peer(pages, :counter).origin == old_origin
+        @test only(service_observations(old).snapshot.tasks).state === :running
+    end
+    try
+        # A process this call launches.
+        receipt = replace(ServiceLaunch(dirname(Base.active_project()), joinpath(example, "service.jl"),
+            :counter; args=[dir], env=["HTMXO_SERVICE_TOKEN" => token], build=false, dir))
+        rolled_back(receipt)
+        @test process_exited(receipt.new.process)
+
+        # A process something else started.
+        announcement = joinpath(dir, "candidate.json")
+        candidate = ReplaceExample.runtime(:counter; data_dir=dir, token)
+        run = @async run_service(candidate; announce=announcement, start_tasks=false, tasks, drain_timeout=5)
+        @test timedwait(() -> isfile(announcement) || istaskdone(run), 60) === :ok
+        origin = JSON.parse(read(announcement, String))["origin"]
+        rolled_back(replace(RunningService(origin; stop_on_rollback=true)))
+        @test timedwait(() -> istaskdone(run), 30) === :ok
+    finally
+        stop_service_tasks!(old; timeout=10)
+        close(old_server)
+    end
+end
+
 @testitem "a front takes over a replacement's changed routes with the switch" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import Random
 

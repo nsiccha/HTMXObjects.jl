@@ -6,16 +6,16 @@ using TestItemRunner
 
     render(node) = auto(node; wrap=identity)
     # Browsers leave character references inside script and style bodies untouched.
-    assets = (request_feedback_script, overlay_bar_script, show_when_script,
+    assets = (request_feedback_script, show_when_script,
               compose_box_script, loading_indicator_script, htmxo_utility_styles,
-              request_feedback_style, overlay_bar_style, compose_box_styles)
+              request_feedback_style, compose_box_styles)
     @testset "$asset" for asset in assets
         node = asset()
         body = join(String.(HTMX.children(node)))
         html = render(node)
         @test !isempty(body) && contains(html, body)
         @test !occursin(r"&#39;|&gt;|&lt;|&amp;|&quot;", html)
-        if asset in (request_feedback_script, overlay_bar_script)
+        if asset === request_feedback_script
             @test contains(html, "addEventListener('DOMContentLoaded'")
         elseif asset === htmxo_utility_styles
             @test contains(html, ".htmxo-app-layout > aside")

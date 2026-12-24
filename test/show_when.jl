@@ -79,6 +79,19 @@ end
             check('checked-box-shows', shown('notes'));
             box.click();
             check('unchecked-again-hides', !shown('notes'));
+            // An unticked box is `false`, as its form submits it.
+            check('unchecked-equals-false', shown('plain'));
+            check('unchecked-is-not-true', shown('brief'));
+            box.click();
+            check('checked-is-not-false', !shown('plain') && !shown('brief'));
+            box.click();
+            check('unchecked-equals-false-again', shown('plain') && shown('brief'));
+            // A multiple choice is no on/off box, not even its option "true":
+            // unticked, that option is not in the list.
+            const flag = document.querySelector('input[name="flags"][value="true"]');
+            check('unticked-option-is-no-false', !flag.checked && !shown('flagged'));
+            flag.click();
+            check('ticked-option-counts', shown('ticked') && !shown('flagged'));
             // A select reads its value; every widget kind follows it.
             const kinds = ['detail', 'level', 'spread', 'log'];
             check('select-hides', kinds.every(name => !shown(name)));
@@ -110,6 +123,12 @@ end
                 radio_group((; method="a"), ["a", "b"]; show_when=(:basis, ==, "typical")),
                 cinput((; extended=false); value="true"),
                 tinput((; notes=""); show_when=(:extended, ==, true)),
+                linput((; plain=""); show_when=(:extended, ==, false)),
+                linput((; brief=""); show_when=(:extended, !=, true)),
+                h.fieldset(cinput((; flags=false); value="true"), cinput((; flags=false); value="other");
+                           data_htmxo_multiple=""),
+                linput((; flagged=""); show_when=(:flags, ==, false)),
+                linput((; ticked=""); show_when=(:flags, ==, true)),
                 sinput((; kind="a"), ["a", "b"]),
                 linput((; detail=""); show_when=(:kind, ==, "b")),
                 sinput((; level="x"), ["x", "y"]; show_when=(:kind, ==, "b")),
@@ -131,8 +150,8 @@ end
         # Every dependent starts hidden in the markup: what is shown at load,
         # the script showed.
         for markup in values(pages)
-            @test count(r"data-show-when-value=\"[^\"]*\" hidden=\"true\"", markup) == 10
-            @test count("data-show-when-field=", markup) == 10
+            @test count(r"data-show-when-value=\"[^\"]*\" hidden=\"true\"", markup) == 14
+            @test count("data-show-when-field=", markup) == 14
         end
         @test contains(pages["/pico"], "/test-assets/pico.min.css")
         @test !contains(pages["/"], "pico.min.css")
@@ -160,7 +179,7 @@ end
                     for line in split(checks[1], '\n')
                         @test endswith(line, ":true")
                     end
-                    @test count(==('\n'), checks[1]) + 1 == 19
+                    @test count(==('\n'), checks[1]) + 1 == 25
                 end
             end
         finally

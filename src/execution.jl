@@ -357,6 +357,12 @@ function _stop_command(process)
     nothing
 end
 
+# An ended process's exit code as a shell reports it: 128 plus the signal for one
+# a signal killed. Julia puts that signal in a field of its own and leaves
+# `exitcode` at 0, so `exitcode` alone reads a killed process as a success.
+_process_exit_code(process) = iszero(process.termsignal) ? Int(process.exitcode) :
+    128 + Int(process.termsignal)
+
 _run_command(input, envelope, output, diagnostics) =
     throw(ArgumentError("command_executor runs BoundedCommand inputs, got $(typeof(input))"))
 

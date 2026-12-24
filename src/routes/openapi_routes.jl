@@ -251,11 +251,14 @@ function _type_field_docs(T)
 end
 
 # The response of a route with declared output `returns`. Only a
-# `JSONResponse` declaration says what the body holds; its description is the
+# `JSONResponse` declaration says what fields the body holds; its description is the
 # first line of the payload struct's docstring.
 _openapi_status(_returns) = 200
 _openapi_status(::Type{J}) where {J<:JSONResponse} = _json_status(J)
 _openapi_response(c, _returns) = (description="OK",)
+# The file's type is known only with its name, when the route answers.
+_openapi_response(c, ::Type{<:FileResponse}) = (description="A file",
+    content=Dict("*/*" => (schema=(type="string", format="binary"),)))
 function _openapi_response(c, ::Type{J}) where {J<:JSONResponse}
     T = _json_payload_type(J)
     doc = _json_object_type(T) ? _type_doc(T) : nothing

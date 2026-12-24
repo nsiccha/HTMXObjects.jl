@@ -118,6 +118,7 @@ names = [
 [responses]
 names = [
     "DefaultMarkdownRenderer",
+    "FileResponse",
     "Glossary",
     "GlossaryTerm",
     "HTMLDocument",
@@ -155,6 +156,7 @@ names = [
     "contents",
     "decorated_link",
     "escape_html",
+    "fenced_code_lines",
     "fill_text",
     "generic_html",
     "glossary_script",
@@ -312,9 +314,6 @@ names = [
     "live_thread_texts",
     "live_thread_unchanged",
     "nav_sidebar",
-    "overlay_bar",
-    "overlay_bar_script",
-    "overlay_bar_style",
     "pdf_beside",
     "pdf_overlay",
     "pdf_panel",

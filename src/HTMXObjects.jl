@@ -17,7 +17,7 @@ export create_app
 export HTTP, queryparams, formparams, formdata, bodyparams, multipartparams, Upload, MultilineText
 export terminate, serve, staticfiles, dynamicfiles, vendorfiles, copy_vendorfiles, vendor_head
 export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
-export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, JSONResponse,
+export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, FileResponse, JSONResponse,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
     export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
@@ -30,7 +30,7 @@ export SemanticNode, SemanticCard, SemanticFields, SemanticCode, SemanticStatus,
     SemanticUnit, SemanticUnitLayer, SemanticUnits, UnitTexts, unit_texts, unit_tree, unit_ids, unit_reference, unit_references,
     unit_view_control, unit_script, unit_styles,
     semantic_card, SemanticTexts, semantic_texts
-export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, math_script, math_styles, syntax_script, syntax_styles
+export MarkdownRule, MARKDOWN_URL_RULE, render_markdown, fenced_code_lines, math_script, math_styles, syntax_script, syntax_styles
 export MarkdownRenderer, DefaultMarkdownRenderer, markdown_node,
     markdown_children, markdown_text_run, markdown_parser
 export decorated_link
@@ -47,7 +47,7 @@ export locale_texts, fill_text
 export CaptionTexts, caption_texts
 export numbered, contents, ref, numbering_texts, NumberingTexts
 export fmt_time, fmt_bytes, fmt_number, query_url, route_url, hidden_inputs, post_form, get_form, @query_url
-export Long, option_wire_value, ainput, sinput, sinput_custom, soption, linput, rinput, ninput, cinput, tinput, radio_group, choice_list, choice_options, choice_list_script, loading_indicator_script, request_feedback, request_feedback_style, request_feedback_script, preload_runtime_js, show_when_script, tabset, tabset_styles, tabset_script, htmx_tabset, status_badge, nav_sidebar, app_layout, htmxo_breadcrumb, lazy, editor_form, editor_styles, GitRepo, EditorRoutes, htmxo_utility_styles, escape_html, html_escape, compose_box, compose_box_assets, compose_box_styles, compose_box_script, toast_styles, toast_script, overlay_bar, overlay_bar_style, overlay_bar_script
+export Long, option_wire_value, ainput, sinput, sinput_custom, soption, linput, rinput, ninput, cinput, tinput, radio_group, choice_list, choice_options, choice_list_script, loading_indicator_script, request_feedback, request_feedback_style, request_feedback_script, preload_runtime_js, show_when_script, tabset, tabset_styles, tabset_script, htmx_tabset, status_badge, nav_sidebar, app_layout, htmxo_breadcrumb, lazy, editor_form, editor_styles, GitRepo, EditorRoutes, htmxo_utility_styles, escape_html, html_escape, compose_box, compose_box_assets, compose_box_styles, compose_box_script, toast_styles, toast_script
 export live_thread, live_thread_page, live_thread_tail, live_thread_unchanged, live_thread_refresh, live_thread_assets, live_thread_styles, live_thread_script, live_thread_texts, LiveThreadTexts
 export pdf_panel, pdf_ref, pdf_toggle, pdf_beside, pdf_overlay, pdf_panel_texts, PdfPanelTexts, pdf_panel_assets, pdf_panel_styles, pdf_panel_script
 export card_deck, card_deck_texts, CardDeckTexts, card_deck_assets, card_deck_styles, card_deck_script
@@ -2222,9 +2222,8 @@ a `String`, which `String(note)` returns unchanged. A submitted value's line
 breaks arrive as `\\n`, whether the browser sent `\\r\\n`, `\\r` or `\\n`.
 
 An optional argument needs a `MultilineText` default (`note::MultilineText =
-MultilineText()`), because Julia checks a keyword's declared type. A string
-literal default, `MultilineText("…")`, also prefills the textarea; any other
-default expression leaves it blank, and a blank submission uses the default.
+MultilineText()`), because Julia checks a keyword's declared type. The default
+prefills the textarea, and a blank submission uses it.
 """
 struct MultilineText <: AbstractString
     value::String
@@ -3710,6 +3709,8 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     reroute && _warn_redundant_req_decl!(struct_expr)
     reroute && _warn_hardcoded_url_in_attrs!(struct_expr)
     reroute && _inject_dunder_props!(struct_expr)
+    append!(struct_expr.args[3].args,
+            _route_argument_defaults(route_info, _struct_type_params(struct_expr)))
     _rewrite_bound!(struct_expr)
     own_params, own_relevance, own_resets, own_browser, own_controls = _convert_params!(struct_expr; parent_params)
     own_headers = _convert_headers!(struct_expr)
@@ -4118,6 +4119,41 @@ function _generate_route_keyword_fills(type_name, prop_name, verb, kw_params,
 end
 
 _route_keyword_fills(::Type, ::Val, ::Verb) = ()
+
+# The names an expression writes: its symbols, those of a property access
+# (`settings.start`, `__self__.start`) included.
+_expression_names!(names, x::Symbol) = push!(names, x)
+_expression_names!(names, x::QuoteNode) = _expression_names!(names, x.value)
+_expression_names!(names, x::Expr) = (foreach(arg -> _expression_names!(names, arg), x.args); names)
+_expression_names!(names, _) = names
+
+# A form shows an argument's default, and only the struct's own scope can
+# evaluate one that is an expression (`tags = String[]`, `limit = LIMIT`,
+# `rows = first(sizes)`). So each such default is also a member method,
+# `_route_argument_default(__self__, ::Val{route}, ::Verb{V}, ::Val{argument})`,
+# in whose body DynamicObjects reads a property's name as `__self__.<name>`,
+# as it does in the route's own signature. A default that names another
+# argument or a type parameter of the struct has none: only the route's call
+# binds those.
+function _route_argument_defaults(routes, type_params)
+    methods = Expr[]
+    for route in routes
+        bound = Set{Symbol}(Symbol[first.(route.kw_params)..., first.(route.pos_params)...,
+                                   type_params...])
+        for (name, _, has_default, default) in route.kw_params
+            has_default && default isa Union{Expr,Symbol,GlobalRef} || continue
+            isdisjoint(_expression_names!(Set{Symbol}(), default), bound) || continue
+            push!(methods, Expr(:(=),
+                Expr(:call, GlobalRef(@__MODULE__, :_route_argument_default), :__self__,
+                    :(::Val{$(QuoteNode(route.prop_name))}),
+                    :(::$(Expr(:curly, GlobalRef(@__MODULE__, :Verb), QuoteNode(_verb_short(route.verb))))),
+                    :(::Val{$(QuoteNode(name))})),
+                Expr(:block, default)))
+        end
+    end
+    methods
+end
+_route_argument_default(@nospecialize(_obj), ::Val, ::Verb, ::Val) = _NO_DEFAULT
 
 _route_keyword_fill(@nospecialize(_leaf), ::Nothing) = _NO_DEFAULT
 _route_keyword_fill(@nospecialize(_leaf), fill::_KwLiteral) = fill.value
@@ -7818,6 +7854,65 @@ end
 to_response(m::MIMEResponse) =
     HTTP.Response(200, ["Content-Type" => m.content_type]; body=m.body)
 
+"""
+    FileResponse(name, body; type=nothing, inline=false, headers=())
+
+A route's answer that the browser saves as the file `name`: an export, a report,
+the source of a model. `body` is the file's text or bytes.
+
+- `type` is its media type (`"text/csv"`, `MIME"text/csv"()`). By default it is
+  the one the extension of `name` stands for, or `application/octet-stream`.
+- `inline=true` lets the browser show the file where it can, a PDF for example;
+  `name` is then the one it saves it under.
+- `headers` are further headers of the answer (`"Cache-Control" => "no-store"`).
+
+`name` can hold any character. One outside plain ASCII is sent in the encoded
+`filename*` form of the `Content-Disposition` header, beside a plain name for
+clients that do not read it, and a quote or a line break cannot end the header.
+
+The answer is final, as a [`MIMEResponse`](@ref) is: no page chrome and no
+Markdown projection. Point a plain link at the route (`h.a("CSV"; href=…)`): what
+htmx fetches (`hx_get`) goes into the page and is not saved.
+
+```julia
+@get sizes(year::Int) = FileResponse("Größen \$year.csv", csv_text(rows))
+@get report() = FileResponse("report.pdf", read(report_path); inline=true)
+```
+"""
+struct FileResponse
+    name::String
+    content_type::String
+    body
+    inline::Bool
+    headers::Vector{Pair{String,String}}
+    function FileResponse(name::AbstractString, body; type::Union{Nothing,AbstractString,MIME}=nothing,
+                          inline::Bool=false, headers=())
+        isempty(name) && throw(ArgumentError("FileResponse: the file needs a name"))
+        own = Pair{String,String}[string(key) => string(value) for (key, value) in headers]
+        for (key, _) in own
+            lowercase(key) in ("content-type", "content-disposition") && throw(ArgumentError(
+                "FileResponse: `type`, `name` and `inline` write the header $(repr(key))"))
+        end
+        new(name, _file_content_type(name, type), body, inline, own)
+    end
+end
+
+_file_content_type(_name, type) = string(type)
+_file_content_type(name, ::Nothing) = MIMEs.contenttype_from_mime(
+    MIMEs.mime_from_path(name, MIME("application/octet-stream")))
+
+# RFC 6266: `filename` holds plain ASCII, `filename*` any name, percent-encoded.
+# Some browsers decode a `%41` in `filename`, so a percent sign is not plain.
+function _content_disposition(name::AbstractString, inline::Bool)
+    plain = map(c -> isascii(c) && isprint(c) && !(c in ('"', '\\', '%', '/')) ? c : '_', name)
+    string(inline ? "inline" : "attachment", "; filename=\"", plain, '"',
+           plain == name ? "" : "; filename*=UTF-8''" * HTTP.URIs.escapeuri(name))
+end
+
+to_response(f::FileResponse) = HTTP.Response(200,
+    ["Content-Type" => f.content_type,
+     "Content-Disposition" => _content_disposition(f.name, f.inline), f.headers...]; body=f.body)
+
 # Dispatch hook used by `_resolve_response`
 # to bypass the HTML-page pipeline for handler return values that are
 # already a final HTTP response shape. Methods return the finalized
@@ -7826,7 +7921,7 @@ to_response(m::MIMEResponse) =
 # this function to teach the framework about a new escape-hatch type.
 _finalized_response(::Any) = nothing
 _finalized_response(r::HTTP.Response) = r
-_finalized_response(m::MIMEResponse) = to_response(m)
+_finalized_response(m::Union{MIMEResponse,FileResponse}) = to_response(m)
 
 """
     to_markdown_string(val; audience=nothing, lang=nothing, report=nothing) -> String
@@ -8546,13 +8641,17 @@ _filter_errors_child(c::_MDCompanionRow) = _filter_errors_child(c.row)
     _save_typed_response(record_dir, url_path, response)
 
 Save an `HTTP.Response` body using a file extension derived from its
-Content-Type header. Used by the recording flow to capture routes that
+Content-Type header, or the extension of the name a [`FileResponse`](@ref) gives
+the file. Used by the recording flow to capture routes that
 hand-roll their response (`/aov_runtime_js` → `.js`, `/spec/<id>` → `.json`,
 etc.) so the deployed static site serves them with the right MIME.
 """
 function _save_typed_response(record_dir::String, url_path::String, response::HTTP.Response)
     ct = HTTP.header(response, "Content-Type", "")
-    ext = if occursin("application/javascript", ct) || occursin("text/javascript", ct)
+    named = match(r"; filename=\"[^\"]*(\.[A-Za-z0-9]+)\"", HTTP.header(response, "Content-Disposition", ""))
+    ext = if named !== nothing
+        String(named[1])
+    elseif occursin("application/javascript", ct) || occursin("text/javascript", ct)
         ".js"
     elseif occursin("application/json", ct)
         ".json"
@@ -8772,8 +8871,8 @@ alone, so concurrent ordinary requests are unaffected.
   rendered before the export (a `Raw` string) throws
   [`PrivateContentEscaped`](@ref).
 
-A route that returns a finished `HTTP.Response`, [`MIMEResponse`](@ref) or
-[`JSONResponse`](@ref) has no value to transform, so a static dispatch of it throws
+A route that returns a finished `HTTP.Response`, [`MIMEResponse`](@ref),
+[`FileResponse`](@ref) or [`JSONResponse`](@ref) has no value to transform, so a static dispatch of it throws
 [`StaticExportRefused`](@ref) instead of handing back live markup; fetch those
 with a plain `dispatch`. Markdown requests (`Accept: text/markdown`, `?plain`)
 are forced blocking too but carry no attributes to rewrite.
@@ -8811,7 +8910,7 @@ StaticExport(; url_map=nothing, controls::Symbol=:disable,
     StaticExportRefused <: Exception
 
 Thrown by `dispatch(...; static=spec)` when the route returned a finished
-`HTTP.Response`, `MIMEResponse` or `JSONResponse`. Such a response bypasses the static
+`HTTP.Response`, `MIMEResponse`, `FileResponse` or `JSONResponse`. Such a response bypasses the static
 transform, so returning it would put live markup into a static bundle; the
 handler rethrows instead of rendering an ordinary route error, so the export
 fails at the `dispatch` call.
@@ -10282,7 +10381,7 @@ can run inside a serving app (it renders in process with
   `hx-push-url`, `src` or `static_url`, is fetched as a full answer (a page in
   its page chrome); one reached through `hx-get` or as a `url_params` value is
   fetched as a fragment (`HX-Request: true`), into its own file. A route that
-  returns a finished response (a [`MIMEResponse`](@ref) download, a
+  returns a finished response (a [`FileResponse`](@ref) download, a
   [`JSONResponse`](@ref)) is written as it answers.
 - **File names** come from `file_name` ([`static_file_name`](@ref) by default):
   flat names in the bundle's root for pages, below `hx/` for fragments, the
@@ -12082,7 +12181,7 @@ response. A read that declares it swaps nowhere (`HTMXO-Swap: none`) is
 answered by its finished result too, since no poller could live in it.
 
 Direct handling is reserved for what genuinely needs it: declared
-`HTTP.Response`, `MIMEResponse` and `JSONResponse` outputs (a route whose answer
+`HTTP.Response`, `MIMEResponse`, `FileResponse` and `JSONResponse` outputs (a route whose answer
 is its status or headers — `hx_response` included — or a JSON body declares
 that return type), WebSocket
 and SSE route lambdas, [`record!`](@ref)'s static export (it forces
@@ -17363,7 +17462,7 @@ _with_error_status(req, resp::HTTP.Response, err) =
 # A hook that returns a finished response answers the request as it is: no
 # `wrap`, no Markdown projection, no `__page__` shell, so a JSON API's error
 # stays JSON. An `HTTP.Response` chose its own status and keeps it. Any other
-# finalized value (`MIMEResponse`, or a type with its own `_finalized_response`
+# finalized value (`MIMEResponse`, `FileResponse`, or a type with its own `_finalized_response`
 # method) carries only a body and its type, so it gets the status the error
 # would have had.
 _hook_response(req, r::HTTP.Response, err) = r
@@ -18019,7 +18118,7 @@ end
 
 function _declared_final_response(descriptor)
     T = _declared_output_type(descriptor)
-    T isa Type && T <: Union{HTTP.Response,MIMEResponse,JSONResponse}
+    T isa Type && T <: Union{HTTP.Response,MIMEResponse,FileResponse,JSONResponse}
 end
 
 # How a verb's request can be answered off its own task. A GET read polls
@@ -18896,7 +18995,7 @@ shows kept parts above its poller like any part, then the parts followed by
 the returned value. An answer within the grace period, an htmx swap,
 [`dispatch`](@ref), a static export and `?error` get the parts followed by the
 returned value. A route that keeps parts must return content, not an
-`HTTP.Response`, `MIMEResponse`, `HXResponse` or `JSONResponse`.
+`HTTP.Response`, `MIMEResponse`, `FileResponse`, `HXResponse` or `JSONResponse`.
 
 The route's value is its kept parts followed by what it returned (a vector of
 them, to Julia code that reads the route property), so a memoized route's
@@ -24061,7 +24160,7 @@ for a loopback request.
   written to disk and no registration, operation policy, or global
   recording state changes, so ordinary requests served concurrently are
   unaffected; `parent=` nests the blocking execution as usual. A route that
-  returns a finished `HTTP.Response`/`MIMEResponse`/`JSONResponse` makes the call throw
+  returns a finished `HTTP.Response`/`MIMEResponse`/`FileResponse`/`JSONResponse` makes the call throw
   [`StaticExportRefused`](@ref).
 - `operation_policy` — an optional [`OperationPolicy`](@ref), or its mode
   Symbol, that this one request runs under instead of its root's registered
@@ -25071,7 +25170,7 @@ end
 # override the front matter `pdf_report` writes above it.
 function _markdown_metadata_block(markdown)
     lines = split(markdown, '\n')
-    fenced = _fenced_lines(lines)
+    fenced = fenced_code_lines(markdown)
     for (i, line) in enumerate(lines)
         !fenced[i] && rstrip(line) == "---" && (i == 1 || isempty(strip(lines[i-1]))) &&
             i < length(lines) && occursin(r"^[A-Za-z0-9_-]+\s*:", lines[i+1]) &&
@@ -25081,19 +25180,31 @@ function _markdown_metadata_block(markdown)
     nothing
 end
 
-# Which of a Markdown document's `lines` are fenced code, the fences included.
-function _fenced_lines(lines)
-    fenced = falses(length(lines))
-    fence = nothing
-    for (i, line) in enumerate(lines)
-        m = match(r"^ {0,3}(`{3,}|~{3,})", line)
-        fenced[i] = !isnothing(fence) || !isnothing(m)
-        isnothing(m) && continue
-        if isnothing(fence)
-            fence = m.captures[1]
-        elseif startswith(m.captures[1], fence)
-            fence = nothing
-        end
+"""
+    fenced_code_lines(markdown) -> BitVector
+
+Which lines of `markdown` are fenced code, the lines of the fences included: one
+element for each line of `split(markdown, '\\n')`. Use it to change or search a
+document's text and leave its code as written:
+
+```julia
+lines = split(markdown, '\\n')
+prose = lines[.!fenced_code_lines(markdown)]
+```
+
+CommonMark decides, as in [`render_markdown`](@ref): a line such as
+```` ```julia ```` inside a block does not close it, a line of inline code such as
+```` ```x``` ```` opens none, a block nobody closes runs to the end of the document
+or of the list item or quote it is in, and fences in lists and quotes count.
+Indented code has no fence and does not. Pandoc's `:::` lines are plain text here,
+so a block between them is found too.
+"""
+function fenced_code_lines(markdown::AbstractString)
+    fenced = falses(count(==('\n'), markdown) + 1)
+    for (node, entering) in CommonMark.Parser()(String(markdown))
+        entering && node.t isa CommonMark.CodeBlock && node.t.is_fenced || continue
+        (first_line, _), (last_line, _) = node.sourcepos
+        fenced[first_line:min(last_line, end)] .= true
     end
     fenced
 end
@@ -25131,7 +25242,7 @@ function _pdf_report_link_targets(exe, document)
     proc = run(pipeline(ignorestatus(`$exe pandoc -f $_PDF_REPORT_READER -t $_PDF_REPORT_LINK_TARGETS_WRITER --eol=lf`);
                         stdin=IOBuffer(document), stdout=output, stderr=errors))
     success(proc) || error("pdf_report: Pandoc could not list the report's links for `url_map` " *
-        "(exit code $(proc.exitcode)):\n$(String(take!(errors)))")
+        "(exit code $(_process_exit_code(proc))):\n$(String(take!(errors)))")
     String[t for t in split(String(take!(output)), '\n') if !isempty(t)]
 end
 
@@ -25442,7 +25553,7 @@ function pdf_report(markdown::AbstractString, pdf_path::AbstractString;
                                 stdout=output, stderr=output))
             log = replace(String(take!(output)), r"\e\[[0-9;]*m" => "")
             success(proc) && isfile(pdf) ||
-                error("pdf_report: Quarto could not render the report (exit code $(proc.exitcode))" *
+                error("pdf_report: Quarto could not render the report (exit code $(_process_exit_code(proc)))" *
                       _pdf_report_archival_hint(archival, log) * ":\n$log")
             bytes = read(pdf, String)
             occursin(_PDFUA1_MARKER, bytes) || error(
@@ -38543,9 +38654,10 @@ function _semantic_request_names(submitted::_LazyParamSources, name, T)
         _submitted_raw(sources..., name; keep_empty=_vector_param(T)) !== _NO_DEFAULT
 end
 
-# Whether `param`'s control follows its computed default: a request `@param`
-# (an operation argument's default is no property) the request does not name.
+# Whether `param`'s control follows its computed default: an operation argument
+# whose default is an expression, or a request `@param` the request does not name.
 _semantic_follows_default(obj, param, submitted::_LazyParamSources) =
+    haskey(param, :argument_of) ||
     (_computed_default(param) || haskey(param, :resets)) &&
     !_semantic_fixed_context(param) &&
     _param_declaring_object(obj, param.name) !== nothing &&
@@ -38570,22 +38682,37 @@ end
 # The value a computed default takes for the request `obj` answers, or
 # `_NO_DEFAULT` when an input it reads is at fault (a caller fault, which that
 # input's field shows): the control then shows no value, and still sends none.
+# So does the control of an argument whose default names another argument.
 function _computed_default_value(obj, param)
-    source = _param_declaring_object(obj, param.name)
+    route = get(param, :argument_of, nothing)
     try
-        getproperty(source, param.name)
+        route === nothing && return getproperty(_param_declaring_object(obj, param.name), param.name)
+        # A control has no way to show `missing`, which only the route reads.
+        coalesce(Base.invokelatest(_route_argument_default, obj, route..., Val(param.name)), _NO_DEFAULT)
     catch err
         _caller_fault_title(unwrap_error(err), _EN_ERROR_TEXTS) === nothing && rethrow()
         _NO_DEFAULT
     end
 end
 
-# The names an expression writes: its symbols, those of a property access
-# (`settings.start`, `__self__.start`) included.
-_expression_names!(names, x::Symbol) = push!(names, x)
-_expression_names!(names, x::QuoteNode) = _expression_names!(names, x.value)
-_expression_names!(names, x::Expr) = (foreach(arg -> _expression_names!(names, arg), x.args); names)
-_expression_names!(names, _) = names
+# `param` of `route` with what its default is, where that is no value yet: the
+# route whose `_route_argument_default` evaluates an argument's expression, or
+# the mark of a quoted Symbol, which reflection gives as the bare one.
+function _with_argument_default(route, param)
+    _computed_default(param) && !get(param, :inherited, false) || return param
+    verb = Verb{route.verb}()
+    for (name, fill) in Base.invokelatest(_route_keyword_fills, route.owner, Val(route.name), verb)
+        name === param.name || continue
+        return merge(param, fill isa _KwLiteral ? (; literal_default=true) :
+                                                  (; argument_of=(Val(route.name), verb)))
+    end
+    param
+end
+
+# The default of an input no object declares as a property, an operation
+# argument's: its value, or `_NO_DEFAULT` where only the route can evaluate it.
+_argument_default(obj, param) = haskey(param, :argument_of) ? _computed_default_value(obj, param) :
+    param.default isa Expr ? _NO_DEFAULT : param.default
 
 # The dependency closure of the default of `T`'s `@param` `name`. The default
 # is one argument of the parameter's extractor call, which reads more than the
@@ -38609,6 +38736,13 @@ end
 function _with_default_reads(obj, param)
     param.type === Records && return _with_record_check_reads(obj, param)
     _computed_default(param) || return param
+    if haskey(param, :argument_of)
+        # An operation argument is no property: its default reads what the
+        # properties it names read.
+        T = typeof(obj)
+        closure = _dependency_closure(T, _expression_names!(Set{Symbol}(), param.default))
+        return _with_input_reads(T, param, closure)
+    end
     source = _param_declaring_object(obj, param.name)
     source === nothing && return param
     T = typeof(source)
@@ -38618,7 +38752,11 @@ function _with_default_reads(obj, param)
         declared = _reflect_local_param(T, param.name; unquote_default=false)
         declared.default isa QuoteNode && return merge(param, (; literal_default=true))
     end
-    closure = _default_closure(T, param.name, param.default)
+    _with_input_reads(T, param, _default_closure(T, param.name, param.default))
+end
+
+# `param` with the inputs of `T` in its default's `closure` as `default_reads`.
+function _with_input_reads(T, param, closure)
     isnothing(closure) && return param
     params = Set{Symbol}(Base.invokelatest(_param_names, T))
     reads = Symbol[name for name in closure if name in params && name !== param.name]
@@ -38682,7 +38820,7 @@ end
 function _semantic_choice_default(obj, param, values)
     param.required && return _NO_DEFAULT
     source = _param_declaring_object(obj, param.name)
-    source === nothing && return param.default isa Expr ? _NO_DEFAULT : param.default
+    source === nothing && return _argument_default(obj, param)
     view = _record_view(source, Dict(param.name => _NO_DEFAULT))
     closure = _dependency_closure(typeof(source), param.name)
     if closure !== nothing
@@ -39632,6 +39770,10 @@ function _semantic_default_control(control_obj, ControlT, param, label, value, v
     required_attrs = param.required ? (; required="true") : (;)
     param.type === Bool && return _typed_control(Bool, string(param.name), label, value,
         required_attrs; switch=_bool_switch(param, live))
+    # A number field without a value starts at 0, which its form sends. One that
+    # follows a default the form cannot evaluate sends nothing, so it stays blank.
+    value === nothing && param.type isa Type && param.type <: Number &&
+        param.name in _semantic_follows(values) && (value = "")
     _typed_control(param.type, string(param.name), label, value, required_attrs)
 end
 
@@ -40018,21 +40160,9 @@ _is_records_type(T) = T isa Type && T <: Records
 _upload_param_names(route) = Symbol[param.name for param in route.params
     if param.source !== :path && _is_upload_type(param.type)]
 
-# A submitted or stored value fills the textarea as-is. A route default is the
-# unevaluated source expression, and a `MultilineText` default can only be
-# written as a constructor call, so recover the string literal it wraps. Any
-# other default expression leaves the textarea blank; a blank submission is an
-# absent argument, so the route's own default still applies.
+# A blank textarea is an absent argument, so the route's own default applies.
 _multiline_text_value(value::AbstractString) = String(value)
-_multiline_text_value(value) = ""
-function _multiline_text_value(value::Expr)
-    Meta.isexpr(value, :call) && _is_multiline_text_ref(value.args[1]) || return ""
-    length(value.args) == 1 && return ""
-    length(value.args) == 2 && value.args[2] isa AbstractString || return ""
-    String(value.args[2])
-end
-_is_multiline_text_ref(callee) = callee === :MultilineText ||
-    Meta.isexpr(callee, :.) && callee.args[end] == QuoteNode(:MultilineText)
+_multiline_text_value(_value) = ""
 
 # The request context a generated submission carries as hidden inputs: values
 # of inputs that have no semantic control (inherited request `@param`s). One
@@ -40108,7 +40238,7 @@ function _semantic_runtime_param(obj, @nospecialize(param))
 end
 
 function _semantic_runtime_route(obj, route, param_cache=nothing)
-    params = Any[route.params...]
+    params = Any[_with_argument_default(route, param) for param in route.params]
     resolved_sources = Set{Symbol}()
     parent = _mount_parent(obj)
     while parent !== nothing
@@ -41784,7 +41914,12 @@ function _semantic_address_current(obj, route, current, names)
         query, submitted = _binding_queryparams(req), _held_param_sources(obj, req)
         for param in params
             value = _semantic_address_value(obj, param, query, submitted)
-            value === _NO_DEFAULT || (current[param.name] = value)
+            value === _NO_DEFAULT && continue
+            current[param.name] = value
+            # An argument the address names no longer follows its default. (A
+            # `@param` read the address before, and follows if that set a stale
+            # choice back.)
+            haskey(param, :argument_of) && delete!(current[_SEMANTIC_FOLLOWS], param.name)
         end
     end
     _semantic_normalize_choices!(obj, route, current)
@@ -41851,7 +41986,7 @@ function _semantic_input_default(obj, param, bare)
         unbound = get!(() -> _without_request(source), bare, source)
         return param.type === Records ? _editor_records(unbound, param.name) : getproperty(unbound, param.name)
     end
-    param.default isa Expr ? _NO_DEFAULT : param.default
+    _argument_default(obj, param)
 end
 _semantic_address_wire(::Nothing) = String[]
 _semantic_address_wire(value::AbstractVector) =
@@ -41886,7 +42021,8 @@ function _semantic_reset_follows(specs, routes, defaults)
             haskey(defaults, param.name) && !haskey(provided, param.name) || continue
             _computed_default(param) || haskey(param, :resets) || continue
             _semantic_fixed_context(param) && continue
-            _param_declaring_object(spec.mounted, param.name) === nothing && continue
+            haskey(param, :argument_of) ||
+                _param_declaring_object(spec.mounted, param.name) !== nothing || continue
             push!(names, param.name)
         end
     end
@@ -42786,7 +42922,9 @@ show_when_script() = _dom_membership_script(raw"""
     return el.closest('form') || el.closest('[hx-target]') || document.body;
   }
   // The values the field `name` carries in `scope` as the form would submit
-  // them; [''] when it carries nothing, null when the scope has no such field.
+  // them, and 'false' for an unticked on/off box (value "true", outside a
+  // multiple choice); [''] when it carries nothing, null when the scope has no
+  // such field.
   function fieldValues(scope, name) {
     var controls = scope.tagName === 'FORM' ? scope.elements
                  : scope.querySelectorAll('input, select, textarea');
@@ -42797,6 +42935,7 @@ show_when_script() = _dom_membership_script(raw"""
       if (emptyMarker(c)) return;
       if (c.type === 'radio' || c.type === 'checkbox') {
         if (c.checked) values.push(c.value);
+        else if (c.type === 'checkbox' && c.value === 'true' && !c.closest('[data-htmxo-multiple]')) values.push('false');
       } else if (c.type === 'select-multiple') {
         Array.prototype.forEach.call(c.selectedOptions, function(o) { values.push(o.value); });
       } else {
@@ -50341,502 +50480,6 @@ preload_runtime_js() = h.script(Raw("""
 """))
 
 """
-    overlay_bar_style()
-
-CSS for the framework debug/dev overlay bar — a thin fixed bottom strip
-(collapsed: app · route · owner · Report; opened: the bug/feedback report
-form). Plain `#id`-scoped rules (no `@layer`) so it sits above app content
-and Pico regardless of stacking. Injected by [`htmx`](@ref) when `overlay=true`.
-"""
-overlay_bar_style() = h.style(Raw("""
-#htmxo-overlay-bar {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 2147483000;
-  font: 13px/1.4 system-ui, -apple-system, sans-serif;
-  background: var(--htmxo-overlay-bg, #1e1e2e); color: var(--htmxo-overlay-fg, #e8e8f0);
-  border-top: 1px solid rgba(255,255,255,.12); box-shadow: 0 -2px 12px rgba(0,0,0,.25);
-}
-#htmxo-overlay-bar .hob-collapsed { display: flex; align-items: center; gap: 1rem; padding: 4px 12px; }
-#htmxo-overlay-bar .hob-secure { flex: 0 0 auto; cursor: default; }
-#htmxo-overlay-bar .hob-id { flex: 1 1 auto; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#htmxo-overlay-bar .hob-route { opacity: .85; font-weight: 400; }
-#htmxo-overlay-bar .hob-owner { opacity: .75; }
-#htmxo-overlay-bar .hob-toggle { background: rgba(255,255,255,.12); color: inherit; border: 0; border-radius: 4px; padding: 2px 10px; cursor: pointer; font: inherit; }
-#htmxo-overlay-bar[data-state="collapsed"] .hob-form,
-#htmxo-overlay-bar[data-state="collapsed"] .hob-chat { display: none; }
-#htmxo-overlay-bar[data-state="open"] .hob-collapsed,
-#htmxo-overlay-bar[data-state="open"] .hob-chat { display: none; }
-#htmxo-overlay-bar[data-state="chat"] .hob-collapsed,
-#htmxo-overlay-bar[data-state="chat"] .hob-form { display: none; }
-#htmxo-overlay-bar .hob-form { display: block; padding: 8px 12px; }
-#htmxo-overlay-bar .hob-formhead { display: flex; gap: 1rem; align-items: center; margin-bottom: 6px; font-weight: 600; }
-#htmxo-overlay-bar .hob-fh-id { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#htmxo-overlay-bar .hob-fh-owner { opacity: .75; font-weight: 400; }
-#htmxo-overlay-bar .hob-kind { display: flex; gap: 1rem; margin-bottom: 6px; }
-#htmxo-overlay-bar .hob-text { width: 100%; box-sizing: border-box; background: rgba(0,0,0,.25); color: inherit; border: 1px solid rgba(255,255,255,.15); border-radius: 4px; padding: 6px; font: inherit; resize: vertical; }
-#htmxo-overlay-bar .hob-opts { display: flex; gap: 1rem; margin: 6px 0; opacity: .9; }
-#htmxo-overlay-bar .hob-actions { display: flex; align-items: center; gap: 1rem; }
-#htmxo-overlay-bar .hob-status { opacity: .85; }
-#htmxo-overlay-bar .hob-send { margin-left: auto; background: var(--htmxo-overlay-accent, #7c6ff0); color: #fff; border: 0; border-radius: 4px; padding: 4px 16px; cursor: pointer; font: inherit; font-weight: 600; }
-#htmxo-overlay-bar .hob-send:disabled { opacity: .5; cursor: default; }
-#htmxo-overlay-bar code { background: rgba(0,0,0,.3); padding: 0 4px; border-radius: 3px; }
-#htmxo-overlay-bar[data-state="chat"] .hob-chat { display: flex; flex-direction: column; padding: 8px 12px; max-height: 80vh; }
-#htmxo-overlay-bar .hob-chathead { display: flex; gap: 1rem; align-items: center; margin-bottom: 6px; font-weight: 600; }
-#htmxo-overlay-bar .hob-ch-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#htmxo-overlay-bar .hob-ch-todo { color: var(--htmxo-overlay-accent, #7c6ff0); text-decoration: none; font-weight: 400; }
-#htmxo-overlay-bar .hob-ch-pick,
-#htmxo-overlay-bar .hob-ch-close { background: rgba(255,255,255,.12); color: inherit; border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer; font: inherit; font-size: 12px; }
-#htmxo-overlay-bar .hob-ch-thread { overflow-y: auto; resize: vertical; height: 40vh; min-height: 12vh; max-height: 80vh; background: rgba(0,0,0,.18); border-radius: 4px; padding: 6px; margin-bottom: 6px; }
-#htmxo-overlay-bar .hob-ch-thread .kb-msg-window { margin: 0; }
-#htmxo-overlay-bar .hob-ch-compose { display: flex; gap: .5rem; align-items: flex-end; }
-#htmxo-overlay-bar .hob-ch-text { flex: 1 1 auto; box-sizing: border-box; background: rgba(0,0,0,.25); color: inherit; border: 1px solid rgba(255,255,255,.15); border-radius: 4px; padding: 6px; font: inherit; resize: vertical; }
-#htmxo-overlay-bar .hob-ch-send { background: var(--htmxo-overlay-accent, #7c6ff0); color: #fff; border: 0; border-radius: 4px; padding: 6px 16px; cursor: pointer; font: inherit; font-weight: 600; }
-#htmxo-overlay-bar .hob-ch-send:disabled { opacity: .5; cursor: default; }
-#htmxo-overlay-bar .hob-ch-status { opacity: .85; margin-top: 4px; min-height: 1em; }
-#htmxo-overlay-bar .kb-bubble.hob-anchor { outline: 2px solid var(--htmxo-overlay-accent, #7c6ff0); outline-offset: 1px; border-radius: 4px; animation: hob-flash 1.4s ease-out; }
-@keyframes hob-flash { from { background: rgba(124,111,240,.4); } to { background: transparent; } }
-@media print { #htmxo-overlay-bar { display: none; } }
-"""))
-
-"""
-    overlay_bar_script()
-
-JS for the overlay bar (D1 + D3). On `DOMContentLoaded` it builds the strip
-DOM, resolves where-you-are from `window.location` (proxied `/p/<slug>/…` →
-slug from the path; direct → app via `/agents/app-for-port?port=`), and
-attaches `document.body` htmx-event listeners: route tracking through partial
-swaps (`htmx:pushedIntoHistory` / `htmx:historyRestore` / `popstate` /
-`htmx:afterSettle`) and a traffic observer (`htmx:afterRequest` /
-`htmx:sendError`) that captures a FAILED app request — reading the
-`X-HTMXO-Error-Id` response header — as pre-filled bug context. The report
-posts raw context to the root-absolute `POST /agents/report`; the KB resolves
-the owner and files the todo.
-
-On a successful report the bar **morphs into a live chat** (`data-state="chat"`)
-with the resolved owner: it renders the owner's thread via
-`GET /agents/<owner>/messages?embedded=1&around=<seed-ts>` (chrome-stripped to
-the `kb-msg-window`), anchors+highlights the just-filed report bubble
-(`[data-ts]`, falling back to the latest-window + last bubble when `/report`
-returns no seed `ts`), and opens an inline reply box that `POST`s to
-`/agents/<owner>/dispatch` (`from=user`). Live updates ride the `@ws events()`
-hub at `/agents/events` (filtering the `messages:<owner>` marker), with a ~10s
-poll fallback until that marker is wired. A "change agent" control re-targets
-the chat and the owner's durable todo is cross-linked in the header.
-
-All KB calls are root-absolute (same-origin via the prefix-proxy) and degrade
-visibly if an endpoint isn't reachable.
-"""
-overlay_bar_script() = h.script(Raw("""
-document.addEventListener('DOMContentLoaded', function() {
-  if (window.__htmxoOverlayInit) { return; }
-  window.__htmxoOverlayInit = true;
-
-  var ctx = { app: '', route: '/', url: '', owner: '', proxied: false };
-  var lastError = null;
-  var bar, collapsedOwner, fhId, fhOwner, errRow, errUid, statusEl, textEl, sendBtn, inclErr, appEl, routeEl;
-  var chatThread, chatText, chatSendBtn, chatTitle, chatTodo, chatPick, chatClose, chatStatus;
-  var chatOwner = '', chatTodoUrl = '', chatWs = null, chatPoll = null;
-  var FUTURE_TS = '2099-01-01T00:00:00';
-  var origPadBottom = null;
-
-  // The bar is position:fixed;bottom:0, so it floats OVER the last bar-height
-  // of page content. Reserve that space at the page bottom = the bar's CURRENT
-  // height (collapsed ~30px / open / chat up to 60vh) so bottom content scrolls
-  // clear above it. We add to the app's OWN body padding-bottom (captured once)
-  // rather than clobbering it, and also expose the height as `--htmxo-overlay-h`
-  // for apps that want it. A ResizeObserver on the bar keeps this in sync across
-  // every state transition, async chat-content growth, and viewport resize.
-  function syncOverlayPad() {
-    if (!bar) { return; }
-    if (origPadBottom === null) {
-      origPadBottom = parseFloat(window.getComputedStyle(document.body).paddingBottom) || 0;
-    }
-    var h = bar.offsetHeight || 0;
-    document.body.style.paddingBottom = (origPadBottom + h) + 'px';
-    document.documentElement.style.setProperty('--htmxo-overlay-h', h + 'px');
-  }
-
-  function parseLocation() {
-    var path = window.location.pathname || '/';
-    var parts = path.split('/').filter(function(s) { return s.length > 0; });
-    if (parts.length >= 2 && parts[0] === 'p') {
-      ctx.proxied = true; ctx.app = parts[1]; ctx.route = '/' + parts.slice(2).join('/');
-    } else {
-      ctx.proxied = false; ctx.route = path;
-    }
-    if (ctx.route === '') { ctx.route = '/'; }
-    ctx.url = window.location.href;
-  }
-
-  function buildBar() {
-    bar = document.createElement('div');
-    bar.id = 'htmxo-overlay-bar';
-    bar.setAttribute('data-state', 'collapsed');
-    bar.innerHTML =
-      '<div class="hob-collapsed">' +
-        '<span class="hob-secure" title="Secure deployment" hidden>&#128274;</span>' +
-        '<span class="hob-id"><span class="hob-app"></span> · <span class="hob-route"></span></span>' +
-        '<span class="hob-owner"></span>' +
-        '<button type="button" class="hob-toggle">Report &#9650;</button>' +
-      '</div>' +
-      '<form class="hob-form">' +
-        '<div class="hob-formhead"><span class="hob-secure" title="Secure deployment" hidden>&#128274;</span><span class="hob-fh-id"></span><span class="hob-fh-owner"></span>' +
-          '<button type="button" class="hob-toggle">&#9660;</button></div>' +
-        '<div class="hob-kind">' +
-          '<label><input type="radio" name="hob-kind" value="bug" checked> bug</label>' +
-          '<label><input type="radio" name="hob-kind" value="feedback"> feedback</label>' +
-        '</div>' +
-        '<textarea class="hob-text" rows="3" placeholder="what happened…"></textarea>' +
-        '<div class="hob-opts">' +
-          '<label><input type="checkbox" class="hob-incl-ctx" checked> route+state</label>' +
-          '<label class="hob-errrow" hidden><input type="checkbox" class="hob-incl-err" checked> error-log <code class="hob-erruid"></code></label>' +
-        '</div>' +
-        '<div class="hob-actions"><span class="hob-status"></span>' +
-          '<button type="button" class="hob-send">Send</button></div>' +
-      '</form>' +
-      '<div class="hob-chat">' +
-        '<div class="hob-chathead">' +
-          '<span class="hob-secure" title="Secure deployment" hidden>&#128274;</span>' +
-          '<span class="hob-ch-title"></span>' +
-          '<a class="hob-ch-todo" target="_blank" rel="noopener" hidden>todo &#8599;</a>' +
-          '<button type="button" class="hob-ch-pick">change agent</button>' +
-          '<button type="button" class="hob-ch-close">&#9660;</button>' +
-        '</div>' +
-        '<div class="hob-ch-thread"></div>' +
-        '<div class="hob-ch-compose">' +
-          '<textarea class="hob-ch-text" rows="2" placeholder="reply to this agent…"></textarea>' +
-          '<button type="button" class="hob-ch-send">Send</button>' +
-        '</div>' +
-        '<div class="hob-ch-status"></div>' +
-      '</div>';
-    document.body.appendChild(bar);
-    appEl = bar.querySelector('.hob-app');
-    routeEl = bar.querySelector('.hob-route');
-    collapsedOwner = bar.querySelector('.hob-owner');
-    fhId = bar.querySelector('.hob-fh-id');
-    fhOwner = bar.querySelector('.hob-fh-owner');
-    errRow = bar.querySelector('.hob-errrow');
-    errUid = bar.querySelector('.hob-erruid');
-    statusEl = bar.querySelector('.hob-status');
-    textEl = bar.querySelector('.hob-text');
-    sendBtn = bar.querySelector('.hob-send');
-    inclErr = bar.querySelector('.hob-incl-err');
-    chatTitle = bar.querySelector('.hob-ch-title');
-    chatTodo = bar.querySelector('.hob-ch-todo');
-    chatPick = bar.querySelector('.hob-ch-pick');
-    chatClose = bar.querySelector('.hob-ch-close');
-    chatThread = bar.querySelector('.hob-ch-thread');
-    chatText = bar.querySelector('.hob-ch-text');
-    chatSendBtn = bar.querySelector('.hob-ch-send');
-    chatStatus = bar.querySelector('.hob-ch-status');
-    var toggles = bar.querySelectorAll('.hob-toggle');
-    for (var i = 0; i < toggles.length; i++) { toggles[i].addEventListener('click', toggleOpen); }
-    sendBtn.addEventListener('click', send);
-    chatSendBtn.addEventListener('click', sendChat);
-    chatPick.addEventListener('click', pickAgent);
-    chatClose.addEventListener('click', closeChat);
-    chatText.addEventListener('keydown', function(e) {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
-    });
-  }
-
-  function render() {
-    var appLabel = ctx.app || '(app)';
-    appEl.textContent = '🐞 ' + appLabel;
-    routeEl.textContent = ctx.route;
-    collapsedOwner.textContent = ctx.owner ? ('👤 ' + ctx.owner) : '';
-    fhId.textContent = appLabel + ' · ' + ctx.route;
-    fhOwner.textContent = ctx.owner ? ('owner: ' + ctx.owner) : '';
-  }
-
-  function refresh() { parseLocation(); render(); }
-
-  function toggleOpen() {
-    var open = bar.getAttribute('data-state') === 'open';
-    bar.setAttribute('data-state', open ? 'collapsed' : 'open');
-    if (!open) { statusEl.textContent = ''; refresh(); }
-  }
-
-  function resolveOwner() {
-    var q = ctx.proxied ? ('slug=' + encodeURIComponent(ctx.app))
-                        : ('port=' + encodeURIComponent(window.location.port));
-    fetch('/agents/app_for_port?' + q, { headers: { 'Accept': 'application/json' } })
-      .then(function(r) { return r.ok ? r.json() : null; })
-      .then(function(d) {
-        if (!d) { return; }
-        if (d.slug && !ctx.app) { ctx.app = d.slug; }
-        if (d.owner) { ctx.owner = d.owner; }
-        render();
-        // Direct access: the slug is only known once app_for_port resolves it.
-        // (Proxied access already knows it from the path — see the init call.)
-        if (!ctx.proxied) { applySecure(ctx.app); }
-      })
-      .catch(function() {});
-  }
-
-  // Surface the secure-deployment soft-guard (backend decision d22m82) in the
-  // UI: /repos carries `secure` per slug, so when the resolved slug is secure
-  // we reveal the 🔒 badges (collapsed strip + form/chat heads). Defensive and
-  // async — any failure leaves the badges hidden (fail-safe: default not-secure).
-  function applySecure(slug) {
-    if (!slug) { return; }
-    fetch('/repos', { headers: { 'Accept': 'application/json' } })
-      .then(function(r) { return r.ok ? r.json() : null; })
-      .then(function(list) {
-        if (!list || !list.length) { return; }
-        var secure = false;
-        for (var i = 0; i < list.length; i++) {
-          if (list[i] && list[i].name === slug) { secure = !!list[i].secure; break; }
-        }
-        if (!secure) { return; }
-        var els = bar.querySelectorAll('.hob-secure');
-        for (var j = 0; j < els.length; j++) { els[j].hidden = false; }
-      })
-      .catch(function() {});
-  }
-
-  function captureError(uid, status) {
-    lastError = { uid: uid, status: status };
-    errRow.hidden = false;
-    errUid.textContent = uid ? ('#' + uid) : ('HTTP ' + status);
-    var bug = bar.querySelector('input[name="hob-kind"][value="bug"]');
-    if (bug) { bug.checked = true; }
-  }
-
-  function attachObservers() {
-    document.body.addEventListener('htmx:pushedIntoHistory', refresh);
-    document.body.addEventListener('htmx:historyRestore', refresh);
-    window.addEventListener('popstate', refresh);
-    document.body.addEventListener('htmx:afterSettle', refresh);
-    document.body.addEventListener('htmx:afterRequest', function(e) {
-      var xhr = e.detail && e.detail.xhr;
-      if (!xhr) { return; }
-      var failed = (e.detail.successful === false) || (xhr.status >= 400);
-      if (!failed) { return; }
-      var uid = '';
-      try { uid = xhr.getResponseHeader('X-HTMXO-Error-Id') || ''; } catch (err) {}
-      captureError(uid, xhr.status);
-    });
-    document.body.addEventListener('htmx:sendError', function(e) { captureError('', 0); });
-  }
-
-  function fetchThread(aroundTs) {
-    var u = '/agents/' + encodeURIComponent(chatOwner) + '/messages?embedded=1&around=' + encodeURIComponent(aroundTs);
-    // HX-Request: true => the KB returns the bare kb-msg-window fragment (no full-page
-    // chrome); the kb-msg-window strip below is then just belt-and-suspenders.
-    return fetch(u, { headers: { 'Accept': 'text/html', 'HX-Request': 'true' } })
-      .then(function(r) { return r.ok ? r.text() : Promise.reject('HTTP ' + r.status); });
-  }
-
-  // Wake-safe anchor: seed_ts is a reliable LOWER BOUND, not the bubble's exact
-  // ts (the woken-agent case stamps the turn ts async, a few seconds later). So
-  // we highlight the newest from=user bubble with ts >= floorTs — the just-filed
-  // report is always the newest user turn right after the POST — not an exact
-  // data-ts == seed_ts match (which misses the wake case).
-  function pickAnchor(floorTs) {
-    var users = chatThread.querySelectorAll('.kb-bubble[data-role="user"]');
-    var best = null;
-    for (var i = 0; i < users.length; i++) {
-      var ts = users[i].getAttribute('data-ts') || '';
-      if (!floorTs || ts >= floorTs) { best = users[i]; }
-    }
-    if (best) { return best; }
-    if (users.length) { return users[users.length - 1]; }
-    var all = chatThread.querySelectorAll('.kb-bubble');
-    return all.length ? all[all.length - 1] : null;
-  }
-
-  function injectThread(html, floorTs, keepScroll) {
-    var atBottom = keepScroll && chatThread.scrollHeight > 0 &&
-      (chatThread.scrollHeight - chatThread.scrollTop - chatThread.clientHeight) < 48;
-    var tmp = document.createElement('div');
-    tmp.innerHTML = html;
-    // Defensive chrome-strip: keep only the message window until leg 3 slims embedded=1.
-    var win = tmp.querySelector('.kb-msg-window');
-    chatThread.innerHTML = '';
-    chatThread.appendChild(win ? win : tmp);
-    if (window.htmx) { try { window.htmx.process(chatThread); } catch (e) {} }
-    if (keepScroll) {
-      if (atBottom) { chatThread.scrollTop = chatThread.scrollHeight; }
-      return;
-    }
-    var target = pickAnchor(floorTs);
-    if (target) {
-      target.classList.add('hob-anchor');
-      target.scrollIntoView({ block: 'center' });
-    } else {
-      chatThread.scrollTop = chatThread.scrollHeight;
-    }
-  }
-
-  function reloadLatest() {
-    if (!chatOwner) { return; }
-    fetchThread(FUTURE_TS).then(function(html) {
-      injectThread(html, '', true);
-    }).catch(function() {});
-  }
-
-  function subscribeWs() {
-    if (chatWs) { try { chatWs.close(); } catch (e) {} chatWs = null; }
-    try {
-      var proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      var sock = new WebSocket(proto + '//' + window.location.host + '/agents/events');
-      chatWs = sock;
-      sock.onmessage = function(ev) {
-        if ((ev.data || '') === ('messages:' + chatOwner)) { reloadLatest(); }
-      };
-      sock.onclose = function() { if (chatWs === sock) { chatWs = null; } };
-      sock.onerror = function() {};
-    } catch (e) { chatWs = null; }
-  }
-
-  function startPoll() {
-    stopPoll();
-    // Fallback until leg 3 wires the messages:<aid> live-push marker.
-    chatPoll = setInterval(reloadLatest, 10000);
-  }
-  function stopPoll() { if (chatPoll) { clearInterval(chatPoll); chatPoll = null; } }
-
-  function enterChat(owner, todoUrl, seedTs) {
-    if (!owner) { return; }
-    chatOwner = owner;
-    chatTodoUrl = todoUrl || '';
-    bar.setAttribute('data-state', 'chat');
-    chatTitle.textContent = '💬 ' + owner;
-    if (chatTodoUrl) { chatTodo.setAttribute('href', chatTodoUrl); chatTodo.hidden = false; }
-    else { chatTodo.hidden = true; }
-    chatStatus.textContent = 'loading…';
-    var anchor = seedTs || FUTURE_TS;
-    var highlight = seedTs || '';
-    fetchThread(anchor).then(function(html) {
-      injectThread(html, highlight, false);
-      chatStatus.textContent = '';
-    }).catch(function(err) {
-      chatStatus.textContent = 'could not load thread (' + err + ')';
-    });
-    subscribeWs();
-    startPoll();
-  }
-
-  function sendChat() {
-    var msg = (chatText.value || '').trim();
-    if (!msg || !chatOwner) { return; }
-    chatSendBtn.disabled = true;
-    chatStatus.textContent = 'sending…';
-    var b = new URLSearchParams();
-    b.set('from', 'user');
-    b.set('message', msg);
-    fetch('/agents/' + encodeURIComponent(chatOwner) + '/dispatch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: b.toString()
-    }).then(function(r) {
-      if (!r.ok) { return Promise.reject('HTTP ' + r.status); }
-    }).then(function() {
-      chatText.value = '';
-      chatStatus.textContent = '';
-      reloadLatest();
-    }).catch(function(err) {
-      chatStatus.textContent = 'send failed (' + err + ')';
-    }).then(function() { chatSendBtn.disabled = false; });
-  }
-
-  function pickAgent() {
-    var who = window.prompt('Chat with which agent?', chatOwner);
-    if (!who) { return; }
-    who = who.trim();
-    if (!who || who === chatOwner) { return; }
-    enterChat(who, chatTodoUrl, '');
-  }
-
-  function closeChat() {
-    if (chatWs) { try { chatWs.close(); } catch (e) {} chatWs = null; }
-    stopPoll();
-    bar.setAttribute('data-state', 'collapsed');
-    statusEl.textContent = '';
-    refresh();
-  }
-
-  function send() {
-    refresh();
-    var kindEl = bar.querySelector('input[name="hob-kind"]:checked');
-    var inclErrOn = inclErr && !errRow.hidden && inclErr.checked;
-    var body = new URLSearchParams();
-    body.set('kind', kindEl ? kindEl.value : 'bug');
-    body.set('text', textEl.value || '');
-    body.set('app', ctx.app || '');
-    body.set('route', ctx.route || '');
-    body.set('url', ctx.url || '');
-    var euid = (inclErrOn && lastError) ? (lastError.uid || '') : '';
-    if (euid) { body.set('error_uid', euid); }
-    // screenshot: reserved field, not captured in v1 (omitted when none).
-    statusEl.textContent = 'sending…';
-    sendBtn.disabled = true;
-    fetch('/agents/report', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString()
-    }).then(function(r) {
-      if (!r.ok) { return Promise.reject('HTTP ' + r.status); }
-      return r.json().catch(function() { return {}; });
-    }).then(function(d) {
-      textEl.value = '';
-      var owner = (d && d.owner) ? d.owner : ctx.owner;
-      var todoUrl = (d && d.todo_url) ? d.todo_url : '';
-      // Seed ts from /report (ask #1, leg 1) — `seed_ts` is the contract key; it
-      // is a LOWER BOUND used to scope the window (see pickAnchor). Empty => latest-window.
-      var seedTs = (d && (d.seed_ts || d.ts || d.thread_ts)) || '';
-      if (owner) {
-        statusEl.textContent = 'filed → ' + owner;
-        enterChat(owner, todoUrl, seedTs);
-      } else {
-        statusEl.textContent = 'filed';
-        setTimeout(function() { bar.setAttribute('data-state', 'collapsed'); statusEl.textContent = ''; }, 1800);
-      }
-    }).catch(function(err) {
-      statusEl.textContent = 'could not file (' + err + ')';
-    }).then(function() { sendBtn.disabled = false; });
-  }
-
-  buildBar();
-  parseLocation();
-  render();
-  resolveOwner();
-  // Proxied access knows its slug from the /p/<slug>/ path right away — resolve
-  // secure-ness immediately. (Direct access fires this from resolveOwner once
-  // app_for_port supplies the slug.)
-  if (ctx.proxied) { applySecure(ctx.app); }
-  attachObservers();
-  syncOverlayPad();
-  // ResizeObserver catches every bar height change — state transitions
-  // (collapsed↔open↔chat), async chat-thread growth, and 60vh shifts on
-  // viewport resize — in one registration. The resize listener is a cheap
-  // fallback for browsers without ResizeObserver.
-  if (window.ResizeObserver) {
-    try { new ResizeObserver(syncOverlayPad).observe(bar); } catch (e) {}
-  }
-  window.addEventListener('resize', syncOverlayPad);
-});
-"""))
-
-"""
-    overlay_bar()
-
-!!! note "Dead code as of the th8p6p thin-hook cutover"
-    `htmx(...; overlay=true)` no longer injects this inline bundle — it emits a
-    single `<script src=\$KB_ORIGIN/overlay/bar.js defer>` bootstrap instead, and
-    the real `overlay_bar_script`/`overlay_bar_style` are served from the KB at
-    `/overlay/bar.js`. These three definitions are retained (not called) only to
-    keep the flip minimal + cleanly revertible; removal is a later follow-up.
-
-Combined style + script for the framework debug/dev overlay bar (the v1
-feedback spine). Was injected by [`htmx`](@ref) on full-page responses when
-`overlay=true` (opt-in; the default is `false` outside the KB app). The bar resolves
-its own context client-side and talks to the KB root-absolute, mirroring
-[`request_feedback`](@ref)'s zero-server-context model.
-"""
-overlay_bar() = (overlay_bar_style(), overlay_bar_script())
-
-"""
     compose_box_styles()
 
 CSS for the [`compose_box`](@ref) auto-growing compose textarea. The toast it
@@ -53308,6 +52951,100 @@ function _parent_shas(repo, sha::AbstractString)
     out
 end
 
+const _FileVersion = NamedTuple{(:sha,:timestamp,:author,:message,:blob_sha),
+                                Tuple{String,Int64,String,String,String}}
+
+# The revisions of the file `relpath` in the repository at `path`, newest first:
+# the commits reachable from HEAD where the file exists and its blob differs
+# from EVERY parent's. A commit that only deletes it, changes its mode, or
+# merges a side that already had its content is none.
+#
+# `git log` for the one path finds them in one pass, and with a commit graph
+# skips most commits. The walk below reads the file's blob at every commit of
+# the repository and at each of its parents. It gives the same answer, and
+# serves where no `git` program is installed: `GitRepo` needs none otherwise.
+function _file_versions(path, relpath)
+    repo = LibGit2.GitRepo(path)
+    try
+        head = try
+            string(LibGit2.head_oid(repo))
+        catch err
+            err isa LibGit2.GitError || rethrow()
+            return _FileVersion[] # No commit yet.
+        end
+        git = Sys.which("git")
+        found = git === nothing ? nothing :
+            _git_log_versions(git, path, LibGit2.gitdir(repo), head, relpath)
+        found === nothing ? _walked_versions(repo, relpath) : found
+    finally
+        close(repo)
+    end
+end
+
+# As `git log` lists them, or `nothing` (with a warning) when it fails.
+#
+# `--full-history` keeps the commits of a merged side branch, which the plain
+# log leaves out where the merge took the other side's content. It lists some
+# commits that are no revision, and the `--raw` line tells: it holds the file's
+# blob in each parent and then in the commit (zeros where it does not exist),
+# and `-c` writes one for a merge only when the file differs from all parents.
+# The settings a user's configuration could change are given here.
+function _git_log_versions(git, path, gitdir, head, relpath)
+    format = "--format=%x00%H%x00%at%x00%an <%ae>%x00%B%x00"
+    command = Cmd(`$git --git-dir=$gitdir --literal-pathspecs --no-replace-objects
+        -c log.follow=false -c log.showSignature=false
+        log --full-history -c --raw --no-abbrev --no-renames --no-color --encoding=UTF-8
+        $format $head -- $relpath`; dir=path)
+    output, errors = IOBuffer(), IOBuffer()
+    process = run(pipeline(ignorestatus(command); stdin=devnull, stdout=output, stderr=errors))
+    if !success(process)
+        @warn "GitRepo: `git log` failed, so versions() reads the whole history instead" path relpath exit_code=_process_exit_code(process) error=String(take!(errors)) maxlog=1
+        return nothing
+    end
+    # A commit holds no NUL: sha, author time, author, message and raw line.
+    fields = split(String(take!(output)), '\0')[2:end]
+    out = _FileVersion[]
+    for (sha, timestamp, author, message, raw) in Iterators.partition(fields, 5)
+        line = strip(raw)
+        isempty(line) && continue
+        # `:` for each parent, then a mode and then a blob for each parent and
+        # the commit itself.
+        parents = findfirst(!=(':'), line) - 1
+        blobs = split(line, ' ')[parents+2:2parents+2]
+        blob = pop!(blobs)
+        (all(==('0'), blob) || blob in blobs) && continue
+        push!(out, (; sha=String(sha), timestamp=parse(Int64, timestamp), author=String(author),
+                    message=String(lstrip(==('\n'), message)), blob_sha=String(blob)))
+    end
+    out
+end
+
+function _walked_versions(repo, relpath)
+    out = _FileVersion[]
+    walker = LibGit2.GitRevWalker(repo)
+    try
+        LibGit2.push_head!(walker)
+        for oid in walker
+            sha = string(oid)
+            blob = _blob_sha_at(repo, sha, relpath)
+            # Not there yet, or deleted: no content to restore.
+            isempty(blob) && continue
+            any(p -> _blob_sha_at(repo, p, relpath) == blob, _parent_shas(repo, sha)) && continue
+            commit = LibGit2.GitCommit(repo, oid)
+            try
+                sig = LibGit2.author(commit)
+                push!(out, (; sha, timestamp=Int64(sig.time), author=sig.name * " <" * sig.email * ">",
+                            message=LibGit2.message(commit), blob_sha=blob))
+            finally
+                close(commit)
+            end
+        end
+    finally
+        close(walker)
+    end
+    out
+end
+
 # Replace the file at `path` with `content` without ever exposing a partial
 # file: write a sibling temp file, then rename it over `path`. A concurrent
 # reader opens either the old file or the new one, each complete. Writing in
@@ -53439,67 +53176,10 @@ content, never a partial one. No lock is needed to read.
             end
         end
 
-        # Revisions OF THIS FILE, newest first: the commits where `relpath`
-        # exists and its blob differs from EVERY parent's — git's own
-        # `log -- <path>` simplification, so the result is independent of the
-        # order the repo-wide walker happens to yield commits in.
-        #
-        # This used to compare each commit's blob against the PREVIOUS
-        # ITERATION's and record the current (older) commit on a difference.
-        # The walk is repo-WIDE and reverse-chronological, so that neighbour is
-        # another file's commit as often as not: every entry came out one
-        # recorded change too old, and HEAD was listed for every file whatever
-        # it touched. The entry COUNT stayed right, which is what made it look
-        # correct on a single-file repo (snag `editorroutes-the`).
+        # Revisions OF THIS FILE, newest first (`_file_versions`).
         @fresh versions() = begin
             _ensure()
-            Base.lock(_lock) do
-                repo = LibGit2.GitRepo(path)
-                try
-                    out = NamedTuple{(:sha,:timestamp,:author,:message,:blob_sha),
-                                     Tuple{String,Int64,String,String,String}}[]
-                    walker = try
-                        LibGit2.GitRevWalker(repo)
-                    catch err
-                        err isa LibGit2.GitError || rethrow()
-                        return out
-                    end
-                    try
-                        try
-                            LibGit2.push_head!(walker)
-                        catch err
-                            err isa LibGit2.GitError || rethrow()
-                            return out
-                        end
-                        for oid in walker
-                            sha = string(oid)
-                            blob = _blob_sha_at(repo, sha, relpath)
-                            # Unborn or deleted here — no content to restore.
-                            isempty(blob) && continue
-                            any(p -> _blob_sha_at(repo, p, relpath) == blob,
-                                _parent_shas(repo, sha)) && continue
-                            commit = LibGit2.GitCommit(repo, oid)
-                            try
-                                sig = LibGit2.author(commit)
-                                push!(out, (
-                                    sha       = sha,
-                                    timestamp = Int64(sig.time),
-                                    author    = sig.name * " <" * sig.email * ">",
-                                    message   = LibGit2.message(commit),
-                                    blob_sha  = blob,
-                                ))
-                            finally
-                                close(commit)
-                            end
-                        end
-                    finally
-                        close(walker)
-                    end
-                    out
-                finally
-                    close(repo)
-                end
-            end
+            Base.lock(() -> _file_versions(path, relpath), _lock)
         end
 
         read_version(sha) = __parent__.read_blob(sha * ":" * relpath)

@@ -85,8 +85,8 @@ const _KEPT_AFTER_ANSWER =
 const _KEPT_FINALIZED =
     "a route that keeps parts with send_ahead(content; keep=true) must return " *
     "content to follow them (a Node, a string, a vector of them, ...), not a " *
-    "finished response (`HTTP.Response`, `MIMEResponse`, `HXResponse`, " *
-    "`JSONResponse`)."
+    "finished response (`HTTP.Response`, `MIMEResponse`, `FileResponse`, " *
+    "`HXResponse`, `JSONResponse`)."
 
 # The body of every HTTP-verb route method (`_wrap_route_answers!`).
 # Specialize on the route closure and bind scoped values inline so

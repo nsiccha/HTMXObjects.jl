@@ -33,10 +33,9 @@ using TestItemRunner
     # A default fills the textarea, escaped exactly once, and is not required.
     @test occursin(r"<textarea[^>]*name=\"body\"[^>]*>a &lt; b\nsecond</textarea>", html)
     @test !occursin(r"<textarea[^>]*name=\"body\"[^>]*required", html)
-    # Defaults are reflected unevaluated: an empty constructor and a computed
-    # default leave the textarea blank instead of showing their source text.
+    # So does one that is computed; an empty one leaves it blank.
     @test occursin(r"<textarea[^>]*name=\"extra\"[^>]*></textarea>", html)
-    @test occursin(r"<textarea[^>]*name=\"text\"[^>]*></textarea>", html)
+    @test occursin(r"<textarea[^>]*name=\"text\"[^>]*>computed</textarea>", html)
     @test !contains(html, "MultilineText(")
     # An ordinary String keeps its single-line input.
     @test occursin(r"<input[^>]*name=\"title\"", html)

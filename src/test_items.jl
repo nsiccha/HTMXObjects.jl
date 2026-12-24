@@ -252,7 +252,7 @@ function _run_test_child!(store, job, command, mode)
         process = run(pipeline(ignorestatus(command); stdout=io, stderr=io); wait=false)
         _set_job!(store, job; process)
         wait(process)
-        process.exitcode
+        _process_exit_code(process)
     end
 end
 
