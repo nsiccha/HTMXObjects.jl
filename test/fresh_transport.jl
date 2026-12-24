@@ -391,7 +391,8 @@ end
         @test running(answer)
         wrapper = match(r"<div class=\"treebar-poller\"[^>]*>", answer).match
         inner = match(r"<div class=\"treebar-poller-inner\"[^>]*>", answer).match
-        for (name, value) in (("hx-params", "none"), ("hx-vals", "unset"), ("hx-vars", "unset"))
+        for (name, value) in (("hx-params", "none"), ("hx-vals", "unset"), ("hx-vars", "unset"),
+                              ("hx-sync", "unset"))
             @test contains(inner, "$name=\"$value\"")
             @test !contains(wrapper, name)
         end

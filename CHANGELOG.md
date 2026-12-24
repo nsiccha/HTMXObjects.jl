@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.335
+
+- A slow result of a tabs page arrives also when its progress polls take longer
+  than 200 ms to be answered, as over a slow connection or through a proxy. While
+  the progress stood in the result's place (a first answer, or after
+  `progress_after` seconds), each poll cancelled the one before it: the page
+  polled on forever and never showed the result. It also cancelled the request
+  for the new result when an input changed. A slow answer inside any other
+  element with `hx-sync="this:replace"` had the same fault.
+
 ## 0.1.334
 
 - A Markdown table's number column sorts cells in different units of one kind
