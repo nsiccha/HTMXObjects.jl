@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The side-by-side dialog of a documentation page's comparison
+  (`vitepress_theme_install(…; parts=:comparison)`) opens in the middle of the
+  window. It stood in the top left corner on every VitePress site, whose base
+  styles set each element's margin to 0. A site gets the fix when it installs the
+  files again.
+
 ## 0.1.346
 
 - A static export of a page whose result computes in the browser (`@browser`)
