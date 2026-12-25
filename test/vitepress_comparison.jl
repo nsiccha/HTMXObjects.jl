@@ -24,7 +24,9 @@ end
         strip = "process.stdout.write(require('node:module').stripTypeScriptTypes(require('node:fs').readFileSync(process.argv[1], 'utf8')))"
         script = replace(read(`node -e $strip $source`, String), "import './backend-comparison.css'" => "", "export function" => "function",
             r"export\s*$"m => "")
-        style = read(joinpath(HTMXObjects.vitepress_asset_dir(), "backend-comparison.css"), String)
+        # VitePress' base stylesheet resets every element this way.
+        reset = "@layer __vitepress_base { *, ::after, ::before, ::backdrop { box-sizing: border-box; margin: 0; padding: 0; border: 0 solid; } }"
+        style = reset * read(joinpath(HTMXObjects.vitepress_asset_dir(), "backend-comparison.css"), String)
         block(id, text) = "<div class=\"language-$id\"><button class=\"copy\"></button><pre><code>$text</code></pre></div>"
         mktempdir() do dir
             page = joinpath(dir, "page.html")
@@ -48,6 +50,8 @@ end
                 evaluate(b, "document.querySelector('$generated .backend-comparison__expand').click()")
                 @test evaluate(b, "document.querySelector('$generated dialog').open")
                 @test evaluate(b, "Array.from(document.querySelectorAll('$generated dialog h3')).map(x => x.textContent).join('|')") == "Version A|b"
+                # The dialog is centred in the window.
+                @test evaluate(b, "(() => { const r = document.querySelector('$generated dialog').getBoundingClientRect(), gap = [r.left, innerWidth - r.right, r.top, innerHeight - r.bottom]; return gap[0] > 0 && gap[2] > 0 && Math.abs(gap[0] - gap[1]) < 1 && Math.abs(gap[2] - gap[3]) < 1; })()")
                 press(b, "Escape")
                 @test wait_for(b, "!document.querySelector('$generated dialog').open")
             end

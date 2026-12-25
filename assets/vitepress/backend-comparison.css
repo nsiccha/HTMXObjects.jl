@@ -89,6 +89,9 @@ div[class*='language-'][class*='-comparison'] {
 }
 
 .backend-comparison__dialog {
+  /* VitePress sets every element's margin to 0, which undoes the browser's
+     own centring of a modal dialog. */
+  margin: auto;
   width: min(98vw, 1800px);
   max-width: none;
   height: min(94vh, 1100px);
