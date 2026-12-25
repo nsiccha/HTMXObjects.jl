@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.342
+
+- An answer's `HX-Trigger` (`hx_response(…; trigger=…)`) raises its events at the
+  element that sent the request also when the route is slow and the answer comes
+  through the progress polls. They were raised at the poller, which stands at the
+  swap target: a form in a `dialog_box`, or in a page that `hx_link(url;
+  dialog=true)` opened, stayed open after a slow save whose answer carried
+  `htmxo:dialog-close`. A listener on the form, such as `hx-on:saved`, missed the
+  event too.
+
 ## 0.1.341
 
 - `GitRepo`'s `versions()` no longer answers now and then that a file has no
