@@ -138,6 +138,10 @@ using TestItemRunner
         @fresh @get fresh_doomed() = (wait(gate(:doomed)); error("fresh read exploded"))
         "Fail the submission"
         @post post_doomed() = (wait(gate(:post_doomed)); error("submission exploded"))
+        # Without a docstring the route's own step is not displayed.
+        @post bare_doomed() = (wait(gate(:bare_doomed)); error("bare submission exploded"))
+        @queued @post queued_doomed() =
+            (wait(gate(:queued_doomed)); error("queued submission exploded"))
     end
 
     @htmx struct DirectIndexChild
@@ -1011,6 +1015,78 @@ end
     @test contains(read_done, "aria-invalid")
     @test contains(post_done, "aria-invalid")
     @test !contains(read_done, "treebar-terminal-content\" data-htmxo-auto-terminal")
+end
+
+# The tree kept below a failure is that of an ended run. The route's own step
+# ends with its computation; the operation's root above it does too, or a tree
+# without a displayed step says "Starting..." for good
+# (snag failed-mutation-dcfd2478).
+@testitem "the progress kept with a failed submission has ended" setup=[FreshTransportFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: _clear_operation_polls!
+
+    reset_fresh!()
+    _clear_operation_polls!()
+    route!(FreshFailureApp())
+    busy(body) = contains(body, "aria-busy=\"true\"") || contains(body, "Starting...")
+    for name in (:bare_doomed, :queued_doomed)
+        body = String(hx_post("/$name").body)
+        @test running(body)
+        @test busy(body)
+        release_fresh!(name)
+        done = settle(poll_url(body))
+        @test contains(done, "aria-invalid")
+        @test contains(done, "treebar-frozen")
+        @test !busy(done)
+    end
+    # A documented route's failed step still shows.
+    body = String(hx_post("/post_doomed").body)
+    release_fresh!(:post_doomed)
+    done = settle(poll_url(body))
+    @test contains(done, "Fail the submission")
+    @test contains(done, "data-treebar-status=\"failed\"")
+    @test !busy(done)
+end
+
+@testitem "a fresh operation ends its progress root with its computation" tags=[:unit] begin
+    using HTMXObjects, Treebars
+    import HTMXObjects: _OperationStart, _runtime_tracker_of, _start_fresh_operation
+    import HTMXObjects.DynamicObjects
+
+    ended(op) = timedwait(() -> DynamicObjects.has_ended(op), 30.0; pollint=0.005) === :ok
+    queued = _OperationStart(:default, _runtime_tracker_of(nothing))
+    for start in (_OperationStart(), queued)
+        parent = Treebars.initialize_progress!(:state; description="caller")
+        gate = Base.Event()
+        op = _start_fresh_operation(_ -> (wait(gate); 7), parent, start)
+        @test op.status in parent.children
+        @test Treebars.is_running(op.status)
+        notify(gate)
+        @test ended(op)
+        @test fetch(op) == 7
+        @test Treebars.is_finished(op.status)
+        # The caller's own node goes on.
+        @test Treebars.is_running(parent)
+
+        failed = _start_fresh_operation(_ -> error("exploded"), parent, start)
+        @test ended(failed)
+        @test_throws ErrorException("exploded") fetch(failed)
+        @test Treebars.is_failed(failed.status)
+        @test Treebars.is_running(parent)
+    end
+
+    # A route may return a computation that still runs: its poller goes on.
+    gate = Base.Event()
+    cache = DynamicObjects.ThreadsafeDict()
+    inner = Base.get!(_ -> (wait(gate); 9), cache, :inner; fetch=identity)
+    op = _start_fresh_operation(_ -> inner, nothing)
+    try
+        @test ended(op)
+        @test fetch(op) === inner
+        @test Treebars.is_running(op.status)
+    finally
+        notify(gate)
+    end
 end
 
 # htmx cancels polling on the element that sent a poll when the answer has

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.344
+
+- A slow submission (or `@fresh` read) that fails no longer keeps a spinner. The
+  "Progress" box below its error said "Starting..." for good when the route has
+  no docstring, as if the run were still going. The operation's progress tree now
+  ends when its computation returns or throws, for `@queued` routes too, so the
+  box shows the steps that ran and the one that failed. A caller's tree
+  (`dispatch(…; parent)`) also sees the operation end.
+
 ## 0.1.343
 
 - A stream route (`@sse`, `@ws`) runs its body for every connection, as the

@@ -18719,6 +18719,10 @@ const _fresh_operation_root_impl = Ref{Any}(() -> nothing)
 
 _fresh_operation_root() = _fresh_operation_root_impl[]()
 
+# Extension seam: end that root, as finished or as failed with an error.
+const _finish_operation_root_impl = Ref{Any}(root -> nothing)
+const _fail_operation_root_impl = Ref{Any}((root, err) -> nothing)
+
 # Where a route's background work starts. An ordinary route's operation takes a
 # free `:default` thread; while application compute saturates `:default`, it
 # starts on the pool of its request (`pool`), so that a page answers then too
@@ -18914,6 +18918,26 @@ _spawn_operation(f, pool::Symbol, first=nothing) = first === nothing ?
 # itself: it runs on the request's pool.
 _spawn_starter(f, pool::Symbol) = _spawn_placed(_traced_operation(f), pool)
 
+# Run a fresh operation's computation and end `root`, the operation's own
+# progress node, with it. Nothing else does: the route's `DynamicObjects` call
+# ends the route's node below the root. A root left running makes the tree that
+# a failure keeps say "Starting..." for good (snag failed-mutation-dcfd2478). It
+# ends before the task does, so whoever finds the operation ended finds its tree
+# ended. A route that returns a computation still running is not done: its poller
+# goes on under this root.
+Base.@nospecializeinfer function _run_fresh_operation(@nospecialize(run),
+                                                      @nospecialize(root))
+    value = try
+        run()
+    catch err
+        _fail_operation_root_impl[](root, err)
+        rethrow()
+    end
+    value isa _OperationHandle && !DynamicObjects.has_ended(value) ||
+        _finish_operation_root_impl[](root)
+    return value
+end
+
 # Start one fresh invocation off the request task. `compute(root)` runs the
 # route body (inside a governed lease when the root is retained); `root` is
 # the operation's progress node, attached under the dispatch caller's node so
@@ -18925,14 +18949,17 @@ function _start_fresh_operation(compute, parent_progress,
         _progress_attach(parent_progress, root)
     run = () -> Base.invokelatest(compute, root)
     _operation_start_queued(start) ||
-        return _FreshOperation(_spawn_operation(run, start.pool, start.first), root)
+        return _FreshOperation(
+            _spawn_operation(_UntypedCall(_run_fresh_operation, (run, root)),
+                             start.pool, start.first), root)
     # A queued invocation: DynamicObjects admits it through the job queue and
     # this task waits for its turn and its value. What it enqueues is this
     # operation's, keyed in the ledger by the operation itself.
     op = Ref{Any}(nothing)
-    task = _spawn_starter(_request_pool()) do
-        _route_queue_scope(run, start.tracker, () -> _runtime_handle_key(op[]), true)
-    end
+    queued = () -> _route_queue_scope(run, start.tracker,
+                                      () -> _runtime_handle_key(op[]), true)
+    task = _spawn_starter(_UntypedCall(_run_fresh_operation, (queued, root)),
+                          _request_pool())
     op[] = _FreshOperation(task, root)
 end
 

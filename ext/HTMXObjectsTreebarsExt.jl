@@ -337,9 +337,12 @@ function __init__()
     # node (empty description, so it renders no header row of its own). The
     # invocation runs through DynamicObjects' `maybeprogress!`, which opens
     # the route's documented substatus beneath it — the same labelled node a
-    # memoized operation's poller renders.
+    # memoized operation's poller renders. That call ends only its own node, so
+    # the operation ends this one (`HTMXObjects._run_fresh_operation`).
     HTMXObjects._fresh_operation_root_impl[] =
         () -> Treebars.initialize_progress!(:state; description="")
+    HTMXObjects._finish_operation_root_impl[] = Treebars.finalize_progress!
+    HTMXObjects._fail_operation_root_impl[] = Treebars.fail_progress!
 
     # Ambient dispatch-parent protocol (companion of Treebars `b4c2182`):
     # route bodies nesting a bare `polling_fetchindex` resolve the caller
