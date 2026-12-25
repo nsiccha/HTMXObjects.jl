@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.346
+
+- A static export of a page whose result computes in the browser (`@browser`)
+  no longer fails because the result's text uses a glossary term. Since 0.1.335
+  the linked term's id came from the address of the view, so each value of a
+  choice input read as a change of the view: with more than 64 combinations the
+  export answered 500 ("would need … views"), with fewer the page held a view
+  per combination that nothing needed. The ids of an export made inside another
+  one now continue the outer one's, as those of any other answer inside it did.
+  An unchanged page still exports to the same file.
+
 ## 0.1.345
 
 - `final_answer` follows a slow fragment to its end when the caller's headers name

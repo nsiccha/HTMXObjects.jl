@@ -1456,11 +1456,12 @@ _browser_probes(_) = ()
 
 # Two renderings of one address can differ with no input changed: the
 # definition of a linked glossary term carries an id that is new in every
-# answer (`_TermWalk`), and a view may write an id or a time of its own. So a
-# rendering with an input changed is compared piece by piece, leaving out the
-# pieces that two renderings of the unchanged inputs differ in. A piece keeps
-# such a value whole: a run between spaces, quotes, `<`, `>` and `=`, or one of
-# those characters; the pieces joined are the skeleton again.
+# answer (`_term_token`), under a static export too, and a view may write an id
+# or a time of its own. So a rendering with an input changed is compared piece
+# by piece, leaving out the pieces that two renderings of the unchanged inputs
+# differ in. A piece keeps such a value whole: a run between spaces, quotes,
+# `<`, `>` and `=`, or one of those characters; the pieces joined are the
+# skeleton again.
 const _BROWSER_PIECE = r"[^\s\"'<>=]+|[\s\"'<>=]"
 _browser_pieces(skeleton::String) =
     SubString{String}[m.match for m in eachmatch(_BROWSER_PIECE, skeleton)]
