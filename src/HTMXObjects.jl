@@ -11817,13 +11817,15 @@ function _operation_stream_body(sse, req, tokens::Vector{String}; push::Bool=fal
             elseif isempty(token)
                 ticked[] = false
                 for running in copy(waiting)
-                    outcome = _operation_push!(sse, req, running; final=false)
+                    outcome = _operation_push!(sse, req, running; final=false,
+                                               sent=_parts_sent(ahead, running))
                     outcome === :closed && return nothing
                     outcome === :ended && filter!(!=(running), waiting)
                 end
             elseif token in waiting
                 filter!(!=(token), waiting)
-                outcome = push ? _operation_push!(sse, req, token; final=true) :
+                outcome = push ? _operation_push!(sse, req, token; final=true,
+                                                  sent=_parts_sent(ahead, token)) :
                     (HTTP.WebSockets.send(sse, token; event="ready") ? :ended : :closed)
                 outcome === :closed && return nothing
             end
@@ -11837,6 +11839,9 @@ function _operation_stream_body(sse, req, tokens::Vector{String}; push::Bool=fal
     end
     nothing
 end
+
+_parts_sent(ahead, token::String) =
+    haskey(ahead, token) ? last(ahead[token]) : 0
 
 # Send the parts of `token`'s operation this stream has not sent yet, each as
 # an `ahead` event: the token, the part's number and its HTML, a line each.
@@ -11859,9 +11864,11 @@ end
 # kept for that poll (`_pushed_answer`), so it is never computed twice. With
 # nothing to render (no poller rendered yet, the operation gone), `final`
 # sends `ready` and a running push sends nothing. Each frame's data is the
-# token, a newline, then the answer. Returns `:running`, `:ended`, or `:closed`
-# once the page has left.
-function _operation_push!(sse, req, token::String; final::Bool)
+# token, a newline, then the answer. `sent` is how many of the operation's parts
+# the stream has sent: the answer of a failure carries any after those, one the
+# operation added while this answer rendered. Returns `:running`, `:ended`, or
+# `:closed` once the page has left.
+function _operation_push!(sse, req, token::String; final::Bool, sent::Int=0)
     send(event, data="") = HTTP.WebSockets.send(sse,
         isempty(data) ? token : string(token, '\n', data); event)
     ended(sent) = sent ? :ended : :closed
@@ -11873,6 +11880,7 @@ function _operation_push!(sse, req, token::String; final::Bool)
     end
     poll = HTTP.Request("GET", target,
         _inner_htmx_headers(req, HTTP.header(req, "Referer", "")))
+    HTTP.setheader(poll, _SENT_AHEAD_HEADER => string(sent))
     poll.context[:htmxo_served] = true
     poll.context[:htmxo_push] = true
     pages = get(req.context, :htmxo_warm_page, nothing)
@@ -17740,7 +17748,7 @@ function _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[]
     _prestart_slot(req) === nothing || return HTTP.Response(500)
     uid, path = _record_error(err, bt, req)
     _note_route_fault!(req, err, uid)
-    err_val = _invoke_error_handler(error_obj, err, uid, path)
+    err_val = _with_unapplied_parts(req, _invoke_error_handler(error_obj, err, uid, path))
     direct = _hook_response(req, err_val, err)
     isnothing(direct) || return _stamp_error_id(direct, uid)
     err_val = wrap(err_val)
@@ -19185,7 +19193,8 @@ the background computation has a running poller when the call is made. A call du
 the grace period is skipped unless another reader already has a running
 poller for the same computation. Skipped builders are never replayed. The
 method returns `nothing`. Put only preview work in the function: the route
-must be able to produce its final answer even when no builder runs.
+must be able to produce its final answer even when no builder runs. What a
+failure must still show goes in as content (see "When the route fails" below).
 
 A part lands the way htmx swaps an answer at the end of the region: a script in
 it runs once (AlgebraOfVega's `append_data` / `replace_data` / `update_spec`
@@ -19207,13 +19216,13 @@ row: `send_ahead(() -> master_detail_table(...; update_rows=key))`.
 end
 ```
 
-Only a running poller shows parts that are not kept. A Markdown or `?plain` read, a
-[`dispatch`](@ref) with `operation_policy=:blocking`, a static export
-([`record!`](@ref)), and an answer that finishes within the grace period get
+Only a running poller, or a failure, shows parts that are not kept. A Markdown or
+`?plain` read, a [`dispatch`](@ref) with `operation_policy=:blocking`, a static
+export ([`record!`](@ref)), and an answer that finishes within the grace period get
 the finished answer alone, so the route needs no branch for them: passing finished
 content still pays to construct it. The function form skips that construction.
-Work started inline on a blocking request has no parts list, even if another
-request later joins its memoized result.
+Parts sent by work that runs inline on a blocking request reach no other request
+that later joins its memoized result.
 
 `send_ahead` reaches the operation from anywhere in its computation: the route
 body, the helpers it calls, the tasks it spawns, and the property computations
@@ -19230,8 +19239,25 @@ When the poller sits beside a result already on the screen (a refresh of a
 changed), the first part replaces that result, so parts for the new inputs
 never sit beside the old ones; a route that sends nothing keeps the old result
 on the screen until the new one is done, as before. A part of row updates alone
-leaves that result in place and updates its rows. When the route fails, the
-parts sent so far stay above the failure.
+leaves that result in place and updates its rows.
+
+When the route fails, the parts sent so far stay above the failure. An htmx
+request's error answer carries those its page does not have yet, however soon the
+route fails, also from a `@direct` route. So a failing action puts right what it
+changed on the page before it lets the error go on. Pass the content itself: a
+function is skipped while no poller runs.
+
+```julia
+@post run(; key::String) = try
+    run_model(key)
+    runs_table(__self__; update_rows=key)
+catch
+    send_ahead(runs_table(__self__; update_rows=key))   # the row now says "failed"
+    rethrow()                                           # the error shows below the row
+end
+```
+
+A direct visit that fails before a poller shows is the error page alone.
 
 Parts reach the page on its operation stream the moment they are sent
 (`serve(; operation_stream=true)`, the default), and otherwise with its next
@@ -19458,10 +19484,15 @@ end
 # body was bound to, its parts reach the one pages read. Computations that
 # have ended leave the registry here. That includes failed ones, whose handle
 # is never `isready`: a retry has the same key and must start with an empty list.
-function _with_sent_ahead(start)
+#
+# `req`, the request that starts it, keeps the list for the answer of a failure
+# (`_with_unapplied_parts`): one that comes at once can outrun the registry,
+# which drops a computation that has ended at the next start.
+function _with_sent_ahead(start, req=nothing)
     mine = _SentAhead()
     started = ScopedValues.with(start, _SENT_AHEAD => mine, _PREVIEW_READER => mine)
     started isa _OperationHandle || return started
+    req isa HTTP.Request && (req.context[:htmxo_sent_ahead] = mine)
     lock(_UntypedCall(_join_sent_ahead!, (started, mine)), _sent_ahead_lock)
     started
 end
@@ -19518,12 +19549,46 @@ function _sent_ahead_carriers(req::HTTP.Request, entry)
         end
     end
     get(req.context, :htmxo_push, false) === true && return ()
+    _part_carriers(req, sink)
+end
+
+function _part_carriers(req::HTTP.Request, sink::_SentAhead)
     after = something(tryparse(Int, HTTP.header(req, _SENT_AHEAD_HEADER, "0")), 0)
     parts = _sent_ahead_parts(sink, after)
     isempty(parts) && return ()
     (h.div(; hidden=true, class="htmxo-sent-ahead-parts")(
         (h.span(; data_htmxo_part=string(i), data_htmxo_part_html=html)
          for (i, html) in parts)...),)
+end
+
+# `rendered`, which answers the failure of `req`'s computation, with the parts
+# that computation sent ahead and the page does not have: no later answer brings
+# them. They are all of its parts when it failed before a poller could show any,
+# and otherwise those since the poller's last answer. `sent_ahead_script()`
+# lands them before the failure. Only an answer htmx swaps into a page has
+# somewhere to land them; a response an error hook finished itself stays as it is.
+Base.@nospecializeinfer function _with_unapplied_parts(req::HTTP.Request, @nospecialize(rendered))
+    sink = get(req.context, :htmxo_sent_ahead, nothing)
+    (sink === nothing || !_hx_partial_swap(req) || wants_markdown(req)) && return rendered
+    carriers = _part_carriers(req, sink)
+    isempty(carriers) && return rendered
+    rendered isa HXResponse && return HXResponse(
+        _behind_parts(carriers, rendered.value), rendered.headers)
+    _behind_parts(carriers, rendered)
+end
+_behind_parts(carriers::Tuple, @nospecialize(rendered)) =
+    _finalized_response(rendered) === nothing ?
+        Any[carriers..., something(rendered, "")] : rendered
+
+# The list of a computation that runs on its request's own task (a `@direct`
+# route, a blocking policy), which no poller shows: for its failure alone. Work
+# inside another computation keeps that one's list.
+function _inline_sent_ahead(@nospecialize(target))
+    outer = _SENT_AHEAD[]
+    outer === nothing || return outer
+    req = get(target, :request, nothing)
+    req isa HTTP.Request && _served(req) && _hx_partial_swap(req) || return nothing
+    req.context[:htmxo_sent_ahead] = _SentAhead()
 end
 
 # Grace fast-path shared by the polling transport (via the Treebars extension
@@ -19620,6 +19685,9 @@ mutable struct _OperationPollEntry
     # answers it pushes (`_operation_push!`).
     poll_url::String
     preview_sink::Union{Nothing,_SentAhead}
+    # The parts its computation sent ahead, for the answer of its failure
+    # (`_with_unapplied_parts`).
+    sent_ahead::Union{Nothing,_SentAhead}
 end
 
 Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
@@ -19628,7 +19696,7 @@ Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
         touched_at, @nospecialize(job)) =
     _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at, job, false, nothing,
-        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing)
+        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing, nothing)
 
 _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at) =
@@ -20357,7 +20425,8 @@ _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 # Only the spawned branch makes polling transport real — see
 # `_execute_operation`. A computation started in the background gets the list
 # its body sends parts ahead to (`send_ahead`, `_with_sent_ahead`); one run
-# here, on the request's task, has no poller to show them.
+# here, on the request's task, has no poller to show them, only a failure
+# (`_inline_sent_ahead`).
 Base.@nospecializeinfer function _execute_materialization(@nospecialize(target), name,
         @nospecialize(verb_inst), idx_vals, kw_pairs; fetch=Base.fetch,
         start::_OperationStart=_OperationStart(), parent_progress=nothing,
@@ -20370,9 +20439,10 @@ Base.@nospecializeinfer function _execute_materialization(@nospecialize(target),
         idx_vals, kw_pairs, fetch, start, parent_progress, declared_fresh))
     if fetch === Base.fetch
         return ScopedValues.with(materialize, _PREVIEW_READER => nothing,
+                                 _SENT_AHEAD => _inline_sent_ahead(target),
                                  _KEPT_STREAM => kept)
     end
-    _with_sent_ahead() do
+    _with_sent_ahead(get(target, :request, nothing)) do
         ScopedValues.with(materialize, _KEPT_STREAM => kept)
     end
 end
@@ -20592,6 +20662,14 @@ function _operation_failed(transport, err, uid)
     nothing
 end
 
+# What shows a failure in the operation's answer: `rendered`, with the parts the
+# operation sent ahead that its page does not have. A hand-built transport
+# carries no `with_parts` hook.
+function _operation_failure_content(transport, @nospecialize(rendered))
+    with_parts = get(transport, :with_parts, nothing)
+    with_parts === nothing ? rendered : with_parts(rendered)
+end
+
 function _note_operation_failure!(req::HTTP.Request, err, uid)
     _note_route_fault!(req, err, uid)
     req.context[:htmxo_operation_failure] = (; err, uid)
@@ -20638,6 +20716,7 @@ struct _PollTransport
     cleanup::Any            # () -> drops it
     ended::Any              # outcome -> records its end
     failed::Any             # (err, uid) -> notes its failure
+    with_parts::Any         # content -> it, with the parts the page lacks
     stalled::Any
     stream::Bool
     sent_ahead::Any         # () -> the parts it sent ahead
@@ -20668,6 +20747,7 @@ function _operation_poll_transport(policy, descriptor, name, req, entry;
         () -> _delete_operation_poll!(token),
         outcome -> _record_operation_end!(entry, outcome),
         (err, uid) -> _note_operation_failure!(req, err, uid),
+        _UntypedCall(_with_unapplied_parts, (req,)),
         stalled,
         _operation_stream_wanted(req),
         () -> _sent_ahead_carriers(req, entry),
@@ -20713,6 +20793,7 @@ Base.@nospecializeinfer function _new_operation_poll_entry(policy::OperationPoli
         _operation_poll_source(started, prop, keys, call_kwargs)..., started,
         error_obj, req, now, now, job)
     entry.stall_after = _operation_stall_after(policy, queued)
+    entry.sent_ahead = get(req.context, :htmxo_sent_ahead, nothing)
     entry
 end
 
@@ -20728,6 +20809,7 @@ Base.@nospecializeinfer function _execute_operation_resume(policy::OperationPoli
         @nospecialize(descriptor), @nospecialize(target), name, @nospecialize(verb_inst),
         idx_vals, kw_pairs, req, prefix, token, entry)
     _runtime_job_polled!(req, entry.started)
+    req.context[:htmxo_sent_ahead] = entry.sent_ahead
     age = _operation_poll_now() - entry.created_at
     req.context[:htmxo_operation_age] = age
     _operation_awaits_result(req) && return _operation_await_resume(
@@ -20882,6 +20964,7 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
             prop, keys, call_kwargs = preloaded.prop, preloaded.keys,
                                       preloaded.call_kwargs
             error_obj = preloaded.error_obj
+            req.context[:htmxo_sent_ahead] = _sent_ahead_of(preloaded.started)
         end
     end
 
@@ -28363,10 +28446,14 @@ function htmxoUpdateRows(update, origin) {
             const parent = parentId ? byId.get(parentId) : null;
             // A row whose group is not on the page, or not loaded, waits for it.
             if (parentId && (!parent || 'htmxoLazyRows' in parent.dataset)) return;
+            // The poller of the row's own request can stand in for the row,
+            // whose detail stayed: it leaves, as a replaced row's does.
+            const left = own(detailId(row)), leftOpen = Boolean(left) && !left.hidden;
+            if (left) htmxoRowDiscard(left);
             const last = parent ? end(parent) : tbody.lastElementChild;
             if (last) last.after(row); else tbody.append(row);
             if (detail) row.after(detail);
-            if (handed && handed.open && detail) htmxoMdShow(row, detail, true);
+            if (((handed && handed.open) || leftOpen) && detail) htmxoMdShow(row, detail, true);
             if (handed && detail) htmxoNestedKeep(handed.nested, detail);
         }
         byId.set(row.id, row);
@@ -28613,6 +28700,21 @@ function htmxoHasNodes(parent) {
         node.nodeType === 1 || (node.nodeType === 3 && node.textContent.trim()));
 }
 
+// Take the out-of-band elements out of `content` and swap them into the page.
+// htmx looks for what they replace from the element that asked, so it finds
+// nothing once a row update has replaced that element's own row.
+function htmxoSwapOob(content) {
+    const marked = '[hx-swap-oob], [data-hx-swap-oob]';
+    content.querySelectorAll('template').forEach(t => {
+        if (!t.content.querySelector(marked)) return;
+        htmxoSwapOob(t.content);
+        if (!htmxoHasNodes(t.content)) t.remove();
+    });
+    const outer = Array.from(content.querySelectorAll(marked)).filter(el => !(el.parentElement && el.parentElement.closest(marked)));
+    outer.forEach(el => el.remove());
+    if (outer.length) htmx.swap(document.body, outer.map(el => el.outerHTML).join(''), {swapStyle: 'none'}, {contextElement: document.body});
+}
+
 // A part a running operation sends ahead (`send_ahead`) applies its row
 // updates as an htmx answer does (the listener below), wherever their table
 // is on the page, and returns the rest of the part for `sent_ahead_script`
@@ -28664,7 +28766,6 @@ if (!window.htmxoRowUpdateBound) {
         template.content.querySelectorAll('.treebar-terminal-content[data-htmxo-auto-terminal]').forEach(el => {
             if (!htmxoHasNodes(el)) el.remove();
         });
-        const remainder = template.innerHTML;
         const hasContent = htmxoHasNodes(template.content);
         d.shouldSwap = false;
         // A rows-only answer replaces no poller: restore what it displaced
@@ -28674,8 +28775,10 @@ if (!window.htmxoRowUpdateBound) {
         const asked = ended && ended.elt && ended.elt.isConnected ? ended.elt : d.requestConfig && d.requestConfig.elt;
         try {
             updates.forEach(update => htmxoUpdateRows(update, asked));
-            d.serverResponse = remainder;
-            d.shouldSwap = hasContent;
+            const elt = d.requestConfig && d.requestConfig.elt;
+            if (elt && !elt.isConnected) htmxoSwapOob(template.content);
+            d.serverResponse = template.innerHTML;
+            d.shouldSwap = htmxoHasNodes(template.content);
         } catch (err) {
             if (window.htmxoToast) window.htmxoToast(err.message, 'error');
             throw err;
@@ -35368,8 +35471,10 @@ and the default row click handler ignores clicks on controls inside the row.
   targeting `closest tr`) keeps its cells instead, the poller showing in a row
   of its own below the row's detail (`live_refresh_script()`) until the
   rows land. If the action fails, the row stays or comes back, and the error
-  shows in such a row below it until the row's next request. A slow route can
-  also send rows ahead while it runs, each as it is ready:
+  shows in such a row below it until the row's next request. When the failure
+  changes the row's own cells, call
+  `send_ahead(master_detail_table(...; update_rows=key))` before the error goes
+  on. A slow route can also send rows ahead while it runs, each as it is ready:
   `send_ahead(() -> master_detail_table(...; update_rows=key))` (see
   [`send_ahead`](@ref)). A table first rendered with stand-ins for those rows
   marks them `master_attrs = r -> ready(r) ? (;) : (data_htmxo_provisional = "",)`:
@@ -45233,6 +45338,12 @@ live_refresh_script() = _dom_membership_script(raw"""
         !d.xhr.getResponseHeader('X-HTMXO-Error-Id')) return false;
     if (/^(none|beforebegin|afterbegin|beforeend|afterend)$/.test(bareSwapStyle(swap || ''))) return false;
     var head = openingTag(content), el = head ? head.el : firstEl(content);
+    if (el && el.hasAttribute('hx-swap-oob')) {
+      // Out-of-band elements leave the answer before the rest of it lands.
+      var t = document.createElement('template');
+      t.innerHTML = content;
+      el = Array.prototype.find.call(t.content.children, function(c) { return !c.hasAttribute('hx-swap-oob'); });
+    }
     return !(el && /^(TR|TD|TH)$/.test(el.tagName));
   }
   // The reporter `rep` of `row`, emptied for the failure of request `n`:
@@ -46359,7 +46470,10 @@ updates alone does not count as that first part: it updates rows on the
 screen, which may be the old result's. The finished answer
 replaces the parts: a bare `:auto` terminal replaces the whole poller, and a
 kept progress tree's terminal removes the region. A failure keeps them above
-the error.
+the error, and its answer (`X-HTMXO-Error-Id`) carries in the same hidden element
+the parts the page does not have. Those land before the failure does, in the
+poller, or in front of the error when the operation failed before the page had
+a poller.
 
 Automatic — no consumer wiring. The `htmx()` shell installs it alongside the
 Treebars assets; include it once per page when building a `<head>` by hand.
@@ -46471,6 +46585,30 @@ sent_ahead_script() = h.script(Raw(raw"""
     if (!r && p && p.querySelector) r = p.querySelector(':scope > .htmxo-sent-ahead');
     if (r && r.parentNode === p) r.remove();
   });
+  // The answer of a failure (`X-HTMXO-Error-Id`) carries the parts its page does
+  // not have. They land before it does: in the poller that asked, or, when the
+  // operation failed before the page had one, in front of the failure and with
+  // it, their row updates applied as in any answer. On `window` and in the
+  // capture phase: before every listener that applies or places an answer.
+  window.addEventListener('htmx:beforeSwap', function(e) {
+    var d = e.detail || {}, xhr = d.xhr, html = d.serverResponse;
+    if (typeof html !== 'string' || html.indexOf('htmxo-sent-ahead-parts') < 0 ||
+        !xhr || !xhr.getResponseHeader || !xhr.getResponseHeader('X-HTMXO-Error-Id')) return;
+    var t = document.createElement('template'), elt = d.requestConfig && d.requestConfig.elt;
+    var p = elt && elt.closest && elt.closest('.treebar-poller');
+    t.innerHTML = html;
+    Array.prototype.forEach.call(t.content.querySelectorAll('.htmxo-sent-ahead-parts'), function(holder) {
+      var front = document.createElement('template'), parts = [];
+      Array.prototype.forEach.call(holder.children, function(c) {
+        var part = c.getAttribute('data-htmxo-part-html');
+        if (p) land(p, +c.getAttribute('data-htmxo-part'), part);
+        else parts.push(part);
+      });
+      front.innerHTML = parts.join('');
+      holder.replaceWith(front.content);
+    });
+    d.serverResponse = t.innerHTML;
+  }, true);
   window.htmxoSentAhead = { land: land };
 })();
 """))

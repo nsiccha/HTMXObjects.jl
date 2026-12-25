@@ -66,7 +66,8 @@ end
 function HTMXObjects._invoke_error_handler(ctx::_OperationErrorContext, err,
         uid, path)
     HTMXObjects._operation_failed(ctx.transport, err, uid)
-    HTMXObjects._invoke_error_handler(ctx.obj, err, uid, path)
+    HTMXObjects._operation_failure_content(ctx.transport,
+        HTMXObjects._invoke_error_handler(ctx.obj, err, uid, path))
 end
 HTMXObjects._error_texts(ctx::_OperationErrorContext) = HTMXObjects._error_texts(ctx.obj)
 

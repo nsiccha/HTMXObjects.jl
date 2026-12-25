@@ -8,7 +8,7 @@ using TestItemRunner
     using HTMXObjects, HTTP, Sockets
     import HTMXObjects: h, Raw
 
-    export AheadApp, AheadSharedApp, AheadBrowserApp, AheadRowsApp, reset_ahead!, reset_cells!, ran!,
+    export AheadApp, AheadFailingApp, AheadSharedApp, AheadBrowserApp, AheadRowsApp, reset_ahead!, reset_cells!, ran!,
         release!, runs, poll_url, stream_token, open_stream, events_until, frames, carriers,
         BEACONS, beacon, seen, outcome, ahead_frames, aheads_until
 
@@ -57,6 +57,30 @@ using TestItemRunner
         @fresh @get ahead_fast(; key::String) =
             (send_ahead(h.p("fast-part-$key"));
              send_ahead(() -> error("ineligible preview was built")); h.p("fast-$key"))
+    end
+
+    # Sends a part, and fails: at once, or after `<key>-1` and another part.
+    function failing(key; slow=false)
+        send_ahead(h.p("first-$key"))
+        slow || send_ahead(() -> error("ineligible preview was built"))
+        if slow
+            wait(gate("$key-1"))
+            send_ahead(h.p("second-$key"))
+        end
+        error("failed-$key")
+    end
+
+    @htmx struct AheadFailingApp
+        __error__(err, uid) = contains(sprint(showerror, err), "failed-hook") ?
+            hx_response(h.p("told by the app"); toast="Failed") : default_error()
+        "A page"
+        @get ahead_page() = h.p("page")
+        "A read that fails within the grace period"
+        @fresh @get ahead_fails(; key::String) = failing(key)
+        "One that fails on the request's own task"
+        @direct @get ahead_fails_direct(; key::String) = failing(key)
+        "An action that fails later"
+        @post ahead_fails_late(; key::String) = failing(key; slow=true)
     end
 
     # Run `path`, a `staged` route, to its end before a page asks for it. The
@@ -781,5 +805,93 @@ end
             terminate()
             HTMXObjects.OPERATION_LOG[] = operation_log
         end
+    end
+end
+
+# A quick failure's answer left out what the route had sent ahead, so a row the
+# route put right before its error kept its old cells (snag
+# `send-ahead-quick-71add879`).
+@testitem "the answer of a failure carries the parts its page does not have" setup=[SentAheadFixtures, HTMXOTestPorts] tags=[:integration, :server] begin
+    using HTMXObjects, HTTP, Test
+    import HTMXObjects: h
+
+    reset_ahead!()
+    route!(AheadFailingApp())
+    hx = ["HX-Request" => "true", "HX-Current-URL" => "http://localhost/ahead_page"]
+    port = free_port()
+    base = "http://127.0.0.1:$port"
+    ask(path, headers=hx) = HTTP.get(base * path, headers; retry=false,
+                                     status_exception=false, readtimeout=30)
+    failed(r) = HTTP.header(r, "X-HTMXO-Error-Id") != ""
+    operation_log = HTMXObjects.OPERATION_LOG[]
+    serve(; port, async=true, access_log=nothing, operation_log=nothing)
+    try
+        for path in ("/ahead_fails", "/ahead_fails_direct")
+            @testset "$path" begin
+                r = ask("$path?key=q")
+                body = String(r.body)
+                @test r.status == 200 && failed(r)
+                @test !contains(body, "treebar-poller-inner")
+                @test carriers(body) == [1]
+                @test contains(body, "first-q")
+                @test contains(body, "<article")
+                # Only a page has somewhere to land them.
+                for (suffix, headers) in (("&plain", hx), ("", Pair{String,String}[]))
+                    r = ask("$path?key=q$suffix", headers)
+                    body = String(r.body)
+                    @test failed(r)
+                    @test !contains(body, "first-q")
+                    @test !contains(body, "htmxo-sent-ahead-parts\"")
+                end
+                # An error hook's own headers stay.
+                r = ask("$path?key=hook")
+                body = String(r.body)
+                @test failed(r)
+                @test HTTP.header(r, "X-HTMXO-Toast") == "Failed"
+                @test carriers(body) == [1]
+                @test contains(body, "told by the app")
+            end
+        end
+
+        # A poll says how many parts its page applied, and the failure brings
+        # the rest: here what the action sent since the poller's first answer.
+        # A slow mutation gets a poller only when its request names a swap that
+        # can hold one, as the page's own requests do.
+        late(key) = String(HTTP.post(base * "/ahead_fails_late?key=$key",
+            [hx; "HTMXO-Swap" => "innerHTML"]; retry=false, readtimeout=30).body)
+        first = late("l")
+        @test carriers(first) == [1]
+        token = stream_token(poll_url(first))
+        handle = HTMXObjects._operation_poll_snapshot()[token].started
+        release!("l-1")
+        @test timedwait(() -> HTMXObjects.DynamicObjects.has_ended(handle), 10.0; pollint=0.01) === :ok
+        r = ask(poll_url(first), [hx; "HTMXO-Sent-Ahead" => "1"])
+        body = String(r.body)
+        @test r.status == 286 && failed(r)
+        @test carriers(body) == [2]
+        @test contains(body, "second-l")
+
+        # A pushing stream has sent both itself, so the failure it renders for
+        # the page's next poll carries none.
+        first = late("s")
+        token = stream_token(poll_url(first))
+        stream = open_stream(port, "/ahead_page?__htmxo_operations=$token&__htmxo_push=1";
+            headers=["Accept" => "text/event-stream",
+                     "Referer" => "http://localhost/ahead_page"])
+        try
+            aheads_until(stream, 1)
+            release!("s-1")
+            text = events_until(stream, "event: close")
+            @test length(ahead_frames(text)) == 2
+            @test any(f -> f[1] == "ready" && f[2] == token, frames(text))
+        finally
+            close(stream.sock)
+        end
+        r = ask(poll_url(first))
+        @test failed(r)
+        @test carriers(String(r.body)) == Int[]
+    finally
+        terminate()
+        HTMXObjects.OPERATION_LOG[] = operation_log
     end
 end
