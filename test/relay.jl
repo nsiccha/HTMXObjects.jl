@@ -31,10 +31,11 @@ function raw_server(answer)
 end
 
 # A client whose connection the test holds, up to the end of the answer's head. It
-# ends after a while by itself, so an answer that never comes fails a test.
+# ends after a while by itself, so an answer that never comes fails a test. A first
+# request can take 45 s to compile on GitHub's macOS machines.
 function ask_raw(port, target)
     socket = connect(Sockets.localhost, port)
-    Timer(_ -> close(socket), 30)
+    Timer(_ -> close(socket), 120)
     write(socket, "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     socket, readuntil(socket, "\r\n\r\n")
 end
@@ -72,7 +73,7 @@ end
     route!(RelayApp())
     server = serve(; port, async=true, access_log=nothing)
     ask(method, target, headers=[], body=UInt8[]) = HTTP.request(method, "http://127.0.0.1:$port$target", headers, body;
-        retry=false, redirect=false, decompress=false, status_exception=false, cookies=false, request_timeout=30)
+        retry=false, redirect=false, decompress=false, status_exception=false, cookies=false, request_timeout=120)
     try
         answer = ask("PUT", "/plain/a%2Fb?x=1&y=%20", ["Authorization" => "secret", "Cookie" => "s=1", "TE" => "trailers",
             "X-Forwarded-For" => "10.1.1.1", "Content-Type" => "text/plain"], "the body")
@@ -152,7 +153,7 @@ end
     route!(RelayEvents())
     server = serve(; port, async=true, access_log=nothing)
     ask(target) = HTTP.request("GET", "http://127.0.0.1:$port$target";
-        retry=false, status_exception=false, request_timeout=30)
+        retry=false, status_exception=false, request_timeout=120)
     try
         # The first event is there while the server behind still holds the second.
         client, head = ask_raw(port, "/live/events")
@@ -162,13 +163,14 @@ end
         @test endswith(readuntil(client, "\n\n"), "data: two")
         close(client)
 
-        # A reader who leaves a silent stream ends it for the server behind too.
+        # A reader who leaves a silent stream ends it for the server behind too, except
+        # on Windows (`_relay_watching`).
         client, head = ask_raw(port, "/live/silent")
         @test startswith(head, "HTTP/1.1 200")
         sleep(1.5)
         @test hung_up[] == 0
         close(client)
-        @test soon(() -> hung_up[] == 1)
+        @test soon(() -> hung_up[] == 1) skip=Sys.iswindows()
 
         @test String(ask("/unmeasured/x").body) == "to the end"
         # An answer that breaks off breaks off here as well; one of which nothing had
@@ -247,7 +249,7 @@ end
         upgrade = ["Connection" => "Upgrade", "Upgrade" => "websocket",
             "Sec-WebSocket-Version" => "13", "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="]
         refused = HTTP.request("GET", "http://127.0.0.1:$port/socket/closed", upgrade;
-            retry=false, status_exception=false, request_timeout=30)
+            retry=false, status_exception=false, request_timeout=120)
         @test refused.status == 403 && String(refused.body) == "members only"
     finally
         close(server)

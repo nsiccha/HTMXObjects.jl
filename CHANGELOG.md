@@ -89,11 +89,13 @@
   raw handler's request (`route_handler!`, `ServiceRuntime(…; handlers)`) with
   another server's answer as it arrives: event streams, large downloads,
   several cookies and WebSockets included. It says whether a request that failed was
-  sent.
+  sent. When an HTTP/1 client leaves, it closes its connection to the other server,
+  with the same exception as `ServiceFront` below.
 
 - `ServiceFront` closes its connection to a service when an HTTP/1 client leaves,
   also while the service is silent. Before, an event stream without events stayed
-  open until the service next wrote to it.
+  open until the service next wrote to it. On Windows, and for a client connected by
+  TLS, that is still so.
 
 - `write_service_manifest`, `pdf_report`, `GitRepo`'s editor and the index of
   failed addresses replace a file in one step, through `Treebars.replace_file`. A
