@@ -57,3 +57,52 @@ using TestItemRunner
     notify(page_gate)
     @test late isa ErrorException && contains(late.msg, "/slow was still running after")
 end
+
+@testitem "a poll address opened as a page runs its route once and shows the result" tags=[:unit, :server] begin
+    using HTMXObjects, HTTP
+    using Treebars
+    import HTMXObjects: h
+    const gate, runs = Base.Event(), Threads.Atomic{Int}(0)
+    @htmx struct ReopenedPages
+        __page__(body) = htmx(h.main(h.h1("Shell"), body); pico_version=nothing)
+        @fresh @get slow(n::Int=1) = (Threads.atomic_add!(runs, 1); wait(gate); h.p("done-$n"))
+    end
+    route!(ReopenedPages())
+    page, hx = Pair{String,String}[], ["HX-Request" => "true"]
+    asked = String[]
+    # The route ends at the fifth request, so some polls find it still running.
+    function ask(target, headers)
+        push!(asked, target)
+        length(asked) == 5 && notify(gate)
+        length(asked) > 100 && error("no answer after 100 requests")
+        dispatch(:GET, target; headers)
+    end
+    next(body) = replace(match(r"hx-get=\"([^\"]*__htmxo_operation=[^\"]*)\"", body)[1], "&amp;" => "&")
+    named(target) = count("__htmxo_operation=", target)
+
+    # An operation that another page polls, and the address of its placeholder.
+    running = next(String(dispatch(:GET, "/slow?n=2"; headers=hx).body))
+    placeholder = next(String(dispatch(:GET, "/slow?n=2"; headers=["Accept" => "text/html"]).body))
+    @test contains(running, "__htmxo_poll=1") && !contains(placeholder, "__htmxo_poll=1")
+    unknown = replace(running, r"__htmxo_operation=\w+" => "__htmxo_operation=" * "0"^64)
+    @test timedwait(() -> runs[] == 2, 60) === :ok
+
+    # Two tokens name no operation: such a poll starts the route again, once.
+    twice = running * "&__htmxo_operation=" * "1"^64
+    for (address, headers) in ((running, page), (placeholder, page), (unknown, page), (unknown, hx), (twice, hx))
+        reset(gate)
+        empty!(asked)
+        before = runs[]
+        shown = try final_answer(ask, address; headers, wall_seconds=60, pause=0.05) catch e e end
+        notify(gate)
+        @test shown isa NamedTuple && shown.final_status == 286 && contains(shown.body, "done-2")
+        @test shown isa NamedTuple && contains(shown.body, "Shell") == isempty(headers)
+        @test runs[] == before + 1
+        @test length(asked) >= 5 && all(target -> named(target) == 1, asked[2:end])
+    end
+
+    # The page that polls the first operation still gets its answer from that run.
+    before = runs[]
+    first_page = dispatch(:GET, running; headers=hx)
+    @test first_page.status == 286 && contains(String(first_page.body), "done-2") && runs[] == before
+end

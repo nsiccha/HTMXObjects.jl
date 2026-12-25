@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.347
+
+- The address of a progress poll (`…?__htmxo_poll=1&__htmxo_operation=…`), copied
+  from a log and opened as a page, shows the result after one run of its route.
+  The page's loading content kept the old address and added a second token; two
+  tokens name no operation, so every poll started the route again and the result
+  never came. The address of a page's loading content had the same fault.
+
 ## 0.1.346
 
 - A static export of a page whose result computes in the browser (`@browser`)
