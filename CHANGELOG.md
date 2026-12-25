@@ -8,6 +8,11 @@
   HTMX requests, ran the route again for each of them, and `final_answer` ended
   with its time limit.
 
+- The documentation of `relay_request` and `ServiceFront` names where a leaving
+  reader is not noticed while the other server is silent: on Windows, and for a
+  client connected by TLS. There the connection to that server closes only once it
+  sends something more. The entries for 0.1.337 promised it everywhere.
+
 ## 0.1.341
 
 - `GitRepo`'s `versions()` no longer answers now and then that a file has no
@@ -97,13 +102,11 @@
   raw handler's request (`route_handler!`, `ServiceRuntime(…; handlers)`) with
   another server's answer as it arrives: event streams, large downloads,
   several cookies and WebSockets included. It says whether a request that failed was
-  sent. When an HTTP/1 client leaves, it closes its connection to the other server,
-  with the same exception as `ServiceFront` below.
+  sent.
 
 - `ServiceFront` closes its connection to a service when an HTTP/1 client leaves,
   also while the service is silent. Before, an event stream without events stayed
-  open until the service next wrote to it. On Windows, and for a client connected by
-  TLS, that is still so.
+  open until the service next wrote to it.
 
 - `write_service_manifest`, `pdf_report`, `GitRepo`'s editor and the index of
   failed addresses replace a file in one step, through `Treebars.replace_file`. A
