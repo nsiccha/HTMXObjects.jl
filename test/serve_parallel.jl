@@ -595,6 +595,130 @@ Their bodies held the request threads in the same way.
 end
 
 """
+A later body wakes one of the `:default` threads that wait for work, the last to
+start waiting, and first work wakes all of them: before Julia 1.13 a thread woken
+for nothing costs CPU on every request (snag plain-reads-cost-1ac64e26).
+"""
+@testitem "a later body wakes one waiting thread, first work all of them" tags=[:unit] begin
+    using HTMXObjects
+    const H = HTMXObjects
+    # Tasks of this thread stand for the dispatchers, so nothing runs in between.
+    function waiting_dispatchers(tids)
+        queue, took = H._FirstQueue(tids), Pair{Int,Any}[]
+        tasks = map(tids) do tid
+            task = @async push!(took, tid => H._take_first!(queue, tid))
+            yield()
+            task
+        end
+        @test queue.idle == tids
+        (; queue, took, tasks)
+    end
+    offer(; kw...) = H._first_start(() -> nothing, :interactive; kw...)
+
+    (; queue, took, tasks) = waiting_dispatchers([4, 5, 6])
+    later = offer(; later=true)
+    put!(queue, later)
+    @test queue.idle == [4, 5]
+    wait(tasks[3])
+    @test only(took) == (6 => later)
+    # Nothing is on offer any more, so nobody is woken for it.
+    H._offer_all!(queue)
+    @test queue.idle == [4, 5]
+    # The thread of the one that is woken may be held: then the others are.
+    put!(queue, offer(; later=true))
+    @test queue.idle == [4]
+    H._offer_all!(queue)
+    @test isempty(queue.idle)
+    close(queue)
+    foreach(wait, tasks)
+    @test count(isnothing, last.(took)) == 1
+
+    for first_work in (offer(), offer(; answers=true))
+        (; queue, took, tasks) = waiting_dispatchers([4, 5, 6])
+        put!(queue, first_work)
+        @test isempty(queue.idle)
+        close(queue)
+        foreach(wait, tasks)
+        @test count(isnothing, last.(took)) == 2
+    end
+end
+
+"""
+Waking one thread for a body must not leave the body waiting for that thread. When
+a computation of the app holds it, another one takes the body. A body that has
+started and waits for something goes on without its thread too, when a computation
+has taken that meanwhile and others are free: pinning bodies would save Julia's
+wake-ups, but hold a page up for as long as the computation runs. A request whose
+body is taken at once starts no task to follow that.
+"""
+@testitem "a body does not wait for a thread that other work holds" tags=[:integration, :server] begin
+    code = raw"""
+    using HTMXObjects, HTTP
+    const H = HTMXObjects
+    free, queue = copy(H._FIRST_THREADS), H._FIRST_QUEUE[]
+    idle() = lock(() -> copy(queue.idle), queue.lock)
+    await(f) = timedwait(f, 30; pollint=0.01) === :ok
+    # Hold thread `tid` as a computation of the app does, while `f()` runs.
+    function while_held(f, tid)
+        stop, held = Threads.Atomic{Bool}(false), Threads.Atomic{Bool}(false)
+        hold() = (held[] = true; while !stop[]; Libc.systemsleep(0.001); GC.safepoint(); end)
+        holder = schedule(H._pin_request_task!(Task(hold), tid, :default))
+        try
+            @assert await(() -> held[])
+            f()
+        finally
+            stop[] = true
+            wait(holder)
+        end
+    end
+    # However busy this process is, no body goes to a request thread meanwhile.
+    H._LATER_CLAIM_DELAY[] = H._FIRST_CLAIM_DELAY[] = 60.0
+    @assert length(free) > 1 && await(() -> length(idle()) == length(free))
+
+    woken = last(idle())
+    while_held(woken) do
+        body = H._spawn_later(Threads.threadid, :interactive)
+        @assert await(() -> istaskdone(body)) && fetch(body) in setdiff(free, woken)
+    end
+
+    @assert await(() -> length(idle()) == length(free))
+    go_on, started = Base.Event(), Threads.Atomic{Int}(0)
+    body = H._spawn_later(:interactive) do
+        started[] = Threads.threadid()
+        wait(go_on)
+        Threads.threadid()
+    end
+    @assert await(() -> started[] in free)
+    while_held(started[]) do
+        notify(go_on)
+        @assert await(() -> istaskdone(body)) && fetch(body) in setdiff(free, started[])
+    end
+
+    followed = Threads.Atomic{Int}(0)
+    @eval H _follow_here(follow, pool::Symbol) =
+        (Threads.atomic_add!($followed, 1); _follow(follow, pool))
+    @htmx struct TakenApp
+        @fresh @get where_am_i() = HTTP.Response(200, string(Threads.threadid()))
+    end
+    route!(TakenApp())
+    server = serve(; host="127.0.0.1", port=0, listenany=true, async=true, access_log=nothing)
+    ask() = parse(Int, String(HTTP.get("http://127.0.0.1:$(HTTP.port(server))/where_am_i";
+                                       readtimeout=60, retry=false).body))
+    ask()                               # the route's first run
+    H._LATER_CLAIM_SPIN[] = 30.0        # "at once", on any host
+    @assert all(in(free), [ask() for _ in 1:5]) && followed[] == 0
+    H._LATER_CLAIM_SPIN[] = 0.0
+    @assert all(in(free), [ask() for _ in 1:5]) && followed[] == 5
+    close(server)
+    """
+    children = map(("2,2", "3,3")) do threads
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t $threads --project=$(Base.active_project()) -e $code`
+        run(pipeline(cmd; stdout, stderr); wait=false)
+    end
+    @test all(success, children)
+end
+
+"""
 The body of a request that waits for its whole answer runs on a `:default`
 thread and is otherwise the request's own: it sees what a middleware put into the
 task's storage, and its failure is recorded with the place it was thrown. A

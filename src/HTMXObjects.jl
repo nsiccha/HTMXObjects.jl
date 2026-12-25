@@ -968,7 +968,9 @@ end
 # (`_compute_inline`).
 #
 # Work is offered to the `:default` threads through one queue; each has a
-# dispatcher pinned to it. If there are several, first bodies leave one of them
+# dispatcher pinned to it. A later body wakes one of those that wait, and the
+# others only when that one's thread turns out to be held (`_offer_all!`). If
+# there are several threads, first bodies leave one of them
 # free for answers, and so do later ones that have request threads to go to
 # (`_offer!`). When other work holds them all, nothing claims the work, and after
 # `_FIRST_CLAIM_DELAY` an answer starts on its request's pool and a first body
@@ -1103,9 +1105,86 @@ function _answered!(answer::_RequestAnswer)
     return nothing
 end
 
+# What is on offer to the `:default` threads. `idle` lists the threads whose
+# dispatcher waits for an offer, the last to start waiting at the end, and
+# `wakes` has the condition each of them waits on. `lock` guards all of it.
+struct _FirstQueue
+    lock::ReentrantLock
+    offers::Vector{_FirstStart}
+    idle::Vector{Int}
+    wakes::Dict{Int,Threads.Condition}
+    open::Threads.Atomic{Bool}
+end
+function _FirstQueue(tids::Vector{Int})
+    guard = ReentrantLock()
+    return _FirstQueue(guard, _FirstStart[], Int[],
+                       Dict(tid => Threads.Condition(guard) for tid in tids),
+                       Threads.Atomic{Bool}(true))
+end
+
+# Wake the dispatcher that waited last, whose thread is the likeliest to be free,
+# or every one that waits. On Julia 1.10 each thread woken for nothing costs a
+# tenth of a millisecond of CPU or more. The caller holds the lock.
+function _wake_dispatchers!(queue::_FirstQueue, all::Bool)
+    while !isempty(queue.idle)
+        woken = notify(queue.wakes[pop!(queue.idle)]) > 0
+        woken && !all && break
+    end
+    return nothing
+end
+
+# A dispatcher whose thread other work holds does not come when it is woken. So
+# whoever offers a later body looks after a moment whether one took it, and wakes
+# the others if not (`_offer_all!`). First work wakes them all at once.
+function Base.put!(queue::_FirstQueue, start::_FirstStart)
+    lock(queue.lock)
+    try
+        push!(queue.offers, start)
+        _wake_dispatchers!(queue, !start.later)
+    finally
+        unlock(queue.lock)
+    end
+    return start
+end
+function _offer_all!(queue::_FirstQueue=_FIRST_QUEUE[])
+    lock(queue.lock)
+    try
+        isempty(queue.offers) || _wake_dispatchers!(queue, true)
+    finally
+        unlock(queue.lock)
+    end
+    return nothing
+end
+function Base.close(queue::_FirstQueue)
+    lock(queue.lock)
+    try
+        queue.open[] = false
+        _wake_dispatchers!(queue, true)
+    finally
+        unlock(queue.lock)
+    end
+    return nothing
+end
+
+# The next offer for the dispatcher of thread `tid`, once there is one; `nothing`
+# when the queue is closed and has none.
+function _take_first!(queue::_FirstQueue, tid::Int)
+    lock(queue.lock)
+    try
+        while isempty(queue.offers)
+            queue.open[] || return nothing
+            push!(queue.idle, tid)
+            wait(queue.wakes[tid])
+        end
+        return popfirst!(queue.offers)
+    finally
+        unlock(queue.lock)
+    end
+end
+
 # The `:default` threads bodies and first answers are offered to, as above.
 const _FIRST_THREADS = Int[]
-const _FIRST_QUEUE = Ref{Channel{_FirstStart}}()
+const _FIRST_QUEUE = Ref{_FirstQueue}()
 const _FIRST_DISPATCHERS = Task[]
 const _FIRST_CLAIM_DELAY = Ref(0.1)     # seconds, like the two below
 const _FIRST_CLAIM_LIMIT = Ref(10.0)
@@ -1121,8 +1200,11 @@ const _FIRST_ANSWERING = Threads.Atomic{Int}(0)
 const _LATER_HOLDING = Threads.Atomic{Int}(0)
 const _YIELDED_BODIES = Task[]
 const _YIELDED_LOCK = ReentrantLock()
-# Seconds until a later body is offered to the request threads too, and until it
-# no longer waits for the requests that wait for their answer there.
+# Seconds that whoever offers a later body looks on for a thread to take it; until
+# every dispatcher is woken for it; until it is offered to the request threads too;
+# and until it no longer waits for the requests that wait for their answer there.
+const _LATER_CLAIM_SPIN = Ref(0.001)
+const _LATER_WAKE_DELAY = Ref(0.005)
 const _LATER_CLAIM_DELAY = Ref(0.02)
 const _LATER_ANSWER_LIMIT = Ref(1.0)
 
@@ -1156,8 +1238,14 @@ end
 # `:default`'s, so the task stays on this thread: resumed on thread 1, its next
 # compile would stop the timers there. An answer leaves it once it has compiled
 # its poller (`_rehearse_poller`), so that its operation can start here.
-function _dispatch_first(queue::Channel{_FirstStart}, tid::Int)
-    for start in queue
+# With interactive threads the task is not pinned, although before Julia 1.13 each
+# wake-up of a body then wakes every thread: a pinned body that waits for a file or
+# a program would stay behind a computation of the app that took its thread
+# meanwhile, for as long as that runs, with other threads free.
+function _dispatch_first(queue::_FirstQueue, tid::Int)
+    while true
+        start = _take_first!(queue, tid)
+        start === nothing && break
         if !_claim!(start)     # started elsewhere
             _leave_place!(start)
             continue
@@ -1192,8 +1280,8 @@ function _init_request_threads!()
         _RequestQueue(length(tids) - 1)
     end
     _init_dispatchers!(_dispatch_first, :default, _FIRST_QUEUE,
-                       _FIRST_THREADS, _FIRST_DISPATCHERS) do _
-        Channel{_FirstStart}(Inf)
+                       _FIRST_THREADS, _FIRST_DISPATCHERS) do tids
+        _FirstQueue(tids)
     end
 end
 
@@ -1209,7 +1297,7 @@ function _init_dispatchers!(new_queue, dispatch, pool::Symbol, queue_ref::Ref,
     pools = Threads.nthreads(:interactive) + Threads.nthreads(:default)
     append!(tids, (tid for tid in 2:pools if Threads.threadpool(tid) === pool))
     isempty(tids) && return nothing
-    # Both queues wake all waiting takers on put!: an unrelated task holding one
+    # Both queues can wake every waiting taker: an unrelated task holding one
     # dispatcher's thread cannot strand the notification there.
     queue = queue_ref[] = new_queue(tids)
     for tid in tids
@@ -1250,7 +1338,9 @@ end
 function _spawn_later(f, pool::Symbol)
     isempty(_FIRST_THREADS) && return _spawn_placed(f, pool)
     start = _first_start(f, pool; later=true)
-    _follow(_UntypedCall(_follow_later, (start, _offer!(start))), pool)
+    offered = _offer!(start)
+    offered && _claimed_at_once(start) ||
+        _follow(_UntypedCall(_follow_later, (start, offered)), pool)
     return start.task
 end
 
@@ -1269,9 +1359,7 @@ function _compute_inline(f, req::HTTP.Request)
     start.task.storage = task_local_storage()
     task_local_storage(:htmxo_request_pool, pool)
     _offer!(start) || return f()
-    # Not a `Timer` with a callback: that pins the task which creates it to its
-    # thread, and with it the later requests of this connection.
-    _follow(_UntypedCall(_keep_inline, (start, ran)), pool)
+    _claimed_at_once(start) || _follow_here(_UntypedCall(_keep_inline, (start, ran)), pool)
     elsewhere = take!(ran)
     return elsewhere ? fetch(_FreshOperation(start.task, nothing)) : f()
 end
@@ -1283,9 +1371,40 @@ function _run_inline(f, ran::Channel{Bool})
     end
 end
 function _keep_inline(start::_FirstStart, ran::Channel{Bool})
-    sleep(_LATER_CLAIM_DELAY[])
+    _await_later_claim(start, true) && return nothing
     _claim!(start) && put!(ran, false)
     return nothing
+end
+
+# Whether a dispatcher claims `start`, just offered, so soon that nobody needs to
+# follow the offer. Before Julia 1.13 every task that no thread owns wakes all
+# threads whenever it becomes ready, so a follower costs more than the offer: it
+# does when it starts, when its timer ends and, through `errormonitor`, when it is
+# done. Looking on leaves this thread to its other tasks, but only a task pinned to
+# it can: another would wake all threads each time it yields.
+function _claimed_at_once(start::_FirstStart)
+    current_task().sticky || return start.claimed[]
+    until = time_ns() + round(UInt64, 1.0e9 * _LATER_CLAIM_SPIN[])
+    while !start.claimed[]
+        time_ns() < until || return false
+        yield()
+    end
+    return true
+end
+
+# Wait `_LATER_CLAIM_DELAY` for a dispatcher to claim `start`, if it is on offer to
+# them, and wake all of them for it on the way. Returns whether one did.
+function _await_later_claim(start::_FirstStart, offered::Bool)
+    delay = _LATER_CLAIM_DELAY[]
+    if offered
+        wake = min(_LATER_WAKE_DELAY[], delay)
+        sleep(wake)
+        start.claimed[] && return true
+        _offer_all!()
+        delay -= wake
+    end
+    sleep(delay)
+    return start.claimed[]
 end
 
 # Whether bodies of requests on `pool` may use request threads and leave one free.
@@ -1297,13 +1416,12 @@ _spares_request_thread(pool::Symbol) =
 function _follow_later(start::_FirstStart, offered::Bool)
     since = time()
     if _spares_request_thread(start.pool)
-        sleep(_LATER_CLAIM_DELAY[])
-        start.claimed[] && return nothing
+        _await_later_claim(start, offered) && return nothing
         queue = _REQUEST_QUEUE[]
         put!(queue, start)
         while !start.claimed[]
             sleep(0.05)
-            offered || (offered = _offer!(start))
+            offered ? _offer_all!() : (offered = _offer!(start))
             if !start.overdue[] && time() - since >= _LATER_ANSWER_LIMIT[]
                 start.overdue[] = true
                 _change!(identity, queue)
@@ -1319,10 +1437,11 @@ function _follow_later(start::_FirstStart, offered::Bool)
         end
         return _change!(identity, queue)
     end
-    sleep(_FIRST_CLAIM_DELAY[])
+    _await_later_claim(start, offered) && return nothing
+    sleep(max(0.0, _FIRST_CLAIM_DELAY[] - _LATER_CLAIM_DELAY[]))
     while !start.claimed[]
         if !offered && (offered = _offer!(start))
-            sleep(_LATER_CLAIM_DELAY[])
+            _await_later_claim(start, true)
             continue
         end
         holding = _FIRST_HOLDING[] + _LATER_HOLDING[]
@@ -1341,6 +1460,26 @@ end
 _follow(follow, pool::Symbol) =
     errormonitor(pool === :interactive ? Threads.@spawn(:interactive, follow()) :
                                          Threads.@spawn(:default, follow()))
+
+# Run `follow()` for this task, which waits for it: on its thread if it is pinned
+# to one, as a request is that has threads of its own. Not a `Timer` with a
+# callback: that pins the task which creates it to its thread, and with it the
+# later requests of this connection. Nor `errormonitor`, whose own task no thread
+# owns.
+function _follow_here(follow, pool::Symbol)
+    current_task().sticky || return _follow(follow, pool)
+    task = Task(_UntypedCall(_report_failure, (follow,)))
+    schedule(_pin_request_task!(task, Threads.threadid(), Threads.threadpool()))
+    return task
+end
+function _report_failure(follow)
+    try
+        follow()
+    catch err
+        @error "HTMXObjects: following a request's body failed" exception=(err, catch_backtrace())
+    end
+    return nothing
+end
 
 # Start `f()` as first work of a request on `pool`; without threads for it, as
 # any other work.
@@ -1478,7 +1617,9 @@ end
 
 # Compiled into this package's image: they run while a route compiles.
 precompile(_dispatch_requests, (_RequestQueue, Int))
-precompile(_dispatch_first, (Channel{_FirstStart}, Int))
+precompile(_dispatch_first, (_FirstQueue, Int))
+precompile(_offer_all!, (_FirstQueue,))
+precompile(_claimed_at_once, (_FirstStart,))
 precompile(_follow_offer, (_FirstStart, Bool))
 precompile(_follow_later, (_FirstStart, Bool))
 precompile(_keep_inline, (_FirstStart, Channel{Bool}))
@@ -20552,6 +20693,8 @@ Base.@nospecializeinfer _execute_inline(@nospecialize(target), name,
 
 # As at `_dispatch_requests`: another route may be compiling meanwhile.
 precompile(_compute_inline, (_UntypedCall, HTTP.Request))
+precompile(_follow_here, (_UntypedCall, Symbol))
+precompile(_report_failure, (_UntypedCall,))
 precompile(_run_inline, (_UntypedCall, Channel{Bool}))
 
 # The entry that polls of the started operation resume, under a token of its

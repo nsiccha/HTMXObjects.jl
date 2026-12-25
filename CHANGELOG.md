@@ -8,6 +8,13 @@
   styles set each element's margin to 0. A site gets the fix when it installs the
   files again.
 
+- A request that waits for its whole answer (curl, a Markdown read, a form post
+  without htmx) uses less CPU. Since 0.1.326 each one woke every thread of the
+  server several times, for nothing, and since 0.1.325 so did each slow page. Now
+  one thread is woken for the route's body, and the others only if it is busy.
+  What remains before Julia 1.13 is that Julia itself wakes every thread each time
+  a body resumes after waiting, as one does for every piece of a program's output.
+
 ## 0.1.347
 
 - The address of a progress poll (`…?__htmxo_poll=1&__htmxo_operation=…`), copied
