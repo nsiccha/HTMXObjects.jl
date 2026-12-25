@@ -1,6 +1,5 @@
 # The reference pages show the opening contract and, when present, its signature.
 # The full docstring remains available in Julia help.
-const BANNED_PROSE = r"\b(seamless|robust|powerful|leverage|delve|crucial|comprehensive|unlock|simply)\b|it's worth noting"i
 
 reference_blocks(md::Markdown.MD) = reduce(vcat,
     [block isa Markdown.MD ? reference_blocks(block) : Any[block] for block in md.content]; init=Any[])
@@ -11,7 +10,7 @@ function reference_summary(binding, original::Markdown.MD)
     isnothing(paragraph) && error("No reference summary for $binding")
     summary = content[paragraph]
     prose = sprint(show, MIME"text/plain"(), Markdown.MD(Any[summary]))
-    occursin(BANNED_PROSE, prose) && error("Banned prose in reference summary for $binding")
+    occursin(Main.Lint.BANNED, prose) && error("Banned prose in reference summary for $binding")
     endswith(strip(prose), ":") && error("Unfinished reference summary for $binding")
 
     blocks = Any[]

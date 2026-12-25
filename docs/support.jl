@@ -61,32 +61,4 @@ function receipt()
     """)
 end
 
-function lint(pages)
-    first.(pages) == ["Start", "Guides", "Examples", "Reference"] ||
-        error("Navigation must be Start, Guides, Examples, Reference")
-    listed = String[last(page) for group in pages for page in last(group)]
-    root = joinpath(@__DIR__, "src")
-    actual = sort!([relpath(joinpath(dir, file), root) for (dir, _, files) in walkdir(root)
-                    for file in files if endswith(file, ".md")])
-    sort(listed) == actual || error("Every Markdown page needs exactly one navigation home")
-    for path in listed
-        text = read(joinpath(root, path), String)
-        occursin(r"(?m)^```(?:julia|jldoctest|python|javascript|js)(?:\s|$)", text) &&
-            error("Static runnable fence in $path")
-        occursin(BANNED_PROSE, text) &&
-            error("Banned prose in $path")
-        prose = replace(text, r"(?ms)^```.*?^```\s*$" => "")
-        words = length(split(prose))
-        startswith(path, "guides/") && words >= 1500 && error("Guide too long: $path ($words words)")
-        if startswith(path, "examples/")
-            800 <= words <= 1500 || error("Example length: $path ($words words; expected 800–1500)")
-            occursin("```@example", text) || error("No executed example: $path")
-            occursin("<figure", text) || error("No generated figure: $path")
-            occursin("<summary>Reproduce</summary>", text) || error("No Reproduce footer: $path")
-        end
-        @info "Docs lint" page=path prose_words=words
-    end
-    check_exports()
-end
-
 end
