@@ -3,7 +3,7 @@ using TestItemRunner
 @testmodule BrowserFixtures begin
     using HTMXObjects
     export Lines, StaleCaption, ServerTwin, OpaqueHelp, ToggledDefault, FollowingDefault, ChosenDefault, ChosenStale,
-           FixedRanges, RangesPage, SharedRangesPage, InputRange, Shield, Grid, TermSite, Window, WINDOW_START, Doses, DOSE_TEXTS, TOY_JS,
+           FixedRanges, RangesPage, SharedRangesPage, InputRange, Shield, Grid, TermSite, TermPills, TermPillsSite, Window, WINDOW_START, Doses, DOSE_TEXTS, TOY_JS,
            Halving, Pills, browser_region, bound_texts
 
     # A module in the contract `ReactiveKernels.js_source` emits: positional
@@ -514,6 +514,45 @@ using TestItemRunner
         @get shown() = h.main(semantic_app(line; presentation = :tabs, select = e -> e.name == :shown))
         @get own() = h.main(semantic_app(line; presentation = :tabs, select = e -> e.name == :own))
         @get growing() = h.main(semantic_app(line; presentation = :tabs, select = e -> e.name == :growing))
+    end
+
+    # Choice inputs of a result whose text uses a glossary term (snag
+    # export-glossary-30c631ba): `total` reads all three only through
+    # `bound`, 5×5×5 = 125 combinations at `values = 5` and 27 at `values = 3`;
+    # `parts` reads two of them itself, the first of which decides whether its
+    # first section links a term.
+    const TERM_PILLS_JS = """
+    export function sum(i, j, k) { return { total: i + j + k }; }
+    export const INPUTS = [{ name: "i", type: "Int64" }, { name: "j", type: "Int64" }, { name: "k", type: "Int64" }];
+    """
+    @htmx struct TermPills
+        values::Int = 5
+        "First"
+        @param i::Int = 1
+        @options(i) = [n => "i$n" for n in 1:values]
+        "Second"
+        @param j::Int = 1
+        @options(j) = [n => "j$n" for n in 1:values]
+        "Third"
+        @param k::Int = 1
+        @options(k) = [n => "k$n" for n in 1:values]
+        out = (; total = i + j + k)
+        @browser(out) = browser_module(; source = TERM_PILLS_JS, entry = :sum)
+        "Total"
+        @get total() = h.p("The widget total is ", bound(out.total), ".")
+        "Parts"
+        @get parts() = h.div(h.section(h.p(i == 1 ? "A widget here." : "Nothing here.")),
+            h.section(h.p("The widget of j", string(j), " totals ", bound(out.total), ".")))
+    end
+
+    @htmx struct TermPillsSite
+        __glossary__ = Glossary([GlossaryTerm("Widget", "A thing."; forms = ["widget"])]; href = "", title = "Glossary")
+        @include many = TermPills()
+        @include few = TermPills(; values = 3)
+        __page__(content) = HTMXObjects.htmx(content; title = "Terms", assets = "assets/vendor", runtime = :linked)
+        @get large() = h.main(semantic_app(many; presentation = :tabs, select = e -> e.name == :total))
+        @get small() = h.main(semantic_app(few; presentation = :tabs, select = e -> e.name == :total))
+        @get parts() = h.main(semantic_app(few; presentation = :tabs, select = e -> e.name == :parts))
     end
 
     # Pill inputs a result reads only through `bound` of a `@browser` property,
@@ -1117,6 +1156,40 @@ end
     @test HTMXObjects._browser_difference(HTMXObjects._browser_pieces(long),
               HTMXObjects._browser_pieces(replace(long, "2.0" => "2.5")), falses(11)) ==
           (string("…", "x"^37, " 2.0 ", "y"^39, "…"), string("…", "x"^37, " 2.5 ", "y"^39, "…"))
+end
+
+@testitem "a glossary term in a static export adds no view of a finite input" setup=[BrowserFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects
+    # Snag export-glossary-30c631ba: under a static export the linked term's id
+    # came from the address of each input value's view, so every value read as a
+    # change of the view. Above 64 combinations the export was refused, below
+    # that the page held a view per combination.
+    route!(TermPillsSite(); operation_policy = :blocking)
+    HTMXObjects.vendorfiles("assets/vendor")
+    answer(address; kw...) = dispatch(:GET, address; kw...)
+    text(response) = String(HTMXObjects._response_bytes(response))
+    exported(address) = answer(address; static = StaticExport(; controls = :disable, runtime = :linked, audience = :public))
+    templates(html) = count("<template data-htmxo-", html)
+    ids(html) = [m.captures[1] for m in eachmatch(r" id=\"(htmxo-term-widget-[^\"]*)\"", html)]
+    for address in ("/large", "/small")
+        response = exported(address)
+        @test response.status == 200
+        page = text(response)
+        @test occursin("data-htmxo-browser=", page)
+        @test templates(page) == 0
+        @test length(ids(page)) == 1
+        # An unchanged page exports to the same file.
+        @test text(exported(address)) == page
+    end
+    # An input the view reads itself keeps its views, as many as the live page
+    # has: three of each section, although the first one's term comes and goes.
+    page = text(exported("/parts"))
+    @test templates(page) == templates(text(answer("/parts"))) == 6
+    @test text(exported("/parts")) == page
+    # The page shows one view of each section, and no two of them share an id.
+    slot(n) = [ids(m.match) for m in eachmatch(Regex("<template data-htmxo-slot=\"$n\".*?</template>", "s"), page)]
+    @test length.(slot(1)) == [1, 0, 0] && length.(slot(2)) == [1, 1, 1]
+    @test all(allunique(vcat(one, other)) for one in slot(1), other in slot(2))
 end
 
 @testitem "a static browser page follows its inputs offline in a browser" setup=[BrowserFixtures] tags=[:browser, :semantic] begin

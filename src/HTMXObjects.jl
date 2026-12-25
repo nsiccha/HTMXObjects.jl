@@ -8289,13 +8289,17 @@ const _AUDIENCE = ScopedValues.ScopedValue{Symbol}(:public)
 
 # What the ids of a static export's answer are made from (`_term_token`): its
 # address, and how many walks of the answer have taken one. An answer made
-# inside it, such as a `dispatch` in the route, counts on.
+# inside it counts on, whether it is a static export of its own or not: a
+# result's view at each value of an input (`_browser_region`) has an address of
+# its own, and ids made from that would read as a change of the view.
 struct _ExportIds
     address::String
     walks::Threads.Atomic{Int}
 end
 const _EXPORT_IDS = ScopedValues.ScopedValue{Union{Nothing,_ExportIds}}(nothing)
-_export_ids(req::HTTP.Request) = isnothing(static_export(req)) ? _EXPORT_IDS[] :
+_export_ids(req::HTTP.Request) = _export_ids(_EXPORT_IDS[], req)
+_export_ids(outer::_ExportIds, ::HTTP.Request) = outer
+_export_ids(::Nothing, req::HTTP.Request) = isnothing(static_export(req)) ? nothing :
     _ExportIds(String(req.target), Threads.Atomic{Int}(1))
 _ambient_audience() = _AUDIENCE[]
 _with_audience(f, audience::Symbol) = ScopedValues.with(f, _AUDIENCE => audience)
