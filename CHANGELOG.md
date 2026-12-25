@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.342
+
+- `final_answer` follows a slow fragment to its end when the caller's headers name
+  `HX-Request` right before `Accept`. It then sent `HX-Request` twice in a row,
+  which HTTP.jl joins into `true,true`; the server no longer took the polls for
+  HTMX requests, ran the route again for each of them, and `final_answer` ended
+  with its time limit.
+
 ## 0.1.341
 
 - `GitRepo`'s `versions()` no longer answers now and then that a file has no

@@ -5,11 +5,11 @@ using TestItemRunner
     using Treebars
     import HTMXObjects: h
     const page_gate, part_gate = Base.Event(), Base.Event()
-    const runs = Threads.Atomic{Int}(0)
+    const runs, part_runs = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
     @htmx struct SettledPages
         __page__(body) = htmx(h.main(h.h1("Shell"), body, h.footer("end")); pico_version=nothing)
         @fresh @get slow() = (Threads.atomic_add!(runs, 1); wait(page_gate); h.p("page-done"))
-        @fresh @get part() = (wait(part_gate); h.p("part-done"))
+        @fresh @get part() = (Threads.atomic_add!(part_runs, 1); wait(part_gate); h.p("part-done"))
         @fresh @get broken() = (sleep(1.5); error("broken on purpose"))
         @get quick() = h.p("quick-done")
     end
@@ -32,13 +32,16 @@ using TestItemRunner
     @test all(("Cookie" => "a=b") in headers for (target, headers) in asked[2:end])
     @test all(("HX-Request" => "true") in headers for (target, headers) in asked[3:end])
 
-    # A fragment, over HTTP: the first answer is the poller itself.
+    # A fragment, over HTTP: the first answer is the poller itself. Its polls join
+    # that one run, also when the caller's `HX-Request` comes right before `Accept`.
     port = let s = Sockets.listenany(Sockets.localhost, 20000); close(s[2]); Int(s[1]) end
     server = serve(; port, async=true, access_log=nothing, runtime_tracking=false)
     try
         Timer(_ -> notify(part_gate), 3)
-        part = final_answer("http://127.0.0.1:$port/part"; headers=["HX-Request" => "true"], wall_seconds=60, pause=0.05)
+        part = final_answer("http://127.0.0.1:$port/part"; headers=["HX-Request" => "true", "Accept" => "text/html"],
+                            wall_seconds=60, pause=0.05)
         @test part.requests > 1 && part.final_status == 286 && contains(part.body, "part-done") && part.body == part.answer
+        @test part_runs[] == 1
     finally
         close(server)
         HTMXObjects._SERVER[] = nothing
