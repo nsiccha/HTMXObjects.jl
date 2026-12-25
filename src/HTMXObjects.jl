@@ -18393,10 +18393,14 @@ function _operation_request_url(req::HTTP.Request, prefix::AbstractString="")
     isnothing(qi) ? path : path * target[qi:end]
 end
 
+# Where a poller of the operation `token` asks: the request's address, its poll
+# marker and token replaced. A poll that starts its route again thus hands its
+# poller the new token alone; an address with two names no operation, so every
+# poll of it would start the route once more.
 function _operation_poll_url(req::HTTP.Request, token::AbstractString,
         prefix::AbstractString="", verb_inst::Verb=Verb{:GET}())
-    target = _operation_request_url(req, prefix)
-    _operation_poll_request(req) && return target
+    target = _operation_unmarked_url(_operation_request_url(req, prefix),
+                                     ("__htmxo_poll", "__htmxo_operation"))
     target = _operation_marker_url(target, "__htmxo_poll")
     target = _operation_marker_url(target, "__htmxo_operation", token)
     _operation_mark_poll_verb(target, verb_inst)
@@ -18429,7 +18433,10 @@ end
 # marker (see `_operation_attach_request`): the load-triggered refetch then
 # joins the retained in-flight operation instead of starting a second compute
 # on its fresh root, and establishes the runtime wrapper the bare follow-up
-# polls swap into.
+# polls swap into. A page opened at a poll or placeholder address, copied from a
+# log say, is a visit of its own: its placeholder names its own operation alone.
+# It does not join the one the address names, whose answer is for the page that
+# polls it.
 _operation_poll_token_url(target, ::Nothing) = target
 _operation_poll_token_url(target, token::AbstractString) =
     _operation_marker_url(target, "__htmxo_operation", token)
@@ -18437,7 +18444,7 @@ _operation_poll_token_url(target, token::AbstractString) =
 function _operation_page_load(req::HTTP.Request, prefix::AbstractString;
         replace_terminal::Bool=false,
         poll_token::Union{Nothing,AbstractString}=nothing)
-    target = _operation_request_url(req, prefix)
+    target = _operation_unmarked_url(_operation_request_url(req, prefix))
     if replace_terminal
         page_token = _new_operation_page_load_token()
         target = _operation_marker_url(target, "__htmxo_page_load", page_token)
@@ -20350,25 +20357,6 @@ function _attach_parent_progress!(parent, leaf, name::Symbol,
     nothing
 end
 
-# A healed poll points the live poller at its FRESH token: the poll request
-# already carries `__htmxo_poll=1` and a stale `__htmxo_operation=<old>`, so
-# reusing the request URL unchanged would re-present the dead token on every
-# follow-up poll and heal forever without converging. Splice the new token
-# into that parameter; a tokenless poll URL gains both markers.
-const _OPERATION_TOKEN_PARAM = r"[?&]__htmxo_operation=[^&]*"
-
-function _operation_heal_poll_url(req::HTTP.Request, token::AbstractString,
-        prefix::AbstractString="")
-    target = _operation_request_url(req, prefix)
-    if occursin(_OPERATION_TOKEN_PARAM, target)
-        return replace(target, _OPERATION_TOKEN_PARAM =>
-            matched -> string(first(matched)) * "__htmxo_operation=$(token)")
-    end
-    marked = _operation_poll_request(req) ? target :
-        _operation_marker_url(target, "__htmxo_poll")
-    _operation_marker_url(marked, "__htmxo_operation", token)
-end
-
 # Extension seam: when a poll finds its operation already resolved, answer the
 # terminal WITHOUT the Treebars wrapper/kept-progress — an auto-poll terminal
 # is an ordinary fragment, not an inspection surface. The probe never waits:
@@ -20469,18 +20457,20 @@ function _note_operation_failure!(req::HTTP.Request, err, uid)
     nothing
 end
 
-# A read operation's URL without the transport's markers: the GET a fresh
-# request of the same operation issues. Other parameters keep their bytes.
+# A read operation's URL without the transport's markers (or those in `markers`):
+# the GET a fresh request of the same operation issues. Other parameters keep
+# their bytes.
 const _OPERATION_TRANSPORT_PARAMS =
     ("__htmxo_poll", "__htmxo_operation", "__htmxo_page_load")
 
-function _operation_unmarked_url(target::AbstractString)
+function _operation_unmarked_url(target::AbstractString,
+                                 markers=_OPERATION_TRANSPORT_PARAMS)
     qi = findfirst('?', target)
     isnothing(qi) && return String(target)
     path = target[1:prevind(target, qi)]
     kept = filter(split(target[nextind(target, qi):end], '&')) do part
         !isempty(part) &&
-            !(first(split(part, '='; limit=2)) in _OPERATION_TRANSPORT_PARAMS)
+            !(first(split(part, '='; limit=2)) in markers)
     end
     isempty(kept) ? String(path) : string(path, '?', join(kept, '&'))
 end
@@ -20705,7 +20695,7 @@ Base.@nospecializeinfer function _execute_operation_heal(policy::OperationPolicy
         replace_page_load)
     probe.ready && return _operation_page_runtime(req, probe.value)
     transport = _operation_poll_transport(policy, descriptor, name, req, entry;
-                 poll_url=_operation_heal_poll_url(req, token, prefix),
+                 poll_url=_operation_poll_url(req, token, prefix),
                  settle_bare=false,
                  page_load_id,
                  replace_page_load,

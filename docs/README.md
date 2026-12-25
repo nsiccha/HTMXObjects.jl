@@ -33,8 +33,9 @@ julia --project=docs docs/make.jl
 
 The source entries in `docs/Project.toml` supply the unregistered dependency
 closure. The build runs the examples, checks exported
-docstrings, rejects warnings and lints authored pages. Generated output belongs
-under `docs/build/`; no screenshots, recordings or figures belong in git.
+docstrings, rejects warnings and lints authored pages. `julia docs/lint.jl` runs
+the lint alone, without an environment. Generated output belongs under
+`docs/build/`; no screenshots, recordings or figures belong in git.
 
 On managed fleet hosts, use `kb-acquire-compute-token --why 'HTMXObjects docs
 verification' -- kb-run-compact kb-docs-build`. This prepares the unregistered
