@@ -17923,15 +17923,23 @@ end
 
 # DynamicObjects' declaration-site `@fresh` trait is keyed by property NAME.
 # HTMXObjects routes are keyed more finely — the injected `Verb{V}` lets one
-# property name own GET and mutation declarations side by side — so mutation
-# freshness must live on the exact verb descriptor instead. Streaming GET
-# upgrades retain their ordinary declaration semantics; the four HTTP mutation
-# verbs always describe recomputation and never advertise a pending cache cell.
+# property name own GET, mutation and stream declarations side by side — so a
+# verb's freshness must live on the exact verb descriptor instead. The four HTTP
+# mutation verbs and the two stream verbs always describe recomputation and
+# never advertise a pending cache cell.
+#
+# A stream route's value is the function `_wrap_stream_bodies!` made of its
+# body: a connection calls it once, so keeping it gains nothing. It holds the
+# route's object, so DynamicObjects' automatic saving would measure the whole app
+# before the stream starts, and try to write it to disk from 1 MiB on (snag
+# sse-route-body-i-8a105203).
 _route_cache_policy(::Any) = Val(:memoized)
 _route_cache_policy(::Type{Verb{:POST}}) = Val(:fresh)
 _route_cache_policy(::Type{Verb{:PUT}}) = Val(:fresh)
 _route_cache_policy(::Type{Verb{:PATCH}}) = Val(:fresh)
 _route_cache_policy(::Type{Verb{:DELETE}}) = Val(:fresh)
+_route_cache_policy(::Type{Verb{:SSE}}) = Val(:fresh)
+_route_cache_policy(::Type{Verb{:WEBSOCKET}}) = Val(:fresh)
 
 _effective_route_descriptor(descriptor, ::Val{:memoized}) = descriptor
 function _effective_route_descriptor(descriptor, ::Val{:fresh})
@@ -20227,10 +20235,11 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
 
     # The declaration-site `@fresh` trait in DO is property-name-wide, while a
     # route's effective descriptor is verb-specific. Call the explicit fresh
-    # API so POST/PUT/PATCH/DELETE bypass the cache cell without changing a
-    # same-named GET (or memoized child properties). A retained semantic root
-    # still needs DO's governance lease even though this result itself is never
-    # automatically stored; the callback executor provides exactly that scope.
+    # API so POST/PUT/PATCH/DELETE and the stream verbs bypass the cache cell
+    # without changing a same-named GET (or memoized child properties). A
+    # retained semantic root still needs DO's governance lease even though this
+    # result itself is never automatically stored; the callback executor
+    # provides exactly that scope.
     #
     # Freshness is cache policy, not transport: the two-phase selector picks
     # where the invocation runs exactly as it does for a memoized route.
@@ -23943,8 +23952,10 @@ from the earlier instance.
 
 Mutation routes (`@post`, `@put`, `@patch`, `@delete`) execute their route body
 fresh for every request, even when a managed `root_provider` retains the root
-and the submitted arguments are identical. GET/WS/SSE routes and any child
-properties a mutation reads keep their own DynamicObjects cache semantics.
+and the submitted arguments are identical. So do stream routes (`@ws`, `@sse`)
+for every connection: nothing of a stream's body is kept in memory or on disk.
+`@get` routes, and any properties a mutation or a stream reads, keep their own
+DynamicObjects cache semantics.
 
 How a declaration becomes a route:
 
