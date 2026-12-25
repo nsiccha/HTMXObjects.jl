@@ -76,7 +76,8 @@ _relay_send(on_head, method, url, headers, body; client, context, sink, connect_
 # Run `f`, and call `left()` once if the client closes its connection meanwhile.
 # HTTP.jl notices that of an HTTP/1 client only when it writes to it, so a server
 # that is silent, as an event stream mostly is, would be read forever. Short
-# answers never ask. A TLS client's close is not seen here.
+# answers never ask. A TLS client's close is not seen here, nor any on Windows, where
+# `_relay_client_left` would need another system call.
 function _relay_watching(f, stream, left; after::Real=1.0, every::Real=0.5)
     conn = stream === nothing ? nothing : HTTP._server_stream_transport_conn(stream)
     conn isa HTTP.TCP.Conn && !Sys.iswindows() || return f()
@@ -259,7 +260,8 @@ says its length, but ends with its connection, is passed on in pieces of 64 KB. 
 WebSocket upgrade is relayed frame by frame,
 with its subprotocol and close code; when the other server refuses it, the client
 gets that refusal. When an HTTP/1 client leaves, the connection to the other
-server closes too, also while that server is silent.
+server closes too, also while that server is silent. On Windows, and for a client
+connected by TLS, it closes only once that server sends something more.
 
 - `headers`: pairs that replace the request's headers of the same name, such as
   `["Host" => "127.0.0.1:8123", "X-Forwarded-Prefix" => "/part"]`; `nothing` as a

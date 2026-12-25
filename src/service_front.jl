@@ -108,6 +108,9 @@ safe), 502 when it is unknown. Each refusal carries `X-HTMXO-Front-Outcome:
 known-clean` or `unknown`, `X-HTMXO-Front-Status` and a body starting with
 `STATUS: <status>`. A response cut after its head stays unterminated, and its
 connection closes. Unsafe methods, and safe ones by default, have no deadline.
+When an HTTP/1 client leaves, the connection to the service closes too, also while
+the service is silent; on Windows, and for a client connected by TLS, only once the
+service sends something more.
 
 Three policies hook in. `read_bounds(req)` returns the [`ReadBound`](@ref)s of
 one request (every request, on every connection); `admit(req, activity)`

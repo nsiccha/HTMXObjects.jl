@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.345
+
+- `final_answer` follows a slow fragment to its end when the caller's headers name
+  `HX-Request` right before `Accept`. It then sent `HX-Request` twice in a row,
+  which HTTP.jl joins into `true,true`; the server no longer took the polls for
+  HTMX requests, ran the route again for each of them, and `final_answer` ended
+  with its time limit.
+
+- The documentation of `relay_request` and `ServiceFront` names where a leaving
+  reader is not noticed while the other server is silent: on Windows, and for a
+  client connected by TLS. There the connection to that server closes only once it
+  sends something more. The entries for 0.1.337 promised it everywhere.
+
 ## 0.1.344
 
 - A slow submission (or `@fresh` read) that fails no longer keeps a spinner. The

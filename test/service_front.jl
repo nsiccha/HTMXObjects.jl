@@ -165,8 +165,9 @@ end
         @test hung_up[] == 0
         close(client)
         close(waiting)
-        @test soon(() -> hung_up[] == 2)
-        @test soon(() -> front_activity(front).active == 0)
+        # Not noticed on Windows (`_relay_watching`).
+        @test soon(() -> hung_up[] == 2) skip=Sys.iswindows()
+        @test soon(() -> front_activity(front).active == 0) skip=Sys.iswindows()
         # The service did nothing wrong.
         @test front_observations(front).services[1].front.cut == 0
     finally

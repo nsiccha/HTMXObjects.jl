@@ -23066,7 +23066,7 @@ function final_answer(ask, target::AbstractString; headers=Pair{String,String}[]
         time() - started < wall_seconds || error("final_answer: $target was still running after " *
             "$(round(Int, time() - started)) s ($requests requests)")
         requests > 1 && sleep(pause)
-        response = ask(next, ["HX-Request" => "true"; _final_answer_headers(headers)])
+        response = ask(next, _final_answer_poll_headers(headers))
         answer = String(_message_body_bytes(response))
         requests += 1
         next = _final_answer_poll(response, answer)
@@ -23090,6 +23090,11 @@ function _final_answer_poll(response, body)
 end
 _final_answer_headers(headers) =
     any(h -> lowercase(first(h)) == "accept", headers) ? collect(headers) : ["Accept" => "text/html"; collect(headers)]
+# Each poll is an HTMX request. The caller's own `HX-Request` must not follow this
+# one: HTTP.jl joins equal neighbours into `true,true`, which no longer says so,
+# and the server would then run the route again for every poll.
+_final_answer_poll_headers(headers) = ["HX-Request" => "true";
+    filter(h -> lowercase(first(h)) != "hx-request", _final_answer_headers(headers))]
 
 # Drive one route through `transport` the way a browser does when the answer
 # is deferred: request it, then follow the page-load placeholder and the live
