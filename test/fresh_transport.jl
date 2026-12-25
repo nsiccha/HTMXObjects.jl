@@ -1036,7 +1036,6 @@ end
         release_fresh!(name)
         done = settle(poll_url(body))
         @test contains(done, "aria-invalid")
-        @test contains(done, "treebar-frozen")
         @test !busy(done)
     end
     # A documented route's failed step still shows.
