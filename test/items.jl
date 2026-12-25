@@ -3893,6 +3893,57 @@ end
     end
 end
 
+# A stream route's value is a function that holds the route's object. A retained
+# root kept it like a page's value, so an app of 1 MiB or more was saved to disk
+# with it, or failed to be with a warning (snag sse-route-body-i-8a105203). A body
+# that reads the request was never kept, so these bodies do not.
+@testitem "stream routes run fresh per connection on a retained root" setup=[HTMXOTestImports] tags=[:unit, :semantic, :sse, :ws] begin
+    import HTMXObjects: _operation_target, _registered_root_provider, _run_operation
+
+    @htmx struct StreamFreshApp
+        ballast::Vector{Float64}
+        subs::KeySubscriptions
+        @get feed(; key::Vector{String}=String[]) = h.p("page")
+        @sse feed(; key::Vector{String}=String[]) = (; key, subs)
+        @ws feed(; key::Vector{String}=String[]) = (; key, subs)
+    end
+
+    # What a connection's body returns, called as its handler does.
+    function connect(verb, transport)
+        req = HTTP.Request("GET", "/feed?key=a&key=b")
+        target = _operation_target(_registered_root_provider(StreamFreshApp, RootProvider()),
+                                   StreamFreshApp, Symbol[], req, "", 0, transport)
+        @test target.governed && target.retention !== nothing
+        operation = _run_operation(target, StreamFreshApp, :feed, verb, req, 0, 0)
+        operation.value(SSEStream(IOBuffer(), req))
+    end
+
+    mktempdir() do dir
+        subs = KeySubscriptions()
+        app = StreamFreshApp(zeros(2^18), subs; __cache_base__=dir)   # 2 MiB
+        route!(app)
+        semantic_app(app; select=e -> e.verb === :GET)   # keeps the root across requests
+        for (verb, transport) in ((Verb{:SSE}(), :sse), (Verb{:WEBSOCKET}(), :websocket))
+            @test_logs min_level=Base.CoreLogging.Warn for _ in 1:2
+                got = connect(verb, transport)
+                @test got.key == ["a", "b"]
+                @test got.subs === subs   # the app's own registry, not a reloaded copy
+            end
+        end
+        @test isempty(readdir(dir))
+    end
+
+    # The rule belongs to the verb: a page of the same name is still memoized.
+    routes = filter(route -> route.name === :feed, semantic_descriptor(StreamFreshApp).routes)
+    @test sort([route.verb for route in routes]) == [:GET, :SSE, :WEBSOCKET]
+    for route in routes
+        stream = route.verb !== :GET
+        @test route.property.semantics.fresh == stream
+        @test route.property.semantics.memoized == !stream
+        @test route.property.output.materialization.tier === (stream ? :recompute : :automatic)
+    end
+end
+
 # A route computation may finish quickly by returning ANOTHER compute-at-most-
 # once handle. The grace path must keep the whole handle chain inside one grace
 # budget; treating the ready outer handle as a terminal value makes

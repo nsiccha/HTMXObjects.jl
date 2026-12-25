@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.342
+
+- A stream route (`@sse`, `@ws`) runs its body for every connection, as the
+  mutation routes do. On a root kept across requests (every `semantic_app`, or
+  `RootProvider(; retention=...)`) the body's function was kept per argument list
+  like a page's value, unless the body read the request. The function holds the
+  app, so the whole app was measured before the stream started, and from 1 MiB on
+  the server also tried to save it to disk, which failed with `Automatic
+  materialization persistence failed` and `cannot serialize a running Task`. A
+  `@get` route of the same name is still memoized.
+
 ## 0.1.341
 
 - `GitRepo`'s `versions()` no longer answers now and then that a file has no
