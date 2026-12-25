@@ -11949,9 +11949,10 @@ current task's audience (public outside a request; see [`with_audience`](@ref)).
 request completes (the percent-encoded `X-HTMXO-Toast` header read by
 [`toast_script`](@ref)), e.g. `hx_response(row; toast="Invoice saved")`. It
 survives a polled `:auto` answer: the terminal poll response carries it.
-`retarget`, `reswap` and `location` survive one too: the page shell applies
-them when the operation finishes, as on a direct answer (see
-`auto_terminal_script()`).
+`trigger`, `retarget`, `reswap` and `location` survive one too: the page shell
+applies them when the operation finishes, as on a direct answer (see
+`auto_terminal_script()`), so `trigger`'s events start at the element that sent
+the request.
 """
 function hx_response(val;
     trigger=nothing, push_url=nothing, replace_url=nothing,
@@ -45344,6 +45345,12 @@ displaced does.
 A failed request of a table row goes the same way: the row its poller displaced
 comes back, and the error shows below it (`live_refresh_script()`).
 
+It raises the events of a final answer's `HX-Trigger` at the element that sent
+the operation's first request, where a direct answer raises them, instead of at
+the poller, so a listener on or around that element (a dialog that
+`htmxo:dialog-close` closes) hears a slow answer as it hears a fast one. If that
+element has left the page, they are raised at the poller.
+
 It also removes a poller whose final answer the page applied itself, so that no
 swap replaces it: a table's row update (`update_rows`, `update_groups`), which
 lands in the table whatever the request's target. What the poller displaced goes
@@ -45545,6 +45552,44 @@ auto_terminal_script() = h.script(Raw(raw"""
     if (finished.length > 256) finished.shift();
   });
 
+  // htmx raises the events of an answer's `HX-Trigger` at the element whose
+  // request it answers, right after `htmx:beforeOnLoad`. For an operation's
+  // final answer that is the poller, which stands at the swap target, while a
+  // direct answer's events start at the element that sent the request: a form in
+  // a dialog, whose `htmxo:dialog-close` then never reached the dialog. So each
+  // event that starts at the poller is stopped before the page sees it and
+  // raised at the element that sent the operation's first request (`requesters`,
+  // by operation token, from `recordOrigin`). If that element has left the page,
+  // the event stays at the poller.
+  var requesters = new Map();
+  function triggerNames(header) {
+    if (header.indexOf('{') !== 0) {
+      return header.split(',').map(function(name) { return name.trim(); });
+    }
+    // htmx reports a header it cannot parse, and raises nothing.
+    try { return Object.keys(JSON.parse(header)); } catch (e) { return []; }
+  }
+  document.addEventListener('htmx:beforeOnLoad', function(evt) {
+    var d = (evt && evt.detail) || {}, xhr = d.xhr, poll = d.elt;
+    var token = xhr && pollToken(d.requestConfig && d.requestConfig.path);
+    var requester = token && requesters.get(token);
+    if (!requester) return;
+    if (xhr.status === 286) requesters.delete(token);
+    if (!/^hx-trigger:/im.test(xhr.getAllResponseHeaders() || '')) return;
+    var names = triggerNames(xhr.getResponseHeader('HX-Trigger'));
+    function raise(e) {
+      if (e.target !== poll || !requester.isConnected) return;
+      e.stopImmediatePropagation();
+      // Without this, htmx raises the event's kebab-case twin at the poller too.
+      e.preventDefault();
+      htmx.trigger(requester, e.type, e.detail);
+    }
+    names.forEach(function(name) { window.addEventListener(name, raise, true); });
+    Promise.resolve().then(function() {
+      names.forEach(function(name) { window.removeEventListener(name, raise, true); });
+    });
+  });
+
   // A poll terminal whose headers send the answer away from the poller
   // (HX-Retarget, HX-Reswap, HX-Reselect) or nowhere (HX-Location) arrives
   // with htmx's stop-polling status 286. Apply it as the original request
@@ -45581,7 +45626,9 @@ auto_terminal_script() = h.script(Raw(raw"""
   // would load the operation again.
   function recordOrigin(d) {
     var req = d.requestConfig && d.requestConfig.elt, target = d.target;
-    if (!d.shouldSwap || !d.xhr || !target || pollRequest(req)) return;
+    if (!d.xhr || !target || pollRequest(req)) return;
+    // A live refresh shows the poller beside its target instead of swapping it.
+    if (!d.shouldSwap && !d.xhr.__htmxoLiveDropped) return;
     // Only an answer that opens with a poller wrapper starts a poller, which
     // its opening tag tells: no other answer is parsed here, however large.
     var head = openingElement(d.serverResponse);
@@ -45590,6 +45637,12 @@ auto_terminal_script() = h.script(Raw(raw"""
     var inner = first && first.classList.contains('treebar-poller') &&
       first.querySelector(':scope > .treebar-poller-inner[hx-get*="__htmxo_poll"]');
     if (!inner) return;
+    var token = pollToken(inner.getAttribute('hx-get'));
+    if (token && req) {
+      requesters.set(token, req);
+      if (requesters.size > 256) requesters.delete(requesters.keys().next().value);
+    }
+    if (!d.shouldSwap) return;
     var swap = d.swapOverride || closestSwap(req) ||
       (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML';
     var style = String(swap).trim().split(/\s+/)[0];

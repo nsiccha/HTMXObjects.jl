@@ -112,3 +112,101 @@ end
         end
     end
 end
+
+# A route slower than the grace period answers through a poller at the swap
+# target, outside the box. The events of its answer's `HX-Trigger` belong to the
+# form that was sent all the same (snag dialog-close-los-8bd3c5e9).
+@testitem "a slow answer's events start at the form, so its dialog closes" setup=[HTMXOTestPorts] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        using HTMXObjects, HTMXObjects.BrowserChecks, Treebars
+        import HTMXObjects: h
+        # The route waits here until the test has seen the poller.
+        const GATES = Dict(id => Base.Event(true) for id in ("slow", "beside", "edited"))
+        @htmx struct SlowDialogs
+            __page__(content) = htmx(h.main(content, h.section(h.p("live"); id="live", data_htmxo_live=""),
+                    (dialog_box(id, save_form(id); id="$id-box") for id in ("fast", "slow", "beside"))...,
+                    (h.button(id; type="button", id="open-$id", data_htmxo_dialog_open="$id-box") for id in ("fast", "slow", "beside"))...,
+                    hx_link("/edit"; dialog="Edit", id="edit")("Edit"), hx_link("/other"; dialog="Other", id="other")("Other"));
+                assets=:vendor, pico_version=HTMXObjects._PICO_VERSION)
+            save_form(id) = h.form(; id, hx_post="/save/$id", hx_target=id == "beside" ? "#live" : "#view",
+                hx_swap=id == "beside" ? "innerHTML" : "outerHTML")(h.button("Send"; id="send-$id"))
+            answer(id) = id == "beside" ? h.p("saved $id") : h.section(h.p("saved $id"); id="view")
+            events(id) = id == "beside" ? "{\"htmxo:dialog-close\": \"\", \"rowSaved\": {\"row\": 7}}" : "htmxo:dialog-close, rowSaved"
+            @get index() = h.section(h.p("start"); id="view")
+            @get edit() = save_form("edited")
+            @get other() = h.p("another page"; id="another")
+            @post save(id::String) = (haskey(GATES, id) && wait(GATES[id]); hx_response(answer(id); trigger=events(id)))
+        end
+        route!(SlowDialogs())
+        vendorfiles()
+        # The page asks for the answer by its own polls, or once its stream announces it.
+        for operation_stream in (false, true)
+            # The pass before left the gates open, so that no route stays behind.
+            foreach(Base.reset, values(GATES))
+            port = free_port()
+            serve(; port, async=true, access_log=nothing, operation_stream)
+            try
+                with_browser() do b
+                    @test open_page(b, "http://127.0.0.1:$port/"; ready="window.htmxoDialogs && document.getElementById('view') && !document.querySelector('.htmx-settling')")
+                    evaluate(b, """
+                        window.heard = [];
+                        ['rowSaved', 'row-saved', 'htmxo:dialog-close'].forEach(name =>
+                            document.addEventListener(name, e => heard.push([name, e.target.id, e.detail.row].join(' ').trim())));""")
+                    click(id) = mouse_click(b, evaluate(b, "(r => [r.x + r.width / 2, r.y + r.height / 2])(document.getElementById('$id').getBoundingClientRect())")...)
+                    opened(box) = wait_for(b, "document.querySelector('#$box:modal')")
+                    page(id, shows) = (click(id); wait_for(b, "document.querySelector('#htmxo-dialog:modal #htmxo-dialog-body:not(.htmx-settling) #$shows')"))
+                    closed() = wait_for(b, "!document.querySelector('dialog[open]')"; seconds=5)
+                    polls() = wait_for(b, "document.querySelector('.treebar-poller')")
+                    saved(id) = wait_for(b, "[...document.querySelectorAll('#view > p, #live > p')].some(p => p.textContent === 'saved $id')")
+                    # Each event once, at the form, with htmx's kebab-case twin of the second.
+                    raised(id, row="") = evaluate(b, "heard.splice(0)") == ["htmxo:dialog-close $id", "rowSaved $id$row", "row-saved $id$row"]
+
+                    click("open-fast")
+                    @test opened("fast-box")
+                    click("send-fast")
+                    @test saved("fast") && closed() && raised("fast")
+
+                    click("open-slow")
+                    @test opened("slow-box")
+                    click("send-slow")
+                    @test polls()
+                    notify(GATES["slow"])
+                    @test saved("slow") && closed() && raised("slow")
+
+                    # A live refresh keeps the poller beside what it refreshes.
+                    click("open-beside")
+                    @test opened("beside-box")
+                    click("send-beside")
+                    @test polls() && evaluate(b, "!!document.querySelector('.htmxo-live-reporter .treebar-poller')")
+                    notify(GATES["beside"])
+                    @test saved("beside") && closed() && raised("beside", " 7")
+
+                    # A form in the box that a link's page opened.
+                    @test page("edit", "edited")
+                    click("send-edited")
+                    @test polls()
+                    notify(GATES["edited"])
+                    @test saved("edited") && closed() && raised("edited")
+
+                    # The reader closed that box before the answer came, and opened another
+                    # page in it: the form is gone, and the box stays open.
+                    evaluate(b, "document.querySelector('#view > p').textContent = ''")
+                    @test page("edit", "edited")
+                    click("send-edited")
+                    @test polls()
+                    press(b, "Escape")
+                    @test closed() && page("other", "another")
+                    notify(GATES["edited"])
+                    @test saved("edited")
+                    @test evaluate(b, "heard.splice(0)") == ["htmxo:dialog-close", "rowSaved", "row-saved"]
+                    @test evaluate(b, "!!document.querySelector('#htmxo-dialog:modal #another')")
+                end
+            finally
+                foreach(notify, values(GATES))
+                terminate()
+            end
+        end
+    end
+end
