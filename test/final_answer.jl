@@ -35,7 +35,7 @@ using TestItemRunner
     # A fragment, over HTTP: the first answer is the poller itself. Its polls join
     # that one run, also when the caller's `HX-Request` comes right before `Accept`.
     port = let s = Sockets.listenany(Sockets.localhost, 20000); close(s[2]); Int(s[1]) end
-    server = serve(; port, async=true, access_log=nothing, runtime_tracking=false)
+    serve(; port, async=true, access_log=nothing, runtime_tracking=false)
     try
         Timer(_ -> notify(part_gate), 3)
         part = final_answer("http://127.0.0.1:$port/part"; headers=["HX-Request" => "true", "Accept" => "text/html"],
@@ -43,8 +43,7 @@ using TestItemRunner
         @test part.requests > 1 && part.final_status == 286 && contains(part.body, "part-done") && part.body == part.answer
         @test part_runs[] == 1
     finally
-        close(server)
-        HTMXObjects._SERVER[] = nothing
+        terminate()
     end
 
     # A failure ends the operation too, and names its error.
@@ -65,7 +64,7 @@ end
     const gate, runs = Base.Event(), Threads.Atomic{Int}(0)
     @htmx struct ReopenedPages
         __page__(body) = htmx(h.main(h.h1("Shell"), body); pico_version=nothing)
-        @fresh @get slow(n::Int=1) = (Threads.atomic_add!(runs, 1); wait(gate); h.p("done-$n"))
+        @fresh @get slow(; n::Int=1) = (Threads.atomic_add!(runs, 1); wait(gate); h.p("done-$n"))
     end
     route!(ReopenedPages())
     page, hx = Pair{String,String}[], ["HX-Request" => "true"]
