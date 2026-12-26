@@ -133,8 +133,7 @@ end
     "Precompile service index."
     @get index() = h.p("ok")
     "Precompile service plain text response."
-    @get plain(name::String) =
-        HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"], name)
+    @get plain(name::String) = text_response(200, name)
     @post update(; value::Int=1) = string(value)
 end
 

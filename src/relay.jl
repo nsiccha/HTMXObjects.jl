@@ -231,10 +231,10 @@ _relay_client() = lock(_RELAY_CLIENT_LOCK) do
         transport=HTTP.Transport(; proxy=nothing), cookiejar=nothing))
 end
 
-_relay_failed(err, sent::Bool) = HTTP.Response(502,
-    ["Content-Type" => "text/plain; charset=utf-8", "Cache-Control" => "no-store"],
+_relay_failed(err, sent::Bool) = text_response(502,
     sent ? "The server behind this address ended the connection before it answered. The request may have taken effect.\n" :
-        "The server behind this address could not be reached. The request was not sent.\n")
+        "The server behind this address could not be reached. The request was not sent.\n";
+    headers="Cache-Control" => "no-store")
 
 """
     relay_request(req, origin; target=req.target, headers=(), on_head=nothing,

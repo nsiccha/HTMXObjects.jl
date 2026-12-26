@@ -619,9 +619,8 @@ function _front_refuse!(front::ServiceFront, stream, req, service, status::Strin
         custom
     else
         body = custom === nothing ? _front_refusal_text(status, outcome, service) : string(custom)
-        HTTP.Response(something(code, outcome === :known_clean ? 503 : 502),
-            ["Content-Type" => "text/plain; charset=utf-8", "Cache-Control" => "no-store",
-             "Retry-After" => "1"], body)
+        text_response(something(code, outcome === :known_clean ? 503 : 502), body;
+            headers=("Cache-Control" => "no-store", "Retry-After" => "1"))
     end
     HTTP.setstatus(stream, response.status)
     for (k, v) in response.headers
@@ -1147,8 +1146,7 @@ function (candidate::_ServicePeerCandidate{ServiceFront})(req::HTTP.Request; tim
         status_exception=false, retry=false, redirect=false, decompress=false, cookies=false,
         request_timeout=timeout, connect_timeout=min(10, timeout))
     generation = HTTP.header(response, "X-HTMXO-Service-Generation", "")
-    generation == candidate.generation || return HTTP.Response(502,
-        ["Content-Type" => "text/plain; charset=utf-8"],
+    generation == candidate.generation || return text_response(502,
         "Service $(candidate.peer) generation mismatch.\n")
     response
 end
@@ -1366,13 +1364,13 @@ function mount_front_admin!(front::ServiceFront; path="/__htmxobjects/front")
         refused === nothing || return refused
         fields = form(req)
         missing = [k for k in required if isempty(get(fields, k, ""))]
-        isempty(missing) || return HTTP.Response(400, ["Content-Type" => "text/plain; charset=utf-8"],
+        isempty(missing) || return text_response(400,
             string("Missing form field", length(missing) == 1 ? " " : "s ", join(missing, ", "), ".\n"))
         try
             f(fields, req)
         catch err
             err isa ArgumentError || rethrow()
-            HTTP.Response(400, ["Content-Type" => "text/plain; charset=utf-8"], err.msg * "\n")
+            text_response(400, err.msg * "\n")
         end
     end
     mount_front_route!(front, "GET", path, guarded((_, _) -> _service_json(

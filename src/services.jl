@@ -1570,7 +1570,7 @@ function _service_forward_origin(service, peer, origin, expected_generation, req
         if expected_generation !== nothing && got_generation != expected_generation
             scope = _SERVICE_SCOPE[]
             scope === nothing || (scope.transport[] = true)
-            return HTTP.Response(502, ["Content-Type" => "text/plain; charset=utf-8"],
+            return text_response(502,
                 "Service $peer generation mismatch; the operation outcome may be unknown.\n")
         end
         HTTP.Response(response.status, _service_headers(response), response.body)
@@ -1579,7 +1579,7 @@ function _service_forward_origin(service, peer, origin, expected_generation, req
         scope = _SERVICE_SCOPE[]
         scope === nothing || (scope.transport[] = true)
         # No automatic retry: after a lost response a mutation may have committed.
-        HTTP.Response(502, ["Content-Type" => "text/plain; charset=utf-8"],
+        text_response(502,
             "Service $peer is unavailable; the operation outcome may be unknown.\n")
     end
 end
@@ -1591,7 +1591,7 @@ function _service_forward(service, peer, req; request_timeout=service.request_ti
     if target === nothing
         scope = _SERVICE_SCOPE[]
         scope === nothing || (scope.transport[] = true)
-        return HTTP.Response(502, ["Content-Type" => "text/plain; charset=utf-8"],
+        return text_response(502,
             "Service $peer is unconfigured; the operation outcome may be unknown.\n")
     end
     # `dispatch(...; peer_timeout)` replaces the runtime's limit for this call; a
@@ -1661,9 +1661,6 @@ function _service_authenticate!(service, req; observations=false)
     end
     caller
 end
-
-_service_text_response(status, text) =
-    HTTP.Response(status, ["Content-Type" => "text/plain; charset=utf-8"], text)
 
 # Stamp detached headers so a retained answer keeps its original metadata.
 function _service_stamped(service::ServiceRuntime, answer)

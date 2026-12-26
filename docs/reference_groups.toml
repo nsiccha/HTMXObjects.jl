@@ -193,6 +193,7 @@ names = [
     "syntax_script",
     "syntax_styles",
     "term",
+    "text_response",
     "to_response",
     "unit_ids",
     "unit_reference",

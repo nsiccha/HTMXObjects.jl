@@ -412,12 +412,12 @@ function _service_event_accept!(service, caller, channel, generation, sequence, 
             state === nothing ? nothing : state.current
         end
         if target !== nothing && target.generation !== nothing && target.generation != generation
-            return _service_text_response(409, "Event sender generation mismatch.\n")
+            return text_response(409, "Event sender generation mismatch.\n")
         end
         target_id = target === nothing ? 0 : target.id
         changed = !isempty(inbox.generation) && inbox.generation != generation
         if !changed && sequence < inbox.sequence
-            return _service_text_response(409, "Stale event batch.\n")
+            return text_response(409, "Stale event batch.\n")
         end
         duplicate = !changed && sequence == inbox.sequence
         switched = !isempty(inbox.generation) && inbox.target != target_id
@@ -446,9 +446,9 @@ function _service_receive_events(service::ServiceRuntime, req, caller::Symbol)
         nothing
     end
     events = data isa AbstractDict ? get(data, "events", nothing) : nothing
-    events isa AbstractVector || return _service_text_response(400, "Expected an events batch.\n")
+    events isa AbstractVector || return text_response(400, "Expected an events batch.\n")
     length(events) <= _SERVICE_EVENT_PENDING_MAX ||
-        return _service_text_response(400, "Too many events in one batch.\n")
+        return text_response(400, "Too many events in one batch.\n")
     legacy = !any(k -> haskey(data, k), ("sequences", "generation", "destination"))
     sequences = get(data, "sequences", nothing)
     generation = get(data, "generation", nothing)
@@ -456,42 +456,42 @@ function _service_receive_events(service::ServiceRuntime, req, caller::Symbol)
     if !legacy
         # A misrouted relay must never enter the owner's publication path.
         get(data, "destination", nothing) == String(service.name) && caller !== service.name ||
-            return _service_text_response(409, "Wrong event destination.\n")
+            return text_response(409, "Wrong event destination.\n")
         sequences isa AbstractDict && generation isa AbstractString &&
             0 < ncodeunits(generation) <= 128 ||
-            return _service_text_response(400, "Expected event sequences and generation.\n")
+            return text_response(400, "Expected event sequences and generation.\n")
         for (name, sequence) in sequences
             sequence isa Integer && !(sequence isa Bool) && 0 <= sequence < typemax(Int) ||
-                return _service_text_response(400, "Invalid event sequence.\n")
+                return text_response(400, "Invalid event sequence.\n")
             resource = get(service.event_channels, name, nothing)
-            resource === nothing && return _service_text_response(400, "Unknown event channel.\n")
+            resource === nothing && return text_response(400, "Unknown event channel.\n")
             # Only the owner may relay markers, and only to a declared listener.
             resource.owner === service.name ||
                 (resource.owner === caller && resource.listening) ||
-                return _service_text_response(409, "Unexpected event channel or sender.\n")
+                return text_response(409, "Unexpected event channel or sender.\n")
             grouped[resource.name] = String[]
         end
     elseif lock(() -> haskey(service.peers, caller) &&
             service.peers[caller].current.generation !== nothing, service.lock)
-        return _service_text_response(409, "A pinned event sender must supply its generation.\n")
+        return text_response(409, "A pinned event sender must supply its generation.\n")
     end
     for event in events
         event isa AbstractVector && length(event) == 2 && all(x -> x isa AbstractString, event) ||
-            return _service_text_response(400, "Each event is a [channel, marker] pair of strings.\n")
+            return text_response(400, "Each event is a [channel, marker] pair of strings.\n")
         # Compare names, so request data is never interned as a Symbol.
         resource = get(service.event_channels, event[1], nothing)
-        resource === nothing && return _service_text_response(400, "Unknown event channel.\n")
+        resource === nothing && return text_response(400, "Unknown event channel.\n")
         if legacy
             resource.owner === service.name ||
-                return _service_text_response(409, "Only an owner accepts unsequenced events.\n")
+                return text_response(409, "Only an owner accepts unsequenced events.\n")
         elseif !haskey(grouped, resource.name) || iszero(sequences[event[1]])
-            return _service_text_response(400, "Missing event sequence.\n")
+            return text_response(400, "Missing event sequence.\n")
         end
         marker = try
             _event_marker(event[2])
         catch err
             err isa ArgumentError || rethrow()
-            return _service_text_response(400, sprint(showerror, err) * "\n")
+            return text_response(400, sprint(showerror, err) * "\n")
         end
         push!(get!(Vector{String}, grouped, resource.name), marker)
     end
