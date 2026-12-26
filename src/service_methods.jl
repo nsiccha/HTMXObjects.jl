@@ -258,9 +258,58 @@ end
 _methods_order(site) = (site.line, [parse(Int, m.match[2:end]) for m in eachmatch(_METHODS_NUMBER, site.name)],
     site.name)
 
-# Pairs of positions in `old` and `new` that hold the same closure: a longest
-# common subsequence, and in each gap that has as many entries on both sides,
-# the closures in order, whose code was edited in place.
+# For pure insertions or deletions the shorter list is a subsequence. Match
+# it greedily, even if an insertion repeats a shape from later in the file.
+function _methods_subsequence!(pairs, old, new, lo, hi_old, hi_new)
+    hi_old == hi_new && return false  # the unequal ends preclude a match
+    before = length(pairs)
+    inserting = hi_old < hi_new
+    shorter, longer = inserting ? (old, new) : (new, old)
+    j = lo - 1
+    for i in lo:min(hi_old, hi_new)
+        j = findnext(isequal(shorter[i]), longer, j + 1)
+        if j === nothing || j > max(hi_old, hi_new)
+            resize!(pairs, before)
+            return false
+        end
+        push!(pairs, inserting ? i => j : j => i)
+    end
+    true
+end
+
+# For mixed edits match occurrences of each shape in source order. Among those pairs
+# keep a longest increasing sequence of new positions, so no matches cross.
+# Even a file full of identical closures gives only one candidate per site.
+# This takes linear space and at most O(n log n) time for the two lists.
+function _methods_anchors!(pairs, old, new, lo, hi_old, hi_new)
+    positions = Dict{eltype(new),Vector{Int}}()
+    for j in hi_new:-1:lo
+        push!(get!(Vector{Int}, positions, new[j]), j)
+    end
+    # tails[k] ends a chain of k matches as early in the new file as possible.
+    # Remember its predecessor before a later candidate can replace that tail.
+    tails = Pair{Int,Int}[]
+    previous = Vector{Pair{Int,Int}}(undef, hi_old - lo + 1)
+    for i in lo:hi_old
+        js = get(positions, old[i], nothing)
+        (js === nothing || isempty(js)) && continue
+        candidate = i => pop!(js)
+        k = searchsortedfirst(tails, candidate; by=last)
+        k > 1 && (previous[i - lo + 1] = tails[k - 1])
+        k > length(tails) ? push!(tails, candidate) : (tails[k] = candidate)
+    end
+    isempty(tails) && return
+    offset = length(pairs)
+    resize!(pairs, offset + length(tails))
+    pair = last(tails)
+    for k in length(tails):-1:1
+        pairs[offset + k] = pair
+        k > 1 && (pair = previous[first(pair) - lo + 1])
+    end
+end
+
+# Strip unchanged ends before numbering repeated shapes. In a gap with as
+# many entries on both sides, pair closures edited in place in source order.
 function _methods_align(old, new)
     pairs = Pair{Int,Int}[]
     lo, hi_old, hi_new = 1, length(old), length(new)
@@ -268,42 +317,26 @@ function _methods_align(old, new)
         push!(pairs, lo => lo)
         lo += 1
     end
-    tail = Pair{Int,Int}[]
     while hi_old >= lo && hi_new >= lo && old[hi_old] == new[hi_new]
-        pushfirst!(tail, hi_old => hi_new)
         hi_old -= 1
         hi_new -= 1
     end
-    n, m = hi_old - lo + 1, hi_new - lo + 1
-    # The table is quadratic. Past this size (100 MB) the middle stays unpaired,
-    # which costs compiling its closures again and never pairs a wrong one.
-    if 0 < n && 0 < m && n * m <= 25_000_000
-        common = zeros(Int32, n + 1, m + 1)
-        for j in m:-1:1, i in n:-1:1
-            common[i, j] = old[lo+i-1] == new[lo+j-1] ? common[i+1, j+1] + 1 :
-                max(common[i+1, j], common[i, j+1])
-        end
-        i = j = 1
-        while i <= n && j <= m
-            if old[lo+i-1] == new[lo+j-1]
-                push!(pairs, lo + i - 1 => lo + j - 1)
-                i += 1
-                j += 1
-            elseif common[i+1, j] >= common[i, j+1]
-                i += 1
-            else
-                j += 1
-            end
-        end
+    if lo <= min(hi_old, hi_new) && !_methods_subsequence!(pairs, old, new, lo, hi_old, hi_new)
+        _methods_anchors!(pairs, old, new, lo, hi_old, hi_new)
     end
-    append!(pairs, tail)
-    edited = Pair{Int,Int}[]
+    for k in 1:(length(old) - hi_old)
+        push!(pairs, hi_old + k => hi_new + k)
+    end
+    length(pairs) == min(length(old), length(new)) && return pairs
+    # Fill equal-sized gaps after the anchors without copying the whole list.
+    n = length(pairs)
     a = b = 0
-    for (i, j) in [pairs; length(old) + 1 => length(new) + 1]
-        i - a == j - b && append!(edited, (a + k => b + k for k in 1:i-a-1))
+    for p in 1:n+1
+        i, j = p <= n ? pairs[p] : length(old) + 1 => length(new) + 1
+        i - a == j - b && append!(pairs, (a + k => b + k for k in 1:i-a-1))
         a, b = i, j
     end
-    append!(pairs, edited)
+    pairs
 end
 
 function _methods_by_file(sites)
