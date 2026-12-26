@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.1.348
+
+- What a failing route sent ahead (`send_ahead(content)`) reaches the page however
+  soon the route fails. The error answer of an htmx request now carries the parts
+  the page does not have. They were lost when the route failed within the grace
+  period (0.25 s), when it ran without a poller (`@direct`), and, on a page without
+  the operation stream (`serve(; operation_stream=false)`), when it sent them just
+  before it failed. So `send_ahead(master_detail_table(...; update_rows=key))`
+  before `rethrow()` changes the row's cells for a quick failure too. The function
+  form, `send_ahead(() -> ...)`, still builds nothing while no poller runs.
+- An `hx-swap-oob` element in the same answer as a row update (`update_rows`) reaches
+  its target when the update replaced the row that asked. htmx looked for the target
+  from the button that was gone, and dropped the element.
+- A row sent ahead while a poller stands in for that row, in a table whose rows are
+  not marked `data-htmxo-live`, replaces the row's detail and keeps it open. The old
+  detail used to stay beside the new one.
 
 - The side-by-side dialog of a documentation page's comparison
   (`vitepress_theme_install(…; parts=:comparison)`) opens in the middle of the
