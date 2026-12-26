@@ -2751,7 +2751,7 @@ function _split_param_lhs(lhs::Expr)
 end
 
 """
-    _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
+    _warn_legacy_name!(properties, legacy::Symbol, replacement::Symbol)
 
 Scan the struct body for top-level property definitions named `legacy` and
 emit a deprecation `@warn` pointing at `replacement`. Skips route-marked
@@ -2759,15 +2759,44 @@ properties (so `@get legacy(...)` — a user route literally named `legacy` —
 is not flagged). The warning includes `file:line` from the nearest
 `LineNumberNode` so the fix is mechanical.
 """
-function _warn_legacy_name!(struct_expr, legacy::Symbol, replacement::Symbol)
-    for (; name, near) in _property_assignments(struct_expr)
+function _warn_legacy_name!(properties, legacy::Symbol, replacement::Symbol)
+    for (; name, near) in properties
         name === legacy &&
             @warn "Deprecated: `$legacy` is a legacy framework property name — rename to `$replacement`$near. The legacy name still works but will be emitted as a warning on every macro expansion."
     end
-    struct_expr
+    nothing
 end
 
-_warn_legacy_page_name!(struct_expr) = _warn_legacy_name!(struct_expr, :page, :__page__)
+_warn_legacy_page_name!(properties) = _warn_legacy_name!(properties, :page, :__page__)
+
+const _PAGE_NAMES = (:__page__, :page)
+
+# The wrapper's default belongs to its defining module. Emit its expression
+# there once, alongside the other @htmx methods. Evaluating its syntax on
+# every page would define fresh methods for any lambdas in it and invalidate
+# all world-keyed metadata, even on a second visit to the same page.
+function _page_depth_method(properties, type_name)
+    for prop in _PAGE_NAMES
+        i = findfirst(p -> p.name === prop, properties)
+        i === nothing && continue
+        lhs = _route_call_lhs(properties[i].assignment.args[1])
+        lhs === nothing && return nothing
+        for args in lhs.args
+            Meta.isexpr(args, :parameters) || continue
+            for kw in args.args
+                Meta.isexpr(kw, :kw) && _typed_param_name(kw.args[1]) === :navigation_depth || continue
+                default = kw.args[2]
+                default isa Union{Expr,Symbol,GlobalRef} || return nothing
+                f = GlobalRef(@__MODULE__, :_declared_page_depth)
+                return :($f(::$type_name) = $default)
+            end
+        end
+        break
+    end
+    nothing
+end
+
+_declared_page_depth(_) = nothing
 
 """
     KB_ORIGIN
@@ -2878,20 +2907,20 @@ function _warn_hardcoded_url_in_attrs!(struct_expr)
 end
 
 """
-    _warn_redundant_req_decl!(struct_expr)
+    _warn_redundant_req_decl!(properties)
 
 Warn when the user explicitly writes `__req__ = nothing`. `_inject_dunder_props!`
 adds this line automatically when no `__req__` is declared, so an explicit
 declaration is redundant noise.
 """
-function _warn_redundant_req_decl!(struct_expr)
-    for (; assignment, near) in _property_assignments(struct_expr)
+function _warn_redundant_req_decl!(properties)
+    for (; assignment, near) in properties
         lhs, rhs = assignment.args
         lhs === :__req__ || continue
         rhs === :nothing || (rhs isa QuoteNode && rhs.value === nothing) || continue
         @warn "Redundant: `__req__ = nothing` is injected automatically by `@htmx` — remove this line$near."
     end
-    struct_expr
+    nothing
 end
 
 """
@@ -2940,7 +2969,7 @@ end
 _mount_prefix(prefix::AbstractString) = isempty(prefix) ? "" : "/" * prefix
 
 """
-    _inject_dunder_props!(struct_expr)
+    _inject_dunder_props!(struct_expr, properties)
 
 Ensure that `@htmx` struct bodies always declare `__parent__`, `__mount_step__`,
 `__prefix__`, `__req__`, `__param_request__`, `__param_sources__`, `__appdata__`, `__route__`, `__on_error__`, and
@@ -2993,9 +3022,9 @@ Defaults:
 
 The legacy short names `req` / `appdata` are no longer recognised.
 """
-function _inject_dunder_props!(struct_expr)
+function _inject_dunder_props!(struct_expr, properties)
     body = struct_expr.args[3]
-    declared = Set(name for (; name) in _property_assignments(struct_expr))
+    declared = Set(name for (; name) in properties)
     inherited(name, root) = :(isnothing(__parent__) ? $root : __parent__.$name)
     defaults = (
         :__parent__ => :nothing,
@@ -3856,10 +3885,13 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     _convert_include_to_struct!(struct_expr)
 
     _wrap_stream_bodies!(struct_expr)
-    _warn_legacy_page_name!(struct_expr)
-    reroute && _warn_redundant_req_decl!(struct_expr)
+    properties = _property_assignments(struct_expr)
+    type_name = _struct_type_name(struct_expr)
+    depth_method = _page_depth_method(properties, type_name)
+    _warn_legacy_page_name!(properties)
+    reroute && _warn_redundant_req_decl!(properties)
     reroute && _warn_hardcoded_url_in_attrs!(struct_expr)
-    reroute && _inject_dunder_props!(struct_expr)
+    reroute && _inject_dunder_props!(struct_expr, properties)
     # In front of the body: DynamicObjects reads a docstring as the next
     # declaration's, so methods behind the body would take one written last in
     # it, and its warning about a docstring without a declaration would not come.
@@ -3887,9 +3919,9 @@ function _htmx_transform(struct_expr; reroute=true, parent_params=Symbol[], pare
     block = DynamicObjects.dynamicstruct(struct_expr;
         child_handler=s -> _htmx_transform(s; reroute=false, parent_params=param_names, parent_headers=header_names, is_child=true),
         is_child, kwargs...)
-    type_name = _struct_type_name(struct_expr)
     @assert Meta.isexpr(block, :escape)
     _wrap_route_answers!(block)
+    depth_method === nothing || push!(block.args[1].args, depth_method)
     # Emit one `_extract_args(::Type{T}, ::Val{name}, ::Verb{V}, …)` method
     # per route entry. Keying on `Verb{V}` lets multiple routes share the
     # same property name (different verbs) without colliding.
@@ -21770,7 +21802,7 @@ end
 function _page_declaration(obj)
     T = typeof(obj)
     _has_property_table(T) || return nothing
-    for prop in (:__page__, :page)
+    for prop in _PAGE_NAMES
         hasproperty(obj, prop) || continue
         info = Base.invokelatest(DynamicObjects.metafirst, T, prop)
         info === nothing && continue
@@ -21804,7 +21836,6 @@ refuses to tolerate. The value only matters when navigation is actually threaded
 receives navigation, so the depth is simply never consulted for it.
 """
 function _page_navigation_depth(obj)
-    T = typeof(obj)
     declared = _page_declaration(obj)
     declared === nothing && return 1
     for kw in declared.kwargs
@@ -21812,13 +21843,15 @@ function _page_navigation_depth(obj)
         default = get(kw, :default, nothing)
         (default isa Integer && default >= 0) && return Int(default)
         value = try
-            Base.invokelatest(Core.eval, parentmodule(T), default)
+            # A reloaded wrapper's method can be newer than the request task,
+            # just like the signature we read in _page_declaration.
+            Base.invokelatest(_declared_page_depth, obj)
         catch
             nothing
         end
         value isa Integer && value >= 0 && return Int(value)
         throw(ArgumentError(
-            "`$(declared.prop)(…; navigation_depth=$(repr(default)))` on $(nameof(T)) " *
+            "`$(declared.prop)(…; navigation_depth=$(repr(default)))` on $(nameof(typeof(obj))) " *
             "does not evaluate to a nonnegative Integer — navigation depth " *
             "must be 0, 1, 2, …"))
     end

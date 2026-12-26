@@ -44,6 +44,18 @@ using TestItemRunner
     @test align("abc", "axc") == [1 => 1, 2 => 2, 3 => 3]   # edited in place
     @test align("abc", "axyc") == [1 => 1, 3 => 4]          # which one is `b`?
     @test align("", "a") == align("a", "") == []
+    @test align("abac", "xabacy") == [1 => 2, 2 => 3, 3 => 4, 4 => 5]
+    @test align("ba", "abac") == [1 => 2, 2 => 3]
+    @test align("abac", "ba") == [2 => 1, 3 => 2]
+    @test align("abc", "bcda") == [2 => 1, 3 => 2]
+    @test align("abcd", "xbycdz") == [1 => 1, 2 => 2, 3 => 4, 4 => 5]
+    # Inserting at both ends leaves no common prefix or suffix. The old
+    # quadratic table dropped the whole file above 25 million cells.
+    for shapes in (string.(1:5001), fill("same", 5001))
+        wider = ["before"; shapes; "after"]
+        @test _methods_align(shapes, wider) == [i => i + 1 for i in eachindex(shapes)]
+        @test _methods_align(wider, shapes) == [i + 1 => i for i in eachindex(shapes)]
+    end
 
     before = """
         first_(xs) = map(x -> x + 1, xs)

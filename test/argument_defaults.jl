@@ -1,5 +1,35 @@
 using TestItemRunner
 
+@testitem "a computed navigation depth stays live without defining methods on each visit" setup=[HTMXOTestFixtures] tags=[:unit] begin
+    using HTMXObjects
+    const levels = Ref(2)
+    @htmx struct ComputedDepth
+        @include grandchild = NavDepthGrandchild()
+        __page__(content; navigation=nothing, navigation_depth::Int=count(i -> i <= levels[], 1:3)) =
+            h.div("children=" * string(length(only(navigation.descendants).children)), content)
+        @get index() = "ready"
+    end
+
+    # Keep both reads in one function. A new method anywhere would invalidate
+    # the shared descriptor even though this type has not changed.
+    function inspect_depth()
+        app = ComputedDepth()
+        index = HTMXObjects._shared_property_index(ComputedDepth)
+        world = Base.get_world_counter()
+        first_depth = HTMXObjects._page_navigation_depth(app)
+        levels[] = 1
+        next_depth = HTMXObjects._page_navigation_depth(app)
+        same_world = Base.get_world_counter() == world
+        same_index = HTMXObjects._shared_property_index(ComputedDepth) === index
+        (first_depth, next_depth, same_world, same_index)
+    end
+    @test inspect_depth() == (2, 1, true, true)
+    route!(ComputedDepth(); operation_policy=:blocking)
+    @test contains(String(dispatch(:GET, "/").body), "children=0")
+    levels[] = 2
+    @test contains(String(dispatch(:GET, "/").body), "children=1")
+end
+
 # A form shows each argument's default. One that is an expression was not
 # evaluated: a choice showed nothing ticked, a constant's name stood in the
 # field, and the form then submitted that instead of the default.
