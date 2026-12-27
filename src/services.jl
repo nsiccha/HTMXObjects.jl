@@ -268,7 +268,7 @@ function _service_route_paths(@nospecialize(route))
     if stream_verb === nothing
         path_params = NamedTuple[]
         for p in route.params
-            p.source === :path && !p.inherited && push!(path_params, p)
+            _route_path_param(p) && push!(path_params, p)
         end
         for idx in lastindex(path_params):-1:firstindex(path_params)
             p = path_params[idx]

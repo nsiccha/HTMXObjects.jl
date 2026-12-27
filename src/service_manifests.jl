@@ -23,11 +23,12 @@ _service_route_kind(verb::Symbol) =
 _service_path_param(@nospecialize(p)) = (; name=Symbol(p.name), source=:path,
     required=Bool(p.required), inherited=Bool(get(p, :inherited, false)))
 
+# The manifest records the handler signature. The mount is already in its path.
+_service_path_params(@nospecialize(route)) =
+    NamedTuple[_service_path_param(p) for p in route.params if _route_path_param(p)]
+
 function _service_manifest_route(@nospecialize(route), exposure::Symbol, resources, kind::Symbol)
-    params = NamedTuple[]
-    for p in route.params
-        p.source === :path && push!(params, _service_path_param(p))
-    end
+    params = _service_path_params(route)
     (; verb=route.verb::Symbol, path=route.path::String, name=Symbol(route.name),
        kind, exposure, params, resources=sort!(unique!(Symbol[r for r in resources])))
 end
@@ -422,7 +423,7 @@ function _service_check_manifest_root(manifest::ServiceManifest, T::Type, routes
         route = get(inventory, key, nothing)
         route === nothing && throw(ArgumentError(
             "the manifest of service $(manifest.service) is stale: $(manifest.root) has no route $key"))
-        params = NamedTuple[_service_path_param(p) for p in route.params if p.source === :path]
+        params = _service_path_params(route)
         params == record.params && Symbol(route.name) == record.name || throw(ArgumentError(
             "the manifest of service $(manifest.service) is stale: $key changed in $(manifest.root)"))
     end

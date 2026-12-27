@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.354
+
+- `prewarm_routes!` and `prewarm_workload!` fill parameters of enclosing
+  `@include`s with samples of their declared types. For example, an `index()`
+  under `@include doc(id::String)` receives `/doc/prewarm` instead of the
+  literal `/doc/{id}`. `reflect` and `select_routes` list these parameters in
+  URL order with `source=:path` and `inherited=true`. The handler's own
+  positional arguments have `inherited=false`.
+
 ## 0.1.353
 
 - `htmxoReveal(target, { within })` looks for the target in one element only: an
