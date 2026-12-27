@@ -214,7 +214,7 @@ function _operation_render_result(render_result, value, transport)
     transport.replace_page_load || return rendered
 
     terminal = HTMXObjects.h.div(
-        rendered;
+        HTMXObjects._in_place(rendered);
         id=transport.page_load_id,
         class="htmxo-operation-terminal",
         data_htmxo_operation_terminal="",
@@ -241,7 +241,7 @@ Base.@nospecializeinfer function _poll_operation(@nospecialize(render_result),
         rendered = _operation_render_result(render_result, value, transport)
         transport.keep_terminal_tree || return rendered
         finalized = HTMXObjects._finalized_response(rendered)
-        finalized === nothing && return rendered
+        finalized === nothing && return HTMXObjects._out_of_band(rendered)
         # Treebars renders a kept terminal as HTML. Give it the
         # finalized body, then attach the response headers to the
         # whole terminal after Treebars has built its frozen tree.

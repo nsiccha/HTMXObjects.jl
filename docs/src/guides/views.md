@@ -30,6 +30,30 @@ returns route content for an HTMX request. A real page shell can use `htmx` to
 include the document structure, browser runtime and styling. The small shell
 above makes the wrapper distinction visible without loading browser assets.
 
+## Update other elements of the page
+
+An answer can also change elements outside its target, such as a count beside a
+table. Return each as a pair `content => id`, alone or in an array with the
+target's content:
+
+```@example views
+@htmx struct SavedRoutes
+    __page__(content) = h.main(content)
+    @get save() = [h.p("Saved"), h.span("3 rows") => "count"]
+end
+route!(SavedRoutes(); prefix="/saved", operation_policy=:blocking);
+read_as(target; headers=[]) = String(dispatch(:GET, target; headers).body);
+swapped = read_as("/saved/save"; headers=["HX-Request" => "true"]);
+whole_page = read_as("/saved/save");
+@assert swapped == "<p>Saved</p>\n<span id=\"count\" hx-swap-oob=\"true\">3 rows</span>" # hide
+@assert whole_page == "<main><p>Saved</p><span id=\"count\">3 rows</span></main>" # hide
+@assert split(read_as("/saved/save?plain")) == ["Saved", "3", "rows"] # hide
+foreach(println, (swapped, whole_page))
+```
+
+htmx replaces the element with that id on the page. Without one it drops the
+content. A full page and a Markdown read show the content where the pair stands.
+
 ## Style an app and its HTML snapshots
 
 Choose the design once in the root `__page__`. The live app and
