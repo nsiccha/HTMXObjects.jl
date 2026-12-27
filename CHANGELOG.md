@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.351
+
+- `relay_request` and `ServiceFront` keep the `Upgrade` header of a 426 answer, which
+  names the protocol the client has to ask for. They send `Connection: Upgrade` with it,
+  as the standard asks, also when the server behind left that out. The header was dropped
+  as one of a single connection. Every other answer still loses it.
+- They no longer pass on a 101 (Switching Protocols) that the server behind gives to an
+  ordinary request. The client was told that its connection had changed protocol, and
+  then nothing followed. It is now the answer for a server that gave none: `on_failure(err,
+  true)` or a 502 from `relay_request`, the front's own refusal from `ServiceFront`. The
+  connection to the server behind is closed. WebSockets are relayed as before.
+
 ## 0.1.350
 
 - New `text_response(status, body; headers=())`: a plain-text answer with the given

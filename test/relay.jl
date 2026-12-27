@@ -258,3 +258,74 @@ end
     end
     end
 end
+
+@testitem "relay_request keeps the Upgrade of a 426 and never passes on a 101" setup=[HTMXOTestImports, HTMXOTestPorts, HTMXOTestRawServer] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "relay_request requires HTTP.jl 2"
+    else
+    hung_up = Threads.Atomic{Int}(0)
+    behind = raw_server() do socket, head
+        if occursin("/switch", head)
+            write(socket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            eof(socket) && Threads.atomic_add!(hung_up, 1)
+        else
+            # `/listed` names the header in `Connection`, as the standard asks; `/bare` does not.
+            status = occursin("/ok", head) ? "200 OK" : "426 Upgrade Required"
+            listed = occursin("/bare", head) ? "" : "Connection: Upgrade, X-Hop\r\nX-Hop: no\r\n"
+            write(socket, "HTTP/1.1 $status\r\n$(listed)Upgrade: websocket\r\nKeep-Alive: timeout=5\r\n" *
+                "X-End: yes\r\nContent-Length: 5\r\n\r\nbody\n")
+        end
+    end
+    @htmx struct RelayUpgrades
+        @get home() = "home"
+    end
+    failures = Channel{Any}(8)
+    for (name, more) in ("stream" => (;), "whole" => (; on_head=_ -> identity),
+                         "told" => (; on_failure=(err, sent) -> (put!(failures, sent); HTTP.Response(503, "later"))))
+        HTMXObjects.route_handler!("*", "/$name/**", req -> relay_request(req, behind.origin;
+            target=chopprefix(req.target, "/$name"), more...))
+    end
+    port = free_port()
+    route!(RelayUpgrades())
+    server = serve(; port, async=true, access_log=nothing)
+    ask(target, headers=[]; method="GET") = HTTP.request(method, "http://127.0.0.1:$port$target", headers;
+        retry=false, status_exception=false, request_timeout=120)
+    named(answer, name) = [String(v) for (k, v) in answer.headers if lowercase(k) == name]
+    try
+        for path in ("stream", "whole"), kind in ("listed", "bare")
+            answer = ask("/$path/$kind")
+            @test answer.status == 426 && String(answer.body) == "body\n"
+            @test named(answer, "upgrade") == ["websocket"] && named(answer, "connection") == ["Upgrade"]
+            @test named(answer, "x-end") == ["yes"] && named(answer, "content-length") == ["5"]
+            @test isempty(named(answer, "x-hop")) && isempty(named(answer, "keep-alive"))
+            # Any other answer still loses it.
+            other = ask("/$path/ok")
+            @test other.status == 200 && String(other.body) == "body\n" && isempty(named(other, "upgrade"))
+        end
+        # A client that asked for a WebSocket and is refused one learns the same.
+        refused = ask("/stream/listed", ["Connection" => "Upgrade", "Upgrade" => "websocket",
+            "Sec-WebSocket-Version" => "13", "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="])
+        @test refused.status == 426 && named(refused, "upgrade") == ["websocket"]
+        # The connection stays open for the client's next request.
+        client, head = ask_raw(port, "/stream/listed")
+        @test startswith(head, "HTTP/1.1 426") && String(read(client, 5)) == "body\n"
+        write(client, "GET /home HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        @test startswith(readuntil(client, "\r\n\r\n"), "HTTP/1.1 200")
+        close(client)
+
+        # A 101 is an error for the client, and the connection behind is closed.
+        for (i, (path, method)) in enumerate((("stream", "GET"), ("whole", "GET"), ("stream", "POST"), ("stream", "HEAD")))
+            answer = ask("/$path/switch"; method)
+            @test answer.status == 502 && isempty(named(answer, "upgrade"))
+            method == "HEAD" || @test occursin("cannot be passed on", String(answer.body))
+            @test soon(() -> hung_up[] == i)
+        end
+        @test ask("/told/switch").status == 503 && take!(failures)
+        @test ask("/home").status == 200
+    finally
+        behind.stop()
+        close(server)
+        HTMXObjects._SERVER[] = nothing
+    end
+    end
+end
