@@ -47500,22 +47500,27 @@ semantic_refresh_script() = h.script(Raw(raw"""
 """
     set_inputs(; inputs...)
 
-Set inputs of the [`semantic_app`](@ref) page an answer lands on: include it in
-a mutation's answer to make, say, the fit it just added the page's choice.
+Set inputs of the [`semantic_app`](@ref) an answer lands in: include it in a
+mutation's answer to make, say, the fit it just added the app's choice.
 
     @post upload(; bundle::Upload) = begin
         name = add_fit(bundle)
         h.div(h.p("Added ", name), set_inputs(fit = name))
     end
 
-Each keyword names an input of the page's forms (the sidebar, a tab's inputs)
+Each keyword names an input of the app's forms (the sidebar, a tab's inputs)
 and the value to give it, as the input's control sends it (a vector for a
-multiple choice). The page sets it once a control offers that value, so an
-option that the mutation's refresh of the controls brings is chosen when it
-arrives; then the page follows the change as if the reader had made it
-(results, the page address). It is an empty `<template>`, so it shows nothing
-and Markdown carries nothing of it. A value no control offers within 30 s is
-dropped.
+multiple choice). The page sets it once a control offers that value and no
+refresh of the controls is running, so an option that the mutation's refresh
+brings is chosen when it arrives; then the page follows the change as if the
+reader had made it (results, the page address). It is an empty `<template>`, so
+it shows nothing and Markdown carries nothing of it. A value no control offers
+within 30 s is dropped.
+
+Where a page shows several apps, the others keep their inputs, also those of
+the same name. An answer that lands outside every app sets an input that only
+one app has. One that several have is left alone, with a warning in the
+browser's console.
 """
 set_inputs(; inputs...) = h.template(; data_htmxo_set_inputs=_semantic_input_settings(inputs))
 
@@ -47801,6 +47806,8 @@ semantic_follow_script() = h.script(Raw(raw"""
         }
       });
       if (touched && d.xhr.status >= 200 && d.xhr.status < 300) writeAddress();
+      // A refresh that failed settles nothing `set_inputs` could wait for.
+      if (wanted.size && !(d.xhr.status >= 200 && d.xhr.status < 300)) settleWanted();
     }, {once: true});
   });
   // An irrelevant field's computed value is its default. Restore the edit
@@ -49025,27 +49032,53 @@ semantic_follow_script() = h.script(Raw(raw"""
   // answer. Keep the outstanding inputs together so open_tab can activate
   // the destination with the selected values on its first request.
   var wanted = new Set();
-  function semanticTabset(node) {
-    var selector = '.tabset[data-htmxo-url-scope]';
-    var inside = node.closest(selector);
-    if (inside) return inside;
-    var page = node.closest('.htmxo-semantic-page') || document;
-    var sets = page.querySelectorAll(selector);
-    return sets.length === 1 ? sets[0] : null;
-  }
-  function pageControls(name, tabset, wanted) {
-    var found = [];
-    Array.prototype.forEach.call(document.forms, function(form) {
-      if (!form.matches('.htmxo-semantic-context, .htmxo-semantic-inputs, [data-htmxo-address]')) return;
-      if (wanted) offerChoices(form, name, wanted);
-      Array.prototype.forEach.call(form.elements, function(c) {
-        if (fieldName(c) === name && !PRESSED.test(c.type) && (!tabset || semanticTabset(c) === tabset)) found.push(c);
-      });
+  // The app a node belongs to, as its tabset (its page where it draws none):
+  // the one around the node, or for a form a layout draws beside its tabset
+  // the one whose results read it. A node outside every app belongs to the
+  // page's only one, and to none (`null`) where there are more.
+  function semanticApp(node) {
+    var selector = '.tabset[data-htmxo-url-scope]', pages = '.htmxo-semantic-page';
+    var form = ownerOf(node), reader = form && readers(form)[0];
+    var around = (reader || node).closest(selector + ', ' + pages);
+    if (around && around.matches(selector)) return around;
+    var sets = Array.prototype.filter.call((around || document).querySelectorAll(selector), function(ts) {
+      return !around || ts.closest(pages) === around;
     });
-    return found;
+    return around ? sets[0] || around : sets.length === 1 ? sets[0] : null;
   }
-  function setInput(name, values, tabset) {
-    var controls = pageControls(name, tabset, values), first = controls[0], value = values[0];
+  // The forms of `app` with an input `name`; for an answer outside every app,
+  // those of the one app that has it, and `null` where several do.
+  function formsWith(name, app) {
+    var forms = Array.prototype.filter.call(document.forms, function(form) {
+      return form.matches('.htmxo-semantic-context, .htmxo-semantic-inputs, [data-htmxo-address]') &&
+        (controlsNamed(form, name).length > 0 ||
+         Array.prototype.some.call(form.querySelectorAll('[data-htmxo-choice-loads]'), function(list) {
+           return list.getAttribute('data-htmxo-choice-name') === name;
+         }));
+    });
+    if (app) return forms.filter(function(form) { return semanticApp(form) === app; });
+    return new Set(forms.map(semanticApp)).size > 1 ? null : forms;
+  }
+  function controlsNamed(form, name) {
+    return Array.prototype.filter.call(form.elements, function(c) {
+      return fieldName(c) === name && !PRESSED.test(c.type);
+    });
+  }
+  // Whether nothing is left to wait for.
+  function setInput(name, values, app) {
+    var forms = formsWith(name, app), controls = [], value = values[0];
+    if (!forms) {
+      console.warn('set_inputs: several apps have an input "' + name + '", and the answer is in none of them');
+      return true;
+    }
+    // The mutation's own refresh, or that of an input set just before, was
+    // asked with the values from before and would draw them again.
+    if (forms.some(busy)) return false;
+    forms.forEach(function(form) {
+      offerChoices(form, name, values);
+      controls = controls.concat(controlsNamed(form, name));
+    });
+    var first = controls[0];
     if (!first) return false;
     // A setting is the reader's choice, even of the value a field already
     // shows as its computed default.
@@ -49111,13 +49144,15 @@ semantic_follow_script() = h.script(Raw(raw"""
     Array.from(wanted).forEach(function(w) {
       if (Date.now() >= w.until || (w.tab && !w.tab.isConnected)) { wanted.delete(w); opening(w, false); return; }
       var results = opening(w, true);
-      w.inputs = w.inputs.filter(function(pair) { return !setInput(pair[0], pair[1], w.tabset); });
+      // A refresh can draw the whole app again while an input waits.
+      if (w.app && !w.app.isConnected) w.app = document.getElementById(w.app.id);
+      w.inputs = w.inputs.filter(function(pair) { return !setInput(pair[0], pair[1], w.app); });
       if (w.inputs.length || !wanted.delete(w)) return;
       // A tab that is open already comes into view by no event: look again.
       results.forEach(function(r) { later(r); });
       if (w.tab) {
         var panel = document.activeElement && document.activeElement.closest('.tab-panel');
-        var moveFocus = panel && w.tabset.contains(panel) && w.tab.getAttribute('aria-selected') !== 'true';
+        var moveFocus = panel && w.app.contains(panel) && w.tab.getAttribute('aria-selected') !== 'true';
         // A newly swapped tabset may itself still be settling. Arm its tab's
         // lazy GET before sending the click; `tabset_script` opens the tab.
         if (window.htmx) window.htmx.process(w.tab);
@@ -49132,9 +49167,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       root.querySelectorAll('template[data-htmxo-set-inputs]')));
     found.forEach(function(t) {
       var name = t.getAttribute('data-htmxo-open-tab');
-      var ts = name !== null && semanticTabset(t);
+      var app = semanticApp(t);
       t.remove();
-      var tab = ts && Array.from(ts.querySelectorAll(':scope > nav a[data-tab-name]'))
+      var tab = name !== null && app && Array.from(app.querySelectorAll(':scope > nav a[data-tab-name]'))
         .find(function(a) { return a.dataset.tabName === name; });
       if (name !== null && !tab) {
         console.warn('open_tab: cannot find "' + name + '" in a receiving semantic tabset');
@@ -49144,8 +49179,8 @@ semantic_follow_script() = h.script(Raw(raw"""
       try { inputs = Object.entries(JSON.parse(t.getAttribute('data-htmxo-set-inputs'))); }
       catch (_) { return; }
       // A more recent navigation in this app supersedes one waiting on a control.
-      if (ts) wanted.forEach(function(w) { if (w.tabset === ts) { wanted.delete(w); opening(w, false); } });
-      wanted.add({tabset: ts, tab: tab, inputs: inputs, until: Date.now() + 30000});
+      if (tab) wanted.forEach(function(w) { if (w.tab && w.app === app) { wanted.delete(w); opening(w, false); } });
+      wanted.add({app: app, tab: tab, inputs: inputs, until: Date.now() + 30000});
     });
     if (found.length) settleWanted();
   }
