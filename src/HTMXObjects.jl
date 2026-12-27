@@ -7999,7 +7999,7 @@ end
 _html_value(val) = showable(MIME"text/html"(), val) ? val : generic_html(val)
 _html_value(val::AbstractString) = val
 _html_value(val::AbstractArray) = map(_html_value, val)
-_html_value((content, id)::Pair) = _html_value(content) => id
+_html_value(pair::Pair) = _names_element(pair) ? _html_value(first(pair)) => last(pair) : _data_pair(pair)
 
 # A matrix of plain data renders as a grid. Flattening it element-wise like any
 # other array would emit its cells in column-major order with the shape gone —
@@ -8009,6 +8009,53 @@ _html_value((content, id)::Pair) = _html_value(content) => id
 # shapes that previously had no rendering at all.
 _html_value(val::AbstractMatrix) =
     any(x -> showable(MIME"text/html"(), x), val) ? map(_html_value, val) : generic_html(val)
+
+# --- `content => id` in a route's value ---
+#
+# As the value itself or an element of a returned array, a pair swaps its content
+# into the element `id` out of band (`auto`). Only an htmx answer can do that:
+# a page and a Markdown read show the content where the pair stands. These
+# turn the pairs into elements before the value becomes a node's children, where
+# HTMX no longer knows them for a route's.
+
+# `"rows" => 3` is data, and stays the text of both halves: an id is text, and
+# only markup is content for any other.
+_names_element((content, id)::Pair) =
+    id isa Union{AbstractString,Symbol} || showable(MIME"text/html"(), content)
+
+# A pair out of a mixed array prints its type (`Pair{String, Any}("rows", 3)`);
+# this one prints as it is written.
+_data_pair((content, id)::Pair) = content => id
+
+_has_pairs(_) = false
+_has_pairs(pair::Pair) = _names_element(pair)
+_has_pairs(xs::AbstractArray) = !(eltype(xs) <: Union{Number,AbstractString,Node}) && any(_has_pairs, xs)
+
+# `val` with `f(pair)` for each of its pairs; `val` itself when it has none.
+_map_pairs(f, val) = val
+_map_pairs(f, pair::Pair) = _names_element(pair) ? f(pair) : pair
+_map_pairs(f, xs::AbstractArray) = _has_pairs(xs) ? Any[_map_pairs(f, x) for x in xs] : xs
+
+# The element a pair stands for, as `auto` makes it.
+_pair_element((content, id)::Pair) = _pair_element(content, id)
+_pair_element(content::Node, id) = content(; id)
+_pair_element(content, id) = h.div(_in_place(content); id)
+
+_in_place(val) = _map_pairs(_pair_element, val)
+
+# The same elements marked for htmx to swap out of band from inside other
+# content. A `<template>` may stand anywhere, so a table's parts and what a table
+# cannot hold both survive the HTML parser; htmx removes it.
+_out_of_band(val) = _map_pairs(pair -> h.template(_pair_element(pair)(; hx_swap_oob="true")), val)
+
+# `val` without its pairs, which go to `pairs`; `nothing` when nothing is left.
+_set_aside!(pairs, val) = val
+_set_aside!(pairs, pair::Pair) = _names_element(pair) ? (push!(pairs, pair); nothing) : pair
+function _set_aside!(pairs, xs::AbstractArray)
+    _has_pairs(xs) || return xs
+    kept = Any[x for x in (_set_aside!(pairs, x) for x in xs) if !isnothing(x)]
+    isempty(kept) ? nothing : kept
+end
 
 """
     to_response(val)
@@ -8129,6 +8176,8 @@ The Markdown of `val`, as a `?plain` or `Accept: text/markdown` answer holds it.
 After removing interactive chrome, use the value's `show(io, MIME"text/markdown"(), val)`
 when defined, otherwise print it. Nothing left gives `""`.
 
+An out-of-band pair `content => id`, as `val` or an element of it, is its content.
+
 A bare array of numbers keeps Julia's separators and matrix rows, including
 a nonempty `Any` array containing only numbers. Other arrays are page siblings.
 Use `h.div(xs)` to render numbers as siblings too.
@@ -8176,7 +8225,7 @@ to_markdown_string(val; audience=nothing, lang=nothing, report=nothing) =
         _with_page_lang(() -> _to_markdown_string(val, audience), _check_lang(lang, "to_markdown_string"))
     end
 _to_markdown_string(val, ::Nothing) =
-    sprint(_semantic_show_leaf, MIME"text/markdown"(), _strip_md_chrome(val))
+    sprint(_semantic_show_leaf, MIME"text/markdown"(), _strip_md_chrome(_in_place(val)))
 _to_markdown_string(val, audience) =
     _with_audience(() -> _to_markdown_string(val, nothing), _check_audience(audience, "to_markdown_string"))
 
@@ -17787,12 +17836,7 @@ function _route_error_response(req, err, bt; error_obj=nothing, page_chain=Any[]
     if wants_markdown(req)
         return _stamp_error_id(_with_error_status(req, markdown_response(to_markdown_string(err_val)), err), uid)
     end
-    if !_hx_partial_swap(req)
-        for obj in reverse(page_chain)
-            wrapper = _page_wrapper(obj)
-            isnothing(wrapper) || (err_val = _apply_page(obj, wrapper, err_val))
-        end
-    end
+    _hx_partial_swap(req) || (err_val = _apply_pages(page_chain, err_val))
     _stamp_error_id(_error_answer_status(req, to_response(err_val), err), uid, err)
 end
 
@@ -18728,7 +18772,10 @@ end
 # tags (`tr`, `td`, `tbody`, …) and keeps only their text, so a `div` around a
 # row answer landed as loose text with no row and no cells (snag
 # structural-tr-ta-a296d6a9).
-_auto_terminal_node(content) = h(_auto_terminal_tag(content), content;
+#
+# The route's out-of-band pairs leave from inside the node, as they leave the
+# answer of a route that needs no poll.
+_auto_terminal_node(content) = h(_auto_terminal_tag(content), _out_of_band(content);
     class="treebar-poller-inner treebar-terminal-content",
     data_htmxo_auto_terminal="")
 
@@ -19720,6 +19767,9 @@ mutable struct _OperationPollEntry
     # The parts its computation sent ahead, for the answer of its failure
     # (`_with_unapplied_parts`).
     sent_ahead::Union{Nothing,_SentAhead}
+    # Whether its answer completes a page being loaded, rather than swapping into
+    # one the browser shows.
+    page_load::Bool
 end
 
 Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
@@ -19728,7 +19778,7 @@ Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
         touched_at, @nospecialize(job)) =
     _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at, job, false, nothing,
-        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing, nothing)
+        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing, nothing, false)
 
 _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at) =
@@ -20088,8 +20138,10 @@ function _finish_operation_poll(token::AbstractString, value)
         end
         entry
     end
-    entry isa _OperationPollEntry && _record_operation_end!(entry, :ok)
-    resolved
+    entry isa _OperationPollEntry || return resolved
+    _record_operation_end!(entry, :ok)
+    # The page has no element for a pair to replace yet: it shows the content.
+    entry.page_load ? _in_place(resolved) : resolved
 end
 
 # A DO compute-at-most-once handle is CONTROL FLOW, never response content: the
@@ -21086,6 +21138,7 @@ Base.@nospecializeinfer function _execute_operation_fresh(policy::OperationPolic
         entry = _new_operation_poll_entry(policy, target, name, verb_inst,
             idx_vals, kw_pairs, req, started, prop, keys, call_kwargs, error_obj,
             queued, job)
+        entry.page_load = true
         awaited = queued ? _hold_queued!(started) : nothing
         try
             _rehearse_poller(start, req, entry, _operation_poll_transport(
@@ -22274,18 +22327,28 @@ function _resolve_response(page_chain, req, val; root=nothing,
     # only the levels below the swap target for a partial swap, none when the
     # target's position cannot be established (`_page_chain_skip`).
     chain = _page_chain_to_apply(page_chain, req; root)
-    to_response(_prepared_response_value(req, _apply_pages(chain, val)))
+    swap = _hx_partial_swap(req) && _page_chrome_mode(req) !== :full
+    to_response(_prepared_response_value(req, _apply_pages(chain, val; swap)))
 end
 
 # `val` in the page wrappers of `chain`, innermost (last) first; `val` itself
 # when none has one. Normalized before the first wrapper, so `__page__` gets the
 # renderable a bare fragment answers: a plain value would reach it as a Node
 # child and render as `show(::MIME"text/plain")` text.
-function _apply_pages(chain, val)
+#
+# A page shows the content of an out-of-band pair in place. In a partial `swap`
+# the pairs stay beside the wrapped content, and an answer of pairs alone has
+# nothing to wrap: it is what a request from inside the mount gets.
+function _apply_pages(chain, val; swap::Bool=false)
     pages = [(obj, wrapper) for (obj, wrapper) in ((obj, _page_wrapper(obj)) for obj in reverse(chain))
              if !isnothing(wrapper)]
     isempty(pages) && return val
-    foldl((content, (obj, wrapper)) -> _apply_page(obj, wrapper, content), pages; init=_html_value(val))
+    wrap(content) = foldl((content, (obj, wrapper)) -> _apply_page(obj, wrapper, content), pages; init=content)
+    val = _html_value(val)
+    swap || return wrap(_in_place(val))
+    pairs = Any[]
+    rest = _set_aside!(pairs, val)
+    isempty(pairs) ? wrap(rest) : isnothing(rest) ? pairs : Any[wrap(rest), pairs...]
 end
 
 # Register routes from a nested @include struct with chained property access through the parent.
@@ -25044,9 +25107,10 @@ function _strip_md_chrome(xs::AbstractArray)
     _markdown_numbers(kept) ? h.div(kept) : kept
 end
 _strip_md_chrome(val::Tuple) = filter(!isnothing, _strip_md_chrome.(val))
-_strip_md_chrome((content, id)::Pair) = let f = _strip_md_chrome(content)
-    isnothing(f) ? nothing : f => id
-end
+# A pair among a semantic element's children: markup is the element its HTML
+# shows, and anything else the text of both halves.
+_strip_md_chrome(pair::Pair) = showable(MIME"text/html"(), first(pair)) ?
+    _strip_md_chrome(_pair_element(pair)) : _data_pair(pair)
 
 # The semantic CONTAINERS have free-form children (`Vector{Any}`), so a consumer
 # may put a Node in there. The container itself is kept, but its children are

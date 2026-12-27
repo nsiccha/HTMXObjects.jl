@@ -28,6 +28,7 @@ function Base.getindex(k::_KeptAnswer, i::Int)
     @boundscheck checkbounds(k, i)
     i <= length(k.parts) ? k.parts[i] : k.value
 end
+_in_place(k::_KeptAnswer) = _KeptAnswer(Any[_in_place(part) for part in k.parts], _in_place(k.value))
 
 # The live Markdown answer of one request while its route runs. The response
 # starts with the first part (`_start_kept_response!`); the route handler ends

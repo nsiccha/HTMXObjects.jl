@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.349
+
+- An out-of-band pair `content => id` in a route's value (the value itself, or an
+  element of a returned array) reads well in every answer, so a route needs no flag
+  of its own for the answers that cannot swap:
+  - A full page shows the content in place, as the element with that id. It showed
+    the source text of a Julia object.
+  - Markdown (`?plain`, `to_markdown_string`) reads the content. It printed the pair.
+  - An htmx answer that brings a mount's own `__page__` with it, because the request
+    comes from outside the mount, wraps the other content and still swaps the pair
+    out of band. The pair was wrapped too, so nothing was swapped and the page could
+    get a second element with the id.
+  - A route slower than the grace period (0.25 s) swaps its pairs out of band when
+    its poll ends, as a quick one does. On a page that is still loading they appear
+    in place.
+
+  A pair such as `"rows" => 3`, whose second half is no text and whose first is no
+  markup, is data: a page and Markdown show both halves, as before.
+
 ## 0.1.348
 
 - What a failing route sent ahead (`send_ahead(content)`) reaches the page however

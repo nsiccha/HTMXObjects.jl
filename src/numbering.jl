@@ -504,7 +504,7 @@ end
 function _numbered_from(req::HTTP.Request, val)
     from = get(req.context, :htmxo_result_numbers, nothing)
     from isa _NumberingFrom || return val
-    _Numbered(Any[val], false, from.figures, from.tables, from.texts, from)
+    _Numbered(Any[_in_place(val)], false, from.figures, from.tables, from.texts, from)
 end
 
 # --- Cross-references ---
