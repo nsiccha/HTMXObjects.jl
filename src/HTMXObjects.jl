@@ -17,7 +17,7 @@ export create_app
 export HTTP, queryparams, formparams, formdata, bodyparams, multipartparams, Upload, MultilineText
 export terminate, serve, staticfiles, dynamicfiles, vendorfiles, copy_vendorfiles, vendor_head
 export auto, htmx, h, Node, HTMLDocument, @__str, HyperscriptString, Raw
-export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, FileResponse, JSONResponse,
+export route!, record!, to_response, generic_html, save_response, static_transform, MIMEResponse, FileResponse, JSONResponse, text_response,
     RecordingState, RecordingRoutes, RECORDING_STATE, StaticExport, StaticExportRefused,
     static_export, static_url, url_params, url_params_script, url_anchor_script, instance_scope_script,
     export_site, adopt_export_site, static_file_name, StaticSiteIncomplete, offline_site, install_button,
@@ -675,9 +675,7 @@ function _fallback_middleware(handler)
             # which then leaves the body unterminated (`_KeptStreamCut`, `_RelayBroken`).
             err isa Union{_WebSocketClosed,_KeptStreamCut,_RelayBroken} && rethrow()
             @error "Unhandled error serving $(req.method) $(req.target)" exception=(err, catch_backtrace())
-            body = "500: Internal Server Error"
-            return HTTP.Response(500, ["Content-Type" => "text/plain; charset=utf-8",
-                                       "Content-Length" => string(sizeof(body))], body)
+            return text_response(500, "500: Internal Server Error")
         end
     end
 end
@@ -8101,6 +8099,59 @@ to_response(m::MIMEResponse) =
     HTTP.Response(200, ["Content-Type" => m.content_type]; body=m.body)
 
 """
+    text_response(status, body; headers=()) -> HTTP.Response
+
+A plain-text answer with the status `status`: the result a script reads with
+`curl`, or the refusal of a raw handler, a middleware or an `__error__` hook. The
+text `body` is sent as it is, in UTF-8, without a line break added at its end.
+
+The answer carries `Content-Type: text/plain; charset=utf-8` and, as
+`Content-Length`, the size of `body` in bytes. A client that receives less then
+knows that the answer was cut off (`curl` exits with 18). [`serve`](@ref) adds that
+length to other answers when it sends them; this one has it from the start, also in
+a handler another server runs. A middleware that changes the body has to change the
+length too.
+
+`headers` are further headers of the answer: pairs, or a single pair. An
+`ArgumentError` refuses `Content-Type`, `Content-Length` and `Transfer-Encoding`
+among them, which could contradict the body, and a status whose answers have no
+body (1xx, 204, 304).
+
+The answer is final, as a [`MIMEResponse`](@ref) is: no page chrome and no Markdown
+projection. A route body still throws its errors (a [`CallerFault`](@ref), for
+example), so that they are recorded.
+
+```julia
+@get state(id::String) = text_response(200, jobs[id].state * "\n")
+
+limited(handler) = req -> has_room(req) ? handler(req) :
+    text_response(429, "Try again in a minute.\n"; headers="Retry-After" => "60")
+```
+"""
+function text_response(status::Integer, body::AbstractString; headers=())
+    _carries_content(status) || throw(ArgumentError(
+        "text_response: an answer with status $status has no body"))
+    text = String(body)
+    further = _further_headers(headers, ("content-type", "content-length", "transfer-encoding"),
+        "text_response: the text decides")
+    HTTP.Response(status, ["Content-Type" => "text/plain; charset=utf-8",
+        "Content-Length" => string(ncodeunits(text)), further...], text)
+end
+
+# The headers a caller adds to an answer, as string pairs. `own` are those the
+# answer writes itself; `refusal` begins the message for one of them.
+function _further_headers(headers, own, refusal)
+    further = Pair{String,String}[string(key) => string(value) for (key, value) in _header_pairs(headers)]
+    for (key, _) in further
+        lowercase(key) in own && throw(ArgumentError("$refusal the header $(repr(key))"))
+    end
+    further
+end
+# Iterating a lone pair of strings would take each apart into letters.
+_header_pairs(header::Pair) = (header,)
+_header_pairs(headers) = headers
+
+"""
     FileResponse(name, body; type=nothing, inline=false, headers=())
 
 A route's answer that the browser saves as the file `name`: an export, a report,
@@ -8134,12 +8185,9 @@ struct FileResponse
     function FileResponse(name::AbstractString, body; type::Union{Nothing,AbstractString,MIME}=nothing,
                           inline::Bool=false, headers=())
         isempty(name) && throw(ArgumentError("FileResponse: the file needs a name"))
-        own = Pair{String,String}[string(key) => string(value) for (key, value) in headers]
-        for (key, _) in own
-            lowercase(key) in ("content-type", "content-disposition") && throw(ArgumentError(
-                "FileResponse: `type`, `name` and `inline` write the header $(repr(key))"))
-        end
-        new(name, _file_content_type(name, type), body, inline, own)
+        further = _further_headers(headers, ("content-type", "content-disposition"),
+            "FileResponse: `type`, `name` and `inline` write")
+        new(name, _file_content_type(name, type), body, inline, further)
     end
 end
 
@@ -12279,9 +12327,7 @@ function redirect_to(req::HTTP.Request, location::AbstractString;
                      String(location)
     any(c -> c in ('\r', '\n'), target) && throw(ArgumentError(
         "redirect_to: location contains a line break: $(repr(target))"))
-    HTTP.Response(status,
-        ["Location" => target, "Content-Type" => "text/plain; charset=utf-8"];
-        body="Moved to " * target * "\n")
+    text_response(status, "Moved to " * target * "\n"; headers="Location" => target)
 end
 
 # A query parameter's decoded name, for comparing names across encodings.
@@ -14070,11 +14116,8 @@ function _register_websocket_handler(path, handler)
         _is_stream_probe(req) && return _stream_probe_response()
         stream = get(req.context, :stream, nothing)
         if !HTTP.WebSockets.isupgrade(req) || stream === nothing
-            # Explicit length: HTTP 1.x never chunks a response carrying `Upgrade`.
-            body = "426: WebSocket upgrade required"
-            return HTTP.Response(426,
-                ["Upgrade" => "websocket", "Content-Type" => "text/plain; charset=utf-8",
-                 "Content-Length" => string(sizeof(body))], body)
+            # HTTP 1.x never chunks a response carrying `Upgrade`: it needs the length.
+            return text_response(426, "426: WebSocket upgrade required"; headers="Upgrade" => "websocket")
         end
         check_origin = get(req.context, :ws_check_origin, nothing)
         # HTTP.jl 1.x accepts upgrade keywords but does not check Origin.
@@ -14082,8 +14125,7 @@ function _register_websocket_handler(path, handler)
         # before upgrading; HTTP.jl 2.x applies it during the handshake.
         if check_origin !== nothing && pkgversion(HTTP) < v"2"
             _ws_origin_allowed(check_origin, stream.message) ||
-                return HTTP.Response(403, ["Content-Type" => "text/plain; charset=utf-8"],
-                    "websocket origin rejected")
+                return text_response(403, "websocket origin rejected")
         end
         _answered!()
         try
@@ -17553,8 +17595,7 @@ and delegate every other error:
 
 ```julia
 __error__(err, uid) = unwrap_error(err) isa StoragePressure ?
-    HTTP.Response(503, ["Retry-After" => "30", "Content-Type" => "text/plain"];
-                  body="Storage temporarily unavailable; error id=\$uid") :
+    text_response(503, "Storage temporarily unavailable; error id=\$uid"; headers="Retry-After" => "30") :
     default_error()
 ```
 

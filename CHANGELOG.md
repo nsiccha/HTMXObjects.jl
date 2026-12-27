@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.350
+
+- New `text_response(status, body; headers=())`: a plain-text answer with the given
+  status, for the result a script reads with `curl` or the refusal of a raw handler,
+  a middleware or an `__error__` hook. It carries
+  `Content-Type: text/plain; charset=utf-8` and the size of the text in bytes as
+  `Content-Length`, so a client that receives less knows that the answer was cut
+  off. `headers` adds others. An `ArgumentError` refuses `Content-Type`,
+  `Content-Length` and `Transfer-Encoding` among them, and a status whose answers
+  have no body (1xx, 204, 304). It replaces a hand-written
+  `HTTP.Response(status, ["Content-Type" => "text/plain; charset=utf-8"], text)`.
+- The package's own plain-text answers use it: `redirect_to`, the refusals of a
+  service, a service front, a relay and a WebSocket route, and the bare 500. They
+  now all carry their length before `serve` sends them, for example in the answer
+  `dispatch` returns.
+- `FileResponse(...; headers="Cache-Control" => "no-store")`: a single pair is one
+  header. It was taken apart into letters and sent as the headers `C: a` and `n: o`.
+
 ## 0.1.349
 
 - An out-of-band pair `content => id` in a route's value (the value itself, or an

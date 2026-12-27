@@ -29,7 +29,7 @@ _service_request_identity(service::ServiceRuntime, req) = Pair{String,String}[
 
 function _service_control(service::ServiceRuntime, req)
     control = lock(() -> service.control, service.lock)
-    control === nothing && return _service_text_response(404,
+    control === nothing && return text_response(404,
         "Service $(service.name) takes no control requests; serve it with run_service.\n")
     form = _service_form(req)
     action = get(form, "action", "")
@@ -37,11 +37,11 @@ function _service_control(service::ServiceRuntime, req)
         action in ("switch_peer", "check_peer") ? ("peer", "origin") :
         action == "inherit_methods" ? ("list",) : ()
     missing = [k for k in required if isempty(get(form, k, ""))]
-    isempty(missing) || return _service_text_response(400,
+    isempty(missing) || return text_response(400,
         string("Missing form field", length(missing) == 1 ? " " : "s ", join(missing, ", "), ".\n"))
     try
         if action == "start_tasks"
-            control.tasks === nothing && return _service_text_response(409,
+            control.tasks === nothing && return text_response(409,
                 "Service $(service.name) was run without task implementations.\n")
             started = start_service_tasks!(service, control.tasks)
             _service_json((; started, tasks=_service_task_records(service)))
@@ -68,7 +68,7 @@ function _service_control(service::ServiceRuntime, req)
             _service_json((; peer=form["peer"], drained))
         elseif action in ("methods", "inherit_methods")
             methods = _service_methods(service)
-            methods === nothing && return _service_text_response(409,
+            methods === nothing && return text_response(409,
                 "Service $(service.name)'s package keeps no list of methods.\n")
             # Parsing a long trace or list must not hold a request thread.
             if action == "methods"
@@ -85,18 +85,18 @@ function _service_control(service::ServiceRuntime, req)
             timeout = _front_number(form, "timeout", 30.0)
             grace = _front_number(form, "stream_grace", min(5.0, timeout))
             isfinite(timeout) && timeout >= 0 && isfinite(grace) && 0 <= grace <= timeout ||
-                return _service_text_response(400, "timeout and stream_grace must satisfy 0 <= stream_grace <= timeout.\n")
+                return text_response(400, "timeout and stream_grace must satisfy 0 <= stream_grace <= timeout.\n")
             lock(service.lock) do
                 control.exiting || put!(control.exit, (timeout, grace))
                 control.exiting = true
             end
             HTTP.Response(202, ["Content-Type" => "application/json"], JSON.json((; exiting=true)))
         else
-            _service_text_response(400, "Unknown control action $(repr(action)).\n")
+            text_response(400, "Unknown control action $(repr(action)).\n")
         end
     catch err
         err isa ArgumentError || rethrow()
-        _service_text_response(409, err.msg * "\n")
+        text_response(409, err.msg * "\n")
     end
 end
 
@@ -615,7 +615,7 @@ function (candidate::_ServicePeerCandidate{_ReplaceContext})(req::HTTP.Request; 
         status_exception=false, retry=false, redirect=false, decompress=false, cookies=false,
         _service_http_timeouts(timeout)...)
     HTTP.header(response, "X-HTMXO-Service-Generation", "") == candidate.generation ||
-        return _service_text_response(502, "Service $(candidate.peer) generation mismatch.\n")
+        return text_response(502, "Service $(candidate.peer) generation mismatch.\n")
     response
 end
 

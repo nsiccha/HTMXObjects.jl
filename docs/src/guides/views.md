@@ -187,6 +187,12 @@ markdown = dispatch(:GET, "/views/";
 println(String(markdown.body))
 ```
 
+A route that answers a script in plain text returns
+`text_response(status, text; headers=())`. The answer has the given status and
+carries the length of the text in bytes, so a client notices when it was cut off.
+It is final: no page is wrapped around it. Such a route still throws its errors,
+so that they are recorded.
+
 A Markdown request asks for the route value's Markdown view. Semantic content
 types such as `SemanticTable`, `SemanticCode` and `SemanticSection` express
 content that has several representations. Prefer those values when HTML and
