@@ -5823,6 +5823,55 @@ end
 SemanticFields(; kwargs...) = SemanticFields(
     Pair{Symbol,Any}[Symbol(key) => value for (key, value) in pairs(kwargs)])
 
+"""
+    SemanticTexts
+
+Hold localized phrases and numeric punctuation used by semantic content. Construct a value with `semantic_texts` and pass it through the `texts` keyword.
+
+The words the semantic vocabulary writes itself, besides the caller's own
+content: `unavailable` is the marker of a [`SemanticUnavailable`](@ref), in
+every peer format, `decimal` is the decimal mark of a
+[`SemanticArtifact`](@ref)'s file size (`1.4 MB`, `1,4 MB`), and `line`,
+`lines` and `marked` say which lines a numbered [`SemanticCode`](@ref) shows
+and marks (`Lines 41–43, marked 42–43`). Build one with
+[`semantic_texts`](@ref) and pass it as `texts=`.
+"""
+struct SemanticTexts
+    unavailable::String  # the marker of a declined computation
+    decimal::String      # the decimal mark of the numbers the vocabulary writes
+    line::String         # before the number of the one source line shown
+    lines::String        # before the range of the source lines shown
+    marked::String       # before the marked lines among them
+end
+
+const _SEMANTIC_TEXT_LOCALES = (
+    en = (unavailable = "unavailable", decimal = ".", line = "Line", lines = "Lines", marked = "marked"),
+    de = (unavailable = "nicht verfügbar", decimal = ",", line = "Zeile", lines = "Zeilen", marked = "markiert"),
+)
+
+"""
+    semantic_texts(locale::Symbol=:en; texts...)
+
+Construct localized semantic-content text for `:en` or `:de`. Keyword arguments override individual phrases.
+
+The [`SemanticTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
+replaced by keyword:
+
+```julia
+const DE = semantic_texts(:de)
+SemanticUnavailable("Die Auswertung war beim Export noch nicht berechnet."; texts=DE)
+# HTML: ∅ nicht verfügbar — Die Auswertung …; Markdown: ∅ **nicht verfügbar** — …
+SemanticUnavailable("…"; texts=semantic_texts(:de; unavailable="entfällt"))
+SemanticArtifact("bericht.pdf", "application/pdf"; target="/datei/bericht.pdf",
+    size=1_468_006, texts=DE)  # PDF · 1,4 MB
+```
+
+An unknown locale or text name, or a placeholder in a text (semantic texts take
+none), throws an `ArgumentError`.
+"""
+semantic_texts(locale::Symbol=:en; texts...) =
+    _locale_texts(SemanticTexts, :semantic_texts, _SEMANTIC_TEXT_LOCALES, (;), locale; texts...)
+
 # A language is one word: the HTML `language-` class and the Markdown fence's
 # info string. Source text given first would otherwise render as the info
 # string, with the language as the code.
@@ -5833,14 +5882,64 @@ function _semantic_code_language(language)
         repr(name), ". The language comes first, the source text second.")))
     Symbol(name)
 end
+_semantic_code_language(::Nothing) = Symbol("")
+
+# How many lines a source text shows. HTML reads CRLF and a lone CR as a line
+# break, and the break that ends the text opens no further line.
+_code_line_count(text) = count(r"\r\n|\r|\n", text) +
+    !(isempty(text) || endswith(text, '\n') || endswith(text, '\r'))
+
+# `first_line` and `mark` as stored: `nothing` for both leaves the block
+# without line numbers, and a marked block starts at line 1 unless told.
+_code_lines(::Nothing, ::Nothing, text) = (nothing, nothing)
+_code_lines(::Nothing, mark, text) = _code_lines(1, mark, text)
+function _code_lines(first_line::Integer, mark, text)
+    first_line >= 1 || throw(ArgumentError(
+        "SemanticCode: `first_line` is the source line of the first line shown, 1 or more; got $first_line"))
+    first_line = Int(first_line)
+    isnothing(mark) && return (first_line, nothing)
+    marked = mark isa Integer ? (mark:mark) : mark
+    isempty(marked) && throw(ArgumentError(
+        "SemanticCode: `mark` is a line or a range of lines, such as 42 or 42:43; got the empty range $mark"))
+    shown = first_line:first_line + _code_line_count(text) - 1
+    issubset(marked, shown) || throw(ArgumentError(string("SemanticCode: `mark` counts source lines from `first_line`; got ",
+        mark, isempty(shown) ? ", and the text has no lines" : ", outside the lines shown, $shown")))
+    (first_line, Int(first(marked)):Int(last(marked)))
+end
 
 """
-    SemanticCode(language, text; anchor="")
+    SemanticCode(language, text; anchor="", first_line=nothing, mark=nothing, texts=semantic_texts())
 
 Store source code without choosing markup. `language` is converted to a
 `Symbol` and becomes the HTML language class / Markdown fence info string. It
 is one word, given first: a language containing whitespace, such as source
-text passed in its place, throws an `ArgumentError`.
+text passed in its place, throws an `ArgumentError`. `nothing` (or `""`) is
+text in no language: no class, no highlighting, and a bare Markdown fence.
+
+`first_line` numbers the lines, from the source line the text starts at, and
+`mark` marks a line or an inclusive range of lines, counted the same way.
+Either one numbers the block; `first_line` is then 1 unless given:
+
+```julia
+SemanticCode(:julia, "x = 1\\ny = 2\\nz = x + y"; first_line=41, mark=42:43)
+# HTML: 41, 42 and 43 beside the code, 42 and 43 marked
+# Markdown and plain text: "Lines 41–43, marked 42–43:", then the code
+```
+
+- The numbers and marks stand beside the `<code>`, whose text stays exactly
+  `text`: they hold when [`syntax_script`](@ref) highlights the code, now or
+  after a swap, and a copied selection holds the code without the numbers. A
+  numbered block scrolls sideways; its lines never wrap.
+- A script finds the number of a line with `[data-htmxo-line="42"]` and the
+  first marked line with `[data-htmxo-mark]`, for example to scroll to it. With
+  an `anchor` the first marked line also has an address, `<anchor>-L<line>`
+  (`#k1-L42`), in HTML and in Markdown.
+- Markdown, plain text and HXML say the lines in words before the code, which
+  stays unnumbered. HTML gives the same words to a screen reader. They come
+  from `texts`, a [`SemanticTexts`](@ref): `texts=semantic_texts(:de)` writes
+  `Zeilen 41–43, markiert 42–43:`.
+- A line break that ends the text adds no line. A `first_line` below 1, an
+  empty range and a mark outside the lines shown throw an `ArgumentError`.
 
 `anchor`, when non-empty, becomes the HTML `id`, so a code block that is cited
 from elsewhere has a document address. In Markdown the block is wrapped in a
@@ -5848,11 +5947,20 @@ fenced div carrying it (`::: {#anchor}`), so a link to it resolves in a
 [`pdf_report`](@ref) too.
 """
 struct SemanticCode <: SemanticNode
-    language::Symbol
+    language::Symbol  # empty: no language
     text::String
     anchor::String
-    SemanticCode(language, text; anchor="") =
-        new(_semantic_code_language(language), String(text), String(anchor))
+    first_line::Union{Nothing,Int}  # the first line's number; `nothing`: not numbered
+    mark::Union{Nothing,UnitRange{Int}}
+    texts::SemanticTexts
+    function SemanticCode(language, text; anchor="",
+                          first_line::Union{Nothing,Integer}=nothing,
+                          mark::Union{Nothing,Integer,AbstractUnitRange{<:Integer}}=nothing,
+                          texts::SemanticTexts=semantic_texts())
+        text = String(text)
+        new(_semantic_code_language(language), text, String(anchor),
+            _code_lines(first_line, mark, text)..., texts)
+    end
 end
 
 """
@@ -5895,50 +6003,6 @@ struct SemanticStatus <: SemanticNode
         new(state, String(detail), label)
     end
 end
-
-"""
-    SemanticTexts
-
-Hold localized phrases and numeric punctuation used by semantic content. Construct a value with `semantic_texts` and pass it through the `texts` keyword.
-
-The words the semantic vocabulary writes itself, besides the caller's own
-content: `unavailable` is the marker of a [`SemanticUnavailable`](@ref), in
-every peer format, and `decimal` is the decimal mark of a
-[`SemanticArtifact`](@ref)'s file size (`1.4 MB`, `1,4 MB`). Build one with
-[`semantic_texts`](@ref) and pass it as `texts=`.
-"""
-struct SemanticTexts
-    unavailable::String  # the marker of a declined computation
-    decimal::String      # the decimal mark of the numbers the vocabulary writes
-end
-
-const _SEMANTIC_TEXT_LOCALES = (
-    en = (unavailable = "unavailable", decimal = "."),
-    de = (unavailable = "nicht verfügbar", decimal = ","),
-)
-
-"""
-    semantic_texts(locale::Symbol=:en; texts...)
-
-Construct localized semantic-content text for `:en` or `:de`. Keyword arguments override individual phrases.
-
-The [`SemanticTexts`](@ref) for `locale` (`:en` or `:de`), with any of its texts
-replaced by keyword:
-
-```julia
-const DE = semantic_texts(:de)
-SemanticUnavailable("Die Auswertung war beim Export noch nicht berechnet."; texts=DE)
-# HTML: ∅ nicht verfügbar — Die Auswertung …; Markdown: ∅ **nicht verfügbar** — …
-SemanticUnavailable("…"; texts=semantic_texts(:de; unavailable="entfällt"))
-SemanticArtifact("bericht.pdf", "application/pdf"; target="/datei/bericht.pdf",
-    size=1_468_006, texts=DE)  # PDF · 1,4 MB
-```
-
-An unknown locale or text name, or a placeholder in a text (semantic texts take
-none), throws an `ArgumentError`.
-"""
-semantic_texts(locale::Symbol=:en; texts...) =
-    _locale_texts(SemanticTexts, :semantic_texts, _SEMANTIC_TEXT_LOCALES, (;), locale; texts...)
 
 """
     SemanticUnavailable(reason; texts=semantic_texts())
@@ -6348,9 +6412,48 @@ function _semantic_fields_node(fields::SemanticFields)
     h.dl(nodes...; class="htmxo-semantic-fields")
 end
 
-_semantic_code_node(code::SemanticCode) = h.pre(
-    h.code(code.text; class="language-$(_is_jldoctest(code.language) ? "julia" : code.language)");
-    _semantic_anchor_attrs(code.anchor)...)
+# The class is what `syntax_script` highlights; code in no language has none.
+_semantic_code_element(code::SemanticCode) = code.language === Symbol("") ? h.code(code.text) :
+    h.code(code.text; class="language-$(_is_jldoctest(code.language) ? "julia" : code.language)")
+
+# The lines a numbered block shows and marks, in words: `Lines 41–43, marked
+# 42–43`. Nothing for a block without numbers or without lines.
+function _semantic_code_words(code::SemanticCode)
+    isnothing(code.first_line) && return nothing
+    n = _code_line_count(code.text)
+    n == 0 && return nothing
+    span(lines) = length(lines) == 1 ? string(first(lines)) : string(first(lines), '–', last(lines))
+    string(n == 1 ? code.texts.line : code.texts.lines, ' ',
+        span(code.first_line:code.first_line + n - 1),
+        isnothing(code.mark) ? "" : string(", ", code.texts.marked, ' ', span(code.mark)))
+end
+
+# The address of the first marked line, for a block that has one itself.
+_semantic_code_mark_anchor(code::SemanticCode) =
+    isempty(code.anchor) || isnothing(code.mark) ? "" : string(code.anchor, "-L", first(code.mark))
+
+# The numbers and marks stand beside `<code>`, never in it: a highlighter
+# replaces everything in there, at once or when a grammar arrives. The numbers
+# are generated content (`syntax_styles`), so neither the block's text nor a
+# selection over it holds them.
+function _semantic_code_gutter(code::SemanticCode)
+    h.div(map(code.first_line:code.first_line + _code_line_count(code.text) - 1) do line
+            marked = !isnothing(code.mark) && line in code.mark
+            h.span(; data_htmxo_line=line, (marked ? (; data_htmxo_mark="") : (;))...,
+                (marked && line == first(code.mark) ?
+                    _semantic_anchor_attrs(_semantic_code_mark_anchor(code)) : (;))...)
+        end...; class="htmxo-code-gutter", aria_hidden="true")
+end
+
+function _semantic_code_node(code::SemanticCode)
+    element = _semantic_code_element(code)
+    isnothing(code.first_line) && return h.pre(element; _semantic_anchor_attrs(code.anchor)...)
+    words = _semantic_code_words(code)
+    # Pico lays a `role="group"` out as a row of buttons.
+    label = isnothing(words) ? (;) : (; role="figure", aria_label=words)
+    h.div(_semantic_code_gutter(code), h.pre(element);
+        class="htmxo-code-lines", label..., _semantic_anchor_attrs(code.anchor)...)
+end
 
 # A no-break space keeps the glyph on the line of the label's first word: in a
 # narrow column a status never leaves its glyph alone on a line (snag
@@ -7509,6 +7612,12 @@ _semantic_hxml_node(value::SemanticNode) = _semantic_html_node(value)
 # The exception: prose's HTML peer is `Raw` rendered markup, which is not HXML.
 # Its HXML peer is the source as plain, escaped text.
 _semantic_hxml_node(prose::SemanticProse) = h.span(prose.markdown)
+# HXML has no gutter: like the text peers, it says the lines in words.
+function _semantic_hxml_node(code::SemanticCode)
+    words = _semantic_code_words(code)
+    block = h.pre(_semantic_code_element(code); _semantic_anchor_attrs(code.anchor)...)
+    isnothing(words) ? block : h.div(h.p(words, ":"), block)
+end
 _semantic_hxml_node(card::SemanticCard) = h.article(
     h.header(h.strong(card.title)),
     map(_semantic_hxml_child, card.children)...;
@@ -7641,10 +7750,17 @@ end
 
 # A code block has no heading to carry its anchor, and Pandoc's Typst writer
 # drops an identifier on the fence itself, so an anchored block is wrapped in a
-# fenced div that carries it.
+# fenced div that carries it. The lines of a numbered block are said before the
+# fence, whose content stays the source, and carry the first marked line's anchor.
 function Base.show(io::IO, ::MIME"text/markdown", code::SemanticCode)
     fence = _semantic_code_fence(code.text)
     isempty(code.anchor) || print(io, "::: ", _markdown_anchor_attr(code.anchor), '\n')
+    words = _semantic_code_words(code)
+    if !isnothing(words)
+        target = _semantic_code_mark_anchor(code)
+        isempty(target) || print(io, "<span id=\"", escape_html(target), "\"></span>")
+        print(io, words, ":\n\n")
+    end
     print(io, fence, code.language, '\n', code.text, '\n', fence)
     isempty(code.anchor) || print(io, "\n:::")
 end
@@ -7770,7 +7886,11 @@ function Base.show(io::IO, mime::MIME"text/plain", fields::SemanticFields)
     end
 end
 
-Base.show(io::IO, ::MIME"text/plain", code::SemanticCode) = print(io, code.text)
+function Base.show(io::IO, ::MIME"text/plain", code::SemanticCode)
+    words = _semantic_code_words(code)
+    isnothing(words) || print(io, words, ":\n\n")
+    print(io, code.text)
+end
 Base.show(io::IO, ::MIME"text/plain", status::SemanticStatus) = print(
     io, '[', status.label, ']', isempty(status.detail) ? "" : " $(status.detail)")
 
@@ -16541,6 +16661,12 @@ VitePress `html.dark`, or the system's dark mode) and each meets WCAG AA
 contrast (4.5:1) on Pico's code background in both themes. Each color is a
 `--htmxo-syntax-*` variable a host stylesheet can set. Scoped under
 `@layer htmxo`, so host stylesheets win. Auto-included by [`htmx`](@ref).
+
+It also lays out the line numbers and marks of a numbered
+[`SemanticCode`](@ref). `--htmxo-code-mark` is the background of a marked line
+and `--htmxo-code-mark-edge` the bar at its left; the numbers and every token
+color meet WCAG AA on that background too. The few rules that keep a number at
+the height of its line hold against a host stylesheet.
 """
 syntax_styles() = h.style(Raw("@layer htmxo {\n" * _syntax_css() * "}\n"))
 

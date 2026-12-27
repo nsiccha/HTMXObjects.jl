@@ -121,11 +121,16 @@ end
     light = colors(match(r":root \{(.*?)\}"s, css)[1])
     dark = colors(match(r"html\.dark, \[data-theme=\"dark\"\] \{(.*?)\}"s, css)[1])
     @test length(light) == 7 && length(dark) == 7
+    # A marked line's background carries the same tokens, and Pico's plain code color.
+    mark(block) = rgb(match(r"--htmxo-code-mark:\s*#([0-9a-fA-F]{6})", block)[1])
+    lightblock, darkblock = split(css, "html.dark, [data-theme=\"dark\"]"; limit=2)
+    marks = (light=mark(lightblock), dark=mark(darkblock))
+    @test contrast(rgb("646b79"), marks.light) >= 4.5 && contrast(rgb("8891a4"), marks.dark) >= 4.5
     for (name, color) in light
-        @test contrast(color, backgrounds.light) >= 4.5
+        @test contrast(color, backgrounds.light) >= 4.5 && contrast(color, marks.light) >= 4.5
     end
     for (name, color) in dark
-        @test contrast(color, backgrounds.dark) >= 4.5
+        @test contrast(color, backgrounds.dark) >= 4.5 && contrast(color, marks.dark) >= 4.5
     end
     # The system's dark mode uses the same dark colors.
     system = colors(match(r"@media \(prefers-color-scheme: dark\) \{(.*?)\}\s*\}"s, css)[1])
