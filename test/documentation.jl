@@ -7,7 +7,9 @@ using TestItemRunner
     binding = Base.Docs.Binding(HTMXObjects, :RelativeTo)
     docs = values(Base.Docs.meta(HTMXObjects)[binding].docs)
     originals = [(doc, doc.object) for doc in docs]
-    summaries = reference_summaries()
+    # The documentation build passes the regex of the shared lint, which it fetches.
+    banned = r"\bplaceholder word\b"i
+    summaries = reference_summaries(banned)
     @test !isempty(originals)
     @test all(haskey(summaries, doc) && doc.object === original for (doc, original) in originals)
 
@@ -37,10 +39,10 @@ using TestItemRunner
 
     # The signature is optional. A prose paragraph is required even when a signature exists.
     signature = "    RelativeTo(columns)"
-    summarize(text) = reference_summary(binding, Markdown.parse(text))
+    summarize(text) = reference_summary(binding, Markdown.parse(text), banned)
     @test_throws ErrorException("No reference summary for $binding") summarize(signature)
     @test_throws ErrorException("Unfinished reference summary for $binding") summarize("Pick a column:\n\n`columns`")
-    @test_throws ErrorException("Banned prose in reference summary for $binding") summarize("Simply pick a column.")
+    @test_throws ErrorException("Banned prose in reference summary for $binding") summarize("Pick a placeholder word.")
 end
 
 @testitem "Julia documentation references are explicit, shared projections without mutation" tags=[:unit] begin
