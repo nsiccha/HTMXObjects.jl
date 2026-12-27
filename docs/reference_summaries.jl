@@ -1,16 +1,17 @@
 # The reference pages show the opening contract and, when present, its signature.
-# The full docstring remains available in Julia help.
+# The full docstring remains available in Julia help. A summary may not match the
+# regex `banned`; the documentation build passes the shared lint's (`support.jl`).
 
 reference_blocks(md::Markdown.MD) = reduce(vcat,
     [block isa Markdown.MD ? reference_blocks(block) : Any[block] for block in md.content]; init=Any[])
 
-function reference_summary(binding, original::Markdown.MD)
+function reference_summary(binding, original::Markdown.MD, banned::Regex)
     content = reference_blocks(original)
     paragraph = findfirst(block -> block isa Markdown.Paragraph, content)
     isnothing(paragraph) && error("No reference summary for $binding")
     summary = content[paragraph]
     prose = sprint(show, MIME"text/plain"(), Markdown.MD(Any[summary]))
-    occursin(Main.Lint.BANNED, prose) && error("Banned prose in reference summary for $binding")
+    occursin(banned, prose) && error("Banned prose in reference summary for $binding")
     endswith(strip(prose), ":") && error("Unfinished reference summary for $binding")
 
     blocks = Any[]
@@ -43,7 +44,7 @@ function reference_links(link::Markdown.Link)
     target isa Symbol ? [target] : Symbol[]
 end
 
-function reference_summaries()
+function reference_summaries(banned::Regex)
     summaries = IdDict{Base.Docs.DocStr,Markdown.MD}()
     links = Pair{Base.Docs.Binding,Vector{Symbol}}[]
     documented = Set{Symbol}()
@@ -55,7 +56,7 @@ function reference_summaries()
             # parsedoc caches its result on the DocStr. Keep the shared help entry intact.
             original = Base.Docs.parsedoc(Base.Docs.DocStr(doc.text, doc.object, doc.data))
             original isa Markdown.MD || continue
-            summaries[doc] = reference_summary(binding, original)
+            summaries[doc] = reference_summary(binding, original, banned)
             push!(links, binding => reference_links(summaries[doc]))
         end
     end

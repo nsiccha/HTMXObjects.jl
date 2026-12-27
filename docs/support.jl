@@ -42,7 +42,7 @@ function export_index(group)
 end
 
 function reference_summaries!()
-    for (doc, summary) in reference_summaries()
+    for (doc, summary) in reference_summaries(Main.Lint.BANNED)
         doc.object = summary
     end
 end
