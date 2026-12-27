@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.355
+
+- `set_inputs(…)` in a mutation's answer sets the inputs of the app the answer lands in.
+  On a page of several `semantic_app(…; presentation=:tabs)` apps with an input of the
+  same name, an answer in the second app changed the first one instead. An answer in the
+  first app fixed the other's computed default at the value it showed.
+- **Behaviour change** on a page of several apps: an app without the named input no longer
+  sets it in another one. An answer that lands outside every app sets an input that only one
+  app has. One that several have is left alone, with a warning in the browser's console.
+- `open_tab(…; inputs…)` finds the inputs of a `layout` that draws the sidebar beside its
+  tabset, also where the page shows several apps. The tab stayed closed.
+- `set_inputs(…)` and `open_tab(…; inputs…)` keep a value the controls already offer when
+  the refresh of the controls after the mutation takes a while. That refresh was asked with
+  the earlier values and drew them again, so the new ones were lost, also on a page of one
+  app. The page now sets them once the refresh has arrived.
+
 ## 0.1.354
 
 - `prewarm_routes!` and `prewarm_workload!` fill parameters of enclosing
