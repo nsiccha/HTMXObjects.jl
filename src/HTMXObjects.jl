@@ -22900,7 +22900,8 @@ end
 # SAME body — two walks, one answer. Anything route-shaped that needs a
 # descriptor calls this; nobody re-derives paths or params locally.
 function _reflect_route(IterT::Type, name::Symbol, @nospecialize(info), method::AbstractString,
-                        prefix::AbstractString, parent_stack, cache=_ReflectCache())
+                        prefix::AbstractString, parent_stack, cache=_ReflectCache(),
+                        mount_params=NamedTuple[])
     mstr = String(method)
     pstr = String(prefix)
     route_doc = _decl_doc(info)
@@ -22909,23 +22910,38 @@ function _reflect_route(IterT::Type, name::Symbol, @nospecialize(info), method::
     path_params, kwargs = _reflect_call_params(IterT, info, mstr, arg_docs)
     param_strs = String[string(p.name) for p in path_params]
     path = _route_path(pstr, name, param_strs)
-    params = NamedTuple[]
+    params = copy(mount_params)
     append!(params, path_params)
     append!(params, kwargs)
     append!(params, _reflect_param_props(IterT, mstr, parent_stack, cache))
     (verb=Symbol(mstr), path=path, name=name, doc=route_doc, params=params)
 end
 
-function _reflect_walk!(acc, IterT, prefix, parent_stack=Any[];
+# The prefix already contains these segments. Keep their types in URL order
+# even when the same child is mounted under different signatures.
+function _reflect_mount_params(outer, step)
+    isempty(step.types) && return outer
+    params = copy(outer)
+    for (name, type) in zip(step.param_names, step.types)
+        push!(params, (; name, source=:path, type, required=true, default=nothing,
+                         doc=nothing, inherited=true))
+    end
+    params
+end
+
+_route_path_param(p) = p.source === :path && !get(p, :inherited, false)
+
+function _reflect_walk!(acc, IterT, prefix, parent_stack=Any[], mount_params=NamedTuple[];
         enrich=(owner, route, parents) -> route, cache=_ReflectCache())
     _walk_route_meta(IterT,
         (name, info, nested_type) -> begin
-            nested_prefix, _step = _nested_prefix_and_step(IterT, name, info, prefix)
+            nested_prefix, step = _nested_prefix_and_step(IterT, name, info, prefix)
             _reflect_walk!(acc, nested_type, nested_prefix,
-                           push!(copy(parent_stack), IterT); enrich, cache)
+                           push!(copy(parent_stack), IterT), _reflect_mount_params(mount_params, step);
+                           enrich, cache)
         end,
         (name, info, method) -> push!(acc, enrich(
-            IterT, _reflect_route(IterT, name, info, method, prefix, parent_stack, cache),
+            IterT, _reflect_route(IterT, name, info, method, prefix, parent_stack, cache, mount_params),
             parent_stack)))
 end
 
@@ -22935,7 +22951,9 @@ end
 Reflect the route tree of an `@htmx` app type `T` into plain data — one
 descriptor per route, with `verb`, mount-resolved `path`, `name`, `doc`, and
 `params`. Each param carries `name`, `source` (`:path`/`:query`/`:body`),
-resolved `type`, `required`, `default`, `doc`, and `inherited`. A route
+resolved `type`, `required`, `default`, `doc`, and `inherited`. Path parameters
+follow URL order. Those from enclosing indexed `@include`s have `inherited=true`
+and precede the route's own positional arguments. A route
 argument's `doc` is its whole entry under the route docstring's
 `# Arguments` heading: ``- `name`: text`` with any continuation lines,
 ``- `a`, `b`: text`` for each name, or ``- `n::Integer=1`: text``. The single
@@ -23246,7 +23264,7 @@ end
 function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     nm = route.name::Symbol
     V = Verb{route.verb::Symbol}
-    path = Type[p.type isa Type ? p.type : String for p in route.params if p.source === :path]
+    path = Type[p.type isa Type ? p.type : String for p in route.params if _route_path_param(p)]
     keywords = _route_keyword_type(owner, route)
     descriptor = _property_descriptor(owner, nm, route.verb)
     fresh = _operation_declared_fresh(descriptor)
@@ -23360,15 +23378,14 @@ _sample_param(::Any) = "prewarm"
 # (body-source params fall back to the query string at request time).
 function _warm_path(route::NamedTuple)
     url = route.path
-    for p in route.params
-        p.source === :path || continue
-        url = replace(url, "{" * string(p.name) * "}" =>
-                           _sample_param(p.type))
-    end
     qs = String[]
     for p in route.params
-        (p.source === :query || p.source === :body) && p.required &&
+        if p.source === :path
+            # A mount and its child can use the same name with different types.
+            url = replace(url, "{" * string(p.name) * "}" => _sample_param(p.type); count=1)
+        elseif (p.source === :query || p.source === :body) && p.required
             push!(qs, string(p.name) * "=" * _sample_param(p.type))
+        end
     end
     isempty(qs) ? url : url * "?" * join(qs, "&")
 end
@@ -23741,9 +23758,10 @@ Safety rules:
   routes whose bodies are safe to run twice.
 - `:WEBSOCKET` and `:SSE` routes are always skipped (no HTTP-upgrade in
   prewarm, and an event stream has no end to wait for).
-- `{param}` templates are concretized with boring type samples (`1`,
-  `"prewarm"`); an id-lookup route may 404 on them while still warming
-  dispatch. For an exact warm, pass concrete URLs.
+- `{param}` templates, including those from enclosing `@include`s, are
+  concretized with boring type samples (`1`, `"prewarm"`). An id-lookup
+  route may 404 on them while still warming dispatch. For an exact warm,
+  pass concrete URLs to `prewarm_routes!(base_url, urls; operations=true)`.
 - A failed request never throws: it is reported as `(status=nothing, error)`.
 
 `timeout` (seconds, default 45; `Inf` for no limit) bounds a hang, not a
@@ -24091,6 +24109,8 @@ function _semantic_route(owner::Type, @nospecialize(route), parent_stack, cache)
     context_params = _semantic_context_params(property, rverb)
     route_params = NamedTuple[]
     for param in route.params
+        # An indexed mount has its own selection in the semantic graph.
+        param.source === :path && param.inherited && continue
         push!(route_params, _semantic_param(param, property, owner, parent_stack, cache))
     end
     if !isempty(context_params)

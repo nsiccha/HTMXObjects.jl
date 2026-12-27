@@ -1,5 +1,56 @@
 using TestItemRunner
 
+@testitem "warm-up samples indexed mounts in path order" setup=[HTMXOTestImports] tags=[:integration, :server] begin
+    @htmx struct WarmLeaf
+        enabled::Bool
+        @get line(id::String; limit::Int) = "$enabled $id $limit"
+    end
+    @htmx struct WarmDocuments
+        @get top(id::String) = "top $id"
+        @include doc(id::String) = begin
+            @get index() = id == "prewarm" ? "found" : HTTP.Response(404, "unknown document")
+            @get part() = "part $id"
+        end
+        @include group(id::Int) = begin
+            @include index(enabled::Bool) = WarmLeaf(enabled)
+        end
+    end
+    route!(WarmDocuments())
+    routes = select_routes(WarmDocuments; verb=:GET)
+    expected = Dict("/top/{id}" => "/top/prewarm",
+                    "/doc/{id}" => "/doc/prewarm",
+                    "/doc/{id}/part" => "/doc/prewarm/part",
+                    "/group/{id}/{enabled}/line/{id}" => "/group/1/true/line/prewarm?limit=1")
+    @test Dict(r.path => HTMXObjects._warm_path(r) for r in routes) == expected
+
+    # The outer and inner id have different types. Only the second is a
+    # positional argument of line, even when both occur in its URL.
+    line = only(r for r in routes if r.name == :line)
+    @test [(p.name, p.type, p.inherited) for p in line.params if p.source == :path] ==
+          [(:id, Int, true), (:enabled, Bool, true), (:id, String, false)]
+    operation = only(r for r in semantic_descriptor(WarmDocuments).routes if r.name == :line)
+    @test [(p.name, p.type) for p in operation.params if p.source == :path] == [(:id, String)]
+    manifest = service_manifest(WarmDocuments; name=:site)
+    record = only(r for r in manifest.routes if r.name == :line)
+    @test record.params == [(; name=:id, source=:path, required=true, inherited=false)]
+    @test service_warm_routes(WarmDocuments, manifest) == routes
+    @test all(r -> r.precompiled, precompile_routes!(WarmDocuments, routes))
+
+    warmed = prewarm_workload!(WarmDocuments; urls=["/doc/prewarm"]) do base
+        # A collection of descriptors also works without the app type.
+        rows = prewarm_routes!(base, routes)
+        @test length(rows) == length(expected)
+        @test all(r -> r.status == 200 && r.url == base * expected[r.path], rows)
+    end
+    @test only(warmed.urls).status == 200
+    for (path, target) in expected
+        rows = filter(r -> r.path == path, warmed.routes)
+        @test Set(r.transport for r in rows) == Set((:plain, :htmx, :page))
+        # A deferred HTMX response can finish with the stop-polling status 286.
+        @test all(r -> 200 <= r.status < 300 && endswith(r.url, target), rows)
+    end
+end
+
 @testitem "startup workload warms routes and assets on a managed loopback server" setup=[HTMXOTestImports] tags=[:integration, :server] begin
     @htmx struct StartupWarmApp
         @direct @get health() = h.p("healthy")
