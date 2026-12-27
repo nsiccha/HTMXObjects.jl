@@ -12578,12 +12578,13 @@ it too, including an indexed `@struct child(k)` first realized during a request
 request, snag `remount-drops-ne-af0c7132`). Polls share long-running work on an
 indexed root property when its body reads no request context.
 
-For an external `@include`, each request supplies its own constructor arguments.
-The managed store builds non-indexed children on the retained root up front.
-Indexed mounts such as `@include item(k) = Item(k)` are lazy. With DynamicObjects
-0.5.89, requests share a child's context-independent work only if the retained
-parent has already built a child with matching arguments for that key. If a
-request reads a new key first, each request gets a separate cache for it.
+Each request gets its own view of an external `@include` child, with its own
+parent, request and prefix. For a direct constructor with context-independent
+inputs, such as `@include item(k) = Item(k)`, requests share the child's
+context-independent work from the first read, even while it is in flight.
+Sharing is per retained root, property and key. If an argument or default
+may read request context, only a child already built on the retained root
+with matching arguments can share work.
 
 The default `RootProvider()` builds a fresh root per request. `retention`
 is rejected for `scope=:request` because request scope already has exactly one

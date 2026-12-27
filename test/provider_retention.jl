@@ -349,6 +349,24 @@ end
     reset_retention!()
 end
 
+@testitem "requests share work on an indexed external mount from the first read" setup=[ProviderRetentionFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects
+
+    @testset "$label" for (label, provider) in pairs(mount_providers())
+        reset_retention!()
+        route!(MountProbe(); root_provider=provider)
+        # Neither key has been read on the retained root.
+        for key in ("a", "b")
+            path = "/stable/$key"
+            for prefix in ("/one", "/two")
+                @test contains(prefixed_get(path, prefix), "arg=$key prefix=$prefix$path")
+            end
+            @test retention_runs(Symbol(:mount_, key)) == 1
+        end
+    end
+    reset_retention!()
+end
+
 @testitem "indexed external mounts share matching work and keep each request's arguments" setup=[ProviderRetentionFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects
 
