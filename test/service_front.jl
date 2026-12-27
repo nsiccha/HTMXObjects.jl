@@ -177,6 +177,42 @@ end
     end
 end
 
+@testitem "a service front keeps the Upgrade of a 426 and never passes on a 101" setup=[HTMXOTestImports, HTMXOTestPorts, HTMXOTestRawServer] tags=[:unit, :server] begin
+    if pkgversion(HTTP) < v"2"
+        @test_skip "ServiceFront requires HTTP.jl 2"
+    else
+    @htmx struct FrontUpgrades
+        @get status() = "ok"
+    end
+    hung_up = Threads.Atomic{Int}(0)
+    behind = raw_server() do socket, head
+        if occursin("/switch", head)
+            write(socket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            eof(socket) && Threads.atomic_add!(hung_up, 1)
+        else
+            write(socket, "HTTP/1.1 426 Upgrade Required\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n")
+        end
+    end
+    front = ServiceFront(service_plan(FrontUpgrades, [ServiceSlice(:writer; routes=[:status])]);
+        default=:writer, token="token", contract="v1", targets=Dict(:writer => behind.origin))
+    port = free_port()
+    ask(method, target) = HTTP.request(method, "http://127.0.0.1:$port$target"; retry=false, status_exception=false,
+        request_timeout=120)
+    try
+        serve(front; port, async=true)
+        answer = ask("GET", "/socket")
+        @test answer.status == 426 && HTTP.header(answer, "Upgrade") == "websocket"
+        # A pooled connection is closed as well, not kept for the next request.
+        @test ask("GET", "/switch").status == 503 && soon(() -> hung_up[] == 1)
+        @test ask("POST", "/switch").status == 502 && soon(() -> hung_up[] == 2)
+        @test soon(() -> front_activity(front).active == 0)
+    finally
+        behind.stop()
+        close(front)
+    end
+    end
+end
+
 @testitem "a service front gives writer and reader processes one address: routing, streams, read bounds, failures, live switch and drain" setup=[HTMXOTestImports, HTMXOTestPorts] tags=[:integration, :server] begin
     import JSON
 

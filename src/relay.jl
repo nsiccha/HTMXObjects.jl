@@ -54,22 +54,41 @@ function _relay_headers(stream, req; websocket::Bool=false, defaults::Bool=true,
     headers
 end
 
+# The end-to-end headers of `response`. `Upgrade` is about one connection too, but a
+# 426 has to name the protocol to ask again with (RFC 9110, 15.5.22), and `Connection`
+# to list that header (7.8), whatever the other server's `Connection` said.
+function _relay_response_headers(response)
+    drop = union(_RELAY_RESPONSE_HOP_HEADERS, _relay_listed(response))
+    asks = response.status == 426 && HTTP.hasheader(response, "Upgrade")
+    asks && delete!(drop, "upgrade")
+    headers = Pair{String,String}[String(k) => String(v) for (k, v) in response.headers if !(lowercase(k) in drop)]
+    asks && push!(headers, "Connection" => "Upgrade")
+    headers
+end
+
 # The status and end-to-end headers of `response`, on the client's stream.
 function _relay_head!(stream, response)
     HTTP.setstatus(stream, response.status)
-    drop = union(_RELAY_RESPONSE_HOP_HEADERS, _relay_listed(response))
-    for (k, v) in response.headers
-        lowercase(k) in drop || push!(stream.response.headers, String(k) => String(v))
-    end
+    append!(stream.response.headers, _relay_response_headers(response))
     nothing
 end
 
 # Send one request on. `on_head(response)` runs when the status and headers are
 # there, before the body goes to `sink`. Nothing is retried, followed, decoded
-# or remembered on the way: that is for the two ends.
+# or remembered on the way: that is for the two ends. HTTP.jl gives a 101 back like an
+# answer. Nothing here asked for another protocol and nothing would speak it, so the
+# client must not be told that its connection has changed to one. By then HTTP.jl has
+# put the connection behind back among the idle ones, where the next request would take it.
 _relay_send(on_head, method, url, headers, body; client, context, sink, connect_timeout) =
     HTTP.request(method, url, headers, body; client, context, response_stream=sink,
-        trace=event -> event isa HTTP.ResponseHeadEvent ? on_head(event.response) : nothing,
+        trace=function (event)
+            event isa HTTP.ResponseHeadEvent || return nothing
+            if event.response.status == 101
+                HTTP.close_idle_connections!(client)
+                throw(HTTP.ProtocolError("the server switched protocols unasked"))
+            end
+            on_head(event.response)
+        end,
         status_exception=false, retry=false, redirect=false, decompress=false,
         cookies=false, connect_timeout)
 
@@ -232,7 +251,8 @@ _relay_client() = lock(_RELAY_CLIENT_LOCK) do
 end
 
 _relay_failed(err, sent::Bool) = text_response(502,
-    sent ? "The server behind this address ended the connection before it answered. The request may have taken effect.\n" :
+    err isa HTTP.ProtocolError ? "The server behind this address gave an answer that cannot be passed on. The request may have taken effect.\n" :
+        sent ? "The server behind this address ended the connection before it answered. The request may have taken effect.\n" :
         "The server behind this address could not be reached. The request was not sent.\n";
     headers="Cache-Control" => "no-store")
 
@@ -259,7 +279,8 @@ streams and large downloads flow. Only an answer that is neither sent in chunks 
 says its length, but ends with its connection, is passed on in pieces of 64 KB. A
 WebSocket upgrade is relayed frame by frame,
 with its subprotocol and close code; when the other server refuses it, the client
-gets that refusal. When an HTTP/1 client leaves, the connection to the other
+gets that refusal. A 426 keeps its `Upgrade` header, which names the protocol to ask
+for. When an HTTP/1 client leaves, the connection to the other
 server closes too, also while that server is silent. On Windows, and for a client
 connected by TLS, it closes only once that server sends something more.
 
@@ -271,7 +292,8 @@ connected by TLS, it closes only once that server sends something more.
   returns `nothing`, or a function of the body's bytes: the body is then read whole,
   and what the function returns is sent instead. The bytes are compressed when
   the answer is; `headers=["Accept-Encoding" => "identity"]` asks for plain ones.
-- `on_failure(err, sent)` returns the answer when the other server gave none. `sent` is
+- `on_failure(err, sent)` returns the answer when the other server gave none that can be
+  passed on; a 101 to a request that asked for no upgrade is such a case. `sent` is
   `false` when it certainly got nothing, so the request can be sent again. By
   default the answer is a 502 that says which.
 
@@ -371,7 +393,6 @@ function relay_request(req::HTTP.Request, origin::AbstractString; target::Abstra
         session == 0 || _stream_session_close!(_stream_owner(req), session)
     end
     whole === nothing && return HTTP.Response(status)   # written: HTTP.jl ignores this one
-    drop = union(_RELAY_RESPONSE_HOP_HEADERS, _relay_listed(head_response), ("content-length",))
-    kept = Pair{String,String}[String(k) => String(v) for (k, v) in head_response.headers if !(lowercase(k) in drop)]
+    kept = filter!(h -> lowercase(first(h)) != "content-length", _relay_response_headers(head_response))
     HTTP.Response(status, kept, whole(take!(sink.io)))
 end
