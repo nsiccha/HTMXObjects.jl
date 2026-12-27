@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.353
+
+- `htmxoReveal(target, { within })` looks for the target in one element only: an
+  element or a selector, such as `'#issues'` for the table of that id. A key another
+  table has too, or has instead, no longer opens that table's row. It returns `null`
+  when `within` does not hold the target or names no element. A key names a row of
+  the tables in `within` themselves, not of a table inside one of their details, and
+  finds a row in a `data-htmxo-instance` place too.
+- `htmxoReveal` reaches a row in a group whose rows load on demand
+  (`group_rows_url`), as a `#<key>` link does; it returned `null`. For such a row it
+  returns a promise: the groups load, and it resolves with the opened row, or with
+  `null` when a load fails. Every other call returns the element or `null` at once, as
+  before, so `await htmxoReveal(…)` covers both. A reader who scrolls, clicks or types
+  while the rows load is not scrolled away.
+- A `#<key>` link, and `htmxoReveal`, reach a row whose on-demand group is inside
+  another on-demand group. Only the outer group loaded, and the row never appeared.
+- `htmxoReveal` opens a row's own detail when another table's row has the same id. It
+  left the detail closed.
+
 ## 0.1.352
 
 - `SemanticCode(language, text; first_line=41, mark=42:43)` numbers the lines of a
