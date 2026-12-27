@@ -108,7 +108,10 @@ using TestItemRunner
     end
 
     @htmx struct MountProbe
+        @param suffix::String = "base"
         @include mounts = RetainedApi()
+        @include stable(key::String) = RetentionMount(; arg=key)
+        @include varying(key::String) = RetentionMount(; arg=key * "-" * suffix)
     end
 
     function mount_providers()
@@ -343,6 +346,31 @@ end
             @test retention_runs(Symbol(:mount_, "/p/A/mounts/openapi")) == 1
         end
     end
+    reset_retention!()
+end
+
+@testitem "indexed external mounts share matching work and keep each request's arguments" setup=[ProviderRetentionFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects
+
+    reset_retention!()
+    root = MountProbe()
+    provider = RootProvider((_, _) -> root; scope=:job, key=_ -> :mounts)
+    route!(root; root_provider=provider)
+
+    # Only the child has been constructed. The first request starts its work.
+    @test root.stable("a").arg == "a"
+    for prefix in ("/one", "/two")
+        @test contains(prefixed_get("/stable/a", prefix), "arg=a prefix=$prefix/stable/a")
+    end
+    @test retention_runs(:mount_a) == 1
+
+    # The same index can produce different constructor arguments on each request.
+    for suffix in ("x", "y")
+        @test contains(prefixed_get("/varying/a?suffix=$suffix", "/one"),
+                       "arg=a-$suffix prefix=/one/varying/a")
+    end
+    @test retention_runs(Symbol("mount_a-x")) == 1
+    @test retention_runs(Symbol("mount_a-y")) == 1
     reset_retention!()
 end
 

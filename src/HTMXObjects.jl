@@ -12565,9 +12565,9 @@ RootProvider(
 
 HTMXObjects supplies the locked store, caches one root per `(RootT,
 context.key)`, and returns a same-type DynamicObjects remount for every request.
-Request-derived properties and their transitive dependents—including mounted
-children—refresh, while unrelated settled, in-flight, mmap, and indexed cache
-identity remains shared. A property counts as request-derived when its body
+The root's request-derived properties and their transitive dependents refresh.
+Its unrelated settled, in-flight, mmap, and indexed caches stay shared.
+A property counts as request-derived when its body
 reads request context directly, through the properties it calls, or through a
 `__self__` it passes to a function defined outside the struct; such opaque
 `__self__` work that reads no request context is shared (DynamicObjects
@@ -12575,9 +12575,17 @@ reads request context directly, through the properties it calls, or through a
 reads nothing, snag `remount-opaque-s-2938c22c`). Inline nested children share
 it too, including an indexed `@struct child(k)` first realized during a request
 (DynamicObjects `822765e`; earlier DynamicObjects pins rebuild such a child per
-request, snag `remount-drops-ne-af0c7132`). Keep long-running work that requests
-poll on an indexed property whose body reads no request context. The default
-`RootProvider()` keeps the historic fresh root-per-request behavior. `retention`
+request, snag `remount-drops-ne-af0c7132`). Polls share long-running work on an
+indexed root property when its body reads no request context.
+
+For an external `@include`, each request supplies its own constructor arguments.
+The managed store builds non-indexed children on the retained root up front.
+Indexed mounts such as `@include item(k) = Item(k)` are lazy. With DynamicObjects
+0.5.89, requests share a child's context-independent work only if the retained
+parent has already built a child with matching arguments for that key. If a
+request reads a new key first, each request gets a separate cache for it.
+
+The default `RootProvider()` builds a fresh root per request. `retention`
 is rejected for `scope=:request` because request scope already has exactly one
 request per root.
 
