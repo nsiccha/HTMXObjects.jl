@@ -178,6 +178,30 @@ batch = String(dispatch(:POST, "/search-table/search_texts";
 println(batch)
 ```
 
+## Source code with line numbers
+
+`SemanticCode(language, text)` shows source code, highlighted on every `htmx()`
+page. `first_line` numbers its lines from the place in the file, and `mark` marks
+a line or a range of them, counted the same way:
+
+```@example views
+snippet = SemanticCode(:julia, "x = 1\ny = 2\nz = x + y";
+    anchor="sum", first_line=41, mark=42:43)
+page = repr("text/html", snippet)
+words = first(split(repr("text/plain", snippet), "\n\n"))
+@assert occursin("id=\"sum-L42\"", page) # hide
+@assert words == "Lines 41–43, marked 42–43:" # hide
+println(words)
+```
+
+A page shows the numbers beside the code. They are not part of its text, so they
+hold when the code is highlighted or swapped in, and a copied selection leaves
+them out. Markdown and plain text say the lines in words before the code, in the
+language of `texts` (`semantic_texts(:de)`). `#sum-L42` links to the first marked
+line; without an `anchor`, a script finds it with `[data-htmxo-mark]`.
+
+Pass `nothing` as the language for text in no language.
+
 ## Representations
 
 ```@example views

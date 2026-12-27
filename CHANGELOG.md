@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.352
+
+- `SemanticCode(language, text; first_line=41, mark=42:43)` numbers the lines of a
+  source text from `first_line` and marks a line or an inclusive range, both counted
+  as in the source. Either keyword numbers the block; `first_line` is then 1 unless
+  given. The numbers and marks stand beside the `<code>`, so they hold when PrismJS
+  highlights the code late or after a swap, and a copied selection leaves the numbers
+  out. The first marked line is `[data-htmxo-mark]` for a script and, in a block with
+  an `anchor`, has the address `#<anchor>-L<line>`. Markdown, plain text and HXML say
+  `Lines 41–43, marked 42–43:` before the unnumbered code; `texts=semantic_texts(:de)`
+  says it in German. A `first_line` below 1, an empty range and a mark outside the
+  lines shown throw an `ArgumentError`. It replaces a line-number plugin for PrismJS.
+- `semantic_texts` has three more texts for that: `line`, `lines` and `marked`.
+  Code that calls the `SemanticTexts` constructor itself passes them too.
+- `SemanticCode(nothing, text)` is text in no language: no class, no highlighting and a
+  bare Markdown fence. `SemanticCode("", text)` means the same. It wrote the class
+  `language-`, for which the page loaded PrismJS to no effect.
+- `--htmxo-code-mark` and `--htmxo-code-mark-edge` set the background of a marked line
+  and the bar at its side.
+
 ## 0.1.351
 
 - `relay_request` and `ServiceFront` keep the `Upgrade` header of a 426 answer, which

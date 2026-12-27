@@ -7,7 +7,7 @@
  * forcing a heavy `prism-tomorrow`-style dark frame everywhere.
  * Every color meets WCAG AA (4.5:1) on Pico's code background in its
  * theme (light rgb(243, 244.5, 246.75), dark rgb(26, 30.5, 40.25)), as
- * Pico's plain code color does.
+ * Pico's plain code color does, and on the background of a marked line.
  * The `htmx()` shell carries this file as `syntax_styles()`. */
 
 :root {
@@ -20,6 +20,8 @@
     --htmxo-syntax-class:       #9e5e00;
     --htmxo-syntax-operator:    currentColor;
     --htmxo-syntax-tag:         #c43d3d;
+    --htmxo-code-mark:          #fff8c5;
+    --htmxo-code-mark-edge:     #b26a00;
 }
 
 html.dark, [data-theme="dark"] {
@@ -30,6 +32,8 @@ html.dark, [data-theme="dark"] {
     --htmxo-syntax-number:   #d19a66;
     --htmxo-syntax-class:    #e5c07b;
     --htmxo-syntax-tag:      #e06c75;
+    --htmxo-code-mark:       #2d2812;
+    --htmxo-code-mark-edge:  #d19a66;
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
@@ -40,6 +44,8 @@ html.dark, [data-theme="dark"] {
         --htmxo-syntax-number:   #d19a66;
         --htmxo-syntax-class:    #e5c07b;
         --htmxo-syntax-tag:      #e06c75;
+        --htmxo-code-mark:       #2d2812;
+        --htmxo-code-mark-edge:  #d19a66;
     }
 }
 
@@ -77,3 +83,72 @@ code[class*="language-"], pre[class*="language-"] { color: inherit; }
 }
 .token.bold     { font-weight: bold; }
 .token.italic   { font-style: italic; }
+
+/* The line numbers and marks of a numbered `SemanticCode`: a gutter beside
+ * the code. The block sets one font and one line height, and the gutter and
+ * the code inherit both, so a number is as high as its line whatever glyphs
+ * the line holds. That is why these rules are `!important`: Pico and VitePress
+ * give `pre` and `code` a font, a line height and a padding of their own, some
+ * only once a highlighter has put its class on the `pre`. */
+.htmxo-code-lines {
+    position: relative;
+    isolation: isolate;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    margin-bottom: var(--pico-spacing, 1rem);
+    padding-block: var(--pico-spacing, 1rem);
+    border-radius: var(--pico-border-radius, 0.25rem);
+    background: var(--pico-code-background-color, var(--vp-code-block-bg, transparent));
+    color: var(--pico-code-color, inherit);
+    font-family: var(--pico-font-family-monospace, var(--vp-font-family-mono, ui-monospace, monospace));
+    font-size: 0.875em;
+    line-height: 1.5;
+}
+.htmxo-code-lines > pre, .htmxo-code-lines > pre > code {
+    display: block !important;
+    box-sizing: border-box !important;
+    width: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: none !important;
+    font-family: inherit !important;
+    font-size: inherit !important;
+    line-height: inherit !important;
+    white-space: pre !important;
+}
+.htmxo-code-lines > pre { overflow-x: auto; }
+/* As wide as its longest line, so the space at the end scrolls into view. */
+.htmxo-code-lines > pre > code {
+    width: max-content !important;
+    min-width: 100%;
+    padding-inline: 0.5em 1em !important;
+}
+.htmxo-code-gutter {
+    padding-inline: 1.25em 0.75em;
+    text-align: end;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.htmxo-code-gutter > span {
+    display: block;
+    color: var(--htmxo-syntax-comment);
+    scroll-margin-top: calc(var(--htmxo-sticky-top, 0px) + 3em);
+}
+/* Generated content: neither copied nor part of the block's text. */
+.htmxo-code-gutter > span::after { content: attr(data-htmxo-line); }
+/* The band of a marked line starts at its number's row (no `top`) and spans
+ * the block, behind the text. The bar at its side stays in print and in
+ * forced colors, where backgrounds go. */
+.htmxo-code-gutter > [data-htmxo-mark]::before {
+    content: "";
+    display: block;
+    position: absolute;
+    z-index: -1;
+    inset-inline: 0;
+    height: 1lh;
+    box-sizing: border-box;
+    border-inline-start: 3px solid var(--htmxo-code-mark-edge);
+    background: var(--htmxo-code-mark);
+}
+.htmxo-code-gutter > [data-htmxo-mark] { font-weight: 600; }
