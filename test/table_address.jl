@@ -31,7 +31,7 @@
     @test contains(html(sortable_table_js()), "function htmxoSearchToAddress(")
     @test contains(html(master_detail_js()), "function htmxoMdRowOf(")
     @test contains(html(master_detail_js()), "htmxoMdAddress(row, show);")
-    @test contains(html(url_anchor_script()), "htmxoMdRowOf(id)")
+    @test contains(html(url_anchor_script()), "htmxoMdRowOf(id, root)")
 end
 
 @testmodule AddressPages begin
@@ -407,6 +407,139 @@ end
                     end
                     @test length(lines) == 2
                 end
+            end
+        finally
+            close(server)
+        end
+    end
+end
+
+# Groups whose rows load on demand, one inside another: the row is reached once
+# every group around it has loaded, by a link and by `htmxoReveal`, which can
+# also name the table (snag `htmxoreveal-cann-7bdf6a41`).
+@testitem "a link and htmxoReveal load the groups around a row, one inside another browser" setup=[AddressPages, ChromeDump] tags=[:unit, :browser] begin
+    using HTMXObjects, HTTP, Sockets
+    import HTMXObjects: h
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        items = [(; id="n1", stage="Todo", kind="Invoice"), (; id="n2", stage="Todo", kind="Receipt"),
+                 (; id="n3", stage="Done", kind="Invoice"), (; id="n4", stage="Done", kind="Receipt"),
+                 (; id="n5", stage="Held", kind="Invoice"), (; id="n6", stage="Late", kind="Invoice")]
+        table(id, route, items, group_by; kw...) = master_detail_table(["Document"], items; key=x -> x.id,
+            master=x -> (h.td(x.id),), detail=x -> h.p("$id $(x.id)"),
+            groupings=["Stage" => x -> x.stage, "Kind" => x -> x.kind], group_by,
+            group_rows_url=(k, ms) -> "/$route?key=$(HTTP.escapeuri(k))", id, kw...)
+        # `other` comes first on the page and holds `n3` too.
+        other(; kw...) = table("other", "other", [(; id="n3", stage="Done", kind="Invoice"),
+            (; id="o1", stage="Todo", kind="Invoice")], ["Stage"]; kw...)
+        nest(; kw...) = table("nest", "nest", items, ["Stage", "Kind"]; kw...)
+        driver = h.script(Raw(raw"""
+        window.addEventListener('load', async () => {
+            const checks = [];
+            const check = (name, ok) => checks.push(name + ':' + Boolean(ok));
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const wait = async cond => { for (let n = 0; n < 200 && !cond(); n++) await sleep(20); return cond(); };
+            const leaf = (key, table) => document.querySelector('#' + (table || 'nest') + ' tr[data-htmxo-leaf="' + key + '"]');
+            const shown = row => row && !row.hidden && row.getBoundingClientRect().height > 0;
+            const open = row => shown(row) && !row.nextElementSibling.hidden;
+            const landed = row => {
+                const head = row.closest('table').tHead.getBoundingClientRect();
+                return scrollY > 0 && Math.abs(row.getBoundingClientRect().top - head.bottom) < 3;
+            };
+            const group = path => document.getElementById('row-nest--group--' + path);
+            const unloaded = path => group(path) && 'htmxoLazyRows' in group(path).dataset && !group(path).hasAttribute('aria-busy');
+            const untouched = () => !document.querySelector('#other tr[data-htmxo-leaf]');
+            try {
+                if (location.hash === '#n4') {
+                    check('row-open', await wait(() => open(leaf('n4'))));
+                    await sleep(300);
+                    check('landed ' + Math.round(leaf('n4').getBoundingClientRect().top), landed(leaf('n4')));
+                    check('only-its-groups', unloaded('Todo') && unloaded('Done--Invoice'));
+                } else if (location.hash === '#n6') {
+                    check('outer-loads', await wait(() => group('Late--Invoice')));
+                    await sleep(500);
+                    check('inner-stays-unloaded', unloaded('Late--Invoice') && !leaf('n6'));
+                } else {
+                    const nest = { within: '#nest' };
+                    check('nowhere', htmxoReveal('nowhere', nest) === null);
+                    check('other-table-only', htmxoReveal('o1', nest) === null && untouched());
+                    // Two groups load on the way to the row of the table named.
+                    const waiting = htmxoReveal('n3', { within: '#nest', address: true });
+                    check('promise', waiting instanceof Promise && !leaf('n3'));
+                    const row = await waiting;
+                    check('row', row && row === leaf('n3') && open(row));
+                    check('landed ' + Math.round(row.getBoundingClientRect().top), landed(row));
+                    check('address ' + location.hash, location.hash === '#n3');
+                    check('only-its-groups', unloaded('Todo') && unloaded('Done--Receipt') && untouched());
+                    // On the page now, so it is returned at once.
+                    check('at-once', htmxoReveal('n3', nest) === row);
+                    // Without `within`, a row on the page comes before one to load.
+                    check('whole-page', htmxoReveal('n3', { open: false }) === row && untouched());
+                    // A failed load, of the outer and of the inner group.
+                    check('outer-fails', await htmxoReveal('n5', nest) === null && unloaded('Held'));
+                    check('inner-fails', await htmxoReveal('n6', nest) === null && unloaded('Late--Invoice'));
+                    // The reader scrolls while the rows load.
+                    scrollTo(0, 0);
+                    const read = htmxoReveal('n4', { within: '#nest', open: false });
+                    window.dispatchEvent(new WheelEvent('wheel'));
+                    const quiet = await read;
+                    check('reader-keeps-place', quiet === leaf('n4') && shown(quiet) && !open(quiet) && scrollY === 0);
+                    // A later call takes the address and the scroll.
+                    history.replaceState(null, '', location.pathname + location.search);
+                    const early = htmxoReveal('n1', { within: '#nest', address: true });
+                    htmxoReveal('n4', { within: '#nest', address: true });
+                    check('early-opens', open(await early));
+                    check('later-wins ' + location.hash, location.hash === '#n4' && !landed(leaf('n1')));
+                    // An address that changed meanwhile stays.
+                    const slow = htmxoReveal('n2', { within: '#nest', address: true, scroll: false });
+                    history.replaceState(null, '', '#elsewhere');
+                    check('address-stays', open(await slow) && location.hash === '#elsewhere');
+                    // The other table, whose group has not loaded.
+                    check('other-table', open(await htmxoReveal('n3', { within: '#other' })) && open(leaf('n3', 'other')));
+                }
+            } catch (e) { check('threw ' + e, false); }
+            const result = document.createElement('pre'); result.id = 'checks';
+            result.textContent = checks.join('\n');
+            document.body.appendChild(result);
+        });
+        """))
+        page = repr("text/html", htmx(h.main(h.div(style="height: 1500px"), other(), nest(), h.div(style="height: 3000px"), driver);
+            assets=:vendor, hyperscript_version=nothing, feedback=false, compose=false, overlay=false))
+        vendorfiles()
+        failed = Channel{String}(100)
+        socket = listen(Sockets.localhost, 0)
+        port = Int(getsockname(socket)[2]); close(socket)
+        server = HTTP.serve!("127.0.0.1", port; verbose=false) do req
+            uri = HTTP.URI(req.target)
+            html(x) = HTTP.Response(200, ["Content-Type" => "text/html"], x)
+            uri.path == "/" && return html(page)
+            if uri.path in ("/nest", "/other")
+                key = HTTP.queryparams(uri)["key"]
+                if contains(key, "Held") || contains(key, "Late") && contains(key, "Invoice")
+                    put!(failed, key)
+                    return HTTP.Response(500)
+                end
+                return html(repr("text/html", (uri.path == "/nest" ? nest : other)(; group_rows=key)))
+            end
+            startswith(uri.path, "/vendor/") && return dispatch(:GET, req.target; headers=collect(req.headers))
+            HTTP.Response(404)
+        end
+        try
+            # A group whose load fails is asked for once.
+            for (url, n, fails) in [("/#n4", 3, 0), ("/#n6", 2, 1), ("/?script", 16, 2)]
+                dom = mktempdir() do profile
+                    dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=8000 --dump-dom --user-data-dir=$profile http://127.0.0.1:$port$url`)
+                end
+                lines = checks_of(dom)
+                @test !isnothing(lines)
+                if !isnothing(lines)
+                    @test filter(!endswith(":true"), lines) == []
+                    @test length(lines) == n
+                end
+                @test Base.n_avail(failed) == fails
+                while isready(failed); take!(failed); end
             end
         finally
             close(server)

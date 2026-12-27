@@ -378,3 +378,81 @@ end
         end
     end
 end
+
+@testitem "htmxoReveal looks for a key in one element with within" setup=[HTMXOTestImports, ChromeDump] tags=[:browser] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "0") != "1"
+        @test_skip false
+    else
+        chrome = something(Sys.which("google-chrome"), Sys.which("chromium"))
+        text(name) = x -> h.p("$name $x"; class="text")
+        flat(id, keys; detail=text(id)) = master_detail_table(["Name"], keys; key=identity,
+            master=x -> (h.td(x),), detail, id)
+        # `one` is a leaf here and a flat row in `right`; `deep` is only in a
+        # table inside a detail of `outer`; the twins share their row's id.
+        left = master_detail_table(["Issue"], ["one", "two"]; key=identity, master=x -> (h.td(x),),
+            detail=text("left"), groupings=["All" => _ -> "All"], group_by="All", id="left")
+        outer = flat("outer", ["o1", "o2"]; detail=x -> h.div(
+            x == "o1" ? flat("inner", ["deep"]) : h.p("Note"; id="note")))
+        probe = h.script(Raw(raw"""
+        window.addEventListener('load', () => setTimeout(() => {
+            const found = [], check = (name, ok) => found.push(name + ':' + ok);
+            const at = id => document.getElementById(id);
+            const seen = el => !!el && el.getClientRects().length > 0;
+            // The row is in that table and shows its own detail.
+            const opened = (row, table) => !!row && row.localName === 'tr' && row.parentElement === at(table) &&
+                seen(row) && seen(row.nextElementSibling.querySelector('.text'));
+            const closed = table => Array.from(at(table).querySelectorAll('.text')).every(el => !seen(el));
+            // Only another table has the key.
+            check('elsewhere', htmxoReveal('three', { within: '#left' }) === null && closed('right') && scrollY === 0);
+            check('row-prefix-elsewhere', htmxoReveal('row-three', { within: '#left' }) === null && closed('right'));
+            // Both have it, in either order on the page.
+            check('second-table', opened(htmxoReveal('one', { within: '#right', scroll: false }), 'right') && closed('left'));
+            check('first-table', opened(htmxoReveal('one', { within: at('left'), scroll: false }), 'left'));
+            check('whole-page', htmxoReveal('three', { within: undefined, scroll: false }) === at('row-three'));
+            // Rows with the same id open their own detail.
+            check('same-id', opened(htmxoReveal('s', { within: '#twin-b', scroll: false }), 'twin-b') && closed('twin-a'));
+            // A key its row's id holds in another form.
+            check('safe-key', opened(htmxoReveal('Köln 1', { within: '#right', scroll: false }), 'right'));
+            // An element's id, and the element `within` names itself.
+            check('id-inside', htmxoReveal('note', { within: '#outer', scroll: false }) === at('note') && seen(at('note')));
+            check('id-outside', htmxoReveal('note', { within: '#left' }) === null);
+            check('itself', htmxoReveal('outer', { within: '#outer', scroll: false }) === at('outer'));
+            // A table inside a detail is looked in when it is named.
+            check('inner-not-searched', htmxoReveal('deep', { within: '#outer' }) === null && closed('inner'));
+            check('inner-named', opened(htmxoReveal('deep', { within: '#inner', scroll: false }), 'inner'));
+            check('inner-by-its-detail', htmxoReveal('deep', { within: at('inner').closest('tr'), scroll: false }) === at('row-deep'));
+            // An element is taken only from inside `within`.
+            check('element-inside', htmxoReveal(at('row-o2'), { within: '#outer', scroll: false }) === at('row-o2'));
+            check('element-outside', htmxoReveal(at('row-o2'), { within: '#left' }) === null);
+            // Nothing to look in is nothing found, not the whole page.
+            check('no-such-within', htmxoReveal('one', { within: '#nowhere' }) === null && htmxoReveal('one', { within: null }) === null);
+            // A place renames the ids of what is swapped into it.
+            const place = at('place');
+            place.innerHTML = htmxoInstanceScope.rewrite(place, at('fragment').innerHTML);
+            check('place-renames', !at('row-p1') && !!at('row-p1--karte'));
+            check('place', htmxoReveal('p1', { within: '#place', scroll: false }) === at('row-p1--karte') &&
+                seen(at('detail-p1--karte')));
+            check('around-place', htmxoReveal('p2', { within: 'main', scroll: false }) === at('row-p2--karte'));
+            check('no-scroll', scrollY === 0);
+            check('scrolls', htmxoReveal('two', { within: '#left' }) !== null && scrollY > 0);
+            const result = document.createElement('output');
+            result.id = 'checks';
+            result.textContent = found.join(',');
+            document.body.appendChild(result);
+        }, 100));
+        """))
+        page = htmx(h.main(h.div(style="height: 2000px"), left, flat("right", ["one", "three", "Köln 1"]), outer,
+            flat("twin-a", ["s"]), flat("twin-b", ["s"]), h.template(; id="fragment")(flat("placed", ["p1", "p2"])),
+            h.div(; id="place", data_htmxo_instance="karte"), h.div(style="height: 2000px"), probe); assets="vendor")
+        mktempdir() do dir
+            copy_vendorfiles(joinpath(dir, "vendor"))
+            file = joinpath(dir, "page.html")
+            write(file, repr("text/html", static_transform(page, StaticExport())))
+            dom = dump_dom(`$chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --virtual-time-budget=4000 --dump-dom --user-data-dir=$(joinpath(dir, "profile")) file://$file`)
+            result = match(r"<output id=\"checks\">([^<]*)</output>", dom)
+            @test !isnothing(result)
+            isnothing(result) || @test filter(!endswith(":true"), split(result[1], ',')) == []
+            isnothing(result) || @test length(split(result[1], ',')) == 21
+        end
+    end
+end

@@ -15879,12 +15879,12 @@ export. The target must be present on the page or arrive in a swap.
 A link to a table row by its item's `key`, `#<key>` or `#row-<key>`, reaches
 the row when no element has that id: in whatever grouping the table shows
 (a grouped leaf's own id carries its group path, which changes when the reader
-regroups or the item moves to another group), with its groups opened (a group
-whose rows load on demand loads them) and its detail opened if it has one, and
-the row scrolls in just below the table's sticky line and header. A reader who
-opens a row's detail writes that link into the address (see
-[`master_detail_table`](@ref), *Row links*), so the address bar is the row's
-link. A row the address's search hides stays hidden.
+regroups or the item moves to another group), with its groups opened (groups
+whose rows load on demand load them, one inside another in turn) and its detail
+opened if it has one, and the row scrolls in just below the table's sticky line
+and header. A reader who opens a row's detail writes that link into the address
+(see [`master_detail_table`](@ref), *Row links*), so the address bar is the
+row's link. A row the address's search hides stays hidden.
 
 An element in a hidden panel of a [`tabset`](@ref), such as a glossary entry on
 another tab, opens that tab, and the tab of every tabset around it, as a click
@@ -15898,14 +15898,27 @@ show. htmx restores an entry whose content the page no longer shows, as before.
 
 A script reaches an element the same way with `htmxoReveal`:
 
-    htmxoReveal(target, { open: true, scroll: true, address: false })
+    htmxoReveal(target, { open: true, scroll: true, address: false, within: '#issues' })
 
 `target` is an element, or a text naming one as the address's `#id` does: an id,
 or a table row by its item's key. The call opens the tabs, groups and details
 that hide it and, unless `open` is `false`, the detail of a table row it names;
 what is open stays open. It scrolls to the element unless `scroll` is `false`.
 With `address: true` a table row's own link goes into the page address, as when
-a reader opens the row. It returns the element, or `null` when the page has none.
+a reader opens the row.
+
+`within`, an element or a selector, looks for the target in that element only,
+so a key another table has too, or has instead, names the row of the table
+meant. A key then names a row of the tables in `within` themselves; for a table
+inside one of their details, name that table. It also finds a row of a table in
+a `data-htmxo-instance` place ([`instance_scope_script`](@ref)) by its item's key.
+
+The call returns the element, or `null` when the page, or `within`, has none.
+When the row is in a group whose rows load on demand, it returns a promise
+instead: the groups load, and it resolves with the row, opened as above, or with
+`null` when a load fails (the table says so). `await htmxoReveal(…)` covers both.
+A reader who scrolls, clicks or types while the rows load is not scrolled away,
+and an address that changed meanwhile stays.
 
 It scrolls after a fresh navigation and whenever the `#id` changes on the open
 page, as a fresh navigation would: a link followed on the page (one to the
@@ -15930,12 +15943,17 @@ url_anchor_script() = h.script(Raw(raw"""
   // names something else; `reached` once the target was on the page; `first`
   // while that address is the one the page was opened at.
   var hash = '', id = '', pending = false, reached = false, queued = false, first = true;
+  // The `htmxoReveal` call that scrolls once its rows have loaded, until the
+  // reader or a later call takes over, and the one that writes the address.
+  var scroller = null, addresser = null;
   // The element with that id, else a table row named by its item's key
-  // (`#<key>`, `#row-<key>`) in whatever grouping its table shows.
-  function named(id) {
+  // (`#<key>`, `#row-<key>`) in whatever grouping its table shows; with
+  // `root`, only inside that element.
+  function named(id, root) {
     if (id === '') return null;
-    return document.getElementById(id) ||
-      (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id) : null);
+    var el = !root ? document.getElementById(id) :
+      root.id === id ? root : root.querySelector('#' + CSS.escape(id));
+    return el || (typeof htmxoMdRowOf === 'function' ? htmxoMdRowOf(id, root) : null);
   }
   function find() { return named(id); }
   // Open what holds the target: the tabs whose panels hide it
@@ -15949,16 +15967,44 @@ url_anchor_script() = h.script(Raw(raw"""
     if (!closed && typeof htmxoMdOpenRow === 'function' && htmxoMdOpenRow(target)) opened = true;
     return opened;
   }
+  // Load the groups that hold the row `id` names and load their rows on demand
+  // (`htmxoLoadRows`, which opens a group; the rows arrive without an htmx
+  // swap), outermost first, each with its tabs and groups opened. null when no
+  // group holds it, else a promise of the row: null when a load fails (the
+  // group then stays unloaded), or once `wanted` says the row no longer is.
+  function load(id, root, wanted) {
+    var group = typeof htmxoMdLazyGroupOf === 'function' && typeof htmxoLoadRows === 'function' ?
+      htmxoMdLazyGroupOf(id, root) : null;
+    if (!group) return null;
+    if (typeof htmxoTabReveal === 'function') htmxoTabReveal(group, true);
+    if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
+    return Promise.resolve(htmxoLoadRows(group)).then(function () {
+      if (wanted && !wanted()) return null;
+      return named(id, root) || ('htmxoLazyRows' in group.dataset ? null : load(id, root, wanted));
+    });
+  }
   window.htmxoReveal = function (target, options) {
-    var el = target instanceof Element ? target : named(String(target));
-    if (!el) return null;
     options = options || {};
-    open(el, true, options.open === false);
-    if (options.address && typeof htmxoMdAddress === 'function' && el.localName === 'tr') htmxoMdAddress(el, true);
-    if (options.scroll !== false) el.scrollIntoView();
-    return el;
+    var root = options.within;
+    if (typeof root === 'string') root = document.querySelector(root);
+    // A `within` the page does not have holds nothing.
+    if (root !== undefined && !(root instanceof Element)) return null;
+    var call = {}, address = location.hash;
+    if (options.scroll !== false) scroller = call;
+    if (options.address) addresser = call;
+    function show(el) {
+      if (!el) return null;
+      open(el, true, options.open === false);
+      if (addresser === call && location.hash === address && el.localName === 'tr' &&
+          typeof htmxoMdAddress === 'function') htmxoMdAddress(el, true);
+      if (scroller === call) el.scrollIntoView();
+      return el;
+    }
+    if (target instanceof Element) return show(!root || root.contains(target) ? target : null);
+    var el = named(String(target), root), loading = el ? null : load(String(target), root);
+    return loading ? loading.then(show) : show(el);
   };
-  var stop = function () { pending = false; };
+  var stop = function () { pending = false; scroller = null; };
   // The reader has taken over, or (a history entry of its own) the page shows
   // something else; a new `#id` is followed below.
   ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(function (type) {
@@ -16040,27 +16086,25 @@ url_anchor_script() = h.script(Raw(raw"""
     try { id = decodeURIComponent(id); } catch (e) {}
     pending = scroll && id !== '';
     reached = false;
+    scroller = null;
   }
   function reach() {
     var target = find();
     if (!pending) { if (target) open(target, false); return; }
     if (target) { reached = true; land(target, false); return; }
-    // A leaf of a group whose rows load on demand: open the group's groups
-    // and load its rows (`htmxoLoadRows`, which opens it; the rows arrive
-    // without an htmx swap), then land on the row as after a swap.
-    var group = typeof htmxoMdLazyGroupOf === 'function' ? htmxoMdLazyGroupOf(id) : null;
-    if (group && typeof htmxoLoadRows === 'function') {
-      if (typeof htmxoTabReveal === 'function') htmxoTabReveal(group, true);
-      if (typeof htmxoMdReveal === 'function') htmxoMdReveal(group);
-      var followed = hash;
-      Promise.resolve(htmxoLoadRows(group)).then(function () {
-        var target = find();
-        if (hash !== followed || !target || reached || !pending) return;
-        if (scrolled()) { stop(); return; }
-        reached = true;
-        land(target, true);
-      });
-    }
+    // A leaf of a group whose rows load on demand: load them, then land on
+    // the row as after a swap, unless the page left for something else.
+    var followed = hash;
+    var loading = load(id, undefined, function () {
+      if (hash !== followed || reached || !pending) return false;
+      if (scrolled()) { stop(); return false; }
+      return true;
+    });
+    if (loading) loading.then(function (target) {
+      if (!target) return;
+      reached = true;
+      land(target, true);
+    });
   }
   var nav = window.performance && performance.getEntriesByType ?
     performance.getEntriesByType('navigation')[0] : null;
@@ -34697,22 +34741,37 @@ function htmxoMdReveal(target) {
 // The master row a page address names by its item's key (`url_anchor_script`):
 // a grouped leaf's row in whatever grouping the table shows (its first copy,
 // `data-htmxo-leaf`), else the row `row-<key>` of a flat or tree table, the
-// key made safe as `_md_safe_key` makes it. `row-<key>` names it too.
-function htmxoMdRowOf(name) {
+// key made safe as `_md_safe_key` makes it. `row-<key>` names it too. With
+// `root`, a row of the tables in that element (`htmxoMdRowsIn`), where the id
+// may carry the suffix of the place it was swapped into (`instance_scope_script`).
+function htmxoMdRowOf(name, root) {
     var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
     for (var i = 0; i < keys.length; i++) {
-        var leaf = document.querySelector('tr[data-htmxo-leaf="' + CSS.escape(keys[i]) + '"]');
+        var leaf = htmxoMdRowsIn(root, 'tr[data-htmxo-leaf="' + CSS.escape(keys[i]) + '"]')[0];
         if (leaf) return leaf;
-        var row = document.getElementById('row-' + keys[i].replace(/[^A-Za-z0-9_-]/gu, '--'));
+        var id = 'row-' + keys[i].replace(/[^A-Za-z0-9_-]/gu, '--');
+        var row = !root ? document.getElementById(id) :
+            htmxoMdRowsIn(root, 'tr[id^="' + id + '"]').find(function(r) {
+                return r.id === id || (window.htmxoInstanceSuffix && r.id === id + htmxoInstanceSuffix(r));
+            });
         if (row && row.localName === 'tr') return row;
     }
     return null;
 }
+// The page's table rows that match `selector`; with `root`, those of the tables
+// in that element, without the tables inside a row (a detail) of theirs.
+function htmxoMdRowsIn(root, selector) {
+    var rows = Array.from((root || document).querySelectorAll(selector));
+    return !root ? rows : rows.filter(function(row) {
+        var holder = row.parentElement.closest('tr');
+        return holder === root || !root.contains(holder);
+    });
+}
 // The group row whose rows have not loaded yet and hold the leaf `name`
-// (`data-htmxo-lazy-leaves`), or null.
-function htmxoMdLazyGroupOf(name) {
+// (`data-htmxo-lazy-leaves`), or null; with `root`, of the tables in it.
+function htmxoMdLazyGroupOf(name, root) {
     var keys = name.indexOf('row-') === 0 ? [name, name.slice(4)] : [name];
-    var groups = document.querySelectorAll('tr[data-htmxo-lazy-leaves]');
+    var groups = htmxoMdRowsIn(root, 'tr[data-htmxo-lazy-leaves]');
     for (var i = 0; i < groups.length; i++) {
         var leaves = JSON.parse(groups[i].dataset.htmxoLazyLeaves);
         if (leaves.some(function(l) { return keys.indexOf(String(l[0])) >= 0; })) return groups[i];
@@ -34723,12 +34782,13 @@ function htmxoMdLazyGroupOf(name) {
 // loads. True when it opened. A row a search hides stays hidden.
 function htmxoMdOpenRow(row) {
     if (!row || row.localName !== 'tr' || row.id.indexOf('row-') !== 0 || row.hidden) return false;
-    var key = row.id.slice(4), d = document.getElementById('detail-' + key);
-    if (!d || d.previousElementSibling !== row) return false;
+    // Its own detail, also where another table's row has the same key.
+    var key = row.id.slice(4), d = row.nextElementSibling;
+    if (!d || d.id !== 'detail-' + key) return false;
     var open = row.dataset.htmxoParent === undefined ? !d.hidden : row.dataset.htmxoDetailOpen === 'true';
     if (open) return false;
     htmxoMdShow(row, d, true);
-    var s = document.getElementById('detail-slot-' + key);
+    var s = d.querySelector('#' + CSS.escape('detail-slot-' + key));
     if (s) htmxoLoadSlot(s);
     return true;
 }
@@ -35644,11 +35704,12 @@ item's `key`; `#row-<key>` while another element of the page has the id
 `<key>`), and closing the row the address names removes it, replacing the
 history entry. Opening the page at `#<key>` or `#row-<key>`, a shared link or a
 reload, or following a link to it on the page opens that row in whatever
-grouping shows (its groups open, a lazy group loads its rows) with its detail,
+grouping shows (its groups open, lazy groups load their rows) with its detail,
 and a fresh navigation or a followed link scrolls the row in just below the
 sticky line and header ([`url_anchor_script`](@ref), carried by [`htmx`](@ref)
 pages). It needs no app id and works in a static export. An
-element whose own id is the key wins.
+element whose own id is the key wins. A script opens a row the same way, in one
+table when it names it: `htmxoReveal(key, { within: '#<table id>' })`.
 
 For **lazy** detail loading (fetch each row's detail on first expand rather
 than rendering every collapsed detail up front), pass `detail_url` — the
