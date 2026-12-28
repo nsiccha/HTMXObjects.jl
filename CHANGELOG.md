@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.356
+
+- On a retained root, requests for `@include item(k) = Item(k)` now share
+  the child's context-independent work from the first read of each key,
+  even while the work is in flight. This requires a direct constructor with
+  context-independent inputs. Each view keeps its own parent, request and
+  mount prefix.
+  Requires DynamicObjects 0.5.90 or later (`7c61da6`).
+
 ## 0.1.355
 
 - `set_inputs(…)` in a mutation's answer sets the inputs of the app the answer lands in.
