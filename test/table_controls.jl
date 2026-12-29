@@ -343,11 +343,17 @@ end
                     css(control).fontSize === css(th).fontSize);
                 out.noPadding = String(css(control).paddingLeft === '0px' && css(control).paddingTop === '0px');
                 out.noBorder = String(css(control).borderTopWidth === '0px');
+                // Plain-text copy uses the rendered selection, unlike textContent
+                // which includes even the menu and Pico's unselectable buttons.
+                const selection = getSelection();
+                selection.selectAllChildren(th.closest('table'));
+                out.copy = String(selection.toString().trimEnd() === 'Name\tScore\na\t1');
                 out.done = '1';
             });
             """))
         content = h.main(; class="container")(
-            sortable_table(["Name", "Score"], [h.tr(h.td("a"), h.td("1"))]),
+            sortable_table(["Name", ColumnSpec("Score"; help="Points", sort_keys=["Total", "Rank"])],
+                [h.tr(h.td("a"), h.td("1"; sort_values(1, 2)...))]; default_sort=(col="Score", key="Rank")),
             h.button("Plain"; type="button", id="plain"), driver)
         render(; pico) = mktempdir() do directory
             copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
@@ -366,7 +372,7 @@ end
         dom = render(; pico=true)
         @test contains(dom, "data-done=\"1\"")
         for marker in ("pico-styles-buttons", "transparent", "heading-color", "heading-font",
-                       "no-padding", "no-border")
+                       "no-padding", "no-border", "copy")
             @test contains(dom, "data-$marker=\"true\"")
         end
         # The control fails on the same page without Pico, so the markers above
@@ -374,6 +380,7 @@ end
         bare = render(; pico=false)
         @test contains(bare, "data-done=\"1\"")
         @test contains(bare, "data-pico-styles-buttons=\"false\"")
+        @test contains(bare, "data-copy=\"true\"")
     end
 end
 
