@@ -94,7 +94,7 @@ end
     @test contains(html, "button[data-htmxo-disclosure]")
     # The control stays on its label's line; the browser item "row controls
     # stay on their label's line in a narrow first column" measures it.
-    @test contains(html, ":is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }")
+    @test occursin(r":is\(td, th\):has\(> \[data-htmxo-row-label\]\) \{\s+text-wrap-mode: nowrap;", html)
     # Markdown keeps the cell content and drops the control.
     md = to_markdown_string(table())
     @test contains(md, "0001") && contains(md, "0002")

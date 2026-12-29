@@ -9,7 +9,25 @@ body > header > nav { justify-content: flex-end; gap: 1rem; }
 main > header:has(h1), main section > header:has(h1) {
     margin-block-end: 1.5rem;
 }
-main header:has(h1) > p { font-size: 1.1rem; max-width: 62rem; }
+/* Keep :has() on the header itself. For other headers, preserve the
+   page's paragraph styles, including rules in the same cascade layer. */
+@supports (font-size: revert-rule) {
+    main header {
+        --htmxo-intro-size: initial;
+        --htmxo-intro-width: initial;
+    }
+    main header:has(h1) {
+        --htmxo-intro-size: 1.1rem;
+        --htmxo-intro-width: 62rem;
+    }
+    main header > p {
+        font-size: var(--htmxo-intro-size, revert-rule);
+        max-width: var(--htmxo-intro-width, revert-rule);
+    }
+}
+@supports not (font-size: revert-rule) {
+    main header:has(h1) > p { font-size: 1.1rem; max-width: 62rem; }
+}
 main section > h2 {
     font-size: 1.45rem;
     margin: 1.5rem 0 0.75rem;
