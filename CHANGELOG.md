@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A `CallerFault` that names an input once again shows its message beside
+  that field and keeps the previous result visible, marked as stale.
+  Since 0.1.355 the error could replace the result and leave the field
+  unmarked, including fields in `Records` cards.
+
 ## 0.1.356
 
 - On a retained root, requests for `@include item(k) = Item(k)` now share

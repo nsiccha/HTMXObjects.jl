@@ -48643,15 +48643,6 @@ semantic_follow_script() = h.script(Raw(raw"""
       return !c.querySelector('article[aria-invalid]:first-child');
     });
   }
-  function controlsNamed(region, name) {
-    var found = [];
-    formsOf(region).forEach(function(form) {
-      Array.prototype.forEach.call(form.elements, function(c) {
-        if (fieldName(c) === name && !PRESSED.test(c.type)) found.push(c);
-      });
-    });
-    return found;
-  }
   function clearField(controls) {
     var notes = new Set();
     controls.forEach(function(c) {
@@ -48673,7 +48664,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   }
   function markField(region, name, message) {
-    var controls = controlsNamed(region, name);
+    var controls = formsOf(region).flatMap(function(form) { return controlsNamed(form, name); });
     if (!controls.length) return false;
     // The record check may already have drawn this exact fault (all enabled
     // cards failed and the operation threw one of their scoped faults).
