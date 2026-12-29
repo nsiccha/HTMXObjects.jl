@@ -1,5 +1,79 @@
 using TestItemRunner
 
+@testitem "many tables share column measurements on load and on updates" tags=[:browser] begin
+    using HTMXObjects, HTMXObjects.BrowserChecks
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        # Mix the ordinary, narrowing and interval passes. The nested table's
+        # room depends on the outer table having finished narrowing first.
+        rounds = 10
+        tables = map(1:rounds) do i
+            plain = render_table((Name=["Item $i"], Count=[i]); sticky=false, download=false)
+            nested = render_table((A=["A"], B=["B"]); sticky=false, download=false)
+            long = sortable_table(["Name", "Value"],
+                [h.tr(h.td("identifier_"^8), h.td(nested))]; sticky=false)
+            bounds = [interval_cell(9_800, 7_400, 12_800; digits=0, compact=false) for _ in 1:3]
+            intervals = sortable_table(["A", "B", "C"], [h.tr(bounds...)]; sticky=false, sortable=false)
+            h.div(plain, long, h.div(intervals; style="width:300px"); style="width:480px")
+        end
+        driver = h.script(Raw(raw"""
+            const room = document.getElementById('room');
+            const source = document.getElementById('source');
+            function fill() {
+                room.replaceChildren(source.content.cloneNode(true));
+                return Array.from(room.querySelectorAll('table[data-htmxo-columns]'));
+            }
+            function widths() {
+                return Array.from(room.querySelectorAll('table[data-htmxo-columns]'), t => [
+                    t.dataset.htmxoColumns, t.style.width, t.getBoundingClientRect().width,
+                    t.hasAttribute('data-htmxo-columns-tight'), window.htmxoColumnsHeld.get(t)?.room,
+                    Array.from(t.querySelectorAll(':scope > colgroup > col'), c => c.style.width)
+                ]);
+            }
+            fill();
+            """))
+        content = h.main(h.template(tables; id="source"), h.div(; id="room")(), driver)
+        mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:pico,))
+            page = joinpath(directory, "page.html")
+            write(page, repr("text/html", htmx(content; assets="vendor",
+                pico_version=HTMXObjects._PICO_VERSION, htmx_version=nothing,
+                hyperscript_version=nothing, preload_version=nothing)))
+            with_browser() do b
+                devtools(b, "Performance.enable")
+                function counts()
+                    metrics = devtools(b, "Performance.getMetrics")["metrics"]
+                    [only(m["value"] for m in metrics if m["name"] == name)
+                        for name in ("LayoutCount", "RecalcStyleCount")]
+                end
+                # Navigation resets both counters. Leave room for the rest
+                # of the shell, but never a pass per table.
+                @test open_page(b, "file://$page")
+                loaded = evaluate(b, "widths()")
+                @test length(loaded) == 4rounds
+                @test all(w -> w[1] == "held" && w[5] > 0 && !isempty(w[6]), loaded)
+                @test any(w -> w[4], loaded)
+                @test all(counts() .<= 20)
+
+                # Positive control for both counters, and the same widths
+                # measured one table at a time, outer tables first.
+                before = counts()
+                single = evaluate(b, "fill().forEach(t => htmxoColumnsMeasure(t, true)); widths()")
+                @test all(counts() - before .> 3rounds)
+                @test loaded == single
+                for action in ("fill(); htmxoColumnsTrack(room)",
+                               "fill().forEach(t => htmxoColumnsSizeSoon(t)); await Promise.resolve()",
+                               "fill().forEach(t => htmxoColumnsQueue(t, true)); await new Promise(r => setTimeout(r, 0))")
+                    before = counts()
+                    @test evaluate(b, "(async () => { $action; return widths(); })()") == single
+                    @test all(counts() - before .<= 12)
+                end
+            end
+        end
+    end
+end
+
 # ProjectPlans snag master-detail-ta-717528d3: eight ordinary columns and
 # open notes overflowed by 54px because only interval tables shed padding,
 # and long text could not become narrower than 16rem.
