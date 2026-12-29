@@ -29261,6 +29261,12 @@ function htmxoStickyPut(el, name, value) {
     if (el.style.getPropertyValue(name) === (value || '')) return;
     if (value) el.style.setProperty(name, value); else el.style.removeProperty(name);
 }
+// Both column sizing and sticky boxes need the enclosing table's final width.
+function htmxoTableDepth(el) {
+    let depth = 0;
+    for (let outer = el.parentElement.closest('table'); outer; outer = outer.parentElement.closest('table')) depth++;
+    return depth;
+}
 // Measure these toolbars, tables and wrappers together. After a write the next
 // read lays the whole page out again, so each step reads every table before it
 // writes any: a page of many tables is laid out a few times, not once or more
@@ -29274,8 +29280,7 @@ function htmxoStickyMeasure(els) {
         const target = el.tagName === 'TABLE' || el.classList.contains('htmxo-table-toolbar') ? el : el.querySelector(':scope > table');
         if (!target || seen.has(target)) return;
         seen.add(target);
-        let level = 0;
-        for (let outer = target.parentElement.closest('table'); outer; outer = outer.parentElement.closest('table')) level++;
+        const level = htmxoTableDepth(target);
         (levels[level] || (levels[level] = [])).push(target);
     });
     // A nested table that became a box is taller, which moves the boxes below
@@ -30032,7 +30037,32 @@ function htmxoColumnsScale(table, box) {
     return layout > 0 && Math.abs(box - layout) >= (exact ? 0.01 : 1) ? box / layout : 1;
 }
 function htmxoColumnsMeasure(table, force) {
-    if (!table.isConnected || !('htmxoColumns' in table.dataset)) return;
+    htmxoColumnsBatch([[table, force]]);
+}
+// A step reads the current layout and yields the write needed for its next
+// measurement. Run all the reads before any of those writes, so even the
+// optional passes for crowded tables share layouts. Finish each level before
+// reading the room of a table nested in it, all before returning to the caller.
+function htmxoColumnsBatch(due) {
+    const levels = [];
+    for (const [table, force] of due) {
+        if (!table.isConnected || !('htmxoColumns' in table.dataset)) continue;
+        const level = htmxoTableDepth(table);
+        (levels[level] || (levels[level] = [])).push(htmxoColumnsSteps(table, force));
+    }
+    levels.forEach(steps => {
+        while (steps.length) {
+            const writes = [];
+            steps = steps.filter(step => {
+                const {done, value} = step.next();
+                if (!done) writes.push(value);
+                return !done;
+            });
+            writes.forEach(write => write());
+        }
+    });
+}
+function* htmxoColumnsSteps(table, force) {
     const cells = htmxoColumnCells(table);
     if (!cells.length || cells.length !== cells.filter(Boolean).length) return;
     const room = table.parentElement.clientWidth;
@@ -30042,44 +30072,49 @@ function htmxoColumnsMeasure(table, force) {
     // replaced, a regroup, in a closed tab) is sized again when it shows.
     if (!room) { if (force && held) held.stale = true; return; }
     if (held && !force && !held.stale && held.widths.length === cells.length && Math.abs(held.room - room) <= 40) {
-        htmxoColumnsRestore(table, cells);
+        yield () => htmxoColumnsRestore(table, cells);
         return;
     }
-    const group = table.querySelector(':scope > colgroup[data-htmxo-columns]');
-    if (group) group.remove();
     // Size with the table's own width, if the app gave it one.
     const own = held ? held.own : table.style.width;
-    table.style.width = own;
-    table.removeAttribute('data-htmxo-columns-tight');
-    table.dataset.htmxoColumns = 'sizing';
-    // Stand-in rows size the columns only while the table holds nothing else.
-    const rows = Array.from(table.querySelectorAll(':scope > tbody > tr:not([id^="detail-"])')).filter(r => !htmxoAside(r));
-    const standIns = rows.filter(r => 'htmxoProvisional' in r.dataset).length;
-    table.toggleAttribute('data-htmxo-columns-stand-ins', standIns > 0 && standIns < rows.length);
+    yield () => {
+        const group = table.querySelector(':scope > colgroup[data-htmxo-columns]');
+        if (group) group.remove();
+        table.style.width = own;
+        table.removeAttribute('data-htmxo-columns-tight');
+        table.dataset.htmxoColumns = 'sizing';
+        // Stand-in rows size the columns only while the table holds nothing else.
+        const rows = Array.from(table.querySelectorAll(':scope > tbody > tr:not([id^="detail-"])')).filter(r => !htmxoAside(r));
+        const standIns = rows.filter(r => 'htmxoProvisional' in r.dataset).length;
+        table.toggleAttribute('data-htmxo-columns-stand-ins', standIns > 0 && standIns < rows.length);
+    };
     const selector = ':scope > tbody > tr:not([id^="detail-"]) > [data-htmxo-interval]:not([data-htmxo-column-hidden]) > .htmxo-interval-bounds';
     const crowded = table.offsetWidth > room + 1;
     const tight = !!(crowded && !own && !table.hasAttribute('data-htmxo-density') &&
         getComputedStyle(table).getPropertyValue('--pico-spacing'));
-    if (tight) table.setAttribute('data-htmxo-columns-tight', '');
+    if (tight) yield () => table.setAttribute('data-htmxo-columns-tight', '');
     const wrap = crowded && table.querySelector(selector) && (!tight || table.offsetWidth > room + 1);
-    if (wrap)
-        table.dataset.htmxoColumns = 'sizing-wrap';
+    if (wrap) yield () => { table.dataset.htmxoColumns = 'sizing-wrap'; };
     const box = table.getBoundingClientRect().width, scale = htmxoColumnsScale(table, box);
     const widths = cells.map(c => c.getBoundingClientRect().width / scale);
     let width = box / scale;
-    if (!own && width - room > 1) width -= htmxoColumnsNarrow(table, cells, widths, width - room, room, scale);
-    else if (wrap && width <= room + 1) htmxoColumnsFitIntervals(table, cells, table.querySelectorAll(selector), widths, scale);
+    if (!own && width - room > 1)
+        width -= yield* htmxoColumnsNarrow(table, cells, widths, width - room, room, scale);
+    else if (wrap && width <= room + 1)
+        yield* htmxoColumnsFitIntervals(table, cells, table.querySelectorAll(selector), widths, scale);
     const next = {room, own, width, fill: Math.abs(width - room) < 1, widths, tight};
-    window.htmxoColumnsHeld.set(table, next);
-    htmxoColumnsApply(table, next);
+    yield () => {
+        window.htmxoColumnsHeld.set(table, next);
+        htmxoColumnsApply(table, next);
+    };
 }
 // The table fits only with breaks allowed. Keep its total column width,
 // but spend slack where it lets more cells show their whole range. All
 // geometry reads in each pass use one layout, including in a scaled tile.
-function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
-    table.style.width = '0px';
+function* htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
+    yield () => { table.style.width = '0px'; };
     const floors = cells.map((c, i) => Math.min(widths[i], c.getBoundingClientRect().width / scale));
-    table.dataset.htmxoColumns = 'sizing';
+    yield () => { table.dataset.htmxoColumns = 'sizing'; };
     // Use the column's physical start: hidden cells, grouped headers, and
     // row/column spans can all make cellIndex differ from the shown column.
     const columns = new Map(cells.map((c, i) => [c.getBoundingClientRect().left, i]));
@@ -30147,15 +30182,19 @@ function htmxoColumnsFitIntervals(table, cells, bounds, widths, scale) {
 // its width, so a table wide for its number of columns still holds pixels and
 // scrolls in its box.
 // Narrows `widths` in place and returns how much narrower the table is.
-function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
+function* htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
     const bound = Math.min(16 * rem, 0.4 * room);
     if (!widths.some(w => w > bound)) return 0;
-    table.dataset.htmxoColumnsBreak = '';
-    table.style.width = '0px';
+    yield () => {
+        table.dataset.htmxoColumnsBreak = '';
+        table.style.width = '0px';
+    };
     const broken = cells.map(c => c.getBoundingClientRect().width / scale);
-    delete table.dataset.htmxoColumnsBreak;
-    table.style.width = '';
+    yield () => {
+        delete table.dataset.htmxoColumnsBreak;
+        table.style.width = '';
+    };
     const floor = widths.map((w, i) => Math.max(Math.min(w, broken[i]), Math.min(w, bound)));
     const sum = ws => ws.reduce((a, b) => a + b, 0);
     // `room` is `clientWidth`, in whole pixels: up to half a pixel more than
@@ -30168,7 +30207,8 @@ function htmxoColumnsNarrow(table, cells, widths, excess, room, scale) {
         const loose = floor.map((f, i) => long[i] ? Math.min(f, Math.max(broken[i], bound / 2)) : f);
         // Measure the words only if the table fits without them.
         if (sum(loose) <= target) {
-            htmxoColumnsWords(table, long, bound, scale).forEach((w, i) => { loose[i] = Math.max(loose[i], w); });
+            const words = yield* htmxoColumnsWords(table, long, bound, scale);
+            words.forEach((w, i) => { loose[i] = Math.max(loose[i], w); });
             if (sum(loose) <= target) loose.forEach((f, i) => { floor[i] = f; });
         }
     }
@@ -30193,11 +30233,13 @@ function htmxoOrdinaryWord(run) {
 // holds one unbreakable word, with the indent, marker or control stuck to it.
 // The word needs the distance from the cell's left edge to its own right one,
 // plus the cell's padding there.
-function htmxoColumnsWords(table, long, bound, scale) {
+function* htmxoColumnsWords(table, long, bound, scale) {
     const need = long.map(() => 0), hidden = htmxoColumnsApplied(table), column = new Map();
     for (let c = 1; column.size < long.length; c++) if (!hidden.has(c)) column.set(c, column.size);
-    table.dataset.htmxoColumnsWords = '';
-    table.style.width = '0px';
+    yield () => {
+        table.dataset.htmxoColumnsWords = '';
+        table.style.width = '0px';
+    };
     const range = document.createRange();
     // Text out of the flow (a label for screen readers) sizes no column.
     const aside = (text, cell) => {
@@ -30231,8 +30273,10 @@ function htmxoColumnsWords(table, long, bound, scale) {
             }
         }
     }
-    delete table.dataset.htmxoColumnsWords;
-    table.style.width = '';
+    yield () => {
+        delete table.dataset.htmxoColumnsWords;
+        table.style.width = '';
+    };
     return need;
 }
 // The observer's notices are measured in a task of their own: the layout a
@@ -30245,7 +30289,7 @@ function htmxoColumnsQueue(table, force) {
         window.htmxoColumnsFrame = 0;
         const due = Array.from(pending);
         pending.clear();
-        due.forEach(([t, f]) => htmxoColumnsMeasure(t, f));
+        htmxoColumnsBatch(due);
     }, 0);
 }
 // A row update replaced some of a table's stand-in rows: size its columns
@@ -30254,9 +30298,9 @@ function htmxoColumnsQueue(table, force) {
 function htmxoColumnsSizeSoon(table) {
     const due = window.htmxoColumnsDue || (window.htmxoColumnsDue = new Set());
     if (!due.size) queueMicrotask(() => {
-        const tables = Array.from(due);
+        const tables = Array.from(due, t => [t, true]);
         due.clear();
-        tables.forEach(t => htmxoColumnsMeasure(t, true));
+        htmxoColumnsBatch(tables);
     });
     due.add(table);
 }
@@ -30276,21 +30320,22 @@ function htmxoColumnsTrack(elt) {
         watched.delete(t);
     });
     const selector = 'table[data-htmxo-columns]';
-    const found = new Set(elt.querySelectorAll(selector));
+    const found = new Set(elt.querySelectorAll(selector)), due = [];
     for (let parent = elt.closest && elt.closest(selector); parent;
          parent = parent.parentElement && parent.parentElement.closest(selector)) found.add(parent);
     found.forEach(t => {
         if (!t.isConnected) return;
         // Rows the swap brought are written for the hidden columns first; a
         // table whose hidden columns changed (a re-render) is sized again.
-        if (htmxoColumnsShow(t) && watched.has(t)) { htmxoColumnsMeasure(t, true); return; }
+        if (htmxoColumnsShow(t) && watched.has(t)) { due.push([t, true]); return; }
         if (watched.has(t) && ro && (htmxoColumnsRestore(t) || window.htmxoColumnsUnlaid.has(t))) return;
         if (!watched.has(t) && t.parentElement) {
             watched.set(t, t.parentElement);
             if (ro) ro.observe(t.parentElement);
         }
-        htmxoColumnsMeasure(t);
+        due.push([t, false]);
     });
+    htmxoColumnsBatch(due);
 }
 // Put back the widths a table holds if a swap dropped them, reading no
 // layout. False when it holds none, or none for its present columns.
