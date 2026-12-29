@@ -50981,6 +50981,12 @@ fieldset[data-htmxo-checkbox-group] > label > input[type="checkbox"],
 .htmxo-sortable-table thead th > .htmxo-sort-control {
     width: auto; margin: 0; padding: 0; border: none; background: transparent;
     color: inherit; font: inherit; text-align: inherit; box-shadow: none;
+    /* Pico disables selection on buttons. Keep the column name in plain-text copies. */
+    -webkit-user-select: text; user-select: text;
+}
+/* As in htmxoColumnLabel, the controls beside the name aren't part of it. */
+.htmxo-sortable-table thead th :is(.htmxo-sort-caret, .htmxo-column-help-mark, .htmxo-sort-menu-toggle) {
+    -webkit-user-select: none; user-select: none;
 }
 .htmxo-sortable-table thead th > .htmxo-sort-control:focus-visible {
     outline: 2px solid var(--htmxo-accent, currentColor); outline-offset: .15em;
