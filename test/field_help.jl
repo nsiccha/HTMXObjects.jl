@@ -348,6 +348,17 @@ end
     end
 end
 
+@testitem "the semantic follow script declares each of its helpers once" tags=[:unit, :semantic] begin
+    using HTMXObjects
+
+    # A second controlsNamed silently replaced the lookup used by markField.
+    # Check the outer helpers of the first closure even without Chrome.
+    follow = first(split(HTMXObjects._runtime_text(:semantic_follow), "\n})();"; limit=2))
+    helpers = [m[1] for m in eachmatch(r"^  function ([\w$]+)\("m, follow)]
+    @test "markField" in helpers
+    @test allunique(helpers)
+end
+
 @testitem "a page shows a fault at its input's field and keeps the result it shows in a browser" setup=[FieldHelpFixtures] tags=[:browser, :semantic] begin
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
         @test_skip true
@@ -377,6 +388,7 @@ end
             set('nope');
             await until(() => error(), 'field error');
             out.field = regimen().getAttribute('aria-invalid') === 'true' &&
+              regimen().getAttribute('data-htmxo-invalid') === 'regimen' &&
               error().textContent.includes('does not parse') &&
               regimen().getAttribute('aria-describedby').split(' ').includes(error().id) &&
               regimen().nextElementSibling === error();
@@ -389,6 +401,7 @@ end
             await until(() => result().textContent.includes('timecourse:3'), 'corrected result');
             await sleep(50);
             out.cleared = !error() && !regimen().hasAttribute('aria-invalid') &&
+              !regimen().hasAttribute('data-htmxo-invalid') &&
               !result().hasAttribute('data-htmxo-stale') &&
               !(regimen().getAttribute('aria-describedby') || '').includes('field-error');
             // The help text is still there.
