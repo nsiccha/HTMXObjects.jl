@@ -268,7 +268,7 @@ end
     # The page shell's rules: held column widths, the choice table's picked row.
     page = repr("text/html", htmx(h.main("x"); htmx_version=nothing, hyperscript_version=nothing, preload_version=nothing))
     for rule in ("table[data-htmxo-columns=\"held\"] > tbody > tr:not([id^=\"detail-\"]) > :is(td, th) { overflow-wrap: anywhere; }",
-                 ".htmxo-choice-table [data-htmxo-choice-row]:has(input[type=\"radio\"]:checked) > :is(td, th) {")
+                 ".htmxo-choice-table [data-htmxo-choice-row] > :is(td, th):first-child:has(input[type=\"radio\"]:checked) {")
         @test contains(page, rule)
     end
     # A selectable table's own: the tint of a selected row and the active row's bar.

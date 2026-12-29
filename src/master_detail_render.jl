@@ -434,12 +434,22 @@ function _master_detail_table(headers, items;
     :is(td, th) > button[data-htmxo-disclosure] { width: auto; margin: 0 .4em 0 0; padding: 0 .2em; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--pico-muted-color, inherit); font: inherit; line-height: inherit; vertical-align: baseline; }
     :is(td, th) > button[data-htmxo-disclosure]:hover { color: var(--pico-primary, LinkText); }
     :is(td, th) > button[data-htmxo-disclosure]:focus-visible { outline: 2px solid var(--pico-primary, Highlight); outline-offset: .1em; }
-    :is(td, th):has(> [data-htmxo-row-label]) { text-wrap-mode: nowrap; }
+    /* A label button and a trailing detail button share the cell. Keep
+       :has() on the cell or label itself so a change elsewhere doesn't
+       invalidate every button. Reset the spacing for nested tables. */
+    :is(td, th):has(> [data-htmxo-row-label]) {
+        text-wrap-mode: nowrap;
+        --htmxo-label-end: 0;
+        --htmxo-detail-size: auto;
+        --htmxo-detail-start: .5em;
+    }
     :is(td, th) > [data-htmxo-row-label]:not(:has(> [data-htmxo-label])) { text-wrap-mode: wrap; }
     :is(td, th) > [data-htmxo-row-label] code:not(pre code) { display: inline; }
     :is(td, th) > [data-htmxo-row-label]:has(+ button)::after { content: "\\2060"; content: "\\2060" / ""; }
-    :is(td, th) > [data-htmxo-row-label]:has(+ [data-htmxo-detail-toggle]) > [data-htmxo-label] { margin-inline-end: 1.5em; }
-    :is(td, th) > [data-htmxo-row-label]:has(> [data-htmxo-label]) + [data-htmxo-detail-toggle] { inline-size: 1em; margin-inline-start: -1em; }
+    :is(td, th) > [data-htmxo-row-label]:has(+ [data-htmxo-detail-toggle]) { --htmxo-label-end: 1.5em; }
+    :is(td, th) > [data-htmxo-row-label] > [data-htmxo-label] { margin-inline-end: var(--htmxo-label-end); }
+    :is(td, th):has(> [data-htmxo-row-label] > [data-htmxo-label]) { --htmxo-detail-size: 1em; --htmxo-detail-start: -1em; }
+    [data-htmxo-hierarchy] :is(td, th) > [data-htmxo-row-label] + [data-htmxo-detail-toggle] { inline-size: var(--htmxo-detail-size); margin-inline-start: var(--htmxo-detail-start); }
     :is(td, th) > [data-htmxo-tree-toggle] + [data-htmxo-row-label] > [data-htmxo-label] { margin-inline-start: .85em; vertical-align: top; }
     :is(td, th) > [data-htmxo-tree-toggle]:has(+ [data-htmxo-row-label] > [data-htmxo-label]) { position: relative; inline-size: .6em; margin-inline-end: -.6em; text-align: start; vertical-align: top; }
     """ * join(("[data-htmxo-hierarchy] > tbody > tr[data-htmxo-level=\"$level\"] > :is(td, th):first-child { padding-inline-start: calc(var(--pico-spacing, 1rem) / 2 + $(level - 1) * var(--htmxo-tree-indent, 1.25rem)); }"

@@ -31602,7 +31602,7 @@ table[data-htmxo-density="compact"] > tbody > tr:not([id^="detail-"]) > :is(td, 
 table[data-htmxo-density="compact"] table { font-size: 1rem; }
 /* Keep the CSV action above the table, with less empty space around it.
    The title, explanation and caption disclosure keep their own typography. */
-figure.captioned:has(> .table-wrap > table[data-htmxo-density="compact"]) > figcaption.caption {
+figure.captioned > figcaption.caption:has(~ .table-wrap > table[data-htmxo-density="compact"]) {
     padding-block: 0; margin-bottom: .25rem;
 }
 /* Hover linking (`link=`): the rows holding the hovered item are tinted and
@@ -50074,6 +50074,7 @@ htmxo_utility_styles() = h.style(Raw("""
    below its head. A field's help text the cards share is under them, once. */
 .htmxo-records { min-width: 0; }
 .htmxo-record {
+    --htmxo-record-opacity: 1;
     border: 1px solid var(--pico-muted-border-color, #d0d7de);
     border-radius: var(--pico-border-radius, 0.25rem);
     padding: 0.5rem 0.75rem 0;
@@ -50126,11 +50127,15 @@ htmxo_utility_styles() = h.style(Raw("""
 .htmxo-semantic-inputs .htmxo-records { flex: 1 1 100%; }
 .htmxo-record .htmxo-input-section-fields > .htmxo-input-field[data-htmxo-width="short"] { flex-basis: 6rem; }
 .htmxo-record .htmxo-input-section-fields > .htmxo-input-field[data-htmxo-width="short"]:has(fieldset) { flex-basis: auto; }
-/* Name the fields explicitly: a broad child selector here slows Chromium
-   resizes on pages that refresh fragments, even pages without Records. */
-.htmxo-record:has(> .htmxo-record-head input[type="checkbox"]:not(:checked)) > .htmxo-input-section-fields,
-.htmxo-record:has(> .htmxo-record-head input[type="checkbox"]:not(:checked)) > .htmxo-record-head > .htmxo-record-summary {
-    opacity: 0.5;
+/* Keep :has() on the element it styles. With a page-wide :has() rule,
+   Chromium can otherwise restyle every possible descendant on an unrelated
+   insertion. Pass the state down only to the fields and summary. */
+.htmxo-record:has(> .htmxo-record-head input[type="checkbox"]:not(:checked)) {
+    --htmxo-record-opacity: 0.5;
+}
+.htmxo-record > .htmxo-input-section-fields,
+.htmxo-record > .htmxo-record-head > .htmxo-record-summary {
+    opacity: var(--htmxo-record-opacity);
 }
 .htmxo-record-help { margin-bottom: 0.25rem; }
 /* A card's fold control, first in its head, is a button showing the chevron
@@ -50180,16 +50185,15 @@ htmxo_utility_styles() = h.style(Raw("""
 }
 .htmxo-choice-table [data-htmxo-choice-row] { cursor: pointer; }
 .htmxo-choice-table [data-htmxo-choice-row] label { margin: 0; cursor: pointer; }
-/* Pico's unlayered cell rule reads these variables. */
+/* Plain cells inherit the row's weight. Pico's unlayered cell rule reads
+   the variables. The radio lives in the first cell, which draws the bar. */
 .htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) {
+    font-weight: 600;
     --pico-font-weight: 600;
     --pico-background-color: color-mix(in srgb, var(--pico-primary, #0172ad) 12%, transparent);
     --pico-table-row-stripped-background-color: color-mix(in srgb, var(--pico-primary, #0172ad) 12%, transparent);
 }
-.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > :is(td, th) {
-    font-weight: 600;
-}
-.htmxo-choice-table [data-htmxo-choice-row]:has(input[type="radio"]:checked) > :is(td, th):first-child {
+.htmxo-choice-table [data-htmxo-choice-row] > :is(td, th):first-child:has(input[type="radio"]:checked) {
     box-shadow: inset 3px 0 0 var(--pico-primary, currentColor);
 }
 .htmxo-error-log { max-height: 30rem; overflow: auto; font-size: 0.8em; }
@@ -50706,7 +50710,7 @@ fieldset[data-htmxo-checkbox-group] > label {
     line-height: 1.5;
     cursor: pointer;
 }
-fieldset:not([role]) > label:has(> input[type="radio"]) > input[type="radio"] {
+fieldset:not([role]) > label > input[type="radio"] {
     position: absolute;
     width: 1px;
     height: 1px;
