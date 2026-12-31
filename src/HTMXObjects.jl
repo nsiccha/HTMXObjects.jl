@@ -20836,12 +20836,17 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
             # Restricted to the inline branch: the `ProgressNode`
             # `fetchindex!` overload always blocks, so using it for a
             # spawned (`fetch = identity`) polling execution would silently
-            # degrade polling to blocking.
-            DynamicObjects.maybefetchindex!(
+            # degrade polling to blocking. Not `maybefetchindex!`: that asks
+            # the name-wide `@fresh` trait, which another verb may have set.
+            DynamicObjects.fetchindex!(
                 parent_progress, prop, verb_inst, idx_vals...;
-                fetch, NamedTuple(kw_pairs)...)
+                NamedTuple(kw_pairs)...)
         else
-            prop(verb_inst, idx_vals...; fetch, NamedTuple(kw_pairs)...)
+            # `fetch` is an option of the read, not a keyword of the route, so
+            # it goes to `memoize!`: a plain property call hands every keyword
+            # to the property.
+            DynamicObjects.memoize!(prop, verb_inst, idx_vals...;
+                                    fetch, NamedTuple(kw_pairs)...)
         end
     end
     if parent_progress !== nothing && !attaching
@@ -23294,6 +23299,13 @@ function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     call = DynamicObjects.precompile_indexed_property!(owner, nm, Tuple{V, path...};
         kwargs, fresh, owner_status=_route_owner_status_type(root, owner))
     ok = !isempty(call.accepted)
+    if !fresh
+        # The request above covers a plain call of the property. The route is
+        # read through `memoize!`, a dispatch of its own.
+        property = DynamicObjects.IndexableProperty{nm,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
+        read_call = Tuple{typeof(Core.kwcall), kwargs, typeof(DynamicObjects.memoize!), property, V, path...}
+        Base.isdispatchtuple(read_call) && (ok |= Base.precompile(read_call))
+    end
     ok |= Base.precompile(Tuple{typeof(_route_keyword_fills), Type{owner}, Val{nm}, V})
     ok |= Base.precompile(Tuple{typeof(_route_keywords), Type{owner}, Val{nm}, V})
     declared = _declared_output_type(descriptor)
