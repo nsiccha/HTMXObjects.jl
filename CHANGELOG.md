@@ -11,6 +11,8 @@
   the page, and with `force` the later runs got the parameter's default. A
   blocking `dispatch(…; parent)` of a route with a `force` parameter passes it on
   too; its progress joins the caller's tree when the route has finished.
+- A `@get` route that shares its name with a `@fresh` route of another verb answers
+  again. Every request for it failed before its body ran.
 
 ## 0.1.356
 

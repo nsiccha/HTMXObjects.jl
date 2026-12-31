@@ -91,5 +91,9 @@ using TestItemRunner
         @test any(runs_body, without)
         @test (route, filter(runs_body, with)) == (route, String[])
         @test length(with) < length(without)
+        # A memoized route is read through `memoize!`; a mutation computes afresh.
+        reads(line) = occursin("memoize!", line)
+        @test any(reads, without) == startswith(route, "GET")
+        @test (route, filter(reads, with)) == (route, String[])
     end
 end

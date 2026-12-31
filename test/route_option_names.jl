@@ -54,3 +54,48 @@ using TestItemRunner
         @test contains(Treebars.render_text(parent), "Count on request.")
     end
 end
+
+# `_materialize_route` reads a memoized route in two ways: under a caller's node,
+# and otherwise with `fetch`, which waits for the value or gets a handle to poll.
+# `fetch` belongs to that read: a route that does not declare it never sees it.
+@testitem "a memoized route answers the same inline, polled and under a caller's node" tags=[:unit, :semantic] begin
+    using HTMXObjects, Treebars
+    import HTMXObjects: h
+    const seen = Channel{Any}(Inf)
+    runs() = (all = Any[]; while isready(seen) push!(all, take!(seen)) end; all)
+    @htmx struct ReadPaths
+        work(tag) = (put!(seen, tag); sleep(0.6); h.p("done $tag"))
+        "Count alone."
+        @get alone(id::Int; n::Int=1) = work("alone $id $n")
+        "Count beside a fresh submission."
+        @get beside(id::Int; n::Int=1) = work("beside $id $n")
+        # `@fresh` marks the property's name in DynamicObjects, so a plain call of
+        # the GET route would compute afresh too, and hand `fetch` to its body.
+        @fresh @post beside(id::Int; n::Int=1) = work("posted $id $n")
+    end
+    body(answer) = String(copy(HTMXObjects._message_body_bytes(answer)))
+    hx = ["HX-Request" => "true"]
+    for (route, description) in (("alone", "Count alone."), ("beside", "Count beside a fresh submission."))
+        @testset "$route" begin
+            route!(ReadPaths())
+            inline = dispatch(:GET, "/$route/1?n=2"; headers=hx, operation_policy=:blocking)
+            @test inline.status == 200 && contains(body(inline), "done $route 1 2")
+            @test runs() == ["$route 1 2"]
+
+            Treebars.with_progress(:state; description="caller") do parent
+                nested = dispatch(:GET, "/$route/2?n=3"; headers=hx, parent, operation_policy=:blocking)
+                @test nested.status == 200 && contains(body(nested), "done $route 2 3")
+                @test runs() == ["$route 2 3"]
+                @test contains(Treebars.render_text(parent), description)
+            end
+
+            route!(ReadPaths(); operation_policy=OperationPolicy(:polling; grace_period=0.0))
+            polled = final_answer("/$route/3?n=4"; headers=hx, wall_seconds=30, pause=0.05) do target, headers
+                dispatch(:GET, target; headers)
+            end
+            @test polled.requests > 2 && isempty(polled.error_id)
+            @test contains(polled.answer, "done $route 3 4")
+            @test runs() == ["$route 3 4"]
+        end
+    end
+end
