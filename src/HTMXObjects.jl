@@ -19171,6 +19171,14 @@ _operation_poll_source(_started, prop, keys, call_kwargs) =
 _operation_poll_source(started::_FreshOperation, _prop, _keys, _call_kwargs) =
     (started, (), (;))
 
+# The keywords DynamicObjects files a memoized route's computation under: the
+# route's own, without the names its memoized call takes for itself (`fetch`,
+# `retry_failed`). Whoever looks a computation up must ask with these; asked with
+# the others too, DynamicObjects names a computation that never ran, which has no
+# progress and which a poll would start.
+_operation_key_kwargs(kw_pairs) =
+    NamedTuple(pair for pair in kw_pairs if first(pair) ∉ (:fetch, :retry_failed))
+
 # Extension seam: the progress root a background fresh operation reports into.
 # The Treebars extension returns a fresh detached node; core has no progress
 # implementation and runs the invocation unobserved.
@@ -20518,7 +20526,7 @@ function _start_preload(descriptor, target, name, verb_inst, idx_vals, kw_pairs,
     end
     now = _operation_poll_now()
     _OperationPollEntry("", signature, getproperty(target.leaf, name),
-        (verb_inst, idx_vals...), NamedTuple(kw_pairs), task, target.leaf, req,
+        (verb_inst, idx_vals...), _operation_key_kwargs(kw_pairs), task, target.leaf, req,
         now, now)
 end
 
@@ -20813,12 +20821,16 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
         return _start_fresh_operation(compute, parent_progress, start)
     end
 
+    # DynamicObjects' attaching read takes `force` for itself, so a route with a
+    # parameter of that name is called plainly and attached afterwards.
+    attaching = !governed && parent_progress !== nothing && fetch === Base.fetch &&
+        !any(pair -> first(pair) === :force, kw_pairs)
     started = if governed
         Base.invokelatest(
             executor, framework_context, target.root, target.leaf, name,
             verb_inst, idx_vals...; fetch, NamedTuple(kw_pairs)...)
     else
-        if parent_progress !== nothing && fetch === Base.fetch
+        if attaching
             # DO's own parenthesized call: a cached IP attaches its shared
             # substatus under the caller node (relabeling cache hits).
             # Restricted to the inline branch: the `ProgressNode`
@@ -20832,7 +20844,7 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
             prop(verb_inst, idx_vals...; fetch, NamedTuple(kw_pairs)...)
         end
     end
-    if parent_progress !== nothing && (governed || fetch !== Base.fetch)
+    if parent_progress !== nothing && !attaching
         _attach_parent_progress!(parent_progress, target.leaf, name,
                                  verb_inst, idx_vals, kw_pairs)
     end
@@ -20863,7 +20875,7 @@ function _attach_parent_progress!(parent, leaf, name::Symbol,
         verb_inst::Verb, idx_vals, kw_pairs)
     prop = getproperty(leaf, name)
     node = DynamicObjects.getstatus(prop, verb_inst, idx_vals...;
-                                    NamedTuple(kw_pairs)...)
+                                    _operation_key_kwargs(kw_pairs)...)
     if node === nothing
         @warn "dispatch: parent progress supplied but the route execution produced no attachable progress node — its compute runs outside the caller's tree" route = name verb = _verb_symbol(verb_inst)
         return nothing
@@ -21253,7 +21265,7 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
     prefix = context isa OperationContext ? context.prefix : ""
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
-    call_kwargs = NamedTuple(kw_pairs)
+    call_kwargs = _operation_key_kwargs(kw_pairs)
     error_obj = target.leaf
 
     # A click following a `@preload` of the same route and args on the same
@@ -21459,7 +21471,7 @@ Base.@nospecializeinfer function _execute_prestart(policy::OperationPolicy,
     context = get(target, :context, nothing)
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
-    call_kwargs = NamedTuple(kw_pairs)
+    call_kwargs = _operation_key_kwargs(kw_pairs)
     start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
     run = _UntypedCall(_prestart_execution, (policy, descriptor, target, name,
         verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued,
