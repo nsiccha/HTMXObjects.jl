@@ -165,7 +165,7 @@ end
     pool_reset!()
     app = PoolApp()
     handles = map((on_default, on_interactive), (31, 32)) do fetch, n
-        app.plain_read(Verb{:GET}(); n, fetch)
+        HTMXObjects.DynamicObjects.memoize!(app.plain_read, Verb{:GET}(); n, fetch)
     end
     @test all(handle -> handle isa HTMXObjects.DynamicObjects.Pending, handles)
     @test typeof(handles[1]) === typeof(handles[2])
