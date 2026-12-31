@@ -16,6 +16,7 @@ using TestItemRunner
         @queued @get by_again(; fails::Bool=false, again::Bool=false) = work("again $again", fails)
         @queued @get by_force(; fails::Bool=false, force::Bool=false) = work("force $force", fails)
         @queued @get by_retry_failed(; fails::Bool=false, retry_failed::Bool=false) = work("retry", fails)
+        "Count on request."
         @get plain_force(; fails::Bool=false, force::Bool=false) = work("plain $force", fails)
     end
     route!(OptionNames(); operation_policy=OperationPolicy(:polling; grace_period=0.0))
@@ -43,13 +44,13 @@ using TestItemRunner
         end
     end
 
-    # Under a caller's node, the route still gets its `force`, and its progress
+    # Under a caller's node, the route still gets its `force`, and its node
     # still hangs there.
     route!(OptionNames())
     Treebars.with_progress(:state; description="caller") do parent
         answer = dispatch(:GET, "/plain_force?force=true"; parent)
         @test contains(String(HTMXObjects._message_body_bytes(answer)), "done plain true")
         @test runs() == ["plain true"]
-        @test contains(Treebars.render_text(parent), "Count the pages")
+        @test contains(Treebars.render_text(parent), "Count on request.")
     end
 end
