@@ -46080,6 +46080,19 @@ is still in the page. A poll of an operation whose 286 has arrived is cancelled
 and its element stops polling; a poll of an operation that is still waiting for
 another of its polls is cancelled, and the next tick polls again.
 
+It also keeps an `outerHTML` (or outer `morph`) target addressable while its
+poller runs, and keeps the newest replacing request winning. When a slow
+`:auto` route replaces an element carrying an `id` with a progress poller, the
+poller wrapper borrows that `id` until the answer lands — releasing it before
+unwrap, replacement, `putBack`, or a kept-tree terminal (and keeping it on a
+failure or stall terminal whose error article carries no matching `id`, so a
+later edit can still replace it). A subsequent request aimed at `#id` then
+reaches the poller instead of failing with `htmx:targetError`. If an earlier
+swap replaced a target carrying an `id` while a newer request was already in
+flight, that request re-resolves `#id` to the live element and relays
+`htmx:beforeSwap` onto it; older replacing answers and superseded pollers are
+dropped so they cannot overwrite a newer result.
+
 Automatic — no consumer wiring. Include once per page; the `htmx()` shell
 installs it alongside the Treebars assets.
 """
@@ -46088,10 +46101,80 @@ auto_terminal_script() = h.script(Raw(raw"""
   if (window.__htmxoAutoTerminal) return;
   window.__htmxoAutoTerminal = true;
 """ * _opening_element_js() * raw"""
+  function bareSwapStyle(swap) {
+    var s = String(swap || '').trim();
+    if (s === 'morph' || s.indexOf('morph:{') === 0) return s;
+    var i = s.indexOf(' ');
+    return i === -1 ? s : s.slice(0, i);
+  }
+  function isOuterSwap(swap) {
+    var s = bareSwapStyle(swap);
+    if (s === 'outerHTML' || s === 'morph' || s === 'morph:outerHTML') return true;
+    if (s.indexOf('morph:{') === 0) {
+      return !/morphStyle\s*:\s*['"]innerHTML['"]/.test(s);
+    }
+    return false;
+  }
+  function isReplacingSwap(swap) {
+    var s = bareSwapStyle(swap);
+    return isOuterSwap(s) || s === 'innerHTML' || s === 'morph:innerHTML' || s === 'textContent';
+  }
+  function releaseBorrowedId(wrapper) {
+    if (!wrapper || !wrapper.__htmxoBorrowedId) return;
+    if (wrapper.id === wrapper.__htmxoBorrowedId) wrapper.removeAttribute('id');
+    wrapper.__htmxoBorrowedId = null;
+  }
+  function targetIdOf(el) {
+    return (el && (el.id || el.__htmxoBorrowedId)) || '';
+  }
+  var reqSeq = 0;
+  var slotsById = new Map();
+  var slotsByEl = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function slotFor(el, id) {
+    var key = id || targetIdOf(el);
+    if (key) {
+      var s = slotsById.get(key);
+      if (!s) {
+        s = { landed: 0 };
+        slotsById.set(key, s);
+        if (slotsById.size > 1024) slotsById.delete(slotsById.keys().next().value);
+      }
+      return s;
+    }
+    if (!el || !slotsByEl) return null;
+    var e = slotsByEl.get(el);
+    if (!e) { e = { landed: 0 }; slotsByEl.set(el, e); }
+    return e;
+  }
+  function markSlotLanded(xhr, swap) {
+    if (!xhr || !xhr.__htmxoReqSeq || !xhr.__htmxoSlot || xhr.__htmxoSlotLanded) return;
+    if (!isReplacingSwap(swap)) return;
+    xhr.__htmxoSlotLanded = true;
+    if (xhr.__htmxoReqSeq > xhr.__htmxoSlot.landed) xhr.__htmxoSlot.landed = xhr.__htmxoReqSeq;
+  }
   function marked(el) {
     return !!(el && el.getAttribute && el.classList &&
                 el.classList.contains('treebar-terminal-content') &&
                 el.hasAttribute('data-htmxo-auto-terminal'));
+  }
+  function settleBorrowedId(el, xhr) {
+    if (!el || !el.closest) return;
+    var p = el;
+    while (p && !p.__htmxoBorrowedId) p = p.parentElement;
+    if (!p || !p.__htmxoBorrowedId) return;
+    if (p.classList && p.classList.contains('treebar-poller') &&
+        p.querySelector(':scope > .treebar-poller-inner[hx-trigger]')) return;
+    var bid = p.__htmxoBorrowedId;
+    var hasOwnId = Array.prototype.some.call(
+      p.querySelectorAll('[id]'), function(n) { return n.id === bid; });
+    if (hasOwnId) { releaseBorrowedId(p); return; }
+    // A failure or stall terminal keeps the borrowed id when the error article
+    // itself has none, so a later edit of the form can still replace it.
+    // A successful kept-tree terminal whose answer omitted the id drops it,
+    // matching a fast answer.
+    var isErr = !!(xhr && xhr.getResponseHeader && xhr.getResponseHeader('X-HTMXO-Error-Id')) ||
+      !!p.querySelector(':scope > article[aria-invalid="true"], :scope > .treebar-terminal-content article[aria-invalid="true"]');
+    if (!isErr) releaseBorrowedId(p);
   }
   function unwrapOne(el, detail) {
     if (!marked(el)) return;
@@ -46105,6 +46188,7 @@ auto_terminal_script() = h.script(Raw(raw"""
          !p.classList.contains('treebar-terminal'))) return;
     var gp = p.parentElement;
     if (!gp) return;
+    releaseBorrowedId(p);
     // Node-preserving unwrap: the marked node's children are already live
     // DOM — scripts ran when the completion swap inserted them, and that
     // same swap already cancelled the poll timer (the terminal node
@@ -46168,6 +46252,8 @@ auto_terminal_script() = h.script(Raw(raw"""
         unwrapOne(n, d);
       });
     }
+    settleBorrowedId(d.elt, d.xhr);
+    if (evt.target && evt.target !== d.elt) settleBorrowedId(evt.target, d.xhr);
   });
 
   // A poll whose element no longer names its operation in `hx-get`: a morph
@@ -46227,6 +46313,13 @@ auto_terminal_script() = h.script(Raw(raw"""
     var d = (evt && evt.detail) || {};
     var token = pollToken(d.requestConfig && d.requestConfig.path);
     if (!token || evt.defaultPrevented) return;
+    var pw = d.elt && d.elt.closest && d.elt.closest('.treebar-poller');
+    var po = pw && pw.__htmxoOrigin;
+    if (po && po.slot && po.seq < po.slot.landed) {
+      evt.preventDefault();
+      if (d.elt && d.elt.removeAttribute) stopPolling(d.elt);
+      return;
+    }
     if (finished.indexOf(token) !== -1) {
       evt.preventDefault();
       if (d.elt && d.elt.removeAttribute) stopPolling(d.elt);
@@ -46234,16 +46327,100 @@ auto_terminal_script() = h.script(Raw(raw"""
       evt.preventDefault();
     }
   });
+  function responseSwap(xhr, elt, etc) {
+    var reswap = xhr && xhr.getResponseHeader && xhr.getResponseHeader('HX-Reswap');
+    return reswap || (etc && etc.swapOverride) || closestSwap(elt) ||
+      (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML';
+  }
+  // When an earlier outerHTML swap replaced a target carrying an id while a
+  // newer request was already in flight, htmx still dispatches `htmx:beforeSwap`
+  // on the detached node (so it never bubbles to `document`). Relay it once
+  // onto the live replacement node that `onBeforeLoad` put in `detail.target`.
+  function relayBeforeSwap(oldTarget, xhr) {
+    function relay(ev) {
+      if (!ev.detail || ev.detail.xhr !== xhr) return;
+      oldTarget.removeEventListener('htmx:beforeSwap', relay);
+      var cur = ev.detail.target;
+      if (cur && cur !== oldTarget && cur.isConnected && window.htmx && htmx.trigger) {
+        if (!htmx.trigger(cur, 'htmx:beforeSwap', ev.detail)) ev.preventDefault();
+      }
+    }
+    oldTarget.addEventListener('htmx:beforeSwap', relay);
+    xhr.addEventListener('loadend', function() {
+      oldTarget.removeEventListener('htmx:beforeSwap', relay);
+    }, { once: true });
+  }
+  // Registered directly on the polling element so it runs even if a newer
+  // request already replaced and detached the poller while this poll was in
+  // flight (a detached element's `htmx:beforeOnLoad` never reaches `document`,
+  // yet htmx would still apply `HX-Retarget`, `HX-Location` or OOB swaps).
+  function dropSupersededPoll(evt) {
+    var inner = evt.target;
+    var w = inner && inner.closest && inner.closest('.treebar-poller');
+    if (!w) return;
+    var o = w.__htmxoOrigin;
+    if (!w.isConnected || (o && o.slot && o.seq < o.slot.landed)) {
+      evt.preventDefault();
+      evt.stopImmediatePropagation();
+    }
+  }
   // Registered when the request is actually sent: a listener after this one
   // may still cancel it in `htmx:beforeRequest`.
   document.addEventListener('htmx:beforeSend', function(evt) {
     var d = (evt && evt.detail) || {}, xhr = d.xhr;
-    var token = xhr && pollToken(d.requestConfig && d.requestConfig.path);
-    if (!token) return;
-    inflight[token] = xhr;
-    xhr.addEventListener('loadend', function() {
-      if (inflight[token] === xhr) delete inflight[token];
-    });
+    if (!xhr) return;
+    var token = pollToken(d.requestConfig && d.requestConfig.path);
+    if (token) {
+      inflight[token] = xhr;
+      var pollElt = d.elt;
+      if (pollElt && pollElt.addEventListener) {
+        pollElt.addEventListener('htmx:beforeOnLoad', dropSupersededPoll, { once: true });
+      }
+      xhr.addEventListener('loadend', function() {
+        if (inflight[token] === xhr) delete inflight[token];
+        if (pollElt && pollElt.removeEventListener) {
+          pollElt.removeEventListener('htmx:beforeOnLoad', dropSupersededPoll);
+        }
+      }, { once: true });
+      return;
+    }
+    var reqElt = d.elt, target = d.target;
+    if (!target || target === document.body || target === document.documentElement ||
+        pollRequest(reqElt)) return;
+    var tid = targetIdOf(target);
+    var slot = slotFor(target, tid);
+    if (!slot) return;
+    var n = ++reqSeq;
+    xhr.__htmxoReqSeq = n;
+    xhr.__htmxoSlot = slot;
+    xhr.__htmxoTargetId = tid;
+    if (reqElt && reqElt.addEventListener) {
+      function onBeforeLoad(ev) {
+        var dd = ev && ev.detail;
+        if (!dd || dd.xhr !== xhr) return;
+        reqElt.removeEventListener('htmx:beforeOnLoad', onBeforeLoad);
+        var headers = xhr.getAllResponseHeaders() || '';
+        if (/^hx-retarget:/im.test(headers)) return;
+        var swap = responseSwap(xhr, reqElt, dd.etc);
+        if (n < slot.landed && isReplacingSwap(swap)) {
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          return;
+        }
+        if (dd.target && !dd.target.isConnected && tid) {
+          var live = document.getElementById(tid);
+          if (live) {
+            var oldTarget = dd.target;
+            dd.target = live;
+            relayBeforeSwap(oldTarget, xhr);
+          }
+        }
+      }
+      reqElt.addEventListener('htmx:beforeOnLoad', onBeforeLoad);
+      xhr.addEventListener('loadend', function() {
+        reqElt.removeEventListener('htmx:beforeOnLoad', onBeforeLoad);
+      }, { once: true });
+    }
   });
   document.addEventListener('htmx:beforeOnLoad', function(evt) {
     var d = (evt && evt.detail) || {}, xhr = d.xhr;
@@ -46344,13 +46521,15 @@ auto_terminal_script() = h.script(Raw(raw"""
       if (requesters.size > 256) requesters.delete(requesters.keys().next().value);
     }
     if (!d.shouldSwap) return;
-    var swap = d.swapOverride || closestSwap(req) ||
+    var swap = d.swapOverride || (d.etc && d.etc.swapOverride) || closestSwap(req) ||
       (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML';
-    var style = String(swap).trim().split(/\s+/)[0];
-    var displaced = [];
+    var style = bareSwapStyle(swap);
+    var outer = isOuterSwap(swap);
     // The dataset spelling keeps the placeholder's marker attribute out of the
     // shell's own text, where pages are searched for a placeholder.
-    if (!(req && req.dataset && req.dataset.htmxoOperationLoad !== undefined)) {
+    var pageLoad = !!(req && req.dataset && req.dataset.htmxoOperationLoad !== undefined);
+    var displaced = [];
+    if (!pageLoad) {
       if (style === 'innerHTML' || style === 'textContent') {
         displaced = Array.prototype.slice.call(target.childNodes);
       } else if (style === 'outerHTML') {
@@ -46358,26 +46537,70 @@ auto_terminal_script() = h.script(Raw(raw"""
       }
     }
     displaced = withoutPollers(displaced);
+    var borrowId = !pageLoad && outer ? targetIdOf(target) : '';
     d.xhr.__htmxoOrigin = { elt: req, target: target, swap: swap, displaced: displaced,
-                            url: inner.getAttribute('hx-get') };
+                            url: inner.getAttribute('hx-get'), id: borrowId,
+                            seq: d.xhr.__htmxoReqSeq || 0, slot: d.xhr.__htmxoSlot || null };
   }
-  // htmx fires afterSwap on the swap target (innerHTML) or on the inserted
-  // nodes (outerHTML): find the new poller below either by its poll URL.
-  document.addEventListener('htmx:afterSwap', function(evt) {
-    var d = (evt && evt.detail) || {}, origin = d.xhr && d.xhr.__htmxoOrigin;
-    if (!origin || !d.elt || !d.elt.querySelectorAll) return;
-    var inners = d.elt.querySelectorAll('.treebar-poller-inner');
+  function attachOrigin(root, xhr) {
+    var origin = xhr && xhr.__htmxoOrigin;
+    if (!origin || !root || !root.querySelectorAll) return false;
+    var inners = root.querySelectorAll('.treebar-poller-inner');
     for (var i = 0; i < inners.length; i++) {
       var wrapper = inners[i].closest('.treebar-poller');
       if (wrapper && inners[i].getAttribute('hx-get') === origin.url) {
         wrapper.__htmxoOrigin = origin;
-        d.xhr.__htmxoOrigin = null;
-        return;
+        xhr.__htmxoOrigin = null;
+        if (origin.id && !wrapper.id && !document.getElementById(origin.id)) {
+          wrapper.id = origin.id;
+          wrapper.__htmxoBorrowedId = origin.id;
+        }
+        markSlotLanded(xhr, origin.swap);
+        return true;
       }
     }
+    return false;
+  }
+  // Record the swap proposal before listeners mutate it so `afterRequest` can
+  // also finalize a `morph:outerHTML` swap across different tags (where
+  // Idiomorph detaches the old element and `afterSwap` does not bubble).
+  document.addEventListener('htmx:beforeSwap', function(evt) {
+    var d = evt && evt.detail, xhr = d && d.xhr;
+    if (!xhr || !xhr.__htmxoReqSeq || d.htmxoLiveTerminal) return;
+    xhr.__htmxoSwapOffer = { detail: d, swap: d.swapOverride ||
+      (d.etc && d.etc.swapOverride) || closestSwap(d.requestConfig && d.requestConfig.elt) ||
+      (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML' };
+  }, true);
+  // htmx fires afterSwap on the swap target (innerHTML) or on the inserted
+  // nodes (outerHTML): find the new poller below either by its poll URL, and
+  // mark non-poller replacing swaps as landed for target ordering.
+  document.addEventListener('htmx:afterSwap', function(evt) {
+    var d = (evt && evt.detail) || {}, xhr = d.xhr;
+    if (!xhr) return;
+    if (xhr.__htmxoOrigin) {
+      attachOrigin(d.elt, xhr);
+    } else if (xhr.__htmxoReqSeq) {
+      var offer = xhr.__htmxoSwapOffer;
+      markSlotLanded(xhr, (offer && offer.detail && offer.detail.swapOverride) ||
+        (offer && offer.swap) || '');
+    }
+  });
+  // Before htmx's `outerHTML` swap replaces a poller carrying a borrowed id,
+  // strip that id from the outgoing wrapper so htmx's same-id `handleAttributes`
+  // never stamps `class="treebar-poller"` onto the incoming replacement.
+  window.addEventListener('htmx:beforeSwap', function(evt) {
+    var d = evt && evt.detail;
+    if (!d || !d.shouldSwap || evt.defaultPrevented || d.htmxoLiveTerminal) return;
+    var t = d.target;
+    if (!t || !t.__htmxoBorrowedId) return;
+    var req = d.requestConfig && d.requestConfig.elt;
+    var swap = d.swapOverride || (d.etc && d.etc.swapOverride) || closestSwap(req) ||
+      (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML';
+    if (isOuterSwap(swap)) releaseBorrowedId(t);
   });
   // What a poller displaced goes back in front of it; returns its origin.
   function putBack(wrapper) {
+    releaseBorrowedId(wrapper);
     var origin = wrapper.__htmxoOrigin || null;
     wrapper.__htmxoOrigin = null;
     if (origin && wrapper.parentNode) {
@@ -46425,6 +46648,15 @@ auto_terminal_script() = h.script(Raw(raw"""
     // `live_refresh_script()` re-offers a diverted terminal to its live
     // target with the poll's own `xhr`; that offer is not a poll answer.
     if (d.htmxoLiveTerminal) return;
+    var config = d.requestConfig || {};
+    if (pollRequest(config.elt)) {
+      var pw = config.elt.closest && config.elt.closest('.treebar-poller');
+      var po = pw && pw.__htmxoOrigin;
+      if (po && po.slot && po.seq < po.slot.landed) {
+        d.shouldSwap = false;
+        return;
+      }
+    }
     var r = d.xhr && d.xhr.__htmxoRetire;
     if (!r) { recordOrigin(d); return; }
     // Unwrapped without a full parse when its opening tag is a marked terminal;
@@ -46477,6 +46709,17 @@ auto_terminal_script() = h.script(Raw(raw"""
     Promise.resolve().then(function() { removePoller(r.wrapper); });
   }
   document.addEventListener('htmx:afterRequest', retire);
+  document.addEventListener('htmx:afterRequest', function(evt) {
+    var r = evt && evt.detail, xhr = r && r.xhr;
+    if (!xhr) return;
+    if (xhr.__htmxoOrigin) attachOrigin(document, xhr);
+    var offer = xhr.__htmxoSwapOffer;
+    xhr.__htmxoSwapOffer = null;
+    if (offer && r.successful !== undefined && offer.detail.shouldSwap &&
+        !xhr.__htmxoLiveDropped && !xhr.__htmxoOrigin) {
+      markSlotLanded(xhr, offer.detail.swapOverride || offer.swap);
+    }
+  });
   document.addEventListener('htmx:onLoadError', retire);
   // A poll's final answer the page applies itself, so that no swap replaces
   // the poller: a table's row update (`_table_runtime_text`). `d` is the detail

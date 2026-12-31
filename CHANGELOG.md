@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.358
+
+- An `outerHTML` or outer `morph` target whose slow `:auto` route answers a
+  progress poller keeps its `id` on the poller wrapper until the answer lands,
+  instead of disappearing from the document while polling and making a second
+  request aimed at `#id` fail with `htmx:targetError`. Older replacing answers
+  and superseded pollers no longer overwrite a newer request's result, and a
+  request whose `#id` target was replaced in flight re-resolves `#id` to the
+  live element.
+
 ## 0.1.357
 
 - A route parameter may be named `fetch`, `retry_failed` or `force`, like an option
