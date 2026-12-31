@@ -9,8 +9,8 @@ using TestItemRunner
     using HTMXObjects, Treebars
     import HTMXObjects: h
 
-    export QueuedProps, QueuedPropsApp, prop_reset!, prop_peak, prop_done,
-        prop_gate!, prop_release!
+    export QueuedProps, QueuedPropsApp, prop_reset!, prop_running, prop_peak,
+        prop_done, prop_gate!, prop_release!
 
     const prop_lock = ReentrantLock()
     const prop_counts = Dict(:running => 0, :peak => 0, :done => 0)
@@ -20,6 +20,7 @@ using TestItemRunner
         foreach(k -> prop_counts[k] = 0, collect(keys(prop_counts)))
         empty!(prop_gates)
     end
+    prop_running() = lock(() -> prop_counts[:running], prop_lock)
     prop_peak() = lock(() -> prop_counts[:peak], prop_lock)
     prop_done() = lock(() -> prop_counts[:done], prop_lock)
     prop_gate!(b) = lock(() -> get!(Base.Event, prop_gates, b), prop_lock)
@@ -88,16 +89,43 @@ end
 @testitem "@queued properties run at most max_running at once, from any task" setup=[QueuedPropertyFixtures] tags=[:integration, :semantic] begin
     using HTMXObjects
     cap = 2
+    # Start `n` gated calls (`batch < 0`) and hold them inside `heavy!` until
+    # every caller is either running there or waiting in the job queue (or a
+    # task finishes early/fails), then release the gate. Neither the queued cap
+    # nor the unmarked control depends on a fixed sleep window.
+    function run_gated(f, batch::Int, n::Int)
+        tasks = [Threads.@spawn f(batch, i) for i in 1:n]
+        waiting = :timed_out
+        running = 0
+        queued = 0
+        try
+            waiting = timedwait(
+                () -> any(istaskdone, tasks) ||
+                      prop_running() + configure_job_queue!().queued == n,
+                30.0; pollint=0.01)
+            running = prop_running()
+            queued = configure_job_queue!().queued
+        finally
+            prop_release!(batch)
+        end
+        (; results=fetch.(tasks), waiting, running, queued)
+    end
     try
         configure_job_queue!(; max_running=cap, abandon_after=60)
+        w = QueuedProps()
+        since_id = maximum(
+            (r.id for r in runtime_jobs(runtime_tracker();
+                                        states=(:queued, :running, :done, :failed)));
+            init=0)
 
         # 3×cap concurrent plain calls of the queued property: at most `cap`
         # bodies run at once, each on `:default`.
         prop_reset!()
-        w = QueuedProps()
-        results = fetch.([Threads.@spawn w.item(1, i) for i in 1:3cap])
-        @test first.(results) == collect(1:3cap)
-        @test all(==(:default), last.(results))
+        run = run_gated((b, i) -> w.item(b, i), -10, 3cap)
+        @test run.waiting === :ok
+        @test run.running == cap && run.queued == 2cap
+        @test first.(run.results) == collect(1:3cap)
+        @test all(==(:default), last.(run.results))
         @test prop_done() == 3cap
         @test prop_peak() == cap
         settings = configure_job_queue!()
@@ -105,7 +133,9 @@ end
 
         # Control: the same calls of the unmarked property all run at once.
         prop_reset!()
-        fetch.([Threads.@spawn w.free_item(2, i) for i in 1:3cap])
+        control = run_gated((b, i) -> w.free_item(b, i), -11, 3cap)
+        @test control.waiting === :ok
+        @test control.running == 3cap && control.queued == 0
         @test prop_peak() == 3cap
 
         # Callers with the same arguments share one computation and one slot,
@@ -116,18 +146,26 @@ end
         @test w.item(3, 1) == first(shared) && prop_done() == 1
 
         # Each computation is recorded as a job named after the property.
-        labels = [r.label for r in runtime_jobs(runtime_tracker();
-                                                states=(:queued, :running, :done))]
-        @test count(==("item"), labels) >= 3cap + 1
+        @test timedwait(
+            () -> count(r -> r.id > since_id && r.label == "item",
+                        runtime_jobs(runtime_tracker(); states=(:done,))) >= 3cap + 1,
+            30.0; pollint=0.05) === :ok
 
         # A fresh `@queued` property admits every call, each its own job.
         prop_reset!()
-        results = fetch.([Threads.@spawn w.fresh_item(4, i) for i in 1:3cap])
-        @test first.(results) == collect(1:3cap) && all(==(:default), last.(results))
+        fresh_since_id = maximum(
+            (r.id for r in runtime_jobs(runtime_tracker();
+                                        states=(:queued, :running, :done, :failed)));
+            init=0)
+        fresh = run_gated((b, i) -> w.fresh_item(b, i), -12, 3cap)
+        @test fresh.waiting === :ok
+        @test fresh.running == cap && fresh.queued == 2cap
+        @test first.(fresh.results) == collect(1:3cap) && all(==(:default), last.(fresh.results))
         @test prop_peak() == cap && prop_done() == 3cap
-        @test timedwait(() -> count(r -> r.label == "fresh_item",
-                                    runtime_jobs(runtime_tracker(); states=(:done,))) == 3cap,
-                        10.0; pollint=0.05) === :ok
+        @test timedwait(
+            () -> count(r -> r.id > fresh_since_id && r.label == "fresh_item",
+                        runtime_jobs(runtime_tracker(); states=(:done,))) == 3cap,
+            30.0; pollint=0.05) === :ok
     finally
         configure_job_queue!(; max_running=0)
     end
