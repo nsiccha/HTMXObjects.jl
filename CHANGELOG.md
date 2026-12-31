@@ -6,6 +6,11 @@
   that field and keeps the previous result visible, marked as stale.
   Since 0.1.355 the error could replace the result and leave the field
   unmarked, including fields in `Records` cards.
+- A slow route with a parameter named `force` or `retry_failed` runs once per
+  request. Every poll of its page started it again, so a failure never reached
+  the page, and with `force` the later runs got the parameter's default. A
+  blocking `dispatch(…; parent)` of a route with a `force` parameter passes it on
+  too; its progress joins the caller's tree when the route has finished.
 
 ## 0.1.356
 
