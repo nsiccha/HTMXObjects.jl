@@ -11412,9 +11412,9 @@ end
         value::Any
         status::Any
     end
-    # The two reads a poll makes of its operation.
-    DynamicObjects.memoize!(ip::FakeSettleIP, keys...; kwargs...) = ip.value
-    DynamicObjects.getstatus(ip::FakeSettleIP, keys...; kwargs...) = ip.status
+    # The read a poll makes of its operation.
+    DynamicObjects.fetchindex(cb::Function, ip::FakeSettleIP, ::DynamicObjects.PropertyCall) =
+        cb(ip.value, ip.status)
 
     node = Treebars.initialize_progress!(:state; description="settle-probe")
     Treebars.finalize_progress!(node)

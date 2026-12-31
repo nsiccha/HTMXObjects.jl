@@ -1,7 +1,7 @@
 using TestItemRunner
 
 # DynamicObjects' reads take options of their own (`force`, `retry_failed`,
-# `fetch`), and a route's parameters reach it as keywords of the same call.
+# `fetch`). A route's parameter of that name is the route's, on every way to it.
 @testitem "a parameter named like a read option leaves its operation alone" tags=[:unit, :semantic] begin
     using HTMXObjects, Treebars
     import HTMXObjects: h
@@ -15,7 +15,8 @@ using TestItemRunner
                             fails && error("failed on purpose"); h.p("done $tag"))
         @queued @get by_again(; fails::Bool=false, again::Bool=false) = work("again $again", fails)
         @queued @get by_force(; fails::Bool=false, force::Bool=false) = work("force $force", fails)
-        @queued @get by_retry_failed(; fails::Bool=false, retry_failed::Bool=false) = work("retry", fails)
+        @queued @get by_retry_failed(; fails::Bool=false, retry_failed::Bool=false) = work("retry $retry_failed", fails)
+        @queued @get by_fetch(; fails::Bool=false, fetch::Bool=false) = work("fetch $fetch", fails)
         "Count on request."
         @get plain_force(; fails::Bool=false, force::Bool=false) = work("plain $force", fails)
     end
@@ -28,10 +29,10 @@ using TestItemRunner
     end
     follow(url) = (empty!(pages); final_answer(ask, url; headers=["HX-Request" => "true"],
                                                wall_seconds=30, pause=0.05))
-    # What the body was given is part of its tag. DynamicObjects does not hand a
-    # memoized body a keyword named `retry_failed`, so that one shows no value.
+    # What the body was given is part of its tag.
     for (route, key, tag) in (("by_again", "again", "again true"), ("by_force", "force", "force true"),
-                              ("by_retry_failed", "retry_failed", "retry"), ("plain_force", "force", "plain true"))
+                              ("by_retry_failed", "retry_failed", "retry true"), ("by_fetch", "fetch", "fetch true"),
+                              ("plain_force", "force", "plain true"))
         @testset "$route" begin
             done = follow("/$route?$key=true")
             @test done.requests > 2 && isempty(done.error_id) && contains(done.answer, "done $tag")
@@ -43,15 +44,79 @@ using TestItemRunner
             @test runs() == [tag]
         end
     end
+end
 
-    # Under a caller's node, the route still gets its `force`, and its node
-    # still hangs there.
-    route!(OptionNames())
-    Treebars.with_progress(:state; description="caller") do parent
-        answer = dispatch(:GET, "/plain_force?force=true"; parent)
-        @test contains(String(HTMXObjects._message_body_bytes(answer)), "done plain true")
-        @test runs() == ["plain true"]
-        @test contains(Treebars.render_text(parent), "Count on request.")
+@testitem "a parameter named like a read option reaches the route on every path" tags=[:unit, :semantic] begin
+    using HTMXObjects, Treebars
+    import HTMXObjects: h
+    const seen = Channel{Any}(Inf)
+    const gate = Ref(Base.Event())
+    runs() = (all = Any[]; while isready(seen) push!(all, take!(seen)) end; all)
+    given(tag) = (put!(seen, tag); wait(gate[]); h.p("done $tag"))
+    @htmx struct OptionPaths
+        "Read with force."
+        @get force(n::Int; force::Bool=false) = given("$n $force")
+        "Read with retry_failed."
+        @get retry(n::Int; retry_failed::Bool=false) = given("$n $retry_failed")
+        "Read with fetch."
+        @get fetches(n::Int; fetch::Bool=false) = given("$n $fetch")
+        "Read queued."
+        @queued @get queued(n::Int; force::Bool=false, retry_failed::Bool=false, fetch::Bool=false) =
+            given("$n $force $retry_failed $fetch")
+        "Submit."
+        @post submit(n::Int; force::Bool=false, retry_failed::Bool=false, fetch::Bool=false) =
+            given("$n $force $retry_failed $fetch")
+    end
+    body(answer) = String(copy(HTMXObjects._message_body_bytes(answer)))
+    hold!() = gate[] = Base.Event()
+    three = "force=true&retry_failed=true&fetch=true"
+    cases = ((:GET, "force", "force=true", "true", "Read with force."),
+             (:GET, "retry", "retry_failed=true", "true", "Read with retry_failed."),
+             (:GET, "fetches", "fetch=true", "true", "Read with fetch."),
+             (:GET, "queued", three, "true true true", "Read queued."),
+             (:POST, "submit", three, "true true true", "Submit."))
+
+    app = OptionPaths()
+    route!(app; operation_policy=OperationPolicy(:polling; grace_period=0.0))
+    for governed in (false, true)
+        # Makes the root a semantic app's: retained, and its reads governed.
+        governed && HTMXObjects._activate_semantic_root_provider!(app)
+        @test (OptionPaths in HTMXObjects._semantic_root_types) == governed
+        @testset "$verb $route, governed=$governed" for (verb, route, query, given_values, description) in cases
+            blocking(n; kw...) = dispatch(verb, "/$route/$n?$query"; operation_policy=:blocking, kw...)
+            hold!()
+            notify(gate[])
+            answer = blocking(1)
+            @test answer.status == 200 && contains(body(answer), "done 1 $given_values")
+            @test runs() == ["1 $given_values"]
+
+            hold!()
+            Treebars.with_progress(:state; description="caller") do parent
+                running = Threads.@spawn blocking(2; parent)
+                started = timedwait(() -> isready(seen) || istaskdone(running), 60; pollint=0.01)
+                during = Treebars.render_text(parent)
+                notify(gate[])
+                nested = fetch(running)
+                @test started === :ok && runs() == ["2 $given_values"]
+                @test nested.status == 200 && contains(body(nested), "done 2 $given_values")
+                # A read's node stays in the caller's tree; a submission's leaves it
+                # when it ends. A governed read's is attached only then.
+                verb === :GET && @test contains(Treebars.render_text(parent), description)
+                (governed && verb === :GET) || @test contains(during, description)
+            end
+
+            verb === :GET || continue
+            hold!()
+            requests = Ref(0)
+            polled = final_answer("/$route/3?$query"; headers=["HX-Request" => "true"],
+                                  wall_seconds=60, pause=0.05) do target, headers
+                (requests[] += 1) == 4 && notify(gate[])
+                dispatch(:GET, target; headers)
+            end
+            @test polled.requests > 3 && isempty(polled.error_id)
+            @test contains(polled.answer, "done 3 $given_values")
+            @test runs() == ["3 $given_values"]
+        end
     end
 end
 
@@ -96,6 +161,29 @@ end
             @test polled.requests > 2 && isempty(polled.error_id)
             @test contains(polled.answer, "done $route 3 4")
             @test runs() == ["$route 3 4"]
+        end
+    end
+end
+
+@testitem "precompile_routes! accepts a memoized route named like a @fresh one" tags=[:unit] begin
+    using HTMXObjects
+    import HTMXObjects: h
+    @htmx struct FreshFirst
+        @fresh @post beside(id::Int; fetch::Bool=false) = h.p("posted $id $fetch")
+        @get beside(id::Int; fetch::Bool=false) = h.p("read $id $fetch")
+    end
+    @htmx struct FreshLast
+        @get beside(id::Int; fetch::Bool=false) = h.p("read $id $fetch")
+        @fresh @post beside(id::Int; fetch::Bool=false) = h.p("posted $id $fetch")
+    end
+    for App in (FreshFirst, FreshLast)
+        rows = precompile_routes!(App)
+        @test sort([row.verb for row in rows]) == [:GET, :POST]
+        @test all(row -> row.precompiled, rows)
+        route!(App(); operation_policy=:blocking)
+        for (verb, word) in ((:GET, "read"), (:POST, "posted"))
+            answer = dispatch(verb, "/beside/1?fetch=true")
+            @test contains(String(HTMXObjects._message_body_bytes(answer)), "$word 1 true")
         end
     end
 end

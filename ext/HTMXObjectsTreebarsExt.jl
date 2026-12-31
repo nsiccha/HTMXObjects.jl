@@ -96,24 +96,19 @@ HTMXObjects.DynamicObjects.fetchindex(f, polled::_PolledOperation; force=false) 
     HTMXObjects._polled_queue_scope(
         HTMXObjects._UntypedCall(_read_polled, (f, polled)),
         polled.job_label, polled.req)
-function _read_polled(@nospecialize(f), polled::_PolledOperation)
-    value = _polled_value(polled.prop, polled)
-    _polled_answer(f, value, HTMXObjects.DynamicObjects.getstatus(polled))
-end
+_read_polled(@nospecialize(f), polled::_PolledOperation) =
+    _fetch_polled(HTMXObjects._UntypedCall(_polled_answer, (f,)), polled.prop, polled)
+# A `PropertyCall` keeps the route's parameters apart from the read's options: a
+# parameter named `force`, taken for the option, started the computation again on
+# every poll (snag queued-route-key-947fd2e5).
+Base.@nospecializeinfer _fetch_polled(answer, @nospecialize(prop), polled::_PolledOperation) =
+    HTMXObjects.DynamicObjects.fetchindex(answer, prop,
+        HTMXObjects.DynamicObjects.PropertyCall(polled.keys...; polled.call_kwargs...))
+_fetch_polled(answer, op::HTMXObjects._FreshOperation, ::_PolledOperation) =
+    HTMXObjects.DynamicObjects.fetchindex(answer, op)
 HTMXObjects.DynamicObjects.getstatus(polled::_PolledOperation) =
     HTMXObjects.DynamicObjects.getstatus(polled.prop, polled.keys...;
                                          polled.call_kwargs...)
-
-# The operation's value, or its handle while it runs; its failure is thrown.
-# `fetchindex` would take `force` for itself: a route parameter of that name then
-# dropped the running computation and started it again on every poll (snag
-# queued-route-key-947fd2e5). `memoize!` leaves it in the key. The two options it
-# does take come last, so they are always the poll's.
-Base.@nospecializeinfer _polled_value(@nospecialize(prop), polled::_PolledOperation) =
-    HTMXObjects.DynamicObjects.memoize!(prop, polled.keys...; polled.call_kwargs...,
-                                        fetch=identity, retry_failed=false)
-_polled_value(op::HTMXObjects._FreshOperation, ::_PolledOperation) =
-    HTMXObjects.DynamicObjects.fetchindex((value, _status) -> value, op)
 _polled_answer(@nospecialize(f), @nospecialize(value), @nospecialize(status)) =
     HTMXObjects._leave_queue_scope(HTMXObjects._UntypedCall(f,
         (value isa HTMXObjects._OperationHandle ? _PolledHandle(value) : value, status)))

@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.357
 
+- A route parameter may be named `fetch`, `retry_failed` or `force`, like an option
+  of DynamicObjects' reads. One named `retry_failed` always reached its route as the
+  default, and one named `fetch` answered with an error. A blocking
+  `dispatch(…; parent)` of a route with a `force` parameter shows its progress in
+  the caller's tree while it runs, not only once it has finished.
+  Requires DynamicObjects 0.5.91 or later (`31e493c`).
 - A `CallerFault` that names an input once again shows its message beside
   that field and keeps the previous result visible, marked as stale.
   Since 0.1.355 the error could replace the result and leave the field
@@ -10,7 +16,7 @@
   request. Every poll of its page started it again, so a failure never reached
   the page, and with `force` the later runs got the parameter's default. A
   blocking `dispatch(…; parent)` of a route with a `force` parameter passes it on
-  too; its progress joins the caller's tree when the route has finished.
+  too.
 - A `@get` route that shares its name with a `@fresh` route of another verb answers
   again. Every request for it failed before its body ran.
 

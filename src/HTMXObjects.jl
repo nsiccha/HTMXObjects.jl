@@ -19171,13 +19171,12 @@ _operation_poll_source(_started, prop, keys, call_kwargs) =
 _operation_poll_source(started::_FreshOperation, _prop, _keys, _call_kwargs) =
     (started, (), (;))
 
-# The keywords DynamicObjects files a memoized route's computation under: the
-# route's own, without the names its memoized call takes for itself (`fetch`,
-# `retry_failed`). Whoever looks a computation up must ask with these; asked with
-# the others too, DynamicObjects names a computation that never ran, which has no
-# progress and which a poll would start.
-_operation_key_kwargs(kw_pairs) =
-    NamedTuple(pair for pair in kw_pairs if first(pair) ∉ (:fetch, :retry_failed))
+# A route's own arguments, apart from the options of the DynamicObjects function
+# that reads the route (`fetch`, `retry_failed`, `force`). A route parameter may
+# have such a name, so every read that takes options gets the arguments this way.
+# `getstatus` and `fresh` have no options and take them loose.
+Base.@nospecializeinfer _route_call(@nospecialize(verb_inst), idx_vals, kw_pairs) =
+    DynamicObjects.PropertyCall(verb_inst, idx_vals...; NamedTuple(kw_pairs)...)
 
 # Extension seam: the progress root a background fresh operation reports into.
 # The Treebars extension returns a fresh detached node; core has no progress
@@ -20526,7 +20525,7 @@ function _start_preload(descriptor, target, name, verb_inst, idx_vals, kw_pairs,
     end
     now = _operation_poll_now()
     _OperationPollEntry("", signature, getproperty(target.leaf, name),
-        (verb_inst, idx_vals...), _operation_key_kwargs(kw_pairs), task, target.leaf, req,
+        (verb_inst, idx_vals...), NamedTuple(kw_pairs), task, target.leaf, req,
         now, now)
 end
 
@@ -20722,9 +20721,9 @@ const _with_dispatch_parent_impl = Ref{Any}((f, node) -> f())
 
 _with_dispatch_parent(f, node) = _with_dispatch_parent_impl[](f, node)
 
-# `fetch` is DO's two-phase selector for memoized IPs, threaded through the IP
-# call form (and through `execute_materialization`, which forwards its kwargs to
-# that same call form — so the governed lease is preserved either way).
+# `fetch` is DO's two-phase selector for memoized IPs, an option of `memoize!`
+# (and of `execute_materialization`, which reads the property the same way — so
+# the governed lease is preserved either way).
 # `Base.fetch` takes DO's `:inline` branch: compute on THIS task and return the
 # value. `identity` takes the `:spawn` branch: kick the compute off and hand back
 # a `Pending` — and so does a `Deferred(executor)`, which the operation layer
@@ -20821,14 +20820,11 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
         return _start_fresh_operation(compute, parent_progress, start)
     end
 
-    # DynamicObjects' attaching read takes `force` for itself, so a route with a
-    # parameter of that name is called plainly and attached afterwards.
-    attaching = !governed && parent_progress !== nothing && fetch === Base.fetch &&
-        !any(pair -> first(pair) === :force, kw_pairs)
+    attaching = !governed && parent_progress !== nothing && fetch === Base.fetch
+    call = _route_call(verb_inst, idx_vals, kw_pairs)
     started = if governed
         Base.invokelatest(
-            executor, framework_context, target.root, target.leaf, name,
-            verb_inst, idx_vals...; fetch, NamedTuple(kw_pairs)...)
+            executor, framework_context, target.root, target.leaf, name, call; fetch)
     else
         if attaching
             # DO's own parenthesized call: a cached IP attaches its shared
@@ -20838,15 +20834,9 @@ Base.@nospecializeinfer function _materialize_route(@nospecialize(target), name,
             # spawned (`fetch = identity`) polling execution would silently
             # degrade polling to blocking. Not `maybefetchindex!`: that asks
             # the name-wide `@fresh` trait, which another verb may have set.
-            DynamicObjects.fetchindex!(
-                parent_progress, prop, verb_inst, idx_vals...;
-                NamedTuple(kw_pairs)...)
+            DynamicObjects.fetchindex!(parent_progress, prop, call)
         else
-            # `fetch` is an option of the read, not a keyword of the route, so
-            # it goes to `memoize!`: a plain property call hands every keyword
-            # to the property.
-            DynamicObjects.memoize!(prop, verb_inst, idx_vals...;
-                                    fetch, NamedTuple(kw_pairs)...)
+            DynamicObjects.memoize!(prop, call; fetch)
         end
     end
     if parent_progress !== nothing && !attaching
@@ -20880,7 +20870,7 @@ function _attach_parent_progress!(parent, leaf, name::Symbol,
         verb_inst::Verb, idx_vals, kw_pairs)
     prop = getproperty(leaf, name)
     node = DynamicObjects.getstatus(prop, verb_inst, idx_vals...;
-                                    _operation_key_kwargs(kw_pairs)...)
+                                    NamedTuple(kw_pairs)...)
     if node === nothing
         @warn "dispatch: parent progress supplied but the route execution produced no attachable progress node — its compute runs outside the caller's tree" route = name verb = _verb_symbol(verb_inst)
         return nothing
@@ -21270,7 +21260,7 @@ Base.@nospecializeinfer function _execute_operation(policy::OperationPolicy,
     prefix = context isa OperationContext ? context.prefix : ""
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
-    call_kwargs = _operation_key_kwargs(kw_pairs)
+    call_kwargs = NamedTuple(kw_pairs)
     error_obj = target.leaf
 
     # A click following a `@preload` of the same route and args on the same
@@ -21476,7 +21466,7 @@ Base.@nospecializeinfer function _execute_prestart(policy::OperationPolicy,
     context = get(target, :context, nothing)
     prop = getproperty(target.leaf, name)
     keys = (verb_inst, idx_vals...)
-    call_kwargs = _operation_key_kwargs(kw_pairs)
+    call_kwargs = NamedTuple(kw_pairs)
     start = _operation_start(req, queued, _route_key(target.leaf, name, verb_inst))
     run = _UntypedCall(_prestart_execution, (policy, descriptor, target, name,
         verb_inst, idx_vals, kw_pairs, req, slot, prop, keys, call_kwargs, queued,
@@ -23285,27 +23275,24 @@ function _precompile_route_render(root, request, result)
     Base.precompile(Tuple{typeof(Core.kwcall), K, typeof(_resolve_response), Vector{Any}, request, result})
 end
 
-# DynamicObjects compiles the property call that _materialize_route makes; the
+# DynamicObjects compiles the property read that _materialize_route makes; the
 # rest is what the route pipeline dispatches to around it.
 function _precompile_route(root::Type, owner::Type, route::NamedTuple)
     nm = route.name::Symbol
     V = Verb{route.verb::Symbol}
     path = Type[p.type isa Type ? p.type : String for p in route.params if _route_path_param(p)]
-    keywords = _route_keyword_type(owner, route)
     descriptor = _property_descriptor(owner, nm, route.verb)
     fresh = _operation_declared_fresh(descriptor)
-    kwargs = fresh ? keywords :
-        NamedTuple{(:fetch, fieldnames(keywords)...),Tuple{typeof(Base.fetch), fieldtypes(keywords)...}}
+    # The options of a memoized route's read. DynamicObjects takes `@fresh` from
+    # the name's first declaration, which may be another verb's, and refuses
+    # options then: of such a route it compiles the body, but not the read.
+    first_declared = Base.invokelatest(DynamicObjects.metafirst, owner, nm)
+    options = fresh || Symbol("@fresh") in get(first_declared, :macros, ()) ? nothing :
+        @NamedTuple{fetch::typeof(Base.fetch)}
     call = DynamicObjects.precompile_indexed_property!(owner, nm, Tuple{V, path...};
-        kwargs, fresh, owner_status=_route_owner_status_type(root, owner))
+        kwargs=_route_keyword_type(owner, route), fresh, options,
+        owner_status=_route_owner_status_type(root, owner))
     ok = !isempty(call.accepted)
-    if !fresh
-        # The request above covers a plain call of the property. The route is
-        # read through `memoize!`, a dispatch of its own.
-        property = DynamicObjects.IndexableProperty{nm,owner,DynamicObjects.ThreadsafeDict{Any,Any}}
-        read_call = Tuple{typeof(Core.kwcall), kwargs, typeof(DynamicObjects.memoize!), property, V, path...}
-        Base.isdispatchtuple(read_call) && (ok |= Base.precompile(read_call))
-    end
     ok |= Base.precompile(Tuple{typeof(_route_keyword_fills), Type{owner}, Val{nm}, V})
     ok |= Base.precompile(Tuple{typeof(_route_keywords), Type{owner}, Val{nm}, V})
     declared = _declared_output_type(descriptor)
