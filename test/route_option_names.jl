@@ -5,6 +5,7 @@ using TestItemRunner
 @testitem "a parameter named like a read option leaves its operation alone" tags=[:unit, :semantic] begin
     using HTMXObjects, Treebars
     import HTMXObjects: h
+    import HTMXObjects.DynamicObjects: @fetch!
     const seen = Channel{Any}(Inf)
     runs() = (all = Any[]; while isready(seen) push!(all, take!(seen)) end; all)
     @htmx struct OptionNames
