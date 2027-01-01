@@ -75,10 +75,12 @@
     @test occursin(r"\.tabset > nav > ul \{[^}]*flex-wrap: wrap;"s, tabs[1:first(findfirst("@media", tabs))])
     # The script carries the one runtime, which installs once, and hands it
     # each tab bar with its open tab; neither moves the page (`scrollIntoView`).
+    # Only the skip link does, which a reader follows to get to the panel.
     script = repr("text/html", tabset_script())
     @test count(HTMXObjects._SWIPE_ROW_SCRIPT, script) == 1
     @test occursin("window.htmxoSwipeRow(ts.querySelector(':scope > nav > ul'), '[role=tab][aria-selected=\"true\"]')", script)
-    @test !occursin("scrollIntoView", script)
+    @test count(HTMXObjects._TABSET_SKIP, script) == 1
+    @test !occursin("scrollIntoView", replace(script, HTMXObjects._TABSET_SKIP => ""))
 end
 
 @testitem "on a phone the tab bar swipes in one row and the small controls are 44 px; a mouse keeps both" setup=[HTMXOTestImports, TabsetBrowser] tags=[:browser] begin
