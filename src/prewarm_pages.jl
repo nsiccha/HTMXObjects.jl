@@ -103,7 +103,7 @@ function _close_warm_page!(pages::_WarmPages)
         pages.closed = true
         pages.remaining = 0
         for token in keys(pages.tokens)
-            entry = pop!(_operation_polls, token, nothing)
+            entry = _poll_pop!(token)
             entry === nothing || push!(dropped, entry)
             delete!(_pushed_answers, token)
         end

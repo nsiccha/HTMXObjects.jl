@@ -11270,7 +11270,10 @@ end # @testmodule HTMXOPollIdentityFixtures
         @test contains(expired_done, "poll:9:2")
         @test isempty(_operation_poll_snapshot())
 
-        # Capacity is an LRU bound, independent of TTL cleanup.
+        # Capacity is liveness-aware: >256 active entries are retained without
+        # evicting live work, while stale entries idle past the active grace
+        # are evicted once above the soft limit (see also
+        # test/operation_poll_capacity.jl).
         _clear_operation_polls!()
         now = _operation_poll_now()
         request = HTTP.Request("GET", "/capacity")
@@ -11282,10 +11285,22 @@ end # @testmodule HTMXOPollIdentityFixtures
                 request, touched, touched)
             _retain_operation_poll!(entry; now=touched)
         end
-        retained = _operation_poll_snapshot()
-        @test length(retained) == _OPERATION_POLL_LIMIT
-        @test !haskey(retained, "capacity-1")
+        retained = _operation_poll_snapshot(; now=now + 1.0)
+        @test length(retained) == _OPERATION_POLL_LIMIT + 1
+        @test haskey(retained, "capacity-1")
         @test haskey(retained, "capacity-$(_OPERATION_POLL_LIMIT + 1)")
+        # Once the oldest entries have gone idle past the active grace, a newer
+        # entry evicts them back down to the soft limit.
+        stale_now = now + HTMXObjects._OPERATION_POLL_IDLE_EVICT + 1.0
+        extra = _OperationPollEntry(
+            "capacity-stale-trigger", (; index=0), nothing, (), (;),
+            nothing, nothing, request, stale_now, stale_now)
+        _retain_operation_poll!(extra; now=stale_now)
+        retained_after = _operation_poll_snapshot(; now=stale_now)
+        @test length(retained_after) == _OPERATION_POLL_LIMIT
+        @test !haskey(retained_after, "capacity-1")
+        @test !haskey(retained_after, "capacity-2")
+        @test haskey(retained_after, "capacity-stale-trigger")
     finally
         for index in 1:poll_identity_count()
             try
