@@ -1,7 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.1.361
 
+- `Records` cards follow their defaults until the reader edits them, as inputs
+  outside a list do. With presets or field defaults computed from another input
+  (`presets=scenario_presets(fit)`), changing that input now updates every value
+  the reader left alone. All cards used to keep the old values and send them as
+  the reader's own. A card's default is its preset's value, then the field's own
+  default. A list with constant presets and defaults is drawn and sent as before.
+- `@resets` on a field of a preset card returns it to that preset's value. It
+  used to take the field's own default, which lost what told the cards apart.
+- Requests and page addresses name the preset a card starts from as
+  `name.<i>.__preset=<n>`. Links without it mean what they did.
 - Redrawn generated form controls (`__htmxo_form`) settle synchronously
   (`settle:0s`) instead of waiting for htmx's 20 ms default settle delay, so an
   input changed immediately after a controls redraw still triggers dependent

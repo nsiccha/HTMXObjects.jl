@@ -13787,6 +13787,20 @@ the ordered `presets`, or one enabled record with the fields' own values.
 Presets are partial named tuples. For example,
 `presets=[(label="Daily", regimen="daily"), (regimen="twice daily", on=false)]`.
 Omitted fields take their own defaults. Reset restores these cards.
+
+Presets and field defaults can be computed from other inputs, e.g.
+`presets=scenario_presets(fit)`. On an app page such values follow those inputs
+until the reader sets them, as a computed default outside a list does: a list
+the reader has not touched shows the presets of the new inputs, and in an edited
+list each value the reader left alone still follows, on other cards and on the
+edited one. A card's default is its preset's value, and the field's own default
+where the preset names none; `@resets` returns a field to the same value. An
+edited list keeps its cards: presets that other inputs add are not appended, and
+a card whose preset they lack takes its fields' defaults. A request says which
+preset a card starts from with `scenarios.<i>.__preset=<n>` (counted from 1) and
+leaves out what follows. Without it, a value a request leaves out is the field's
+own default, whatever the preset in that place.
+
 With `label_from=:regimen`, an unnamed card follows its regimen (including
 an option's display label). A typed name overrides it until cleared. Repeated
 automatic names receive numbered suffixes. Without `label_from`, unnamed
@@ -13828,16 +13842,25 @@ struct Records <: AbstractVector{NamedTuple}
     checked::Vector{NamedTuple}
     faults::Vector{NamedTuple}
     shared_fault::Union{Nothing,Exception}
+    # Per card: the place in `presets` of the one it starts from (0 for none),
+    # and what its request left out, so its defaults answer it.
+    origins::Vector{Int}
+    unset::Vector{Set{Symbol}}
+    # The request named no card: the list is its presets as they are now.
+    untouched::Bool
     function Records(fields::Vector{Symbol}, label::AbstractString, entries::Vector{NamedTuple},
                      presets=NamedTuple[(;)], label_from=nothing, automatic=falses(length(entries)),
-                     check=nothing, checked=NamedTuple[], faults=NamedTuple[], shared_fault=nothing)
+                     check=nothing, checked=NamedTuple[], faults=NamedTuple[], shared_fault=nothing,
+                     origins=zeros(Int, length(entries)),
+                     unset=Set{Symbol}[Set{Symbol}() for _ in entries], untouched=false)
         isempty(fields) && throw(ArgumentError("Records needs at least one field"))
         allunique(fields) || throw(ArgumentError("Records names a field twice"))
         any(in((:label, :on)), fields) && throw(ArgumentError(
             "Records fields cannot be named `label` or `on`, which each record has"))
         isnothing(label_from) || label_from in fields || throw(ArgumentError(
             "Records label_from must name one of its fields, got $(repr(label_from))"))
-        new(fields, String(label), entries, presets, label_from, automatic, check, checked, faults, shared_fault)
+        new(fields, String(label), entries, presets, label_from, automatic, check, checked, faults,
+            shared_fault, origins, unset, untouched)
     end
 end
 function Records(fields::Symbol...; label::AbstractString="Record", presets=nothing,
@@ -13941,8 +13964,43 @@ _extract_records_param(_obj, _req, name::Symbol, _T, declared) = throw(ArgumentE
     "`@param ", name, "::Records = Records(:field, …)`, got ", repr(declared))))
 
 function _default_records(obj, name, declared)
-    raw = [Dict{String,Any}(string(k) => v for (k, v) in pairs(p)) for p in declared.presets]
-    _resolve_records(obj, name, declared, raw)
+    raw = [Dict{String,Any}(_RECORD_PRESET => string(i)) for i in eachindex(declared.presets)]
+    _resolve_records(obj, name, declared, raw; untouched=true)
+end
+
+# `name.<i>.__preset=<n>`: the card starts from the `n`-th preset, so a value
+# the request leaves out is that preset's now, and the field's own default only
+# where the preset names none. Without it, as in a link written by hand, a value
+# left out is the field's own default, whatever the preset at the card's place.
+const _RECORD_PRESET = "__preset"
+
+function _record_origin(name, i, row)
+    wire = get(row, _RECORD_PRESET, "")
+    isempty(wire) && return 0
+    origin = tryparse(Int, wire)
+    isnothing(origin) || origin < 1 || return origin
+    throw(InvalidParamValue(Symbol(name, ".", i, ".", _RECORD_PRESET), wire, Int,
+                            "a preset is named by its place in the list, from 1"))
+end
+
+# Whether a card's request leaves out `key`. A field sent blank counts, as a
+# blank input outside a list does: it takes its default. A blank label does not:
+# it asks for the automatic name.
+function _record_omits(row, key)
+    value = get(row, string(key), nothing)
+    isnothing(value) || (!(key in (:label, :on)) && value == "")
+end
+
+# `row` with what it leaves out taken from its preset. The presets of other
+# inputs can be fewer: a card whose preset is gone keeps its own values and
+# otherwise takes the fields' defaults.
+function _with_preset(declared, row, origin)
+    origin in eachindex(declared.presets) || return row
+    row = copy(row)
+    for (key, value) in pairs(declared.presets[origin])
+        _record_omits(row, key) && (row[string(key)] = value)
+    end
+    row
 end
 
 # A field that depends on a rejected shared input cannot yet supply a typed
@@ -13975,8 +14033,14 @@ _shared_record_fault(cause, fields) =
     cause isa Union{CallerFault,InvalidDomainValue,InvalidParamValue,MissingRequiredParam} &&
     !(_fault_param(cause) in fields)
 
-function _resolve_records(obj, name, declared, raw)
-    entries = NamedTuple[_typed_record(obj, name, declared, i, row) for (i, row) in enumerate(raw)]
+function _resolve_records(obj, name, declared, raw; untouched::Bool=false)
+    origins = Int[_record_origin(name, i, row) for (i, row) in enumerate(raw)]
+    unset = Set{Symbol}[Set{Symbol}(key for key in (:label, :on, declared.fields...)
+                                    if _record_omits(row, key)) for row in raw]
+    # An unnamed card keeps its preset's number when cards before it are removed.
+    numbers = Int[origins[i] > 0 && :label in unset[i] ? origins[i] : i for i in eachindex(raw)]
+    raw = [_with_preset(declared, row, origin) for (row, origin) in zip(raw, origins)]
+    entries = NamedTuple[_typed_record(obj, name, declared, i, row, numbers[i]) for (i, row) in enumerate(raw)]
     automatic = BitVector(declared.label_from !== nothing && isempty(strip(get(row, "label", ""))) for row in raw)
     used = Set(e.label for (i, e) in enumerate(entries) if !automatic[i])
     next_suffix = Dict{String,Int}()
@@ -14021,7 +14085,7 @@ function _resolve_records(obj, name, declared, raw)
         end
     end
     records = Records(declared.fields, declared.label, entries, declared.presets, declared.label_from,
-                      automatic, declared.check, checked, faults, shared_fault)
+                      automatic, declared.check, checked, faults, shared_fault, origins, unset, untouched)
     isnothing(blocked) ? records : _PendingRecords(records)
 end
 
@@ -14033,7 +14097,7 @@ function _record_name(view, field, value)
     value === nothing ? "" : strip(value isa AbstractVector ? join(display.(value), ", ") : display(value))
 end
 
-function _typed_record(obj, name::Symbol, declared::Records, i::Int, raw)
+function _typed_record(obj, name::Symbol, declared::Records, i::Int, raw, number::Int=i)
     label = strip(get(raw, "label", ""))
     on = get(raw, "on", true) ∉ (false, "false")
     supplied = Dict{Symbol,Any}(field => raw[string(field)]
@@ -14054,7 +14118,7 @@ function _typed_record(obj, name::Symbol, declared::Records, i::Int, raw)
             throw(_record_fault(fault, Symbol(name, ".", i, ".", field)))
         end
     end
-    isempty(label) && (label = string(declared.label, " ", i))
+    isempty(label) && (label = string(declared.label, " ", number))
     _record_entry(declared, label, on, values)
 end
 
@@ -39918,25 +39982,47 @@ function _with_input_reads(T, param, closure)
     isempty(reads) ? param : merge(param, (; default_reads=sort!(reads)))
 end
 
+# The keyword `key` of a `Records(…)` declaration as written: its expression,
+# `nothing` where the declaration has none, `missing` where only running it
+# tells (a declaration computed elsewhere, splatted keywords).
+function _records_keyword(declared, key::Symbol)
+    Meta.isexpr(declared, :call) && _is_records_type_expr(declared.args[1]) || return missing
+    found = nothing
+    for arg in declared.args[2:end], kw in (Meta.isexpr(arg, :parameters) ? arg.args : (arg,))
+        if Meta.isexpr(kw, :kw) && kw.args[1] === key
+            found = kw.args[2]
+        elseif Meta.isexpr(arg, :parameters) && (kw === key || Meta.isexpr(kw, :...))
+            found = kw === key ? kw : missing
+        end
+    end
+    found
+end
+
+# The inputs a list's `presets` read: none for constant ones, and every input
+# where no static scan tells.
+function _record_preset_reads(T, name, declared)
+    presets = _records_keyword(declared, :presets)
+    isnothing(presets) && return Set{Symbol}()
+    params = Set{Symbol}(Base.invokelatest(_param_names, T))
+    closure = _default_closure(T, _record_input_property(name), ismissing(presets) ? declared : presets)
+    isnothing(closure) || !_closure_complete(T, closure) ? setdiff(params, (name,)) :
+        setdiff!(intersect!(params, closure), (name,))
+end
+
 # Literal declarations need only reflection here: discovering a form's dependencies
 # must not run a card's check. A computed declaration can read any request input.
+#
+# A card's value the reader has not set follows its default, as an input outside
+# a list does (`_semantic_follows_default`). `record_follows` says which can
+# change: `presets`, whether the presets read an input, so that any value of a
+# preset card can; `fields`, those whose own default is computed or `@resets`
+# (`nothing` where the fields are not written out); and `siblings`, the fields
+# of the record such a default reads.
 function _with_record_check_reads(obj, param)
     source = something(_param_declaring_object(obj, param.name), obj)
     declared = param.default
-    check = missing
-    if Meta.isexpr(declared, :call) && _is_records_type_expr(declared.args[1])
-        check = nothing
-        for arg in declared.args[2:end]
-            keywords = Meta.isexpr(arg, :parameters) ? arg.args : (arg,)
-            for kw in keywords
-                if Meta.isexpr(kw, :kw) && kw.args[1] === :check
-                    check = kw.args[2] isa QuoteNode ? kw.args[2].value : missing
-                elseif Meta.isexpr(kw, :...)
-                    check = missing
-                end
-            end
-        end
-    end
+    check = _records_keyword(declared, :check)
+    check === missing || isnothing(check) || (check = check isa QuoteNode ? check.value : missing)
     T = typeof(source)
     inputs = isnothing(check) ? Set{Symbol}() : Set{Symbol}(Base.invokelatest(_param_names, T))
     if check isa Symbol
@@ -39945,28 +40031,39 @@ function _with_record_check_reads(obj, param)
     end
     isnothing(check) || push!(inputs, param.name)
     client_reads = Set{Symbol}()
-    if check !== missing
-        fields = _literal_record_fields(declared)
-        isnothing(fields) &&
-            return merge(param, (; record_check_reads=Set(Base.invokelatest(_param_names, T))))
-        for field in fields
-            local_param = _record_field_param(source, T, field)
-            defaulted = local_param.type === Records ? local_param : _with_default_reads(source, local_param)
-            reads = _semantic_param_dependencies(_with_domain_reads(source, defaulted))
-            isnothing(reads) || union!(inputs, setdiff(reads, fields))
-            # A field that `@resets` on another field of its record follows its
-            # default when that field changes, so the cards are drawn again on
-            # a change of the list, as a checked list's are.
-            isdisjoint(get(local_param, :resets, ()), fields) || push!(inputs, param.name)
-            # Even a client-side visibility expression needs a fresh field
-            # control after its shared input prevented the field from resolving.
-            relevance = get(local_param, :relevance, nothing)
-            if !isnothing(relevance) && !isnothing(relevance.client)
-                union!(client_reads, setdiff(_relevance_dependencies(T, field), fields))
-            end
+    preset_reads = _record_preset_reads(T, param.name, declared)
+    union!(inputs, preset_reads)
+    follows = (; presets=!isempty(preset_reads), fields=nothing, siblings=Set{Symbol}())
+    fields = _literal_record_fields(declared)
+    isnothing(fields) && return merge(param, (; record_follows=follows,
+        record_check_reads=Set(Base.invokelatest(_param_names, T))))
+    computed, siblings = Set{Symbol}(), Set{Symbol}()
+    for field in fields
+        local_param = _record_field_param(source, T, field)
+        defaulted = local_param.type === Records ? local_param : _with_default_reads(source, local_param)
+        if _computed_default(defaulted) || haskey(defaulted, :resets)
+            push!(computed, field)
+            union!(siblings, intersect(get(defaulted, :default_reads, ()), fields))
+        end
+        reads = _semantic_param_dependencies(_with_domain_reads(source, defaulted))
+        isnothing(reads) || union!(inputs, setdiff(reads, fields))
+        # A field that `@resets` on another field of its record follows its
+        # default when that field changes, so the cards are drawn again on
+        # a change of the list, as a checked list's are.
+        isdisjoint(get(local_param, :resets, ()), fields) || push!(inputs, param.name)
+        # Even a client-side visibility expression needs a fresh field
+        # control after its shared input prevented the field from resolving.
+        relevance = get(local_param, :relevance, nothing)
+        if !isnothing(relevance) && !isnothing(relevance.client)
+            union!(client_reads, setdiff(_relevance_dependencies(T, field), fields))
         end
     end
+    # A field that follows a default reading another field of its record is drawn
+    # again when that one changes, as one that `@resets` on it is.
+    isempty(siblings) || push!(inputs, param.name)
     isempty(client_reads) || (param = merge(param, (; record_visibility_reads=client_reads)))
+    isempty(computed) && !follows.presets ||
+        (param = merge(param, (; record_follows=merge(follows, (; fields=computed, siblings)))))
     isempty(inputs) ? param : merge(param, (; record_check_reads=inputs))
 end
 
@@ -40268,7 +40365,9 @@ control is (its `@options`, `@relevant` and `@help` text evaluated for that
 record: [`record_view`](@ref)), named `name.<i>.<field>`. A field's `@resets`
 applies in each card: a change of a shared source returns the field to its
 default in every card, a change of another field of the record only in that
-card. A field's docstring
+card. A value the request leaves out is marked `data-htmxo-follows` where its
+default can change, so it follows that default until the reader sets it. A
+field's docstring
 help, the same in every card, is shown once, above the first card, after the
 field's label; each card's field names it in `aria-describedby`. The page
 runtime (`semantic_follow_script`) adds, duplicates and removes cards and
@@ -40277,6 +40376,7 @@ numbers them again, and folds a card to its head with a summary of its values.
 function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX,
         live::Bool=false)
     records = value isa Records ? value : _editor_records(obj, param.name)
+    follows = get(param, :record_follows, nothing)
     name = string(param.name)
     texts = _error_texts(obj)
     fields = _SemanticParam[_record_field_param(obj, T, field) for field in records.fields]
@@ -40290,8 +40390,12 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
             entry = list.entries[i]
             values = Dict{Symbol,Any}(field => getfield(entry, field) for field in list.fields)
             values[:__htmxo_record_fields__] = list.fields
+            values[_SEMANTIC_FOLLOWS] = Set{Symbol}(key for key in (:label, :on, list.fields...)
+                if _record_follows(follows, list, i, key))
             _record_card(T, name, list, fields, i, entry, record_views[i], values, texts;
-                         radio_max, help_ids, live, fault=get(faults, i, nothing))
+                         radio_max, help_ids, live, fault=get(faults, i, nothing),
+                         preset=_record_preset(follows, list, i),
+                         untouched=_records_untouched(follows, list))
         end
         nodes, record_views
     end
@@ -40303,7 +40407,7 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
     params = _request_param_pairs(obj)
     submitted = any(p -> startswith(first(p), name * "."), params)
     preset_attrs = (;)
-    if _has_record_presets(records)
+    if _has_record_presets(records, follows)
         bare = isempty(params) ? obj : _without_request(obj)
         base = Dict{String,Any}()
         if !submitted
@@ -40334,10 +40438,32 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
         data_htmxo_record_copy=texts.record_copy,
         (isnothing(records.check) ? (;) : (; data_htmxo_checked_records=""))...,
         (isnothing(records.label_from) ? (;) : (; data_htmxo_label_from=records.label_from))...,
+        (isnothing(follows) || isempty(follows.siblings) ? (;) :
+            (; data_htmxo_record_reads=_semantic_names_attr(follows.siblings)))...,
         (submitted ? (; data_htmxo_record_submitted="") : (;))..., preset_attrs...)
 end
 
-_has_record_presets(records) = length(records.presets) != 1 || !isempty(only(records.presets))
+_has_record_presets(records, follows=nothing) = length(records.presets) != 1 ||
+    !isempty(only(records.presets)) || (!isnothing(follows) && follows.presets)
+
+# Whether card `i` shows the default of `key` (a field, `:label` or `:on`) until
+# the reader sets it: its request left the value out, and that default can change
+# (`record_follows`, `_with_record_check_reads`). A constant one is sent, as the
+# constant default of an input outside a list is.
+function _record_follows(follows, records, i, key)
+    !isnothing(follows) && key in records.unset[i] || return false
+    follows.presets && records.origins[i] > 0 && return true
+    !(key in (:label, :on)) && (isnothing(follows.fields) || key in follows.fields)
+end
+
+# The preset card `i` names in its requests, or 0: a card whose values follow
+# needs it, so that one it leaves out is its preset's.
+_record_preset(follows, records, i) =
+    !isnothing(follows) && _has_record_presets(records, follows) ? records.origins[i] : 0
+
+# Whether the whole list follows its presets: the reader has set nothing in it,
+# so a request names no card, and other presets bring their own number of cards.
+_records_untouched(follows, records) = !isnothing(follows) && follows.presets && records.untouched
 _record_wire_label(records, i) = records.automatic[i] ? "" : records.entries[i].label
 
 # The fields of a list whose help text is their docstring's, the same in every
@@ -40395,8 +40521,10 @@ end
 
 function _record_card(T, name, records, fields, i, entry, view, values, texts;
                       radio_max::Int=_RADIO_MAX, help_ids=Dict{Symbol,String}(),
-                      live::Bool=false, fault=nothing)
+                      live::Bool=false, fault=nothing, preset::Int=0, untouched::Bool=false)
     prefix = string(name, ".", i, ".")
+    marked(follows) = follows ? NamedTuple{(_FOLLOWS_ATTR,)}(("",)) : (;)
+    following(key) = marked(key in _semantic_follows(values))
     kept = Set{String}(Base.values(help_ids))
     # The fold control names the fields it shows and hides; the id carries
     # the card's `--name-<i>` suffix, which the page runtime renumbers.
@@ -40405,13 +40533,13 @@ function _record_card(T, name, records, fields, i, entry, view, values, texts;
         h.button(; type="button", class="htmxo-record-fold", aria_expanded="true",
                  aria_controls=fields_id, aria_label=texts.record_fields,
                  title=texts.record_fields, data_htmxo_record_action="fold"),
-        h.input(; type="hidden", name=prefix * "on", value="false"),
+        h.input(; type="hidden", name=prefix * "on", value="false", following(:on)...),
         h.label(h.input(; type="checkbox", name=prefix * "on", value="true",
-                        (entry.on ? (; checked="true") : (;))...), texts.record_include;
+                        (entry.on ? (; checked="true") : (;))..., following(:on)...), texts.record_include;
                 class="htmxo-record-on"),
         h.span(h.textarea(_record_wire_label(records, i); name=prefix * "label", rows=1,
                           aria_label=texts.record_label, aria_multiline="false", class="htmxo-record-label",
-                          (records.automatic[i] ? (; placeholder=entry.label) : (;))...);
+                          (records.automatic[i] ? (; placeholder=entry.label) : (;))..., following(:label)...);
                class="htmxo-record-name", data_name=entry.label),
         # A folded card summarises its values here, after its label; the page
         # runtime writes it when the reader folds the card.
@@ -40420,14 +40548,21 @@ function _record_card(T, name, records, fields, i, entry, view, values, texts;
                         data_htmxo_record_action="duplicate"),
                h.button(texts.record_remove; type="button", class="outline secondary",
                         data_htmxo_record_action="remove");
-               class="htmxo-record-actions");
+               class="htmxo-record-actions"),
+        # The preset the card starts from; marked while the whole list follows
+        # its presets, until the reader sets anything in it.
+        (preset > 0 ? (h.input(; type="hidden", name=prefix * _RECORD_PRESET, value=string(preset),
+                               data_htmxo_record_preset="", marked(untouched)...),) : ())...;
         class="htmxo-record-head")
     # Its fields are laid out as a section's are: short ones share a row. A
     # help text the list shows once is named, not repeated.
+    pending(field, raw) = field.name in _semantic_follows(values) ?
+        _with_field_attr(_pending_record_control(field, raw), field.name, _FOLLOWS_ATTR, "") :
+        _pending_record_control(field, raw)
     controls = map(fields) do field
         value = values[field.name]
         control, short = if value isa _PendingRecordField
-            _pending_record_control(field, value.raw), false
+            pending(field, value.raw), false
         else
             try
                 (_semantic_control(view, T, field, values; radio_max,
@@ -40435,7 +40570,7 @@ function _record_card(T, name, records, fields, i, entry, view, values, texts;
                  _semantic_short_field(view, T, field, values; radio_max))
             catch err
                 _shared_record_fault(unwrap_error(err), records.fields) || rethrow()
-                _pending_record_control(field, value), false
+                pending(field, value), false
             end
         end
         note, error_id = (), nothing
@@ -40551,13 +40686,20 @@ end
 
 # The page address and a result's first address carry a list of records as
 # its fields: `name.<i>.label`, `name.<i>.on` and `name.<i>.<field>`.
-function _records_wire_pairs(name, records::Records)
+# What follows its default is left out, as the page's own requests leave it out.
+function _records_wire_pairs(name, records::Records, follows=nothing)
     pairs = Pair{String,String}[]
+    _records_untouched(follows, records) && return pairs
     for (i, entry) in enumerate(records.entries)
         prefix = string(name, ".", i, ".")
-        push!(pairs, prefix * "label" => _record_wire_label(records, i))
-        push!(pairs, prefix * "on" => entry.on ? "true" : "false")
+        preset = _record_preset(follows, records, i)
+        preset > 0 && push!(pairs, prefix * _RECORD_PRESET => string(preset))
+        _record_follows(follows, records, i, :label) ||
+            push!(pairs, prefix * "label" => _record_wire_label(records, i))
+        _record_follows(follows, records, i, :on) ||
+            push!(pairs, prefix * "on" => entry.on ? "true" : "false")
         for field in records.fields
+            _record_follows(follows, records, i, field) && continue
             value = _record_input(getfield(entry, field))
             value === _NO_DEFAULT && continue
             append!(pairs, _param_wire_pairs(prefix * string(field), value))
@@ -40565,15 +40707,19 @@ function _records_wire_pairs(name, records::Records)
     end
     pairs
 end
-# The same defaults drive address elision and browser Reset.
-function _semantic_address_wire(records::Records)
+# The same defaults drive address elision and browser Reset. `follows` names the
+# values whose default changes with the other inputs: the address keeps one of
+# them once the reader sets it, also where it equals the default of the bare page.
+function _semantic_address_wire(records::Records, follows=nothing)
     rows = map(eachindex(records.entries)) do i
         entry = records.entries[i]
         fields = Dict(string(f) => _semantic_address_wire(_record_input(getfield(entry, f)))
                       for f in records.fields if _record_input(getfield(entry, f)) !== _NO_DEFAULT)
         (; label=_record_wire_label(records, i), on=entry.on, fields)
     end
-    Dict("records" => (; entries=rows, presets=_has_record_presets(records)))
+    following = isnothing(follows) ? (;) : (; follows=(; follows.presets,
+        fields=sort!(string.(collect(something(follows.fields, records.fields))))))
+    Dict("records" => (; entries=rows, presets=_has_record_presets(records, follows), following...))
 end
 
 # --- A single choice drawn as a table of its options ---
@@ -42929,7 +43075,7 @@ function _semantic_follow_query(obj, route, current, names)
             records = get(current, param.name, nothing)
             records isa Records || (records = _editor_records(
                 something(_param_declaring_object(obj, param.name), obj), param.name))
-            for (k, v) in _records_wire_pairs(param.name, records)
+            for (k, v) in _records_wire_pairs(param.name, records, get(param, :record_follows, nothing))
                 push!(query, HTTP.URIs.escapeuri(k) * "=" * HTTP.URIs.escapeuri(v))
             end
             continue
@@ -43145,6 +43291,7 @@ function _semantic_address_defaults(specs, routes)
             default = haskey(provided, param.name) ? provided[param.name] :
                 param.required ? _NO_DEFAULT : _semantic_input_default(spec.mounted, param, bare)
             defaults[param.name] = default === _NO_DEFAULT ? nothing :
+                default isa Records ? _semantic_address_wire(default, get(param, :record_follows, nothing)) :
                 _semantic_address_wire(default)
         end
     end
@@ -47432,7 +47579,9 @@ generated form) on that default until the reader sets it: no request sends
 such a field, so the server computes the default for the inputs the request
 sends, and the region that draws the field again (its default reads the input
 that changed) shows the new value. A field the reader typed in or chose is
-sent like any other from then on. Automatic — no consumer wiring. The `htmx()`
+sent like any other from then on. The same holds for each value of a `Records`
+card (its preset's value, or the field's default), and for a list as a whole
+until the reader changes anything in it. Automatic — no consumer wiring. The `htmx()`
 shell installs it; include it once per page when building a `<head>` by hand.
 
 `@resets(threshold) = source` opts that input back into following its default
@@ -47484,7 +47633,13 @@ semantic_refresh_script() = h.script(Raw(raw"""
     }
     // The page's Reset announces the changes it makes (`htmxoReset`,
     // `semantic_follow_script`); a field it returned to its default follows it.
-    if (e.htmxoReset || !t || !t.hasAttribute || !t.hasAttribute(FOLLOWS)) return;
+    if (e.htmxoReset || !t || !t.hasAttribute) return;
+    // Setting anything in a list of records, or adding or removing a card,
+    // makes the cards the reader's: requests name each one from then on. What
+    // the reader left alone in them still follows its preset or default.
+    var list = t.closest('[data-htmxo-records]');
+    if (list) list.querySelectorAll('[data-htmxo-record-preset]').forEach(function(c) { c.removeAttribute(FOLLOWS); });
+    if (!t.hasAttribute(FOLLOWS)) return;
     Array.prototype.forEach.call(t.form ? t.form.elements : [t], function(c) {
       if (fieldName(c) === fieldName(t)) c.removeAttribute(FOLLOWS);
     });
@@ -47622,14 +47777,8 @@ semantic_refresh_script() = h.script(Raw(raw"""
   document.addEventListener('htmx:beforeSend', function(e) {
     var d = e.detail, config = d && d.requestConfig, target = d && d.target;
     if (!config || !/[?&]__htmxo_form=/.test(config.path || '') || !target ||
-        !target.querySelector('[data-htmxo-resets], [data-htmxo-checked-records]')) return;
-    // A redrawn card contains the resolved values. Keep track of which
-    // ones were defaults so the result and saved address omit them too.
-    var following = new Set();
-    target.querySelectorAll('.htmxo-record [' + FOLLOWS + ']').forEach(function(c) {
-      following.add(fieldName(c));
-    });
-    refreshInputs.set(d.xhr, {elt: d.elt, following: following, forms: sentForms(d.elt).map(function(form) {
+        !target.querySelector('[data-htmxo-resets], [data-htmxo-records]')) return;
+    refreshInputs.set(d.xhr, {elt: d.elt, forms: sentForms(d.elt).map(function(form) {
       return {form: form, key: inputKey(form)};
     })});
   });
@@ -47741,13 +47890,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
       prior.elt.getAttribute('hx-trigger') === 'htmxo-refresh' ? 'htmxo-refresh' : 'change');
   });
   document.addEventListener('htmx:afterSwap', function(e) {
-    var prior = e.detail && refreshInputs.get(e.detail.xhr);
-    if (!prior) return;
-    seedCards(e.target);
-    if (!prior.following.size) return;
-    e.target.querySelectorAll('.htmxo-record [data-htmxo-resets]').forEach(function(c) {
-      if (prior.following.has(fieldName(c))) c.setAttribute(FOLLOWS, '');
-    });
+    if (e.detail && refreshInputs.has(e.detail.xhr)) seedCards(e.target);
   });
   // A redrawn region keeps the reader's place. htmx returns the focus after a
   // swap only to an element with the same id, and a generated field has none:
@@ -47871,9 +48014,14 @@ semantic_refresh_script() = h.script(Raw(raw"""
     var records = t.closest('[data-htmxo-checked-records]');
     // A card field that `@resets` on the changed one follows its default
     // (the listener above): its cards are drawn again, as a checked list's are.
+    // So are those of a list whose fields' defaults read the changed one.
     var card = !records && t.name && t.closest('.htmxo-record');
-    if (card && card.querySelector('[data-htmxo-resets~=' + quoted(t.name) + ']'))
-      records = card.closest('[data-htmxo-records]');
+    if (card) {
+      var list = card.closest('[data-htmxo-records]');
+      var read = (list.getAttribute('data-htmxo-record-reads') || '').split(' ');
+      if (read.indexOf(inputName(card, t)) >= 0 || card.querySelector('[data-htmxo-resets~=' + quoted(t.name) + ']'))
+        records = list;
+    }
     var name = records ? records.getAttribute('data-htmxo-records') : t.name;
     if (!name) return;
     // A control placed in a tab (`place`) belongs to the group by `form=`.
@@ -48473,9 +48621,19 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   }
   // A list of records is kept as `name.<i>.label`, `name.<i>.on` (only when
-  // off) and its fields. A changed preset list is self-contained: an explicit
-  // request starts with field defaults, never the preset at the same index.
-  // `key` is its name in the address (`addressName`).
+  // off) and its fields. A changed preset list is self-contained: a request
+  // that names no preset starts with field defaults, never the preset at the
+  // same index. Where a list's defaults change with other inputs, a card names
+  // its preset (`name.<i>.__preset`) and leaves out what the reader has not
+  // set, so the values follow on a reload too. `key` is its name in the
+  // address (`addressName`).
+  var PRESET = '__preset';
+  // Whether the default of a card's `key` (a field, `label` or `on`) changes
+  // with the page's other inputs: a value the reader sets is then kept also
+  // where it equals the default of the bare page.
+  function varies(spec, key) {
+    return !!spec.follows && (spec.follows.presets || spec.follows.fields.indexOf(key) >= 0);
+  }
   function dropRecords(params, key) {
     Array.from(params.keys()).forEach(function(k) {
       if (k.indexOf(key + '.') === 0) params.delete(k);
@@ -48491,15 +48649,20 @@ semantic_follow_script() = h.script(Raw(raw"""
   function writeRecords(params, form, name, spec, key, pinned) {
     var prefix = name + '.';
     dropRecords(params, key);
-    var records = [];
+    var records = [], untouched = false;
     Array.prototype.forEach.call(form.elements, function(c) {
       var name = fieldName(c);
       if (!name || c.disabled || name.indexOf(prefix) !== 0 || PRESSED.test(c.type)) return;
       var m = /^(\d+)\.(.+)$/.exec(name.slice(prefix.length));
       if (!m) return;
       var i = Number(m[1]), key = m[2], rec = records[i] = records[i] || {fields: {}};
-      if (key === 'on') { if (c.type === 'checkbox') rec.on = c.checked; return; }
-      if (key === 'label') { rec.label = c.__htmxoCommitted ?? c.value; return; }
+      if (key === PRESET) {
+        rec.preset = c.value;
+        if (c.hasAttribute(FOLLOWS)) untouched = true;
+        return;
+      }
+      if (key === 'on') { if (c.type === 'checkbox' && !c.hasAttribute(FOLLOWS)) rec.on = c.checked; return; }
+      if (key === 'label') { if (!c.hasAttribute(FOLLOWS)) rec.label = c.__htmxoCommitted ?? c.value; return; }
       if (c.closest('[hidden]')) return;
       if (c.hasAttribute(FOLLOWS)) { rec.following = true; return; }
       if (emptyMarker(c)) { rec.fields[key] = []; return; }
@@ -48518,21 +48681,28 @@ semantic_follow_script() = h.script(Raw(raw"""
       rec.numeric = rec.numeric || {};
       if (c.type === 'number') rec.numeric[key] = true;
     });
+    // The whole list follows its presets: a request that names no card does too.
+    if (untouched && !pinned) return;
     records = records.filter(Boolean);
     function atDefault(rec, row, key) {
-      return same(rec.fields[key] || [], row.fields[key], rec.numeric && rec.numeric[key]);
+      return !varies(spec, key) && same(rec.fields[key] || [], row.fields[key], rec.numeric && rec.numeric[key]);
     }
     var defaults = recordDefaults(spec);
     if (!pinned && records.length === defaults.length && records.every(function(rec, i) {
       var row = defaults[i];
-      // Omitting the whole list would bring back a preset's override.
-      return !(spec.presets && rec.following) && (rec.on !== false) === row.on && rec.label === row.label &&
+      // Omitting the whole list brings back each preset in its place, and so
+      // its override of a field that follows the field's own default.
+      if (rec.preset ? Number(rec.preset) !== i + 1 : spec.presets && rec.following) return false;
+      return (rec.on === undefined || (!varies(spec, 'on') && rec.on === row.on)) &&
+        (rec.label === undefined || (!varies(spec, 'label') && rec.label === row.label)) &&
         Object.keys(rec.fields).every(function(k) { return atDefault(rec, row, k); });
     })) return;
     records.forEach(function(rec, j) {
       var p = key + '.' + (j + 1) + '.';
-      params.set(p + 'label', [rec.label || '']);
-      if (rec.on === false) params.set(p + 'on', ['false']);
+      if (rec.preset) params.set(p + PRESET, [rec.preset]);
+      if (rec.label !== undefined) params.set(p + 'label', [rec.label]);
+      // A card that names its preset is on or off as that one unless it says.
+      if (rec.on === false || (rec.on && rec.preset)) params.set(p + 'on', [String(rec.on)]);
       Object.keys(rec.fields).forEach(function(k) {
         if (!spec.presets && atDefault(rec, defaults[0], k)) return;
         params.set(p + k, rec.fields[k]);
@@ -49210,16 +49380,35 @@ semantic_follow_script() = h.script(Raw(raw"""
     var add = group.querySelector('.htmxo-record-add');
     cards.forEach(function(c) { c.remove(); });
     Array.from(rows.keys()).sort(function(a, b) { return a - b; }).forEach(function(idx, j) {
-      var row = rows.get(idx), source = cards[j] || cards[cards.length - 1], card = source.cloneNode(true);
+      var row = rows.get(idx), from = Number((row.get(PRESET) || [])[0]) || 0;
+      var source = cards[from - 1] || cards[j] || cards[cards.length - 1], card = source.cloneNode(true);
       var i = j + 1, at = name + '.' + i + '.';
       renumber(card, name, source.getAttribute('data-htmxo-record'), i);
       add.before(card);
-      var label = (row.get('label') || ['']).slice(-1)[0];
-      card.querySelector('.htmxo-record-label').value = label ||
-        (group.hasAttribute('data-htmxo-label-from') ? '' : group.getAttribute('data-htmxo-record-label') + ' ' + i);
-      card.querySelector('.htmxo-record-on input').checked = (row.get('on') || []).slice(-1)[0] !== 'false';
+      function follow(key, on) {
+        Array.prototype.forEach.call(controlsOf(card), function(c) {
+          if (fieldName(c) === at + key) c.toggleAttribute(FOLLOWS, on);
+        });
+      }
+      // What the address leaves out of a card that names its preset stays as
+      // the preset's card shows it, and follows it where that one does.
+      var origin = card.querySelector('[data-htmxo-record-preset]');
+      if (origin && from) { origin.value = String(from); follow(PRESET, false); }
+      else if (origin) origin.remove();
+      if (!from || row.has('label')) {
+        var label = (row.get('label') || ['']).slice(-1)[0];
+        card.querySelector('.htmxo-record-label').value = label ||
+          (group.hasAttribute('data-htmxo-label-from') ? '' : group.getAttribute('data-htmxo-record-label') + ' ' + i);
+        follow('label', false);
+      }
+      if (!from || row.has('on')) {
+        card.querySelector('.htmxo-record-on input').checked = (row.get('on') || []).slice(-1)[0] !== 'false';
+        follow('on', false);
+      }
       Object.keys(fields).forEach(function(k) {
+        if (from && !row.has(k)) return;
         setControls(card, at + k, row.get(k) || base[k] || [''], changed);
+        follow(k, !row.has(k) && !!spec.follows && spec.follows.fields.indexOf(k) >= 0);
       });
     });
     changed.push(group);
@@ -49515,8 +49704,14 @@ semantic_follow_script() = h.script(Raw(raw"""
       else if (label) label.value = action === 'add' ?
         group.getAttribute('data-htmxo-record-label') + ' ' + (cards.length + 1) :
         (group.getAttribute('data-htmxo-record-copy') || '{label}').split('{label}').join(source.querySelector('.htmxo-record-label').value);
+      // The copy's name is its own, and an added card is switched on. Its
+      // other values follow what the card it copies follows.
+      if (label) label.removeAttribute(FOLLOWS);
       var on = copy.querySelector('.htmxo-record-on input');
-      if (on && action === 'add') on.checked = true;
+      if (on && action === 'add') {
+        on.checked = true;
+        copy.querySelectorAll('[name="' + CSS.escape(on.name) + '"]').forEach(function(c) { c.removeAttribute(FOLLOWS); });
+      }
       source.insertAdjacentElement('afterend', copy);
       fold(copy, false);
     }
@@ -49733,6 +49928,10 @@ semantic_follow_script() = h.script(Raw(raw"""
     var before = changed.length;
     Object.keys(row.fields).forEach(function(key) {
       assignInput(form, name + '.1.' + key, row.fields[key], changed);
+      if (!varies(spec, key)) return;
+      controlsNamed(form, name + '.1.' + key).forEach(function(c) {
+        if (!c.hasAttribute(FOLLOWS)) { c.setAttribute(FOLLOWS, ''); moved = true; }
+      });
     });
     fold(card, false);
     keepFolds(group);
