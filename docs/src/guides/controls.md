@@ -199,12 +199,38 @@ display label for a choice. Repeated names get a numbered suffix. A name the
 reader types takes precedence, and clearing it restores automatic naming.
 Omit `label_from` to keep numbered names and copy labels.
 
+From 0.1.361 presets and field defaults computed from other inputs follow those
+inputs until the reader sets them, as computed defaults outside a list do. With
+`presets=scenario_presets(fit)`, choosing another `fit` shows its presets in
+every card the reader left alone. In an edited card only the edited values stay.
+Once the reader has changed the list, its cards stay: a fit with more presets
+adds none, and a card whose preset the new fit lacks takes its fields' defaults.
+
+```@example controls
+scenario_presets(days) = [(;), (regimen="50% q 12 x $(2days)", on=false)]
+@htmx struct FitComparison
+    @param fit::String = "two weeks"
+    days = fit == "two weeks" ? 14 : 112
+    @param regimen::String = "100% q 24 x $days"
+    @param scenarios::Records = Records(:regimen; label_from=:regimen,
+        presets=scenario_presets(days))
+    @get selected() = h.ul((h.li(s.regimen) for s in all_records(scenarios))...)
+end
+[s.regimen for s in all_records(FitComparison(; fit="sixteen weeks").scenarios)]
+```
+
+A request names the preset a card starts from as `scenarios.<i>.__preset=<n>` and
+leaves out the values that follow it, and so does the page's address. A link
+without `__preset` means what it did: a value it leaves out is the field's own
+default.
+
 From 0.1.261 a card field's `@resets` ([Forms](forms.md)) applies in each
 card. With `@param scenarios::Records = Records(:regimen, :dose)`,
 `@resets(dose) = fit` returns every card's dose to its default for the new
-`fit`, and `@resets(dose) = regimen` returns a card's dose when that card's
-regimen changes, leaving the other cards' edits as they are. The cards are
-drawn again with the values the results use.
+`fit` (from 0.1.361 its preset's dose, where the preset names one), and
+`@resets(dose) = regimen` returns a card's dose when that card's regimen
+changes, leaving the other cards' edits as they are. The cards are drawn again
+with the values the results use.
 
 The Include box shows each enabled card's colour in order. A plot using the
 page's default categorical palette and the same category order matches those

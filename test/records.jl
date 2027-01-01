@@ -5,6 +5,7 @@ using TestItemRunner
     using HTMXObjects, HTTP, Sockets
     using HTMXObjects.DynamicObjects: option_domain
     export ScenarioApp, PresetApp, CheckedApp, LimitApp, CatalogApp, ResetCardsApp, CheckedResetCardsApp,
+           FitPresetsApp, CheckedFitPresetsApp, SiblingDefaultApp,
            sidebar_of, attrs_of, body_of, browser_outcome
 
     # Card fields that `@resets` on a shared input (`fit`, whose options the
@@ -57,6 +58,62 @@ using TestItemRunner
         @get series() = h.p(join((r.value for r in checked_records(scenarios)), "|"))
         @get count_cards() = h.p(length(scenarios))
         @get index() = semantic_app(__self__; presentation=:tabs, select=e -> e.name !== :index)
+    end
+
+    # Presets and defaults computed from a shared input, as web-sim's scenarios
+    # are: what the reader leaves alone follows the fit. `age` also resets on it,
+    # and the third preset names an age of its own. The "short" fit has one preset.
+    fit_presets(fit, days) = fit == "short" ? NamedTuple[(;)] :
+        NamedTuple[(;), (regimen="half x $days", on=false), (regimen="double x $days", age=70.0, on=false)]
+    shown_records(records) = join((string(r.regimen, "/", r.age, r.on ? "" : "/off") for r in all_records(records)), "|")
+
+    @htmx struct FitPresetsApp
+        "Fit"
+        @param fit::String = "pk"
+        @options(fit) = option_domain(["pk" => "PK", "tumor" => "Tumor", "short" => "Short"])
+        days = fit == "tumor" ? 112 : 14
+        "Regimen"
+        @param regimen::String = string("full x ", days)
+        "Age (years)"
+        @param age::Float64 = fit == "tumor" ? 60.0 : 50.0
+        @resets(age) = fit
+        "Scenarios"
+        @param scenarios::Records = Records(:regimen, :age; label="Scenario", label_from=:regimen,
+            presets=fit_presets(fit, days))
+        @get series() = h.p(shown_records(scenarios))
+        @get count_cards() = h.p(length(scenarios))
+        @get index() = semantic_app(__self__; presentation=:tabs, active=:series, select=e -> e.name !== :index)
+    end
+
+    # The same list with a check per card, as web-sim declares it.
+    @htmx struct CheckedFitPresetsApp
+        "Fit"
+        @param fit::String = "pk"
+        @options(fit) = option_domain(["pk" => "PK", "tumor" => "Tumor", "short" => "Short"])
+        days = fit == "tumor" ? 112 : 14
+        "Regimen"
+        @param regimen::String = string("full x ", days)
+        "Age (years)"
+        @param age::Float64 = fit == "tumor" ? 60.0 : 50.0
+        @resets(age) = fit
+        "Scenarios"
+        @param scenarios::Records = Records(:regimen, :age; label="Scenario", label_from=:regimen,
+            presets=fit_presets(fit, days), check=:line)
+        line = string(fit, regimen, age)
+        @get series() = h.p(shown_records(scenarios))
+        @get count_cards() = h.p(length(checked_records(scenarios)))
+        @get index() = semantic_app(__self__; presentation=:tabs, active=:series, select=e -> e.name !== :index)
+    end
+
+    # A field's default that reads another field of its record, without `@resets`.
+    @htmx struct SiblingDefaultApp
+        @param regimen::String = "daily"
+        @options(regimen) = option_domain(["daily" => "Daily", "bid" => "Twice daily"])
+        @param dose::Float64 = regimen == "daily" ? 100.0 : 50.0
+        @param scenarios::Records = Records(:regimen, :dose; label="Scenario")
+        @get series() = h.p(join((string(s.regimen, "/", s.dose) for s in scenarios), "|"))
+        @get count_cards() = h.p(length(scenarios))
+        @get index() = semantic_app(__self__; presentation=:tabs, active=:series, select=e -> e.name !== :index)
     end
 
     @htmx struct CheckedApp
@@ -908,6 +965,180 @@ end
     @test HTTP.header(get("/series?scenarios.1.dose=bad"), "X-HTMXO-Error-Param") == "scenarios.1.dose"
     @test_throws "one of its fields" Records(:a; label_from=:missing)
     @test_throws "preset 1 field" Records(:a; presets=[(b=1,)])
+end
+
+@testitem "a card's values the request leaves out are its preset's for the inputs sent" setup=[RecordsFixtures] tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP
+    for App in (FitPresetsApp, CheckedFitPresetsApp)
+        route!(App(); operation_policy=:blocking)
+        get(path) = dispatch(:GET, path; headers=["HX-Request" => "true"])
+        series(query) = body_of(get("/series?" * query))
+        # A request that names no card has the presets of its own inputs.
+        @test series("fit=pk") == "<p>full x 14/50.0|half x 14/50.0/off|double x 14/70.0/off</p>"
+        @test series("fit=tumor") == "<p>full x 112/60.0|half x 112/60.0/off|double x 112/70.0/off</p>"
+        # A card that names its preset takes from it what the request leaves
+        # out, and keeps what the request gives.
+        cards = "scenarios.1.__preset=1&scenarios.2.__preset=2&scenarios.2.regimen=typed&scenarios.3.__preset=3&scenarios.3.on=true"
+        @test series("fit=pk&" * cards) == "<p>full x 14/50.0|typed/50.0/off|double x 14/70.0</p>"
+        @test series("fit=tumor&" * cards) == "<p>full x 112/60.0|typed/60.0/off|double x 112/70.0</p>"
+        # A blank field takes its default, as an input outside a list does.
+        @test series("fit=tumor&scenarios.1.__preset=3&scenarios.1.age=&scenarios.1.regimen=") == "<p>double x 112/70.0/off</p>"
+        # Removed or reordered cards keep the preset they name.
+        @test series("fit=tumor&scenarios.1.__preset=3") == "<p>double x 112/70.0/off</p>"
+        # A card whose preset the new inputs do not have stays, with its fields' defaults.
+        @test series("fit=short&" * cards) == "<p>full x 14/50.0|typed/50.0|full x 14/50.0</p>"
+        # A request without `__preset`, as in a link written by hand, means what
+        # it did: the fields' own defaults, switched on.
+        @test series("fit=tumor&scenarios.1.age=33&scenarios.2.regimen=typed") == "<p>full x 112/33.0|typed/60.0</p>"
+        for wire in ("0", "-1", "x")
+            refused = "/series?scenarios.1.__preset=$wire"
+            @test dispatch(:GET, refused).status == 400
+            @test HTTP.header(get(refused), "X-HTMXO-Error-Param") == "scenarios.1.__preset"
+        end
+
+        # The page: an untouched list follows its presets as a whole, so its
+        # first result names no card, and the fit draws the cards again.
+        html = body_of(get("/"))
+        # The cards as drawn, without the untouched ones a page opened from a
+        # link keeps in a template for its Reset.
+        cards_of(html) = replace(sidebar_of(html), r"<template data-htmxo-record-defaults.*?</template>"s => "")
+        controls(name) = [m.match for m in eachmatch(Regex("<(?:input|textarea)[^>]*name=\"\\Q$name\\E\"[^>]*>"), cards_of(html))]
+        # The request of the page's first result, apart from those that draw controls.
+        first_load(html) = only(q for q in (HTTP.URIs.unescapeuri(replace(m.captures[1], "&amp;" => "&"))
+            for m in eachmatch(r"hx-get=\"/series\?([^\"]*)\"", html)) if !contains(q, "__htmxo_form"))
+        for i in 1:3, key in ("__preset", "on", "label", "regimen", "age")
+            drawn = controls("scenarios.$i.$key")
+            @test !isempty(drawn) && all(contains("data-htmxo-follows"), drawn)
+        end
+        @test first_load(html) == "fit=pk"
+        region = attrs_of(sidebar_of(html),
+            r"<div class=\"htmxo-semantic-context-control\"[^>]*__htmxo_context_control=scenarios[^>]*>")
+        @test "fit" in split(region["data-htmxo-depends"])
+        # Opened with an edit, the other values still follow and the edit does not.
+        html = body_of(get("/?" * cards))
+        for (name, follows) in ("2.regimen" => false, "3.on" => false, "1.__preset" => false,
+                                "1.regimen" => true, "2.on" => true, "3.regimen" => true)
+            drawn = controls("scenarios.$name")
+            @test !isempty(drawn) && all(d -> contains(d, "data-htmxo-follows") == follows, drawn)
+        end
+        @test first_load(html) == "fit=pk&" * cards
+    end
+    # Constant presets and defaults never change: their list is sent as before.
+    route!(PresetApp(); operation_policy=:blocking)
+    html = body_of(dispatch(:GET, "/"; headers=["HX-Request" => "true"]))
+    @test !contains(html, "__preset\"") && !contains(sidebar_of(html), "data-htmxo-follows")
+end
+
+@testitem "preset cards follow a changed input until the reader edits them, in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        helpers = RecordsFixtures.reset_helpers * raw"""
+          const shown = () => cards().map((c, i) => field('scenarios.' + (i + 1) + '.regimen').value + '/' +
+            Number(field('scenarios.' + (i + 1) + '.age').value) +
+            (c.querySelector('.htmxo-record-on input').checked ? '' : '/off')).join('|');
+          const wire = () => Array.from(new URLSearchParams(location.search)).filter(p => p[0].startsWith('scenarios.'))
+            .map(p => p.join('=')).sort().join('&');
+          // The result formats an age as Julia does (50.0).
+          const both = (text, label) => until(() => shown() === text &&
+            result() === text.replace(/\/(\d+)(?=[|\/]|$)/g, '/$1.0'), label + ' (cards ' + shown() + ')');
+        """
+        for App in (FitPresetsApp, CheckedFitPresetsApp)
+            route!(App(); operation_policy=:blocking)
+            outcome = browser_outcome(helpers * raw"""
+            window.addEventListener('load', async () => {
+              const out = {};
+              try {
+                // The reader changes no card, only the fit.
+                await both('full x 14/50|half x 14/50/off|double x 14/70/off', 'opened');
+                choose('fit', 'tumor');
+                await both('full x 112/60|half x 112/60/off|double x 112/70/off', 'untouched');
+                await until(() => location.search.includes('fit=tumor'), 'address');
+                out.untouched = wire();
+                // Another fit's presets bring their own number of cards.
+                choose('fit', 'short');
+                await both('full x 14/50', 'fewer presets');
+                choose('fit', 'tumor');
+                await both('full x 112/60|half x 112/60/off|double x 112/70/off', 'more presets');
+                // One regimen typed, one card switched on: those stay.
+                type('scenarios.2.regimen', 'typed');
+                await both('full x 112/60|typed/60/off|double x 112/70/off', 'typed');
+                cards()[2].querySelector('.htmxo-record-on input').click();
+                await both('full x 112/60|typed/60/off|double x 112/70', 'switched on');
+                // An edited age resets, to its preset's where that names one.
+                type('scenarios.1.age', '33');
+                type('scenarios.3.age', '44');
+                await both('full x 112/33|typed/60/off|double x 112/44', 'ages');
+                choose('fit', 'pk');
+                await both('full x 14/50|typed/50/off|double x 14/70', 'edited');
+                await until(() => !location.search.includes('fit='), 'default fit');
+                out.edited = wire();
+                // A copy follows what its card follows; removal keeps each card's preset.
+                cards()[2].querySelector('[data-htmxo-record-action="duplicate"]').click();
+                cards()[0].querySelector('[data-htmxo-record-action="remove"]').click();
+                choose('fit', 'tumor');
+                await both('typed/60/off|double x 112/70|double x 112/70', 'copied');
+                out.copied = wire();
+                document.querySelector('button[data-htmxo-reset]').click();
+                await both('full x 14/50|half x 14/50/off|double x 14/70/off', 'reset');
+                await until(() => wire() === '', 'reset address');
+                choose('fit', 'tumor');
+                await both('full x 112/60|half x 112/60/off|double x 112/70/off', 'follows after reset');
+              } catch (e) { out.error = String(e); }
+              fetch('/complete?' + new URLSearchParams(out));
+            });
+            """)
+            @test outcome == Dict("untouched" => "",
+                "edited" => "scenarios.1.__preset=1&scenarios.2.__preset=2&scenarios.2.regimen=typed&scenarios.3.__preset=3&scenarios.3.on=true",
+                "copied" => "scenarios.1.__preset=2&scenarios.1.regimen=typed&scenarios.2.__preset=3&scenarios.2.on=true" *
+                            "&scenarios.3.__preset=3&scenarios.3.label=&scenarios.3.on=true")
+            # The saved address opens the same cards, and they still follow. So
+            # does a static page, where the browser applies the address.
+            saved = "/?scenarios.1.__preset=1&scenarios.2.__preset=2&scenarios.2.regimen=typed&scenarios.3.__preset=3&scenarios.3.on=true"
+            for path in (saved, "/")
+                outcome = browser_outcome(helpers * raw"""
+                window.addEventListener('load', async () => {
+                  const out = {};
+                  try {
+                    await both('full x 14/50|typed/50/off|double x 14/70', 'opened');
+                    choose('fit', 'tumor');
+                    await both('full x 112/60|typed/60/off|double x 112/70', 'followed');
+                    out.followed = 'true';
+                  } catch (e) { out.error = String(e); }
+                  fetch('/complete?' + new URLSearchParams(out));
+                });
+                """; path, address=saved)
+                @test outcome == Dict("followed" => "true")
+            end
+        end
+    end
+end
+
+@testitem "a card field follows a default that reads another field of its card, in a browser" setup=[RecordsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects
+        route!(SiblingDefaultApp(); operation_policy=:blocking)
+        outcome = browser_outcome(RecordsFixtures.reset_helpers * raw"""
+        window.addEventListener('load', async () => {
+          const out = {};
+          try {
+            await until(() => result() === 'daily/100.0', 'opened');
+            choose('scenarios.1.regimen', 'bid');
+            await until(() => result() === 'bid/50.0' && field('scenarios.1.dose').value === '50', 'followed');
+            type('scenarios.1.dose', '8');
+            await until(() => result() === 'bid/8.0', 'typed');
+            choose('scenarios.1.regimen', 'daily');
+            await until(() => result() === 'daily/8.0' && field('scenarios.1.dose').value === '8', 'kept');
+            out.passed = 'true';
+          } catch (e) { out.error = String(e); }
+          fetch('/complete?' + new URLSearchParams(out));
+        });
+        """)
+        @test outcome == Dict("passed" => "true")
+    end
 end
 
 @testitem "a Records param is the records switched on, each typed by its fields" setup=[RecordsFixtures] tags=[:unit, :semantic] begin
