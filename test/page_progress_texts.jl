@@ -147,9 +147,6 @@ end
         wait(noted)
         body(replace(only(found.captures), "&amp;" => "&"))
     end
-    # Treebars follows the declaration from the generation that reads the
-    # accessor; an older one keeps its built-in words.
-    follows = isdefined(Base.get_extension(Treebars, :HTMXObjectsExt), :_page_texts)
     route!(ProgressTextsOwnApp())
     route!(ProgressTextsBuiltinApp())
     route!(ProgressTextsGermanApp())
@@ -160,12 +157,8 @@ end
         @test all(contains("treebar-poller"), (worded, builtin, german))
         @test contains(builtin, "Loading packages: HTMXObjects, WebSim") && contains(builtin, ">Polling<")
         @test contains(german, "Pakete werden geladen: HTMXObjects, WebSim") && !contains(german, "Starting the simulator")
-        if follows
-            @test contains(worded, "Starting the simulator") && !contains(worded, "Loading packages")
-            @test contains(worded, ">Calculating<") && !contains(worded, ">Polling<")
-        else
-            @test_broken contains(worded, "Starting the simulator")
-        end
+        @test contains(worded, "Starting the simulator") && !contains(worded, "Loading packages")
+        @test contains(worded, ">Calculating<") && !contains(worded, ">Polling<")
     finally
         notify(gate)
     end
