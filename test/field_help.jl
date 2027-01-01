@@ -188,7 +188,7 @@ end
     sidebar = sidebar_of(html)
     # A docstring's first paragraph is the label, the rest its help text (one
     # line; a span between backticks is code), which the field names.
-    m = match(r"<label>Regimen<input name=\"regimen\"[^>]* aria-describedby=\"(htmxo-help-\d+)\"><small id=\"(htmxo-help-\d+)\" class=\"htmxo-help\">(.*?)</small></label>"s, sidebar)
+    m = match(r"<label>Regimen<textarea name=\"regimen\"[^>]* aria-describedby=\"(htmxo-help-\d+)\">[^<]*</textarea><small id=\"(htmxo-help-\d+)\" class=\"htmxo-help\">(.*?)</small></label>"s, sidebar)
     @test m !== nothing
     @test m.captures[1] == m.captures[2]
     @test m.captures[3] == "Doses as <code>percent% q hours x count</code>: <code>100% q 24 x 14</code> is 14 doses, one every 24 h."
@@ -374,7 +374,7 @@ end
             while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
           }
           const result = () => document.querySelector('[data-htmxo-follow="/timecourse"]');
-          const regimen = () => document.querySelector('input[name="regimen"]');
+          const regimen = () => document.querySelector('[name="regimen"]');
           const error = () => document.querySelector('.htmxo-field-error');
           function set(value) {
             regimen().value = value;
@@ -460,7 +460,7 @@ end
             while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
           }
           const region = () => document.querySelector('[data-htmxo-follow="/trend"]');
-          const control = name => document.querySelector('input[name="' + name + '"]:not([type="hidden"])');
+          const control = name => document.querySelector('[name="' + name + '"]:not([type="hidden"])');
           const note = () => document.querySelector('.htmxo-field-error');
           let asked = 0;
           document.addEventListener('htmx:beforeRequest', e => {
@@ -538,7 +538,7 @@ end
             while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
           }
           const region = name => document.querySelector('[data-htmxo-follow="/' + name + '"]');
-          const regimen = () => document.querySelector('input[name="regimen"]');
+          const regimen = () => document.querySelector('[name="regimen"]');
           const note = () => document.querySelector('.htmxo-field-error');
           const shown = el => getComputedStyle(el).display !== 'none';
           const unique = () => {
@@ -630,7 +630,7 @@ end
               !region().hasAttribute('data-htmxo-stale');
             const note = document.querySelector('.htmxo-field-error');
             out.field = !!note && note.textContent.includes('does not parse') &&
-              document.querySelector('input[name="regimen"]').getAttribute('aria-invalid') === 'true';
+              document.querySelector('[name="regimen"]').getAttribute('aria-invalid') === 'true';
           } catch (e) { out.error = String(e); }
           fetch('/complete?' + new URLSearchParams(Object.entries(out).map(([k, v]) => [k, String(v)])));
         });

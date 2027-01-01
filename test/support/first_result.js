@@ -75,7 +75,7 @@
     tab('add').click();
     await sleep(100);
     const form = document.querySelector('form[hx-post="/add"]');
-    form.querySelector('input[name="name"]').value = name;
+    form.querySelector('[name="name"]').value = name;
     form.requestSubmit();
   }
   const report = {}, requests = {};

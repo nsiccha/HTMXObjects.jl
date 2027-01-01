@@ -270,9 +270,9 @@ end
     page = sidebar_of(body_of(request("/" * mixed)))
     @test count("Enter a sample name", page) == 2
     @test count("data-htmxo-record-fault=\"sample\"", page) == 2
-    @test contains(page, r"<input [^>]*name=\"samples\.3\.sample\"[^>]*aria-invalid=\"true\"")
-    @test contains(page, r"<input [^>]*name=\"samples\.5\.sample\"[^>]*aria-invalid=\"true\"")
-    @test !contains(page, r"<input [^>]*name=\"samples\.[124]\.sample\"[^>]*aria-invalid")
+    @test contains(page, r"<textarea [^>]*name=\"samples\.3\.sample\"[^>]*aria-invalid=\"true\"")
+    @test contains(page, r"<textarea [^>]*name=\"samples\.5\.sample\"[^>]*aria-invalid=\"true\"")
+    @test !contains(page, r"<textarea [^>]*name=\"samples\.[124]\.sample\"[^>]*aria-invalid")
     @test HTTP.header(request("/series?samples.1.on=false&samples.2.sample=%3F"), "X-HTMXO-Error-Param") == "samples.2.sample"
     @test HTTP.header(request("/series?prefix=%3F"), "X-HTMXO-Error-Param") == "prefix"
     page = sidebar_of(body_of(request("/?prefix=%3F" * replace(mixed, "?" => "&"; count=1))))
@@ -991,11 +991,11 @@ end
     # Its fields as their own controls are, `@relevant` included, renamed for
     # the record, ids suffixed for the card.
     @test contains(sidebar, r"data-htmxo-relevant=\"scenarios\.1\.age\" data-show-when=\"[^\"]*basis")
-    # A docstring's help text is shown once, under the cards, after the
+    # A docstring's help text is shown once, above the first card, after the
     # field's label; the card's field names it, unsuffixed.
     help = match(r"name=\"scenarios\.1\.regimen\"[^>]*aria-describedby=\"(htmxo-help-\d+)\"", sidebar)
     @test help !== nothing
-    @test contains(sidebar, "data-htmxo-record-action=\"add\">Add Scenario</button><div class=\"htmxo-record-help\"><small id=\"$(help.captures[1])\" class=\"htmxo-help\"><strong>Regimen</strong>: Doses as <code>percent% q hours x count</code>.</small></div>")
+    @test contains(sidebar, "<legend>Scenarios</legend><div class=\"htmxo-record-help\"><small id=\"$(help.captures[1])\" class=\"htmxo-help\"><strong>Regimen</strong>: Doses as <code>percent% q hours x count</code>.</small></div><div class=\"htmxo-record\"")
     # Age and weight are short fields, sharing a row.
     @test contains(sidebar, r"<div class=\"htmxo-input-field\" data-htmxo-width=\"short\"><div class=\"htmxo-relevant\" data-htmxo-relevant=\"scenarios\.1\.age\""s)
     # The page shows the records its address names.
@@ -1039,7 +1039,7 @@ end
           contains(german, "aria-label=\"Felder\" title=\"Felder\" data-htmxo-record-action=\"fold\"")
 end
 
-@testitem "a card field's docstring help is shown once under the cards, its @help in each card" setup=[RecordsFixtures] tags=[:unit, :semantic] begin
+@testitem "a card field's docstring help is shown once above the cards, its @help in each card" setup=[RecordsFixtures] tags=[:unit, :semantic] begin
     using HTMXObjects
     using HTMXObjects.DynamicObjects: option_domain
 
@@ -1075,11 +1075,12 @@ end
     route!(HelpedCardsApp(); operation_policy=:blocking)
     page(url) = sidebar_of(body_of(dispatch(:GET, url; headers=["HX-Request" => "true"])))
     two = page("/?cards.1.dose=2&cards.2.dose=3")
-    # The docstrings' help texts once each, in field order, after Add; each
-    # card's field names its text.
+    # The docstrings' help texts once each, in field order, before the first
+    # card; each card's field names its text.
     dose = match(r"<div class=\"htmxo-record-help\"><small id=\"(htmxo-help-\d+)\" class=\"htmxo-help\"><strong>Dose</strong>: In mg\.</small></div>", two)
     age = match(r"<div class=\"htmxo-record-help\" data-show-when=\"[^\"]*basis[^\"]*\"><small id=\"(htmxo-help-\d+)\" class=\"htmxo-help\"><strong>Age</strong>: In years\.</small></div>", two)
     @test dose !== nothing && age !== nothing && dose.offset < age.offset
+    @test age.offset < findfirst("data-htmxo-record=\"1\"", two).start
     @test count("In mg.", two) == 1 && count("In years.", two) == 1
     for i in 1:2
         @test contains(two, Regex("name=\"cards\\.$i\\.dose\"[^>]*aria-describedby=\"$(dose.captures[1])\""))
@@ -1127,10 +1128,10 @@ end
             await sleep(20);
             out.duplicate = cards().map(c => c.querySelector('.htmxo-record-label').value).join('|') ===
               'Scenario 1|Scenario 1 (copy)|Scenario 2' && field(3, 'age').value === '30';
-            // The regimen's help text stays once, under the cards, and every
+            // The regimen's help text stays once, above the cards, and every
             // card's regimen still names it.
             const helps = document.querySelectorAll('.htmxo-record-help small');
-            out.help = helps.length === 1 && [1, 2, 3].every(i => field(i, 'regimen').getAttribute('aria-describedby') === helps[0].id);
+            out.help = helps.length === 1 && cards()[0].previousElementSibling === helps[0].parentElement && [1, 2, 3].every(i => field(i, 'regimen').getAttribute('aria-describedby') === helps[0].id);
             document.querySelector('[name="scenarios.2.male"][value="true"]').click();
             await until(() => result().includes('Scenario 1 (copy)=100% q 24 x 14/true/50.0/70.0'), 'duplicate followed');
             out.own = document.querySelector('[name="scenarios.1.male"][value="false"]').checked;

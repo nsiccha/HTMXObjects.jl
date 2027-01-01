@@ -46,7 +46,11 @@ end
     strip_common(html) = replace(html,
         r" hx-(?:vals|swap|on--before-request|on--after-request|on-click)=\"[^\"]*\"" => "")
     @test strip_common(shared) == strip_common(repeated)
-    @test ncodeunits(shared) < 0.75 * ncodeunits(repeated)
+    # The shared attributes save 361 kB here. The share of the page that is
+    # depends on its controls too: 400 forms each hold one wrapping text field,
+    # 56 bytes longer than the plain `<input>` it replaced.
+    @test ncodeunits(repeated) - ncodeunits(shared) > 360_000
+    @test ncodeunits(shared) < 0.76 * ncodeunits(repeated)
     route!(root; operation_policy=:blocking)
     response = dispatch(:GET, "/eager?session_key=token";
         headers=["HX-Request" => "true", "X-Forwarded-Prefix" => "/proxy/demo"])

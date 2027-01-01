@@ -29,7 +29,7 @@ using TestItemRunner
         const el = document.querySelector('[data-htmxo-follow^="/timecourse"] .result');
         return el ? el.textContent.trim() : '';
       };
-      const field = name => document.querySelector('input[name="' + name + '"]');
+      const field = name => document.querySelector('[name="' + name + '"]');
       const checked = name => {
         const el = document.querySelector('input[name="' + name + '"]:checked');
         return el ? el.value : null;

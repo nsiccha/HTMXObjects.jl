@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.359
+
+- **Breaking:** the control of a `String` input shows a long value whole. It is a
+  `<textarea class="htmxo-line">` as high as an `<input>` that grows as its value
+  wraps, where an `<input>` cut the value off. The value stays one line: Enter
+  applies it and submits the form as before, and a pasted line break becomes a
+  space. A selector, test or script that looks for `input[name=regimen]` must look
+  for `[name=regimen]`. A `semantic_control` method that returns `linput(…)` keeps
+  a plain field for one input.
+- `__show_refusal_details__ = false` on an app's root shows a refusal (a
+  `CallerFault`, or a missing or rejected submitted value) as its title and
+  message only, without the error id and without the progress of the slow
+  operation it stopped. The id stays in the log and in `X-HTMXO-Error-Id`. Server
+  faults, and apps without the setting, show both as before.
+- The help texts a `Records` list's cards share stand above the first card, not
+  under the last one.
+- A `tabset` with a `sidebar`, and so every `semantic_app(…; presentation=:tabs)`
+  page with one, has a link after its tabs that takes a keyboard reader past the
+  sidebar's controls to the open panel. It shows only when the keyboard reaches
+  it: "Skip to the view", German "Zur Ansicht springen". `skip_link="…"` changes
+  the text and `skip_link=false` leaves it out. `semantic_app` passes a custom
+  layout `parts.skip_link`.
+- A zero in a compact interval or range takes no unit, and the other numbers keep
+  theirs: `0 (-20k to 0)`, where `format_interval`, tables and
+  `htmxoFormatInterval` wrote `0k (-20 to 0k)`.
+
 ## 0.1.358
 
 - An `outerHTML` or outer `morph` target whose slow `:auto` route answers a

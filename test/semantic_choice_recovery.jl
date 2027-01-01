@@ -302,7 +302,7 @@ end
             await sleep(500);
             out.shown = shown().trim();
             out.checked = checked();
-            out.doses = document.querySelector('input[name="doses"]').value;
+            out.doses = document.querySelector('[name="doses"]').value;
             out.notice = notices();
             out.address = new URLSearchParams(location.search).get('fit');
             // The reader's own choice still reaches the result and the address.

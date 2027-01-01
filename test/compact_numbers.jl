@@ -78,6 +78,11 @@ end
     @test f(-22_300, -34_200, -13_100; texts=de) == "−22\u00a0Tsd. (−34 bis −13\u00a0Tsd.)"
     @test f(120_000.0, 80_000.0, Inf; texts=de) == "120\u00a0Tsd. (80\u00a0Tsd.–∞)"
     @test f(missing, 13_100, 34_200; texts=de) == "– (13–34\u00a0Tsd.)"
+    # A zero takes no unit: a zero estimate none, and a zero upper end leaves the
+    # unit to the lower one (snag websim-five-help-1b52d93b, decision 0clfcse).
+    @test f(3, -20_000, 400) == "0 (-20k to 0)" && f(3, -20_000, 400; texts=de) == "0 (−20\u00a0Tsd. bis 0)"
+    @test f(-15_000, -30_000, 200) == "-15k (-30k to 0)" && f(300, 0, 20_000) == "0 (0–20k)"
+    @test f(0, -20_000, 20_000) == "0 (-20 to 20k)" && f(15_000, 0, 30_000) == "15k (0–30k)"
     # An estimate alone: as format_number(x; compact = true) without digits.
     @test f(76_200, missing, missing; texts=de) == "76\u00a0Tsd." && f(1_682_946.0, nothing, nothing) == "1.7M"
     # The other rounding rules keep their digits; only the decimal point moves.
@@ -130,6 +135,8 @@ end
     @test HTMXObjects._range_text(de, texts...) == "60–103\u00a0Tsd." && keys == ("60000", "103000")
     (texts, keys) = HTMXObjects._summary_range_texts(4_000.0, 6_000.0, s.rounding, de)
     @test texts == ("4.000", "6.000") && keys == ("4000", "6000")
+    (texts, keys) = HTMXObjects._summary_range_texts(-20_000.0, 0.0, s.rounding, de)
+    @test HTMXObjects._range_text(de, texts...) == "−20\u00a0Tsd. bis 0" && keys == ("-20000", "0")
     # The browser's rounding fields.
     @test HTMXObjects._summary_rounding_fields(s.rounding) == (; compact=true, below=0)
     @test HTMXObjects._summary_rounding_fields(one.rounding) == (; compact=true, digits=1)
@@ -197,7 +204,8 @@ end
         ranges = String[]
         for f in ((;), (; digits=1)), (lo, hi) in ((60_400.0, 103_200.0), (4_000.0, 6_000.0), (9_000.0, 12_000.0),
                 (-34_200.0, -13_100.0), (-4_000.0, 22_000.0), (1_200_000.0, 1_240_000.0), (29_210.0, 29_240.0),
-                (999_000.0, 1_001_000.0), (999_400.0, 1_000_400.0), (7_000.0, 7_000.4))
+                (999_000.0, 1_001_000.0), (999_400.0, 1_000_400.0), (7_000.0, 7_000.4),
+                (-20_000.0, 0.0), (0.0, 20_000.0), (-20_000.0, 3.0))
             s = ColumnSummary(:sum, identity; compact=true, f...)
             ((lower, upper), (low, high)) = HTMXObjects._summary_range_texts(lo, hi, s.rounding, de)
             text, number = lower == upper ? (HTMXObjects._format_finite(lo, de, s.rounding), HTMXObjects._summary_key(lo, s.rounding, de)) :

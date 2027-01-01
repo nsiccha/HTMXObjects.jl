@@ -202,8 +202,11 @@ end
             press(b, "Enter")
             @test (selected(), shown()) == ("card-tablink-2", "card-tab-2")
             @test evaluate(b, "location.search") == "?tab=numbers"
-            # Tab goes on from the tabs to the controls, as they are read.
+            # Tab goes on from the tabs to the link past the controls, then to
+            # the controls, as they are read.
             evaluate(b, "document.getElementById('card-tablink-2').focus(); ''")
+            press(b, "Tab")
+            @test evaluate(b, "document.activeElement.className") == "htmxo-skip-link"
             press(b, "Tab")
             @test focused(b) == "level"
 

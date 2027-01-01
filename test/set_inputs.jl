@@ -88,7 +88,7 @@ end
           // The drug chosen, the limit, and whether the limit still follows the dose.
           const state = id => {
             const app = document.getElementById(id), limit = app.querySelector('input[name="limit"]:not([type="range"])');
-            if (!limit) return app.querySelector('input[name="title"]').value;
+            if (!limit) return app.querySelector('[name="title"]').value;
             return [app.querySelector('input[name="drug"]:checked').value, Number(limit.value),
                     limit.hasAttribute('data-htmxo-follows')].join(' ');
           };

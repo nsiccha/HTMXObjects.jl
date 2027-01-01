@@ -71,7 +71,7 @@ end
     @test occursin(r"<form [^>]*hx-encoding=\"multipart/form-data\"", forms["import_many"])
     @test !contains(forms["pick"], "hx-encoding")
     @test !contains(forms["rename"], "hx-encoding")
-    @test occursin(r"<input [^>]*name=\"title\"", forms["rename"])
+    @test occursin(r"<textarea [^>]*name=\"title\"", forms["rename"])
 
     # A caller attribute still wins over the compiler's encoding.
     @test contains(repr("text/html", operation_form(app.imports, :import_many; verb=:POST,

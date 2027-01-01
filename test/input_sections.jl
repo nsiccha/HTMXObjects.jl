@@ -168,7 +168,7 @@ end
     @test sections_of(refreshed) == sections_of(tab)
     @test fields_of(refreshed, "View settings") == [("doses", false), ("output", false)]
     @test contains(refreshed, "<div class=\"htmxo-relevant\" data-htmxo-relevant=\"output\"><label>Output")
-    @test contains(refreshed, "value=\"b\"")
+    @test contains(refreshed, ">b</textarea>")
 end
 
 @testitem "an input alone in its section, labelled as the heading, shows the label once" setup=[InputSectionFixtures] tags=[:unit, :semantic] begin
@@ -188,11 +188,11 @@ end
     @test contains(sidebar, "<legend>seed</legend><div class=\"htmxo-input-section-fields\"><div class=\"htmxo-input-field\" data-htmxo-width=\"short\"><label><span class=\"htmxo-heading-named\">Seed</span><input name=\"seed\"")
     # A label that reads otherwise, and one of several inputs (the subjects'
     # label is the heading too), show as before.
-    @test contains(sidebar, "<label>Regimen<input") && contains(sidebar, "<label>Draws<input")
+    @test contains(sidebar, "<label>Regimen<textarea") && contains(sidebar, "<label>Draws<input")
     @test contains(sidebar, "<label>Subjects<input")
     # The output's relevance is the server's: the sidebar refreshes its control
     # when the fit changes, and the refreshed control is drawn the same way.
-    @test contains(sidebar, "<label><span class=\"htmxo-heading-named\">Output</span><input name=\"output\"")
+    @test contains(sidebar, "<label><span class=\"htmxo-heading-named\">Output</span><textarea name=\"output\"")
     @test count("htmxo-heading-named", sidebar) == 3
     refresh = match(r"hx-get=\"([^\"]*__htmxo_context_control=output[^\"]*)\"", sidebar)
     @test refresh !== nothing
@@ -200,8 +200,8 @@ end
     @test contains(url, "__htmxo_heading=Output")
     refreshed = String(dispatch(:GET, url * "&fit=two&output=b";
         headers=["HX-Request" => "true"]).body)
-    @test contains(refreshed, "<label><span class=\"htmxo-heading-named\">Output</span><input name=\"output\"")
-    @test contains(refreshed, "value=\"b\"")
+    @test contains(refreshed, "<label><span class=\"htmxo-heading-named\">Output</span><textarea name=\"output\"")
+    @test contains(refreshed, ">b</textarea>")
     # In a tab, and after the tab's controls refresh.
     tab = tab_of(section_page(; sections=once, shared=[:fit, :basis]), "dose_response")
     @test contains(tab, "<legend>Output</legend>") &&
@@ -209,7 +209,7 @@ end
     region = match(r"<div class=\"htmxo-semantic-controls\" hx-get=\"([^\"]*)\""s, tab)
     refreshed = String(dispatch(:GET, replace(region.captures[1], "&amp;" => "&") *
         "&fit=two&basis=typical&output=b"; headers=["HX-Request" => "true"]).body)
-    @test contains(refreshed, "<label><span class=\"htmxo-heading-named\">Output</span><input name=\"output\"")
+    @test contains(refreshed, "<label><span class=\"htmxo-heading-named\">Output</span><textarea name=\"output\"")
 
     # The reporter's shape: a list of cards, its docstring's help kept.
     @htmx struct OneListSection

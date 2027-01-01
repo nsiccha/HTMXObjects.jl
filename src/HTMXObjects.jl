@@ -2364,10 +2364,10 @@ Base.show(io::IO, u::Upload) =
 Free-form text that may span several lines — a note, a comment, a description.
 Declare a route argument or fixed field as `MultilineText`
 (`@post flag(; note::MultilineText)`) and generated operation forms render it
-as a `<textarea>` instead of the single-line `<input>` an ordinary `String`
-gets. The route body receives a `MultilineText`: an `AbstractString` backed by
-a `String`, which `String(note)` returns unchanged. A submitted value's line
-breaks arrive as `\\n`, whether the browser sent `\\r\\n`, `\\r` or `\\n`.
+as a `<textarea>` instead of the one-line field an ordinary `String`
+gets, which wraps a long value but takes no line break. The route body
+receives a `MultilineText`: an `AbstractString` backed by a `String`, which
+`String(note)` returns unchanged. A submitted value's line breaks arrive as `\\n`, whether the browser sent `\\r\\n`, `\\r` or `\\n`.
 
 An optional argument needs a `MultilineText` default (`note::MultilineText =
 MultilineText()`), because Julia checks a keyword's declared type. The default
@@ -5680,6 +5680,8 @@ _pico_page_version(assets) = assets === :cdn ? "2" : _PICO_VERSION
 # The words of the page frame, by the page's language (`_lang_entry`).
 const _NAV_LABELS = (en = "Main navigation", de = "Hauptnavigation")
 const _SKIP_LINK_TEXTS = (en = "Skip to content", de = "Zum Inhalt springen")
+# A `tabset`'s, past the sidebar to the open panel.
+const _TABSET_SKIP_LINK_TEXTS = (en = "Skip to the view", de = "Zur Ansicht springen")
 # The skip link's target.
 const _MAIN_ID = "main"
 
@@ -13763,9 +13765,10 @@ with an on/off box, an editable label, Duplicate and Remove, and Add, which
 copies the last record. A short name stays beside the on/off box. Longer names
 move down and wrap to show the whole name, including when the card is folded.
 A card shows every field, its controls set closer than a section's. A field's docstring help
-text, the same in every card, is shown once under the cards after the field's
-label (hidden while the field applies to no card); a `@help` text, computed
-per record, stays in each card.
+text, the same in every card, is shown once above the first card, after the
+field's label (hidden while the field applies to no card), so a reader sees it
+before filling in a card; a `@help` text, computed per record, stays in each
+card.
 
 Every card starts open. Its fold control, the disclosures' chevron first in
 its head, folds it to its on/off box, its label and a summary of its values
@@ -15678,7 +15681,7 @@ url_params_script() = h.script(Raw(raw"""
   }
 
   // The controls outside an element that show its values: a `select`, a group
-  // of radio buttons or another `input` that holds a value, named as a
+  // of radio buttons or another field that holds a value, named as a
   // parameter is sent, at or inside a `from:` source of the element's
   // `hx-trigger` or an `hx-include` target, as htmx resolves them. Controls
   // inside the element are rendered with it. Without them a static export's
@@ -15696,8 +15699,8 @@ url_params_script() = h.script(Raw(raw"""
     sources.forEach(function (s) {
       var root = s === window ? document : s;
       if (!root || !root.querySelectorAll) return;
-      var all = Array.prototype.slice.call(root.querySelectorAll('select, input'));
-      if (root instanceof Element && root.matches('select, input')) all.push(root);
+      var all = Array.prototype.slice.call(root.querySelectorAll('select, input, textarea'));
+      if (root instanceof Element && root.matches('select, input, textarea')) all.push(root);
       all.forEach(function (c) {
         if (el.contains(c) || (c.tagName === 'SELECT' ? c.multiple : NO_VALUE.test(c.type))) return;
         ps.forEach(function (p, i) { if (c.name === p.as && found[i].indexOf(c) < 0) found[i].push(c); });
@@ -17044,6 +17047,19 @@ wrote it: a glossary term in it stays a link whose definition opens only on
 hover or focus. A missing or
 rejected submitted value names its parameter the same way. Other answers are
 unchanged.
+
+An app whose readers take the error id, and the "1 failed, 4 skipped" of a
+slow operation's progress, for a crash sets `__show_refusal_details__ = false`
+on its root. A `CallerFault` and a missing or rejected submitted value then
+show their title and message only. The id stays in the error log and in
+`X-HTMXO-Error-Id`, and every other error keeps its id and its progress:
+
+```julia
+@htmx struct App
+    __show_refusal_details__ = false   # inherited by every @include'd struct
+    # ...
+end
+```
 """
 struct CallerFault <: Exception
     status::Int
@@ -17766,8 +17782,8 @@ struct _DefaultError end
 
 Return this marker from an `__error__` hook to use the framework's standard
 error article for that exception. It preserves the recorded error id, caller-fault
-message, `__error_texts__` and `__show_error_cause__` settings. It does not record
-again or repeat `__on_error__`. Returning `nothing` still means empty content.
+message, `__error_texts__`, `__show_error_cause__` and `__show_refusal_details__`
+settings. It does not record again or repeat `__on_error__`. Returning `nothing` still means empty content.
 
 For example, handle a known transient server exception on a synchronous route
 and delegate every other error:
@@ -17854,21 +17870,37 @@ end
 const _ERROR_CAUSE_MAX_BYTES = 16 * 1024
 const _ERROR_LOG_MAX_BYTES = 256 * 1024
 
-# Whether `obj`'s app shows its server faults' causes: the first
-# `__show_error_cause__` along its `__parent__` chain, else `false`.
-function _show_error_cause(obj)
+# Whether `obj`'s app shows its server faults' causes.
+_show_error_cause(obj) = _error_setting(obj, :__show_error_cause__, false)
+
+# What `obj`'s app sets the on/off setting `name` to: the first one along its
+# `__parent__` chain, else `default`.
+function _error_setting(obj, name::Symbol, default::Bool)
     current = obj
     while current !== nothing
-        if hasproperty(current, :__show_error_cause__)
-            shown = getproperty(current, :__show_error_cause__)
+        if hasproperty(current, name)
+            shown = getproperty(current, name)
             shown isa Bool || throw(ArgumentError(string(
-                "__show_error_cause__ must be true or false, got ", repr(shown))))
+                name, " must be true or false, got ", repr(shown))))
             return shown
         end
         current = _mount_parent(current)
     end
-    false
+    default
 end
+
+# --- A refusal's error id and progress (`__show_refusal_details__`) ---
+
+# An error whose message tells the reader what to change: an input the page
+# refused, or the app's own `CallerFault`. A result the server no longer holds
+# and a stalled operation are not theirs to correct.
+_is_refusal(::Union{_SubmittedValueFault,CallerFault}) = true
+_is_refusal(_err) = false
+
+# Whether `obj`'s app shows `err` as its message alone, without the error id
+# and the progress of the operation it stopped.
+_hides_refusal_details(obj, err) = _is_refusal(unwrap_error(err)) &&
+    !_error_setting(obj, :__show_refusal_details__, true)
 
 # The exception's type, and its message as `showerror` prints it, without the
 # type when the message starts with it. A worker's printout carries the
@@ -17935,7 +17967,7 @@ function _invoke_error_handler(obj, err, uid, path)
         return h.article(
             h.header(title),
             h.p(_caller_fault_message(inner, texts)),
-            _error_id_line(texts.error_id, uid);
+            (_hides_refusal_details(obj, inner) ? () : (_error_id_line(texts.error_id, uid),))...;
             aria_invalid="true",
             (param === nothing ? (;) : (; data_htmxo_param=string(param)))...,
         )
@@ -25477,7 +25509,7 @@ starts with a space, so a value never runs into the label before it.
 | `<select>` | the chosen option's label (several: comma-separated) |
 | a choice list ([`choice_list`](@ref)) | its legend and the chosen option's label |
 | checkbox / radio `<input>` | `☑` / `☐`, `◉` / `○` |
-| value `<input>` (text, number, date, search, …) | its `value` |
+| value `<input>` (text, number, date, search, …), a generated `String` field | its value |
 
 The words are what a screen reader announces, so a toggle whose label already
 names its state (`eligible` / `ineligible`) still reads correctly. A
@@ -25485,7 +25517,13 @@ names its state (`eligible` / `ineligible`) still reads correctly. A
 (`submit`, `reset`, `button`, `image`) show no state and are dropped.
 """
 _md_control(node::Node, ::Val) = _md_toggle(node)
-_md_control(node::Node, ::Union{Val{:form}, Val{:textarea}}) = nothing
+_md_control(node::Node, ::Val{:form}) = nothing
+# A text area that holds one line (a generated `String` field) is a value field.
+function _md_control(node::Node, ::Val{:textarea})
+    "htmxo-line" in split(something(_md_attr(node, "class"), "")) || return nothing
+    value = join(child for child in HTMX.children(node) if child isa AbstractString)
+    isempty(value) ? nothing : _md_mark(" " * value)
+end
 _md_control(node::Node, ::Val{:input}) =
     _md_input(node, Val(Symbol(lowercase(something(_md_attr(node, "type"), "text")))))
 
@@ -30856,10 +30894,11 @@ function htmxoSummaryFill(cell, target, x, s, table) {
         return;
     }
     if (typeof x === 'object') {
-        // `_summary_range_texts`: compact, both ends in the larger's unit, written once.
+        // `_summary_range_texts`: compact, both ends in the larger's unit, written
+        // once, after the lower where the upper rounds to zero.
         const c = s.compact ? htmxoCompactValues([x.lo, x.hi], s, t.compact_from) : null;
         const plain = c ? null : htmxoCompactPlain(s);
-        const lower = c ? htmxoCompactText(c[0][0], c[1], t, false) : htmxoSummaryText(x.lo, plain, decimal, thousands, false, minus);
+        const lower = c ? htmxoCompactText(c[0][0], c[1], t, !htmxoTakesUnit(c[0][1])) : htmxoSummaryText(x.lo, plain, decimal, thousands, false, minus);
         const upper = !c ? htmxoSummaryText(x.hi, plain, decimal, thousands, false, minus) :
             htmxoCompactText(c[0][1], c[1], t, false) === lower ? lower : htmxoCompactText(c[0][1], c[1], t, true);
         if (lower !== upper) {
@@ -34526,10 +34565,14 @@ function htmxoCompactValues(values, f, from) {
         u = next;
     }
 }
+// `_takes_unit`: whether a number of `htmxoCompactValues` is written with the
+// unit: no value or ±∞ (null) and one that rounds to zero are not.
+function htmxoTakesUnit(r) { return r !== null && r[1] !== ''; }
 // `_compact_text`: a rounded number of `htmxoCompactValues` in the unit 10^u,
-// with the unit's text of `t` when `unit`.
+// with the unit's text of `t` when `unit`; one that rounds to zero takes none.
 function htmxoCompactText(r, u, t, unit) {
     const [negative, ds, point, place] = r;
+    if (unit && ds === '') return '0';
     const s = place === null ? htmxoDigitsText(negative, ds, point - u, t.decimal, t.thousands, false, t.minus) :
         htmxoPlaceText(negative, ds, point - u, place - u, t.decimal, t.thousands, t.minus);
     if (!unit) return s;
@@ -34803,10 +34846,9 @@ function htmxoFormatInterval(estimate, lower, upper, opts) {
         const text = (i, unit) => rounded[i] === null ? htmxoIntervalNumber(parts[i], t, displayRounding) :
             htmxoCompactText(rounded[i], u, t, unit);
         if (alone) return text(0, true);
-        const upperUnit = rounded[2] !== null;
         estText = text(0, true);
-        loText = text(1, !upperUnit);
-        hiText = text(2, upperUnit);
+        loText = text(1, !htmxoTakesUnit(rounded[2]));
+        hiText = text(2, true);
     } else {
         if (alone) return htmxoIntervalNumber(est, t, displayRounding);
         estText = htmxoIntervalNumber(est, t, displayRounding);
@@ -36563,8 +36605,9 @@ function _md_number_cell(s, r::_SummaryRange, texts, attrs, wrap)
          data_htmxo_number=string(low, "–", high))
 end
 # A range's two written ends and their ⬇ CSV numbers. Compact, both ends take
-# the unit of the larger, written once after the upper: "60–103 Tsd.". When
-# the ends read alike, the cell writes the low end alone as a number.
+# the unit of the larger, written once after the upper: "60–103 Tsd.", or after
+# the lower where the upper rounds to zero: "−20 Tsd. bis 0". When the ends
+# read alike, the cell writes the low end alone as a number.
 _summary_range_texts(lo, hi, rounding, texts) =
     ((_format_finite(lo, texts, rounding), _format_finite(hi, texts, rounding)),
      (_summary_key(lo, rounding, texts), _summary_key(hi, rounding, texts)))
@@ -36572,7 +36615,7 @@ function _summary_range_texts(lo, hi, c::_Compact, texts)
     v = _compact_values((lo, hi), c.rounding, texts)
     isnothing(v) && return _summary_range_texts(lo, hi, _compact_plain(c.rounding), texts)
     (l, u), unit = v
-    lower, upper = _compact_text(l, unit, texts; unit=false), _compact_text(u, unit, texts)
+    lower, upper = _compact_text(l, unit, texts; unit=!_takes_unit(u)), _compact_text(u, unit, texts)
     lower == _compact_text(u, unit, texts; unit=false) && (upper = lower)
     ((lower, upper), (_compact_key(l), _compact_key(u)))
 end
@@ -37190,9 +37233,10 @@ of the largest (`compact`, on by default): thousands, millions, billions or
 trillions, in the words of `texts` (`k`, `M`, `B`, `T`; German `Tsd.`,
 `Mio.`, `Mrd.`, `Bio.`, see [`format_number`](@ref)). The unit is written
 once on the estimate and once on the interval, after its upper bound (the
-lower one when the upper is `∞`). It moves the decimal point only: the
-digits are those the rounding keeps. `compact = false` writes every number in
-full, `22,400 (21,500–23,300)`; `table_texts(; compact_from = 1000)` starts
+lower one when the upper is `∞` or zero). A number that rounds to zero takes no
+unit: `format_interval(3, -20_000, 400)` is `0 (-20k to 0)`. The unit moves the
+decimal point only: the digits are those the rounding keeps. `compact = false`
+writes every number in full, `22,400 (21,500–23,300)`; `table_texts(; compact_from = 1000)` starts
 at 1,000. An estimate is an estimate, so its interval is compact by default,
 where a single [`format_number`](@ref) is written in full unless asked.
 
@@ -37281,11 +37325,11 @@ function _format_interval(render, x, (est, lo, hi); texts::TableTexts=_EN_TABLE_
         nothing
     if !isnothing(c)
         rounded, u = c
-        # The interval's unit follows its upper bound, or its lower one where the upper is open (∞).
+        # The interval's unit follows its upper bound, or its lower one where the
+        # upper takes none: open (∞), or zero.
         text(i, unit) = isnothing(rounded[i]) ? shown((est, lo, hi)[i]) : _compact_text(rounded[i], u, texts; unit)
         alone && return text(1, true)
-        upper_unit = !isnothing(rounded[3])
-        estimate, lower, upper = text(1, true), text(2, !upper_unit), text(3, upper_unit)
+        estimate, lower, upper = text(1, true), text(2, !_takes_unit(rounded[3])), text(3, true)
     else
         alone && return shown(est)
         estimate, lower, upper = shown(est), shown(lo), shown(hi)
@@ -37525,13 +37569,18 @@ function _compact_values(values, rounding, texts::TableTexts)
 end
 
 # One rounded number of `_compact_values` in the unit 10^u, and with `unit`
-# the unit's text around it ("76 Tsd.", "76k").
+# the unit's text around it ("76 Tsd.", "76k"). A number that rounds to zero
+# takes no unit: "0", not "0k".
 function _compact_text((negative, ds, point, place), u::Int, texts::TableTexts; unit::Bool=true)
+    unit && isempty(ds) && return "0"
     number = isnothing(place) ?
         _format_digits(negative, ds, point - u, texts.decimal, texts.thousands, false; texts.minus) :
         _format_place((negative, ds, point - u), place - u, texts; fixed_notation=true)
     unit ? _fill_text(_compact_unit(texts, u); number) : number
 end
+# Whether a number of `_compact_values` is written with the unit: no value or
+# ±∞ (`nothing`) and one that rounds to zero are not.
+_takes_unit(rounded) = !isnothing(rounded) && !isempty(rounded[2])
 _compact_unit(texts::TableTexts, u::Int) = u == 3 ? texts.compact_thousand : u == 6 ? texts.compact_million :
     u == 9 ? texts.compact_billion : texts.compact_trillion
 # The texts a compact number is written with (`htmxoCompactText` reads them).
@@ -40183,7 +40232,7 @@ record: [`record_view`](@ref)), named `name.<i>.<field>`. A field's `@resets`
 applies in each card: a change of a shared source returns the field to its
 default in every card, a change of another field of the record only in that
 card. A field's docstring
-help, the same in every card, is shown once, under the cards, after the
+help, the same in every card, is shown once, above the first card, after the
 field's label; each card's field names it in `aria-describedby`. The page
 runtime (`semantic_follow_script`) adds, duplicates and removes cards and
 numbers them again, and folds a card to its head with a summary of its values.
@@ -40239,10 +40288,11 @@ function _records_control(obj, T, param, label, value; radio_max::Int=_RADIO_MAX
         end
         preset_attrs = (; data_htmxo_record_presets=_schema_json(base))
     end
-    h.fieldset(h.legend(label), cards...,
+    h.fieldset(h.legend(label),
+        Any[_records_help_note(help, views, records.fields) for help in shared]..., cards...,
         h.button(_fill_text(texts.record_add; label=records.label); type="button",
                  class="outline secondary htmxo-record-add", data_htmxo_record_action="add"),
-        Any[_records_help_note(help, views, records.fields) for help in shared]..., templates...;
+        templates...;
         class="htmxo-records", data_htmxo_records=name, data_htmxo_record_label=records.label,
         data_htmxo_record_copy=texts.record_copy,
         (isnothing(records.check) ? (;) : (; data_htmxo_checked_records=""))...,
@@ -40270,7 +40320,7 @@ function _records_shared_help(fields)
     shared
 end
 
-# A field's help text under a list's cards: hidden while the field applies to
+# A field's help text above a list's cards: hidden while the field applies to
 # no card (`@relevant`), and shown or hidden in the browser with the field
 # where its condition reads the page's own inputs.
 function _records_help_note(help, views, fields)
@@ -40648,7 +40698,7 @@ function _semantic_control_owner(obj, owner, param)
     (source_obj, typeof(source_obj))
 end
 
-# `help_id` names a help text shown elsewhere (once under a list's cards): the
+# `help_id` names a help text shown elsewhere (once above a list's cards): the
 # control is described by it instead of carrying the text. `live` says the
 # control's form applies a change at once, with no button to send it: the
 # sidebar and a following tab's inputs of a `presentation=:tabs` page.
@@ -40882,7 +40932,7 @@ name), `value` (the current value), `param` (the input's descriptor), `help`
 (the help text: what `@help(name)` gives, else the docstring's later
 paragraphs, else `nothing`) and `default`, the control the form would render,
 with the help text under it. In a card of a [`Records`](@ref) list, a
-docstring's help text is shown once under the cards instead, and `default`
+docstring's help text is shown once above the cards instead, and `default`
 names it in `aria-describedby`. The default method returns `default`.
 
 Define a method for one input of your own struct to render it your way. Every
@@ -40894,6 +40944,15 @@ depends on:
 
 The control must submit the input's name and a value its type parses. A
 `@relevant` input stays hidden while it does not apply, whatever its control.
+
+The control of a `String` input wraps a value longer than the field is wide. It
+is a `<textarea class="htmxo-line">` one line high that grows with its value, so
+a selector for it is `[name=regimen]`, not `input[name=regimen]`. The value
+stays one line: Enter does what it does in an `<input>`, and a pasted line break
+becomes a space ([`semantic_follow_script`](@ref)). For an `<input>` instead:
+
+    HTMXObjects.semantic_control(::SimApp, ::Val{:code}, c) =
+        linput((; code = c.value); label = c.label)
 """
 semantic_control(_obj, ::Val, control) = control.default
 
@@ -41191,9 +41250,20 @@ function _semantic_tabs_route(obj, route, shared, own)
     merge(route, (params=_semantic_params(params), lifted=Set{Symbol}(own)))
 end
 
-# The control an input without a finite domain gets from its declared type.
+# The control an input without a finite domain gets from its declared type. One
+# that holds a `String` wraps a value longer than the field is wide, where an
+# `<input>` cuts it off.
 _typed_control(T, name, label, value, required_attrs) =
-    linput(name; label, value=something(value, ""), required_attrs...)
+    (_holds_text(T) ? _line_input : linput)(name; label, value=something(value, ""), required_attrs...)
+_holds_text(T) = T isa Type && typeintersect(T, AbstractString) !== Union{}
+
+# A one-line text field that wraps: a text area as high as an `<input>` that
+# grows with its value. The value stays one line, and Enter does what it does in
+# an `<input>` (`semantic_follow_script`, which knows the field by its class).
+_line_input(name; label, value, kwargs...) =
+    h.label(label, h.textarea(_one_line(value); name, placeholder=Long(name), rows=1,
+                              aria_multiline="false", class="htmxo-line", kwargs...))
+_one_line(value) = replace(strip(string(value), ['\r', '\n']), r"[ \t]*[\r\n]+[ \t]*" => " ")
 # A checked box submits "true", which a `Bool` input parses; the browser's
 # default "on" does not. A switch is the same box, drawn as Pico's switch. Its
 # class gives either a slider's room below it (`htmxo_utility_styles`).
@@ -43174,7 +43244,7 @@ shows the values it names, and the script writes the inputs into it. With
 `progress_after` is the number of seconds after which a refresh that is still
 running shows its progress in place of the result on screen.
 """
-function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, active, query, sidebar_fold, selections,
+function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, active, query, sidebar_fold, skip_link, selections,
         render_operation, layout, radio_max::Int=_RADIO_MAX, url_state::Bool=true,
         reset::Bool=true, sections=InputSection[], place=nothing,
         report_states=_ReportState[], url_scope::AbstractString="", result_height=:window,
@@ -43394,7 +43464,7 @@ function _semantic_tabs(obj, specs, root_prefix, context_id; title, shared, acti
     page_id = replace(context_id, "htmxo-semantic-context" => "htmxo-semantic-page"; count=1)
     # The sidebar is shown when it holds a control; a form whose controls are
     # all placed in tabs stays on the page as their owner (`parts.context`).
-    parts = (; object=obj, title, id=page_id,
+    parts = (; object=obj, title, id=page_id, skip_link,
                sidebar=isempty(sidebar_entries) ? nothing : sidebar_form, context=sidebar_form,
                reset=reset_button, choice_notices=notices,
                tabs=Pair[entry.title => render_operation(entry) for entry in operations],
@@ -43461,7 +43531,8 @@ end
 function _default_semantic_tabs_layout(parts)
     heading = isnothing(parts.title) ? Any[] : Any[h.header(h.h1(parts.title))]
     sidebar = _semantic_sidebar(parts, get(parts, :reset, nothing))
-    tabs = tabset(parts.tabs...; sidebar, id=parts.id * "-tabs", names=parts.tab_names,
+    tabs = tabset(parts.tabs...; sidebar, skip_link=get(parts, :skip_link, true),
+                  id=parts.id * "-tabs", names=parts.tab_names,
                   active=parts.active, url_scope=get(parts, :url_scope, nothing))
     body = if !isnothing(sidebar)
         h.div(tabs; id=parts.id * "-content")
@@ -43479,7 +43550,8 @@ end
                  select=entry -> true, presentation=:stacked, radio_max=8,
                  shared=nothing, active=nothing, url_state=true, reset=true,
                  sections=nothing, place=nothing, report_states=nothing,
-                 result_height=:window, sidebar_fold=nothing, progress_after=3, selections=nothing)
+                 result_height=:window, sidebar_fold=nothing, skip_link=true,
+                 progress_after=3, selections=nothing)
 
 Compile the complete mounted semantic `@htmx` graph rooted at `obj` into an
 operation surface. Routes are discovered in declaration order from
@@ -43516,8 +43588,11 @@ pass `sidebar_fold=(below=1100, label="Scenario and settings")`. Below that
 viewport width in pixels, a button above the tabs opens the shared inputs in
 place. Add `open=true` to the named tuple to start expanded. The panel keeps
 the reader's choice across tab switches and resizes. A custom `layout(parts)`
-receives the option as `parts.sidebar_fold` when supplied. The page is as tall as
-its inputs and results, so it can be one part of a longer page, between
+receives the option as `parts.sidebar_fold` when supplied. After the tabs, a
+link that shows once the keyboard reaches it goes past the sidebar's inputs to
+the open tab's result; `skip_link="…"` changes its text and `skip_link=false`
+leaves it out ([`tabset`](@ref), which a custom layout gives `parts.skip_link`).
+The page is as tall as its inputs and results, so it can be one part of a longer page, between
 paragraphs of an article or a report. The default layout leaves the single
 `<main>` landmark to the page shell, such as `HTMXObjects.pico_page`, even when
 several apps share the page. A result taller than its bound (a
@@ -43740,7 +43815,8 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
         select=_select_every_operation, presentation::Symbol=:stacked,
         shared=nothing, active=nothing, radio_max::Int=_RADIO_MAX, url_state=nothing,
         reset=nothing, sections=nothing, place=nothing, report_states=nothing,
-        result_height=:window, sidebar_fold=nothing, progress_after=3, selections=nothing)
+        result_height=:window, sidebar_fold=nothing, skip_link::Union{Bool,AbstractString}=true,
+        progress_after=3, selections=nothing)
     results in (:each, :shared) || throw(ArgumentError(
         "semantic_app results must be :each or :shared, got $(repr(results))"))
     presentation in (:stacked, :tabs) || throw(ArgumentError(
@@ -43772,6 +43848,8 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
             "semantic_app result_height= bounds the results of presentation=:tabs"))
         isnothing(sidebar_fold) || throw(ArgumentError(
             "semantic_app sidebar_fold= folds the shared inputs of presentation=:tabs"))
+        skip_link === true || throw(ArgumentError(
+            "semantic_app skip_link= sets the link past the sidebar of presentation=:tabs"))
         progress_after == 3 || throw(ArgumentError(
             "semantic_app progress_after= times the results of presentation=:tabs"))
     end
@@ -43849,7 +43927,7 @@ function semantic_app(obj; values=(;), title=nothing, submit=nothing, submit_att
     context_id = _semantic_context_panel_id(obj) * suffix
     presentation === :tabs && return _semantic_tabs(obj, specs, root_prefix, context_id;
         title, shared, active, selections, radio_max, url_state=something(url_state, true),
-        sidebar_fold=isnothing(sidebar_fold) ? nothing : _sidebar_fold(; sidebar_fold...),
+        sidebar_fold=isnothing(sidebar_fold) ? nothing : _sidebar_fold(; sidebar_fold...), skip_link,
         reset=something(reset, true), sections=input_sections, place, report_states=states,
         url_scope, result_height, progress_after, query=address, render_operation=render_operation === _default_semantic_operation ?
             _default_semantic_tab : render_operation,
@@ -47948,6 +48026,9 @@ and it also follows an input while it moves: on each `input` event (a slider
 held down, a number being typed), at most once an animation frame and never
 while its previous computation still runs, with the newest values. The page
 address and a result asked of the server still wait for the `change`.
+It also keeps a generated `String` field ([`semantic_control`](@ref)) on one
+line: Enter applies the value and submits the form as in an `<input>`, and a
+pasted line break becomes a space.
 Automatic — no consumer wiring. The `htmx()` shell installs it; include it
 once per page when building a `<head>` by hand.
 """
@@ -49281,26 +49362,73 @@ semantic_follow_script() = h.script(Raw(raw"""
     }, 0);
   }
   document.addEventListener('change', summariseFolded);
-  // The name is still a single-line value. Soft wrapping is only for display.
+  // A record's name and a generated text field (`.htmxo-line`) are text areas
+  // that hold one line. Soft wrapping is only for display.
+  function holdsLine(el) { return Boolean(el && el.matches && el.matches('.htmxo-record-label, .htmxo-line')); }
   document.addEventListener('beforeinput', function(e) {
-    if (e.inputType === 'insertLineBreak' && e.target.matches?.('.htmxo-record-label')) {
-      e.preventDefault();
-      // Commit a changed value once, as Enter does on a text input.
-      e.target.blur();
-      e.target.focus({preventScroll: true});
-    }
+    if (e.inputType !== 'insertLineBreak' || !holdsLine(e.target)) return;
+    e.preventDefault();
+    var el = e.target, form = el.matches('.htmxo-line') && el.form;
+    // Commit a changed value once, as Enter does on a text input.
+    el.blur();
+    el.focus({preventScroll: true});
+    if (form) submitOnEnter(form);
   });
+  // Enter in a text input also submits its form: with its first submit button,
+  // or, where it has none, when no second text field is in it.
+  var TEXT_TYPES = /^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;
+  function submitOnEnter(form) {
+    if (!form.isConnected) return;
+    var controls = Array.prototype.slice.call(form.elements);
+    var button = controls.find(function(c) { return c.type === 'submit'; });
+    if (button) button.click();
+    else if (controls.filter(function(c) { return TEXT_TYPES.test(c.type) || c.matches('.htmxo-line'); }).length < 2)
+      form.requestSubmit();
+  }
+  // Text inputs paste internal line breaks as spaces and drop those at the
+  // ends. Inserted as typed text, the paste can be undone.
+  document.addEventListener('paste', function(e) {
+    if (e.defaultPrevented || !holdsLine(e.target) || !e.clipboardData) return;
+    var text = e.clipboardData.getData('text/plain');
+    if (!/[\r\n]/.test(text)) return;
+    text = text.replace(/^[\r\n]+|[\r\n]+$/g, '').replace(/[ \t]*[\r\n]+[ \t]*/g, ' ');
+    if (document.execCommand('insertText', false, text)) e.preventDefault();
+  });
+  // Dropped text, and a paste the browser inserted itself.
   document.addEventListener('input', function(e) {
-    var el = e.target, group = el.closest && el.closest('[data-htmxo-records]');
-    if (!group) return;
-    if (el.matches('.htmxo-record-label') && el.value.includes('\n')) {
-      // Text inputs paste internal line breaks as spaces and drop trailing ones.
-      var end = el.selectionStart;
-      var before = el.value.slice(0, end).replace(/\n+$/, '').replace(/\n/g, ' ');
-      el.value = before + el.value.slice(end).replace(/\n/g, ' ');
-      el.setSelectionRange(before.length, before.length);
-    }
-    recordNames(group);
+    var el = e.target;
+    if (!holdsLine(el) || !el.value.includes('\n')) return;
+    var end = el.selectionStart;
+    var before = el.value.slice(0, end).replace(/\n+$/, '').replace(/\n/g, ' ');
+    el.value = before + el.value.slice(end).replace(/\n/g, ' ');
+    el.setSelectionRange(before.length, before.length);
+  });
+  // A browser without `field-sizing` does not grow a text area with its value
+  // (`htmxo_utility_styles`). There each visible one is measured again after
+  // whatever can change its text, its width or whether it is shown.
+  if (!(window.CSS && CSS.supports && CSS.supports('field-sizing', 'content'))) {
+    var fitting = false;
+    var fitLines = function() {
+      if (fitting) return;
+      fitting = true;
+      setTimeout(function() {
+        fitting = false;
+        document.querySelectorAll('textarea.htmxo-line').forEach(function(el) {
+          if (!el.getClientRects().length) return;
+          el.style.height = 'auto';
+          el.style.height = el.scrollHeight + el.offsetHeight - el.clientHeight + 'px';
+        });
+      }, 0);
+    };
+    ['input', 'change', 'click', 'reset', 'htmx:load', 'htmx:afterSettle', 'DOMContentLoaded'].forEach(function(type) {
+      document.addEventListener(type, fitLines);
+    });
+    window.addEventListener('resize', fitLines);
+    fitLines();
+  }
+  document.addEventListener('input', function(e) {
+    var group = e.target.closest && e.target.closest('[data-htmxo-records]');
+    if (group) recordNames(group);
   });
   document.addEventListener('change', function(e) {
     var group = e.target.closest && e.target.closest('[data-htmxo-records]');
@@ -50361,7 +50489,7 @@ htmxo_utility_styles() = h.style(Raw("""
    card's fields sit closer, and its inputs are lower, than a section's, so
    several cards fit in a sidebar with every field shown. Short fields,
    a two-pill choice among them, share a row. A record that is off is faded
-   below its head. A field's help text the cards share is under them, once. */
+   below its head. A field's help text the cards share is above them, once. */
 .htmxo-records { min-width: 0; }
 .htmxo-record {
     --htmxo-record-opacity: 1;
@@ -50428,6 +50556,7 @@ htmxo_utility_styles() = h.style(Raw("""
     opacity: var(--htmxo-record-opacity);
 }
 .htmxo-record-help { margin-bottom: 0.25rem; }
+.htmxo-record-help + .htmxo-record { margin-top: 0.5rem; }
 /* A card's fold control, first in its head, is a button showing the chevron
    the disclosures draw (`pico_bridge`): down while the card is open, right
    while it is folded, as tall as the head's other buttons. A folded card
@@ -51058,6 +51187,16 @@ input[type="checkbox"][role="switch"]:checked {
    the box read as the heading of the next control. UNLAYERED: Pico styles
    `label` unlayered. */
 .htmxo-on-off { margin-bottom: var(--pico-spacing, 1rem); }
+/* A generated text field (`.htmxo-line`) is as high as an `<input>` while its
+   value fits, and grows as it wraps. Without `field-sizing`,
+   `semantic_follow_script` sets its height. */
+textarea.htmxo-line {
+    field-sizing: content;
+    width: 100%;
+    resize: none;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
 /* Give the sizing text the same line breaks and box as the native editor,
    including on pages where Pico styles textareas. */
 .htmxo-record-name::before, .htmxo-record-name > textarea {
@@ -52887,6 +53026,23 @@ tabset_styles() = h.style(Raw("""
     margin: 0;
     padding: 0;
 }
+/* The link past the sidebar shows under the tabs, over the sidebar, so nothing
+   moves when the keyboard reaches it. Below a folded sidebar
+   (`data-htmxo-sidebar-panel`) the tabs stand next to the panel and need none. */
+.tabset > nav:has(> .htmxo-skip-link) { position: relative; }
+.tabset > nav > .htmxo-skip-link:is(:focus, :focus-visible) {
+    position: absolute;
+    inset: 100% auto auto 0;
+    z-index: 5;
+    margin: 0.25rem 0 0;
+    padding: 0.25rem 0.75rem;
+    /* Pico makes `--pico-background-color` transparent on a link, and fades a
+       link's colours in, which would show the sidebar through it. */
+    background: var(--pico-dropdown-background-color, Canvas);
+    transition: none;
+    border: 1px solid var(--pico-muted-border-color, currentColor);
+}
+.tabset[data-htmxo-sidebar-panel] > nav > .htmxo-skip-link { display: none; }
 .tabset > nav > ul > li > a {
     display: block;
     margin: 0;
@@ -53018,6 +53174,15 @@ const _TABSET_SHOW = "(ts, a) => {" *
     "});" *
     "}"
 
+# Takes the keyboard from the skip link of the tabset `ts` to its open panel.
+# Shared by the same two places as `_TABSET_SHOW`.
+const _TABSET_SKIP = "ts => {" *
+    "const p = ts.querySelector(':scope > .tab-panel:not(.u-hidden)');" *
+    "if (!p) return;" *
+    "p.focus({preventScroll: true});" *
+    "p.scrollIntoView({block: 'nearest'});" *
+    "}"
+
 """
     tabset_script()
 
@@ -53032,6 +53197,7 @@ link ([`url_anchor_script`](@ref) calls `window.htmxoTabReveal`): the tab is
 written on the link's own history entry, and Back and Forward between the
 page's entries show the tabs their addresses name. The arrow keys, Home and
 End move the focus along the tabs, and Enter or Space opens the focused one.
+The skip link of a tabset with a sidebar moves the focus to the open panel.
 On a phone, where a too-wide tab bar is
 one row that swipes sideways ([`tabset_styles`](@ref)), it keeps the open tab
 in view and fades the edge with more tabs beyond it, with a button there that
@@ -53051,6 +53217,7 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     const panelOf = (ts, a) => ts.querySelector(':scope > .tab-panel[data-panel="' + a.dataset.panel + '"]');
     const recording = ts => Boolean(ts.dataset.tabParam) && !ts.closest('.htmxo-embed');
     const show = $(_TABSET_SHOW);
+    const skipToPanel = $(_TABSET_SKIP);
 
     // On a phone a too-wide tab bar is one row that swipes sideways
     // (`tabset_styles`): the swipe-row runtime keeps the open tab in view,
@@ -53192,6 +53359,12 @@ tabset_script() = h.script(Raw(_SWIPE_ROW_SCRIPT * """
     // address too; where storage is blocked htmx keeps the path in memory and
     // refetches the page on Back instead, which shows the same tab.
     document.addEventListener('click', e => {
+        const skip = e.target instanceof Element ? e.target.closest('.tabset > nav > .htmxo-skip-link') : null;
+        if (skip && !(e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
+            e.preventDefault();
+            skipToPanel(skip.closest('.tabset'));
+            return;
+        }
         const a = tabOf(e);
         if (!a) return;
         const ts = a.closest('.tabset');
@@ -53299,6 +53472,11 @@ _tabset_title_id(id) = "$id-title"
 # The layout places an `<aside>`; any other content is put in one.
 _tabset_sidebar(sidebar::Node) = HTMX.tag(sidebar) === :aside ? sidebar : h.aside(sidebar)
 _tabset_sidebar(sidebar) = h.aside(sidebar)
+# The link from the tabs past the sidebar. It names the panel open at first;
+# the script takes the reader to the one open now (`_TABSET_SKIP`).
+_tabset_skip_link(on::Bool, panel) =
+    on ? _tabset_skip_link(_lang_entry(_TABSET_SKIP_LINK_TEXTS, page_lang()), panel) : ()
+_tabset_skip_link(text::AbstractString, panel) = (h.a(text; href="#" * panel, class="htmxo-skip-link"),)
 # What ties a panel to its tab for assistive technology; `tabindex` puts a panel
 # with no control in it on the keyboard's way too.
 _tabset_panel_role(id, i) = (; role="tabpanel", aria_labelledby=_tabset_tab_id(id, i), tabindex="0")
@@ -53410,6 +53588,11 @@ const _TABSET_INSERTED = "(ts => {" *
     "if (window.htmxoTabset) return htmxoTabset(ts);" *
     "ts.querySelectorAll(':scope > nav [tabindex]').forEach(a => a.removeAttribute('tabindex'));" *
     "ts.addEventListener('click', e => {" *
+    "const skip = e.target instanceof Element ? e.target.closest('.tabset > nav > .htmxo-skip-link') : null;" *
+    "if (skip && skip.closest('.tabset') === ts && !(e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {" *
+    "e.preventDefault();" *
+    "return (" * _TABSET_SKIP * ")(ts);" *
+    "}" *
     "const a = e.target instanceof Element ? e.target.closest('.tabset > nav [role=tab]') : null;" *
     "if (!a || a.closest('.tabset') !== ts) return;" *
     "e.preventDefault();" *
@@ -53552,7 +53735,7 @@ include("semantic_report.jl")
 """
     tabset(tabs::Pair...; active=1, id=<from the labels, names and content>, preload=nothing,
            url_param="tab", names=nothing, label=nothing, url_scope=nothing,
-           title=nothing, sidebar=nothing, bar=:underline)
+           title=nothing, sidebar=nothing, skip_link=true, bar=:underline)
 
 Client-side tabs: a tab bar over its panels, one panel shown at a time. A tab
 click shows its panel in the browser. The tabset's own script does that
@@ -53588,8 +53771,11 @@ the open one filled in the text color, instead of the underlined bar
 (`bar=:underline`). `sidebar=controls` puts content beside the panels, under
 the title row or the bar, as [`app_layout`](@ref) does: as wide as
 `--htmxo-sidebar-width`, and above the panels in a window narrower than
-768 px. A card with its title, a Picture / Table choice, its controls and its
-result, as a `layout` function of [`semantic_app`](@ref) draws it:
+768 px. With a sidebar, a link after the tabs takes a keyboard reader past its
+controls to the open panel ("Skip to the view", German "Zur Ansicht springen",
+by the page's language). It is out of sight until the keyboard reaches it.
+`skip_link="…"` changes its text and `skip_link=false` leaves it out. A
+card with its title, a Picture / Table choice, its controls and its result, as a `layout` function of [`semantic_app`](@ref) draws it:
 
     layout(parts) = h.article(
         tabset(parts.tabs...; id=parts.id * "-tabs", names=parts.tab_names,
@@ -53683,7 +53869,8 @@ content, a lazy tab as `Details (/api/details)`.
 function tabset(tabs::Pair...; active=1, preload=nothing, url_param="tab", names=nothing,
                 label::Union{Nothing,AbstractString}=nothing,
                 url_scope::Union{Nothing,AbstractString}=nothing,
-                title=nothing, sidebar=nothing, bar::Symbol=:underline,
+                title=nothing, sidebar=nothing, skip_link::Union{Bool,AbstractString}=true,
+                bar::Symbol=:underline,
                 id=_tabset_default_id(tabs, label, url_param, names, url_scope, title)) # after what it reads
     bar in (:underline, :buttons) || throw(ArgumentError(
         "tabset: `bar` is :underline or :buttons, not $(repr(bar))"))
@@ -53714,7 +53901,8 @@ function tabset(tabs::Pair...; active=1, preload=nothing, url_param="tab", names
                     tabindex=i == active ? "0" : "-1",
                 ); role="presentation")
                 for (i, (tab_label, content)) in enumerate(tabs)
-            ]...)
+            ]...),
+            (isnothing(sidebar) ? () : _tabset_skip_link(skip_link, _tabset_panel_id(id, active)))...
         ), nothing),
         (isnothing(sidebar) ? () : (_tabset_sidebar(sidebar),))...,
         [_TabsetPart(_tabset_panel(content, i, active, id), _tabset_markdown(tab_label, content))

@@ -91,7 +91,7 @@ using TestItemRunner
     # A generated form renders the declared keywords and no control for the
     # splat; reflection lists no `fields` parameter.
     html = repr("text/html", semantic_app(app))
-    @test occursin(r"<input[^>]*name=\"template\"", html)
+    @test occursin(r"<textarea[^>]*name=\"template\"", html)
     @test !occursin(r"name=\"fields\"", html)
     @test !occursin(r"name=\"filters\"", html)
     create = only(r for r in reflect(app) if r.name === :create && r.verb === :POST)
