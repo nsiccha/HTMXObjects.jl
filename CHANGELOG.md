@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.360
+
+- An app declares its own progress words once, as `__progress_texts__` on its
+  root struct: what Treebars' `treebar_texts(…)` returns, or a tuple of those with
+  one per language. The innermost declaration on a route's mount chain wins and
+  `nothing` keeps the enclosing one, as for `__progress_pause__`. Any other value
+  fails the route with an error that names the struct. The new
+  `HTMXObjects.page_progress_texts()` returns the value in force, also in a worker
+  process. Progress trees, `:auto` pollers and live boards use the words with
+  Treebars 0.1.23 or newer; an older one keeps its built-in words.
+
 ## 0.1.359
 
 - **Breaking:** the control of a `String` input shows a long value whole. It is a

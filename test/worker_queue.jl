@@ -286,6 +286,12 @@ end
         report = body_text(dispatch(:GET, "/heavy?n=3"; headers=["HX-Request" => "true"], report=true))
         report = running(report) ? settle_slowly(poll_url(report)) : report
         @test contains(report, "heavy pid=$(status.pid) n=3 lang=de audience=public report=true")
+        # The app's own progress words (`__progress_texts__`) are there for a
+        # tree the worker draws, its words for a package's note included.
+        drawn = body_text(hx_get("/drawn"))
+        drawn = running(drawn) ? settle_slowly(poll_url(drawn)) : drawn
+        @test contains(drawn, "drawn pid=$(status.pid)")
+        @test contains(drawn, "Simulator startet") && !contains(drawn, "Pakete werden geladen")
         # A part the worker sends ahead reaches the running poller's answer
         # before the route finishes, and the finished answer replaces it.
         gate = tempname()

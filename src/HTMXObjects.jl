@@ -5435,11 +5435,12 @@ _is_title_node(node) = node isa Node && HTMX.tag(node) === :title
 # function that the root's `__page__` calls, and neither sees the leaf; the
 # response handler sets it around the whole answer, error page included.
 # `__progress_pause__` rides along for Treebars, which reads it while it
-# renders a poller or a live board (`page_progress_pause`). `route` and
-# `prefix` are the request's own address and mount prefix, which `pico_page`
-# reads to mark the nav entry of the page being read.
-const _NO_PAGE_META = (; lang=nothing, title=nothing, progress_pause=nothing, glossary=nothing,
-    route=nothing, prefix=nothing)
+# renders a poller or a live board (`page_progress_pause`), and so does
+# `__progress_texts__`, the app's own words for them (`page_progress_texts`).
+# `route` and `prefix` are the request's own address and mount prefix, which
+# `pico_page` reads to mark the nav entry of the page being read.
+const _NO_PAGE_META = (; lang=nothing, title=nothing, progress_pause=nothing, progress_texts=nothing,
+    glossary=nothing, route=nothing, prefix=nothing)
 const _PAGE_META = ScopedValues.ScopedValue{NamedTuple}(_NO_PAGE_META)
 
 _page_meta() = _PAGE_META[]
@@ -5483,6 +5484,37 @@ answers, the page shell, an error page), and in the work the route runs on
 other tasks.
 """
 page_progress_pause() = _page_meta().progress_pause
+
+"""
+    HTMXObjects.page_progress_texts()
+
+The words an app declares for the progress displays of the answer being
+produced: the `__progress_texts__` of the route's mount chain (the innermost
+declaration wins), as it was declared, or `nothing` when the chain declares
+none, as outside a route.
+
+An app declares its words once, on its root struct:
+
+    __progress_texts__ = Treebars.treebar_texts(:en,
+        DynamicObjects.progress_notes => (loading_packages = "Starting the simulator",);
+        polling = "Calculating")
+
+The value is what Treebars' `treebar_texts` returns, or a tuple of them with one
+per language. `nothing` keeps the enclosing struct's. Anything else fails the
+route with an `ArgumentError` that names the struct.
+
+Treebars reads the value for the progress trees, `:auto` pollers and live boards
+it draws. It uses the words declared for the page's language
+(`HTMXObjects.page_lang`) and its built-in ones for any other; a `texts=`
+passed to a single render wins. This needs Treebars 0.1.23 or newer; an older
+one keeps its built-in words.
+
+It holds where `HTMXObjects.page_lang` holds: while the route's property runs
+and while its answer is rendered (an `:auto` poller and its poll answers, the
+page shell, an error page), and in the work the route runs on other tasks or in
+a worker process.
+"""
+page_progress_texts() = _page_meta().progress_texts
 
 # Whether the Markdown being written is a report's. A scope of its own rather
 # than a page meta field: a route's answer replaces the page meta with its own
@@ -5543,7 +5575,7 @@ _request_report(req::HTTP.Request) = get(req.context, :htmxo_report, false)::Boo
 # Read and checked before the route body runs, so a bad declaration is the
 # route's error, named after its struct, rather than a failure inside the shell.
 function _page_meta_of(objects)
-    lang = title = progress_pause = glossary = nothing
+    lang = title = progress_pause = progress_texts = glossary = nothing
     for obj in objects
         declared = _page_declaration(obj, :__lang__)
         isnothing(declared) || (lang = _page_lang_value(obj, declared))
@@ -5551,10 +5583,12 @@ function _page_meta_of(objects)
         isnothing(declared) || (title = _page_title_value(obj, declared))
         declared = _page_declaration(obj, :__progress_pause__)
         isnothing(declared) || (progress_pause = _page_progress_pause_value(obj, declared))
+        declared = _page_declaration(obj, :__progress_texts__)
+        isnothing(declared) || (progress_texts = _page_progress_texts_value(obj, declared))
         declared = _page_declaration(obj, :__glossary__)
         isnothing(declared) || (glossary = _page_glossary_value(obj, declared))
     end
-    (; lang, title, progress_pause, glossary)
+    (; lang, title, progress_pause, progress_texts, glossary)
 end
 
 _page_declaration(obj, name) = hasproperty(obj, name) ? getproperty(obj, name) : nothing
@@ -5568,6 +5602,9 @@ _page_title_value(obj, title::AbstractString) = isempty(title) ?
 _page_title_value(obj, title) = _page_declaration_error(obj, :__title__, "a non-empty string", title)
 _page_progress_pause_value(obj, pause::Bool) = pause
 _page_progress_pause_value(obj, pause) = _page_declaration_error(obj, :__progress_pause__, "true or false", pause)
+# The Treebars extension adds the values it accepts: their type is Treebars'.
+_page_progress_texts_value(obj, texts) = _page_declaration_error(obj, :__progress_texts__,
+    "what Treebars' `treebar_texts(…)` returns, or a tuple of those with one per language", texts)
 
 _page_declaration_error(obj, name, wanted, got) = throw(ArgumentError(string(
     "`", name, "` on ", nameof(typeof(obj)), " must be ", wanted,
@@ -55279,7 +55316,7 @@ function __init__()
 end
 
 _wire_page_meta(meta) = (; lang=meta.lang, title=meta.title, progress_pause=meta.progress_pause,
-                          route=meta.route, prefix=meta.prefix)
+                          progress_texts=meta.progress_texts, route=meta.route, prefix=meta.prefix)
 _unwire_page_meta(plain) = merge(_NO_PAGE_META, plain)
 
 include("precompile.jl")

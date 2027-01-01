@@ -89,6 +89,18 @@ _has_class_prefix(_content, _prefix) = false
 _has_class_prefix(node::HTMXObjects.Node, prefix) =
     startswith(string(get(HTMXObjects.HTMX.attrs(node), :class, "")), prefix)
 
+# The values `__progress_texts__` accepts (core `_page_meta_of`): one
+# `TreebarTexts`, or a tuple with one per language. Two for one language would
+# leave the choice to their order, so they fail the route like any other value.
+HTMXObjects._page_progress_texts_value(obj, texts::Treebars.TreebarTexts) = texts
+function HTMXObjects._page_progress_texts_value(obj,
+        texts::Tuple{Treebars.TreebarTexts,Vararg{Treebars.TreebarTexts}})
+    locales = map(t -> t.locale, texts)
+    allunique(locales) || HTMXObjects._page_declaration_error(obj, :__progress_texts__,
+        "a tuple with one `treebar_texts(…)` per language", locales)
+    texts
+end
+
 # What Treebars gets to poll: an operation without its route's types. Treebars
 # compiles the way to a poller (the call, its callback, the render) for the types
 # of the property and of the running handle it is given. Given a route's own, it
