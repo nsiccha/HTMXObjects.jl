@@ -79,7 +79,7 @@ rev = "e1198b45970f68eb507df5088696ce49684c7eff"
 
 [sources.Treebars]
 url = "https://github.com/nsiccha/Treebars.jl"
-rev = "94ba74162f54d1fbe55d26ff72bfb14479179f1c"
+rev = "9bcf6ba763ce52cd6d2e3de0b33e9171503ba066"
 
 [sources.SelectiveTests]
 url = "https://github.com/nsiccha/SelectiveTests.jl.git"

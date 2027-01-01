@@ -20,4 +20,4 @@ rev = "dev"
 
 [sources.Treebars]
 url = "https://github.com/nsiccha/Treebars.jl"
-rev = "94ba74162f54d1fbe55d26ff72bfb14479179f1c"
+rev = "9bcf6ba763ce52cd6d2e3de0b33e9171503ba066"
