@@ -4,3 +4,4 @@ version = "0.1.0"
 
 [deps]
 HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
+Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"

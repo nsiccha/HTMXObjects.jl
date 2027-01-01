@@ -5,6 +5,7 @@ module WorkerApp
 
 using HTMXObjects
 import HTMXObjects: h
+import Treebars
 
 # Record when this package actually loads, even if no job has been submitted.
 function __init__()
@@ -61,8 +62,21 @@ end
 seen() = "lang=$(something(HTMXObjects.page_lang(), "none")) audience=$(HTMXObjects._AUDIENCE[]) " *
     "report=$(HTMXObjects.page_report())"
 
+# A progress tree that a body draws itself, in the words the app declares for its
+# language.
+function own_tree()
+    node = Treebars.initialize_progress!(:state; description="")
+    Treebars.update_progress!(node, DynamicObjects.progress_notes(:loading_packages; packages="WorkerApp"))
+    texts = only(t for t in HTMXObjects.page_progress_texts() if t.locale === :de)
+    Treebars.htmx_render(node; texts)
+end
+
 @htmx struct App
     __lang__ = "de"
+    __progress_texts__ = (Treebars.treebar_texts(:en),
+        Treebars.treebar_texts(:de, DynamicObjects.progress_notes => (loading_packages = "Simulator startet",)))
+    "Heavy read that draws a progress tree of its own"
+    @queued @get drawn() = h.div(h.p("drawn pid=$(getpid())"), own_tree(); id="drawn")
     "Heavy read, computed where the job queue places it"
     @queued @get heavy(; n::Int=1) = h.p("heavy pid=$(getpid()) n=$(n) $(seen())"; id="heavy")
     "Heavy read that sends a part ahead, then waits for a gate file before it finishes"

@@ -34,6 +34,36 @@ the returned lifecycle rather than treating a pending fragment as a completed
 result. A build-time example should dispatch with a policy that waits for the
 output it claims to show.
 
+### Words and controls of the progress display
+
+An app states how its progress displays read once, on its root struct. The
+declarations reach every automatic poller, progress tree and job board of its
+pages:
+
+```@example operations
+using Treebars: treebar_texts
+@htmx struct Simulator
+    __progress_texts__ = treebar_texts(:en,
+        DynamicObjects.progress_notes => (loading_packages = "Starting the simulator",);
+        polling = "Calculating")
+    __progress_pause__ = false
+    @get index() = h.p(HTMXObjects.page_progress_texts().polling)
+end
+route!(Simulator(); prefix="/simulator", operation_policy=:blocking);
+response = dispatch(:GET, "/simulator/"; headers=["HX-Request" => "true"]);
+body = String(response.body)
+@assert body == "<p>Calculating</p>" # hide
+body
+```
+
+`__progress_texts__` replaces the built-in words of the language it is written
+in, here English; the page's `__lang__` still chooses the language. An app in two
+languages declares a tuple with one `treebar_texts(…)` for each. It needs
+Treebars 0.1.23 or newer; an older one keeps its built-in words.
+`__progress_pause__ = false` leaves out the pause control, which only freezes the
+display while the work runs on. A struct mounted below the root can declare its
+own, and `nothing` keeps the enclosing struct's.
+
 ## Run a bounded graph operation
 
 A route, a build job and a deployment check can all call the same graph
