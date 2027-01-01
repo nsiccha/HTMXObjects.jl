@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Redrawn generated form controls (`__htmxo_form`) settle synchronously
+  (`settle:0s`) instead of waiting for htmx's 20 ms default settle delay, so an
+  input changed immediately after a controls redraw still triggers dependent
+  control and own-field `@help` refreshes instead of leaving stale controls
+  beside the new result.
+
 ## 0.1.358
 
 - An `outerHTML` or outer `morph` target whose slow `:auto` route answers a

@@ -47701,9 +47701,21 @@ semantic_refresh_script() = h.script(Raw(raw"""
     }
     return all[Math.min(Math.max(place.index, 0), all.length - 1)];
   }
+  function swapOf(elt) {
+    var host = elt && elt.closest && elt.closest('[hx-swap], [data-hx-swap]');
+    return (host && (host.getAttribute('hx-swap') || host.getAttribute('data-hx-swap'))) ||
+      (window.htmx && window.htmx.config && window.htmx.config.defaultSwapStyle) || 'innerHTML';
+  }
   document.addEventListener('htmx:beforeSwap', function(e) {
     var d = e.detail, config = d && d.requestConfig, target = d && d.target;
     if (!d.shouldSwap || !config || !/[?&]__htmxo_form=/.test(config.path || '') || !target) return;
+    // Settle redrawn controls synchronously so htmx attaches the new
+    // region's triggers (and runs htmx:load / htmx:afterSettle) before the
+    // next event can arrive; without this, a change during htmx's 20 ms
+    // default settle delay misses intra-form `hx-trigger="change"` and
+    // own-field help listeners and leaves the controls showing old inputs.
+    var swap = d.swapOverride || (d.etc && d.etc.swapOverride) || swapOf(config.elt);
+    if (!/\bsettle:/.test(swap)) d.swapOverride = swap + ' settle:0s';
     var active = document.activeElement;
     if (!active || active === document.body || !target.contains(active)) return;
     var place = placeIn(target, active);
@@ -47789,7 +47801,7 @@ semantic_refresh_script() = h.script(Raw(raw"""
     window.htmx.process(note);
     window.htmx.trigger(note, 'htmxo-refresh-help');
   }
-  document.addEventListener('htmx:afterSwap', function(e) {
+  document.addEventListener('htmx:afterSettle', function(e) {
     var d = e.detail;
     if (!d || !d.xhr || !d.xhr.__htmxoExplain || !e.target || !e.target.querySelectorAll) return;
     e.target.querySelectorAll('[data-htmxo-help-depends]').forEach(explain);
@@ -48133,9 +48145,10 @@ semantic_follow_script() = h.script(Raw(raw"""
           readers(f).forEach(function(r) { if (revisiting.has(r)) revisit(r, undefined, true); });
         }
       });
-      if (touched && d.xhr.status >= 200 && d.xhr.status < 300) writeAddress();
-      // A refresh that failed settles nothing `set_inputs` could wait for.
-      if (wanted.size && !(d.xhr.status >= 200 && d.xhr.status < 300)) settleWanted();
+      if (touched && d.xhr.status >= 200 && d.xhr.status < 300) writeAddress(forms[forms.length - 1]);
+      // A refresh that settled synchronously (or failed without settling) ran
+      // while `busy(form)` still held `set_inputs` back; retry now.
+      if (wanted.size) settleWanted();
     }, {once: true});
   });
   // An irrelevant field's computed value is its default. Restore the edit
