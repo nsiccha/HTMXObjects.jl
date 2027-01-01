@@ -11795,9 +11795,7 @@ _prestart_load_only(trigger::AbstractString) =
     all(spec -> occursin(r"^load(\s+(once|delay:\d+(\.\d+)?(ms|s)?))*$", strip(spec)),
         split(trigger, ','))
 
-_prestart_live_count() = lock(_operation_poll_lock) do
-    count(entry -> entry.prestarted && entry.polls == 0, values(_operation_polls))
-end
+_prestart_live_count() = lock(() -> _operation_poll_prestarts[], _operation_poll_lock)
 
 # Starts one fragment through the app's pipeline; its token, or `nothing` when
 # nothing was started (over a limit, refused by middleware, an unknown route,
@@ -20083,9 +20081,22 @@ end
 # Read terminals delete their entry immediately. Mutation terminals move to a
 # separate bounded replay cache so a lost or overlapping terminal response
 # cannot turn a successful one-time submission into "Result unavailable".
-# Abandoned or failed pollers fall out through TTL/LRU pruning.
+#
+# Retention is two-tier and liveness-aware: below `_OPERATION_POLL_LIMIT` (256),
+# entries keep the full `_OPERATION_POLL_TTL` (600 s, covering backgrounded tabs).
+# Above that soft limit, only stale entries are evicted (unclaimed prestarts
+# idle >= 30 s, then entries idle >= 120 s); actively polled or freshly finished
+# operations are never dropped to stay at 256, so a page with >256 live pollers
+# converges without thrashing. Only an emergency ceiling (`_OPERATION_POLL_HARD_LIMIT`,
+# 4096) forces eviction of recent entries, dropping unclaimed prestarts and
+# unfinished operations before finished-unfetched ones so completed work drains.
 const _OPERATION_POLL_LIMIT = 256
+const _OPERATION_POLL_HARD_LIMIT = 4096
 const _OPERATION_POLL_TTL = 600.0
+const _OPERATION_POLL_IDLE_EVICT = 120.0
+const _OPERATION_POLL_PRESTART_IDLE_EVICT = 30.0
+const _OPERATION_POLL_SWEEP_MIN_SLEEP = 5.0
+const _OPERATION_POLL_SWEEP_MAX_SLEEP = 30.0
 const _MUTATION_TERMINAL_LIMIT = 256
 const _MUTATION_TERMINAL_TTL = 600.0
 const _operation_poll_lock = ReentrantLock()
@@ -20130,6 +20141,10 @@ mutable struct _OperationPollEntry
     # Whether its answer completes a page being loaded, rather than swapping into
     # one the browser shows.
     page_load::Bool
+    # Intrusive doubly-linked LRU order (head = oldest `touched_at`, tail =
+    # newest), mutated only under `_operation_poll_lock`.
+    lru_prev::Union{Nothing,_OperationPollEntry}
+    lru_next::Union{Nothing,_OperationPollEntry}
 end
 
 Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
@@ -20138,14 +20153,23 @@ Base.@nospecializeinfer _OperationPollEntry(token, @nospecialize(signature),
         touched_at, @nospecialize(job)) =
     _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at, job, false, nothing,
-        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing, nothing, false)
+        0, false, false, Threads.Atomic{Float64}(NaN), false, "", nothing, nothing, false,
+        nothing, nothing)
 
 _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at) =
     _OperationPollEntry(token, signature, prop, keys, call_kwargs, started,
         error_obj, request, created_at, touched_at, nothing)
 
+mutable struct _OperationPollList
+    head::Union{Nothing,_OperationPollEntry}
+    tail::Union{Nothing,_OperationPollEntry}
+end
+
 const _operation_polls = Dict{String,_OperationPollEntry}()
+const _operation_poll_lru = _OperationPollList(nothing, nothing)
+const _operation_poll_prestarts = Ref(0)
+const _operation_poll_sweep_timer = Ref{Union{Nothing,Timer}}(nothing)
 
 # Called under _operation_poll_lock; repeated cleanup of the same token is safe.
 function _close_preview_reader!(entry::_OperationPollEntry)
@@ -20153,6 +20177,121 @@ function _close_preview_reader!(entry::_OperationPollEntry)
     sink === nothing && return
     _set_preview_deadline!(sink, entry.token, 0.0)
     entry.preview_sink = nothing
+end
+
+_poll_unclaimed_prestart(entry::_OperationPollEntry) =
+    entry.prestarted && entry.polls == 0
+
+function _lru_unlink!(entry::_OperationPollEntry)
+    prev = entry.lru_prev
+    next = entry.lru_next
+    if prev === nothing && next === nothing && _operation_poll_lru.head !== entry
+        return entry
+    end
+    if prev === nothing
+        _operation_poll_lru.head = next
+    else
+        prev.lru_next = next
+    end
+    if next === nothing
+        _operation_poll_lru.tail = prev
+    else
+        next.lru_prev = prev
+    end
+    entry.lru_prev = nothing
+    entry.lru_next = nothing
+    entry
+end
+
+# Insert `entry` keeping non-decreasing `touched_at` order (oldest at head,
+# newest at tail). Monotonic clocks take the O(1) tail fast path; synthetic
+# out-of-order timestamps in tests walk backward from tail.
+function _lru_insert!(entry::_OperationPollEntry)
+    _lru_unlink!(entry)
+    tail = _operation_poll_lru.tail
+    if tail === nothing
+        _operation_poll_lru.head = entry
+        _operation_poll_lru.tail = entry
+        return entry
+    end
+    if entry.touched_at >= tail.touched_at
+        tail.lru_next = entry
+        entry.lru_prev = tail
+        _operation_poll_lru.tail = entry
+        return entry
+    end
+    cur = tail.lru_prev
+    while cur !== nothing && cur.touched_at > entry.touched_at
+        cur = cur.lru_prev
+    end
+    if cur === nothing
+        head = _operation_poll_lru.head
+        entry.lru_next = head
+        head.lru_prev = entry
+        _operation_poll_lru.head = entry
+    else
+        next = cur.lru_next
+        cur.lru_next = entry
+        entry.lru_prev = cur
+        entry.lru_next = next
+        next.lru_prev = entry
+    end
+    entry
+end
+
+function _stop_operation_poll_sweeper_locked!()
+    timer = _operation_poll_sweep_timer[]
+    if timer !== nothing
+        _operation_poll_sweep_timer[] = nothing
+        try
+            close(timer)
+        catch
+        end
+    end
+    nothing
+end
+
+function _poll_put!(entry::_OperationPollEntry)
+    old = get(_operation_polls, entry.token, nothing)
+    if old !== nothing
+        _poll_unclaimed_prestart(old) && (_operation_poll_prestarts[] -= 1)
+        _lru_unlink!(old)
+    end
+    _operation_polls[entry.token] = entry
+    _poll_unclaimed_prestart(entry) && (_operation_poll_prestarts[] += 1)
+    _lru_insert!(entry)
+    entry
+end
+
+function _poll_pop!(token::AbstractString)
+    entry = pop!(_operation_polls, String(token), nothing)
+    entry === nothing && return nothing
+    _poll_unclaimed_prestart(entry) && (_operation_poll_prestarts[] -= 1)
+    _lru_unlink!(entry)
+    isempty(_operation_polls) && _stop_operation_poll_sweeper_locked!()
+    entry
+end
+
+function _poll_touch!(entry::_OperationPollEntry, now::Float64)
+    _poll_unclaimed_prestart(entry) && (_operation_poll_prestarts[] -= 1)
+    entry.touched_at = now
+    entry.polls += 1
+    _lru_insert!(entry)
+    entry
+end
+
+function _poll_clear_locked!()
+    _stop_operation_poll_sweeper_locked!()
+    for entry in values(_operation_polls)
+        _close_preview_reader!(entry)
+        entry.lru_prev = nothing
+        entry.lru_next = nothing
+    end
+    _operation_poll_lru.head = nothing
+    _operation_poll_lru.tail = nothing
+    _operation_poll_prestarts[] = 0
+    empty!(_operation_polls)
+    nothing
 end
 
 mutable struct _MutationTerminal
@@ -20182,13 +20321,15 @@ end
 
 # Drop every entry no request reached for `_OPERATION_POLL_TTL` seconds, and
 # return them: the caller writes their `:abandoned` records once it has
-# released the lock.
+# released the lock. Runs in O(expired) against the oldest-first LRU head.
 function _prune_operation_polls!(now::Real=_operation_poll_now())
     expired = _OperationPollEntry[]
-    for entry in values(_operation_polls)
-        now - entry.touched_at >= _OPERATION_POLL_TTL && push!(expired, entry)
+    while true
+        head = _operation_poll_lru.head
+        (head === nothing || now - head.touched_at < _OPERATION_POLL_TTL) && break
+        _poll_pop!(head.token)
+        push!(expired, head)
     end
-    foreach(entry -> delete!(_operation_polls, entry.token), expired)
     expired
 end
 
@@ -20216,18 +20357,131 @@ function _evict_oldest_mutation_terminal!()
     nothing
 end
 
+function _operation_entry_finished(entry::_OperationPollEntry)
+    !isnan(entry.finished_at[]) && return true
+    started = entry.started
+    started isa _OperationHandle || return true
+    try
+        isready(started) || DynamicObjects.has_ended(started)
+    catch
+        false
+    end
+end
+
 # Drop the least recently reached entry to make room, and return it.
 function _evict_oldest_operation_poll!()
-    isempty(_operation_polls) && return nothing
-    token = first(keys(_operation_polls))
-    touched = _operation_polls[token].touched_at
-    for (candidate, entry) in _operation_polls
-        if entry.touched_at < touched
-            token = candidate
-            touched = entry.touched_at
+    head = _operation_poll_lru.head
+    head === nothing ? nothing : _poll_pop!(head.token)
+end
+
+# Evict only stale entries to bring `_operation_polls` down to `target`: first
+# unclaimed speculative prestarts idle >= `_OPERATION_POLL_PRESTART_IDLE_EVICT`,
+# then any entry idle >= `_OPERATION_POLL_IDLE_EVICT` (oldest first). Active
+# entries (touched more recently) are never evicted here.
+function _evict_idle_operation_polls!(now::Real; target::Int=_OPERATION_POLL_LIMIT)
+    evicted = _OperationPollEntry[]
+    length(_operation_polls) <= target && return evicted
+    if _operation_poll_prestarts[] > 0
+        cur = _operation_poll_lru.head
+        while cur !== nothing && length(_operation_polls) > target &&
+                now - cur.touched_at >= _OPERATION_POLL_PRESTART_IDLE_EVICT
+            next = cur.lru_next
+            if _poll_unclaimed_prestart(cur)
+                _poll_pop!(cur.token)
+                push!(evicted, cur)
+            end
+            cur = next
         end
     end
-    pop!(_operation_polls, token)
+    while length(_operation_polls) > target
+        head = _operation_poll_lru.head
+        (head === nothing || now - head.touched_at < _OPERATION_POLL_IDLE_EVICT) && break
+        _poll_pop!(head.token)
+        push!(evicted, head)
+    end
+    evicted
+end
+
+# Emergency eviction when the hard ceiling `_OPERATION_POLL_HARD_LIMIT` is
+# reached despite TTL and idle eviction: drop unclaimed prestarts first, then
+# unpolled unfinished entries, then still-running entries, and finished-unfetched
+# entries only as a last resort so completed work drains instead of thrashing.
+function _evict_emergency_operation_poll!()
+    head = _operation_poll_lru.head
+    head === nothing && return nothing
+    has_prestarts = _operation_poll_prestarts[] > 0
+    unpolled_running = nothing
+    running = nothing
+    cur = head
+    while cur !== nothing
+        if has_prestarts && _poll_unclaimed_prestart(cur)
+            return _poll_pop!(cur.token)
+        end
+        if !_operation_entry_finished(cur)
+            if cur.polls == 0
+                if !has_prestarts
+                    return _poll_pop!(cur.token)
+                elseif unpolled_running === nothing
+                    unpolled_running = cur
+                end
+            elseif running === nothing
+                running = cur
+            end
+        end
+        cur = cur.lru_next
+    end
+    victim = something(unpolled_running, running, head)
+    _poll_pop!(victim.token)
+end
+
+function _operation_poll_next_sweep_delay(now::Real)
+    head = _operation_poll_lru.head
+    head === nothing && return nothing
+    wait_s = (head.touched_at + _OPERATION_POLL_TTL) - Float64(now)
+    if length(_operation_polls) > _OPERATION_POLL_LIMIT
+        wait_s = min(wait_s, (head.touched_at + _OPERATION_POLL_IDLE_EVICT) - Float64(now))
+        if _operation_poll_prestarts[] > 0
+            wait_s = min(wait_s,
+                (head.touched_at + _OPERATION_POLL_PRESTART_IDLE_EVICT) - Float64(now))
+        end
+    end
+    clamp(wait_s, _OPERATION_POLL_SWEEP_MIN_SLEEP, _OPERATION_POLL_SWEEP_MAX_SLEEP)
+end
+
+function _arm_operation_poll_sweeper_locked!()
+    ccall(:jl_generating_output, Cint, ()) == 0 || return nothing
+    _operation_poll_sweep_timer[] === nothing || return nothing
+    delay = _operation_poll_next_sweep_delay(_operation_poll_now())
+    delay === nothing && return nothing
+    _operation_poll_sweep_timer[] = Timer(_operation_poll_sweep_tick!, delay)
+    nothing
+end
+
+function _operation_poll_sweep_tick!(timer::Timer)
+    _operation_poll_sweep_once!(; timer)
+    nothing
+end
+
+function _operation_poll_sweep_once!(; now::Real=_operation_poll_now(),
+        timer::Union{Nothing,Timer}=nothing)
+    dropped = _OperationPollEntry[]
+    evicted = _OperationPollEntry[]
+    lock(_operation_poll_lock)
+    try
+        if timer !== nothing && _operation_poll_sweep_timer[] === timer
+            _operation_poll_sweep_timer[] = nothing
+        end
+        append!(dropped, _prune_operation_polls!(now))
+        append!(evicted, _evict_idle_operation_polls!(now; target=_OPERATION_POLL_LIMIT))
+        isempty(_operation_polls) ?
+            _stop_operation_poll_sweeper_locked!() :
+            _arm_operation_poll_sweeper_locked!()
+    finally
+        unlock(_operation_poll_lock)
+        _record_operation_ends!(dropped, :abandoned)
+        _record_operation_ends!(evicted, :evicted)
+    end
+    (; abandoned=length(dropped), evicted=length(evicted))
 end
 
 function _retain_operation_poll!(entry::_OperationPollEntry;
@@ -20237,12 +20491,17 @@ function _retain_operation_poll!(entry::_OperationPollEntry;
     lock(_operation_poll_lock)
     try
         append!(dropped, _prune_operation_polls!(now))
-        while length(_operation_polls) >= _OPERATION_POLL_LIMIT
-            push!(evicted, _evict_oldest_operation_poll!())
+        append!(evicted, _evict_idle_operation_polls!(now;
+            target=_OPERATION_POLL_LIMIT - 1))
+        while length(_operation_polls) >= _OPERATION_POLL_HARD_LIMIT
+            victim = _evict_emergency_operation_poll!()
+            victim === nothing && break
+            push!(evicted, victim)
         end
         entry.touched_at = Float64(now)
         entry.retained = true
-        _operation_polls[entry.token] = entry
+        _poll_put!(entry)
+        _arm_operation_poll_sweeper_locked!()
     finally
         unlock(_operation_poll_lock)
         _record_operation_ends!(dropped, :abandoned)
@@ -20263,8 +20522,7 @@ function _lookup_operation_poll(token::AbstractString, signature;
         entry = get(_operation_polls, String(token), nothing)
         entry isa _OperationPollEntry || return nothing
         isequal(entry.signature, signature) || return nothing
-        entry.touched_at = Float64(now)
-        entry.polls += 1
+        _poll_touch!(entry, Float64(now))
         entry
     finally
         unlock(_operation_poll_lock)
@@ -20286,8 +20544,7 @@ function _lookup_mutation_poll(token::AbstractString, signature;
         entry = get(_operation_polls, key, nothing)
         if entry isa _OperationPollEntry
             isequal(entry.signature, signature) || return nothing
-            entry.touched_at = Float64(now)
-            entry.polls += 1
+            _poll_touch!(entry, Float64(now))
             return entry
         end
         terminal = get(_mutation_terminals, key, nothing)
@@ -20316,7 +20573,7 @@ function _cache_mutation_terminal!(entry::_OperationPollEntry, value;
             end
             _mutation_terminals[entry.token] =
                 _MutationTerminal(entry.signature, stored, Float64(now))
-            delete!(_operation_polls, entry.token)
+            _poll_pop!(entry.token)
         end
     finally
         unlock(_operation_poll_lock)
@@ -20327,7 +20584,7 @@ end
 function _delete_operation_poll!(token::AbstractString)
     lock(_operation_poll_lock)
     try
-        entry = pop!(_operation_polls, String(token), nothing)
+        entry = _poll_pop!(token)
         entry === nothing || _close_preview_reader!(entry)
     finally
         unlock(_operation_poll_lock)
@@ -20338,8 +20595,7 @@ end
 function _clear_operation_polls!()
     lock(_operation_poll_lock)
     try
-        foreach(_close_preview_reader!, values(_operation_polls))
-        empty!(_operation_polls)
+        _poll_clear_locked!()
         empty!(_mutation_terminals)
     finally
         unlock(_operation_poll_lock)
@@ -20363,7 +20619,7 @@ end
 # — and write its record.
 function _end_operation_poll!(token::AbstractString, outcome::Symbol)
     entry = lock(_operation_poll_lock) do
-        pop!(_operation_polls, String(token), nothing)
+        _poll_pop!(token)
     end
     entry isa _OperationPollEntry && _record_operation_end!(entry, outcome)
     nothing
@@ -20494,7 +20750,7 @@ function _finish_operation_poll(token::AbstractString, value)
             # not spend the token before that response reaches the caller.
             entry.terminal_ready = true
         else
-            delete!(_operation_polls, String(token))
+            _poll_pop!(token)
         end
         entry
     end
@@ -46780,7 +47036,12 @@ auto_terminal_script() = h.script(Raw(raw"""
     var token = pollToken(inner.getAttribute('hx-get'));
     if (token && req) {
       requesters.set(token, req);
-      if (requesters.size > 256) requesters.delete(requesters.keys().next().value);
+      if (requesters.size > 256) {
+        requesters.forEach(function(elt, key) {
+          if (!elt || !elt.isConnected) requesters.delete(key);
+        });
+        if (requesters.size > 4096) requesters.delete(requesters.keys().next().value);
+      }
     }
     if (!d.shouldSwap) return;
     var swap = d.swapOverride || (d.etc && d.etc.swapOverride) || closestSwap(req) ||
