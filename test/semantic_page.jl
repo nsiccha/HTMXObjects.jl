@@ -803,8 +803,8 @@ end
     @test !contains(html, "DEFAULT_DIRECTION")
     @test field(tab, "target")["value"] == "-50"
     @test field(tab, "threshold")["value"] == "-25"
-    @test contains(tab, r"<textarea[^>]*name=\"literal\"[^>]*>above</textarea>")
-    @test !contains(tab, r"<textarea[^>]*name=\"literal\"[^>]*data-htmxo-follows")
+    @test field(tab, "literal")["value"] == "above"
+    @test !haskey(field(tab, "literal"), "data-htmxo-follows")
     @test contains(tab, "name=\"direction\" value=\"below\" checked=\"true\"")
     first_load = tag_attrs(tab, r"<div hx-get=\"/responding[^\"]*\" hx-trigger=\"load\"[^>]*>")
     @test !contains(first_load["hx-get"], "DEFAULT_")
