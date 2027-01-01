@@ -474,7 +474,7 @@ end
             input.click();
           }
           function type(name, value) {
-            const input = document.querySelector('input[name="' + name + '"]');
+            const input = document.querySelector('[name="' + name + '"]');
             input.value = value;
             input.dispatchEvent(new Event('change', {bubbles: true}));
           }
@@ -855,7 +855,7 @@ end
     # `limit` reads the fixed field `settings` only, and the browser evaluates
     # the condition (`data-show-when`).
     redrawn = [m.captures[1] for m in eachmatch(
-        r"<div hx-get=\"[^\"]*__htmxo_controls=1[^\"]*\" hx-trigger=\"change\"[^>]*>\s*<label>[^<]*<input [^>]*name=\"([^\"]*)\"", html)]
+        r"<div hx-get=\"[^\"]*__htmxo_controls=1[^\"]*\" hx-trigger=\"change\"[^>]*>\s*<label>[^<]*<(?:input|textarea) [^>]*name=\"([^\"]*)\"", html)]
     @test redrawn == ["level"]
     @test contains(html, r"<div class=\"htmxo-relevant\" data-htmxo-relevant=\"limit\" data-show-when=")
     # So the address default of `limit` is the value it computes, as for any
@@ -1040,7 +1040,7 @@ end
           const relevant = name => !document.querySelector('[data-htmxo-relevant="' + name + '"]').hidden;
           const tab = name => document.querySelector('a[data-tab-name="' + name + '"]').click();
           const param = name => new URLSearchParams(location.search).get(name);
-          const control = name => document.querySelector('input[name="' + name + '"]');
+          const control = name => document.querySelector('[name="' + name + '"]');
           const choose = (name, value) => document.querySelector('input[name="' + name + '"][value="' + value + '"]').click();
           function type(name, value) {
             const input = control(name);
