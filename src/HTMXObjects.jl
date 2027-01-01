@@ -53036,7 +53036,10 @@ tabset_styles() = h.style(Raw("""
     z-index: 5;
     margin: 0.25rem 0 0;
     padding: 0.25rem 0.75rem;
-    background: var(--pico-background-color, Canvas);
+    /* Pico makes `--pico-background-color` transparent on a link, and fades a
+       link's colours in, which would show the sidebar through it. */
+    background: var(--pico-dropdown-background-color, Canvas);
+    transition: none;
     border: 1px solid var(--pico-muted-border-color, currentColor);
 }
 .tabset[data-htmxo-sidebar-panel] > nav > .htmxo-skip-link { display: none; }

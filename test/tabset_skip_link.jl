@@ -79,7 +79,8 @@ end
                     @test evaluate(b, "document.activeElement.className") == "htmxo-skip-link"
                     @test evaluate(b, shows) == "true"
                     @test evaluate(b, top) == before
-                    # Nothing of the page covers it.
+                    # Nothing shows through it, and nothing of the page covers it.
+                    @test !occursin(r"^rgba|transparent", evaluate(b, "getComputedStyle(document.activeElement).backgroundColor"))
                     @test evaluate(b, "(r => String(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === document.activeElement))(document.activeElement.getBoundingClientRect())") == "true"
                     address = evaluate(b, "location.href")
                     press(b, "Enter")
