@@ -37,9 +37,9 @@ using TestItemRunner
     @test occursin(r"<textarea[^>]*name=\"extra\"[^>]*></textarea>", html)
     @test occursin(r"<textarea[^>]*name=\"text\"[^>]*>computed</textarea>", html)
     @test !contains(html, "MultilineText(")
-    # An ordinary String keeps its single-line input.
-    @test occursin(r"<input[^>]*name=\"title\"", html)
-    @test !occursin(r"<textarea[^>]*name=\"title\"", html)
+    # An ordinary String keeps one line.
+    @test occursin(r"<textarea[^>]*name=\"title\"[^>]*class=\"htmxo-line\"", html)
+    @test count("htmxo-line", html) == 1
 
     for wire in ("a\r\nb\rc\nd", "a\nb\nc\nd")
         converted = HTMXObjects._convert_param(SubString(wire), MultilineText)

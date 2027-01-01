@@ -57,19 +57,37 @@ _treebars_tracks_jobs() = isdefined(Treebars, :htmx_render_board)
 # `_invoke_error_handler` with the `error_obj` given to `polling_fetchindex`.
 # This stand-in for the route's error context reports that error to the
 # transport (`_operation_failed`), so the terminal's answer carries its uid,
-# then renders exactly what the route's own context renders.
+# then renders exactly what the route's own context renders. `bare` says that
+# the app shows this error as its message alone (`__show_refusal_details__`).
 struct _OperationErrorContext
     obj::Any
     transport::Any
+    bare::Base.RefValue{Bool}
 end
+_OperationErrorContext(obj, transport) = _OperationErrorContext(obj, transport, Ref(false))
 
 function HTMXObjects._invoke_error_handler(ctx::_OperationErrorContext, err,
         uid, path)
     HTMXObjects._operation_failed(ctx.transport, err, uid)
+    ctx.bare[] = HTMXObjects._hides_refusal_details(ctx.obj, err)
     HTMXObjects._operation_failure_content(ctx.transport,
         HTMXObjects._invoke_error_handler(ctx.obj, err, uid, path))
 end
 HTMXObjects._error_texts(ctx::_OperationErrorContext) = HTMXObjects._error_texts(ctx.obj)
+
+# A failed operation's terminal without the progress Treebars keeps beside the
+# error article: the tree is a child of Treebars' own terminal elements, so what
+# the article holds is left alone.
+_without_kept_progress(content) = content
+function _without_kept_progress(node::HTMXObjects.Node)
+    _has_class_prefix(node, "treebar-terminal") || return node
+    children = Any[_without_kept_progress(child) for child in HTMXObjects.HTMX.children(node)
+                   if !_has_class_prefix(child, "treebar-frozen")]
+    HTMXObjects.Node(HTMXObjects.HTMX.tag(node), copy(HTMXObjects.HTMX.attrs(node)), children)
+end
+_has_class_prefix(_content, _prefix) = false
+_has_class_prefix(node::HTMXObjects.Node, prefix) =
+    startswith(string(get(HTMXObjects.HTMX.attrs(node), :class, "")), prefix)
 
 # What Treebars gets to poll: an operation without its route's types. Treebars
 # compiles the way to a poller (the call, its callback, the render) for the types
@@ -319,7 +337,7 @@ Base.@nospecializeinfer function _poll_operation(@nospecialize(render_result),
     # is its failure terminal.
     if !HTMXObjects._operation_running_answer(responded)
         HTMXObjects._operation_ended(transport, :failed)
-        return responded
+        return kwargs.error_obj.bare[] ? _without_kept_progress(responded) : responded
     end
     _isolate_polling_inner(responded, get(transport, :stream, false),
                            get(transport, :sent_ahead, () -> ())())

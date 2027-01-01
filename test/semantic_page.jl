@@ -408,8 +408,8 @@ end
     @test contains(one, "data-htmxo-relevant=\"output\" hidden=\"true\"")
     two = refresh(["fit" => "two", "output" => "b"])
     @test contains(two, "<div class=\"htmxo-relevant\" data-htmxo-relevant=\"output\">")
-    @test contains(two, "<label>Output<input name=\"output\"")
-    @test contains(two, "value=\"b\"")
+    @test contains(two, "<label>Output<textarea name=\"output\"")
+    @test contains(two, ">b</textarea>")
     @test tag_attrs(two, r"<div class=\"htmxo-semantic-context-control\"[^>]*>") == region
 end
 
@@ -534,7 +534,7 @@ end
             // A mutation: every other result is asked for again when shown.
             tab('upload');
             const form = document.querySelector('form[hx-post="/upload"]');
-            form.querySelector('input[name="name"]').value = 'third';
+            form.querySelector('[name="name"]').value = 'third';
             form.requestSubmit();
             await until(() => document.querySelector('[id$="-post-upload-result"]').textContent === 'added:third', 'upload');
             const before = (await counts())['/dose_response'];

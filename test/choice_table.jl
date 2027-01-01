@@ -268,7 +268,7 @@ end
             const dose = document.querySelector('input[name="dose"]');
             dose.value = '95';
             dose.dispatchEvent(new Event('change', {bubbles:true}));
-            form.querySelector('input[name="name"]').value = 'z-fresh';
+            form.querySelector('[name="name"]').value = 'z-fresh';
             form.querySelector('[type="submit"]').focus();
             form.requestSubmit();
             await until(() => row('Z-FRESH') && chosen() === 'z-fresh' &&

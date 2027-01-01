@@ -140,3 +140,92 @@ end
         end
     end
 end
+
+@testitem "an app can show a refusal as its message alone" tags=[:unit, :server, :semantic] begin
+    using HTMXObjects, HTTP, Treebars
+    import HTMXObjects: _clear_operation_polls!
+    @test Base.get_extension(HTMXObjects, :HTMXObjectsTreebarsExt) !== nothing
+
+    gates = Dict(k => Base.Event() for k in ("bare", "bare_fault", "full"))
+    @htmx struct BareChild
+        @get child_refused() = throw(CallerFault(400, "write it as 100% q 24 x 14"; param=:regimen))
+    end
+    @htmx struct BareRefusalApp
+        __show_refusal_details__ = false
+        @get refused() = throw(CallerFault(404, "unknown probe 7"))
+        @get number(; n::Int) = h.p(n)
+        @get boom() = error("not for the caller")
+        "Simulate"
+        @get bare() = (wait(gates["bare"]); throw(CallerFault(400, "the regimen does not parse"; param=:regimen)))
+        "Simulate"
+        @get bare_fault() = (wait(gates["bare_fault"]); error("not for the caller"))
+        @include child = BareChild()
+    end
+    @htmx struct FullRefusalApp
+        @get full_refused() = throw(CallerFault(404, "unknown probe 7"))
+        "Simulate"
+        @get full() = (wait(gates["full"]); throw(CallerFault(400, "the regimen does not parse"; param=:regimen)))
+    end
+    @htmx struct BadRefusalSettingApp
+        __show_refusal_details__ = "no"
+    end
+    _clear_operation_polls!()
+    route!(BareRefusalApp()); route!(FullRefusalApp())
+    body(r) = String(HTMXObjects._message_body_bytes(r))
+    hx(target) = dispatch(:GET, target; headers=["HX-Request" => "true"])
+    uid_of(r) = HTTP.header(r, "X-HTMXO-Error-Id", "")
+    function polled(route)
+        started = hx("/$route")
+        @test contains(body(started), "hx-trigger=\"every ")
+        url = replace(only(match(r"hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\"", body(started)).captures), "&amp;" => "&")
+        notify(gates[route])
+        for _ in 1:400
+            answer = hx(url)
+            contains(body(answer), "hx-trigger=\"every ") || return answer
+            sleep(0.025)
+        end
+        error("$route did not finish")
+    end
+
+    old_dir = HTMXObjects.ERROR_DIR[]
+    mktempdir() do dir
+        HTMXObjects.ERROR_DIR[] = dir
+        logged(r) = !isempty(uid_of(r)) && isfile(joinpath(dir, uid_of(r) * ".log"))
+        try
+            # The title and what to change. The id stays in the log and a header.
+            refused = hx("/refused")
+            @test contains(body(refused), "<header>Not Found</header><p>unknown probe 7</p></article>")
+            @test !contains(body(refused), "Error ID") && logged(refused)
+            # A value the page cannot read, and an `@include`d struct's refusal.
+            unread = hx("/number?n=x")
+            @test !contains(body(unread), "Error ID") && contains(body(unread), "aria-invalid") && logged(unread)
+            child = hx("/child/child_refused")
+            @test contains(body(child), "write it as 100% q 24 x 14") && !contains(body(child), "Error ID")
+            @test contains(body(child), "data-htmxo-param=\"regimen\"")
+            # A slow one leaves out its progress too, and still ends the polling.
+            bare = polled("bare")
+            @test bare.status == 286 && logged(bare)
+            @test contains(body(bare), "the regimen does not parse")
+            @test !contains(body(bare), "Error ID") && !contains(body(bare), "treebar-frozen")
+            @test contains(body(bare), "class=\"treebar-terminal\"")
+            # A server fault keeps its id and its progress.
+            fault = hx("/boom")
+            @test contains(body(fault), "Error ID: <code>$(uid_of(fault))</code>")
+            slow_fault = polled("bare_fault")
+            @test contains(body(slow_fault), "Error ID: <code>$(uid_of(slow_fault))</code>")
+            @test contains(body(slow_fault), "treebar-frozen")
+            # Without the setting a refusal shows both, as before.
+            shown = hx("/full_refused")
+            @test contains(body(shown), "Error ID: <code>$(uid_of(shown))</code>")
+            full = polled("full")
+            @test contains(body(full), "Error ID: <code>$(uid_of(full))</code>") && contains(body(full), "treebar-frozen")
+            # Only what the reader can correct: not a result the server dropped.
+            hides(err) = HTMXObjects._hides_refusal_details(BareRefusalApp(), err)
+            @test hides(CallerFault(400, "x")) && !hides(ErrorException("x"))
+            # refused: a setting that is not a Bool.
+            @test_throws "__show_refusal_details__ must be true or false, got \"no\"" HTMXObjects._hides_refusal_details(BadRefusalSettingApp(), CallerFault(400, "x"))
+        finally
+            HTMXObjects.ERROR_DIR[] = old_dir
+        end
+    end
+end

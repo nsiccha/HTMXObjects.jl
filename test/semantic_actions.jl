@@ -1489,13 +1489,13 @@ end
             document.querySelector('button[hx-post$="/go"]').click();
             await until(() => text().includes('go:k1'), 'button into the host');
             var form = document.querySelector('form[hx-get$="/preview"]');
-            form.querySelector('input[name="label"]').value = 'fresh';
+            form.querySelector('[name="label"]').value = 'fresh';
             form.requestSubmit();
             await until(() => text().includes('preview:k1:fresh'), 'form into the host');
             // Positive control: without its own declaration the form inherits
             // the row's include and submits the holder's values as well.
             form.removeAttribute('hx-include');
-            form.querySelector('input[name="label"]').value = 'leaked';
+            form.querySelector('[name="label"]').value = 'leaked';
             var done = new Promise(resolve =>
               form.addEventListener('htmx:afterRequest', resolve, {once: true}));
             form.requestSubmit();
