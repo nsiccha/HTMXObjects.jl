@@ -10,6 +10,7 @@
     const LONG_REGIMEN = join(("100% q 24 x 14" for _ in 1:12), ", then ")
     const SAVED = String[]
     @htmx struct LineFieldApp
+        __page__(content) = HTMXObjects.pico_page(content; title="Lines", lang="en", assets=:vendor)
         "Regimen"
         @param regimen::String = "100% q 24 x 14"
         "Comment"
@@ -53,7 +54,7 @@ end
     @test !contains(html, r"<textarea[^>]*name=\"arm\"")
     @test startswith(tag(html, "code"), "<input ")
     # Any other type an operation takes as text is drawn as before.
-    drawn(T, value=nothing) = repr("text/html", HTMXObjects._typed_control(T, :x, "X", value, (;)))
+    drawn(T, value=nothing) = repr("text/html", HTMXObjects._typed_control(T, "x", "X", value, (;)))
     @test all(T -> contains(drawn(T), "<input "), (Symbol, Int, Union{Nothing,Float64}))
     @test all(T -> contains(drawn(T), "htmxo-line"), (String, Union{Nothing,String}, SubString{String}))
     # The value stays one line, as an `<input>`'s does, and is escaped once.
@@ -65,7 +66,7 @@ end
     @test contains(page("/?regimen=50%25%20q%2012"), ">50% q 12</textarea>")
     # Markdown shows its value as an `<input>`'s; a text area for prose stays out.
     shown(control) = HTMXObjects.to_markdown_string(h.div(control))
-    line = HTMXObjects._typed_control(String, :x, "Regimen", "100% q 24", (;))
+    line = HTMXObjects._typed_control(String, "x", "Regimen", "100% q 24", (;))
     @test shown(line) == shown(linput("x"; label="Regimen", value="100% q 24"))
     @test !contains(shown(h.label("Note", h.textarea("prose"; name="note"))), "prose")
 end
@@ -82,9 +83,11 @@ end
         older(handler) = req -> begin
             response = handler(req)
             contains(req.target, "older=1") || return response
-            body = replace(String(HTMXObjects._message_body_bytes(response)),
+            page = String(HTMXObjects._message_body_bytes(response))
+            body = replace(page,
                 "<head>" => "<head><script>CSS.supports = () => false;</script>" *
                     "<style>textarea.htmxo-line { field-sizing: fixed !important; }</style>"; count=1)
+            body == page && error("the page has no <head> to change")
             HTTP.Response(response.status, ["Content-Type" => "text/html; charset=utf-8"], body)
         end
         server = serve(; host="127.0.0.1", port=0, listenany=true, async=true,

@@ -270,9 +270,9 @@ end
     page = sidebar_of(body_of(request("/" * mixed)))
     @test count("Enter a sample name", page) == 2
     @test count("data-htmxo-record-fault=\"sample\"", page) == 2
-    @test contains(page, r"<input [^>]*name=\"samples\.3\.sample\"[^>]*aria-invalid=\"true\"")
-    @test contains(page, r"<input [^>]*name=\"samples\.5\.sample\"[^>]*aria-invalid=\"true\"")
-    @test !contains(page, r"<input [^>]*name=\"samples\.[124]\.sample\"[^>]*aria-invalid")
+    @test contains(page, r"<textarea [^>]*name=\"samples\.3\.sample\"[^>]*aria-invalid=\"true\"")
+    @test contains(page, r"<textarea [^>]*name=\"samples\.5\.sample\"[^>]*aria-invalid=\"true\"")
+    @test !contains(page, r"<textarea [^>]*name=\"samples\.[124]\.sample\"[^>]*aria-invalid")
     @test HTTP.header(request("/series?samples.1.on=false&samples.2.sample=%3F"), "X-HTMXO-Error-Param") == "samples.2.sample"
     @test HTTP.header(request("/series?prefix=%3F"), "X-HTMXO-Error-Param") == "prefix"
     page = sidebar_of(body_of(request("/?prefix=%3F" * replace(mixed, "?" => "&"; count=1))))

@@ -460,7 +460,7 @@ end
             while (!check()) { if (Date.now() > end) throw new Error('timeout: ' + label); await sleep(25); }
           }
           const region = () => document.querySelector('[data-htmxo-follow="/trend"]');
-          const control = name => document.querySelector('input[name="' + name + '"]:not([type="hidden"])');
+          const control = name => document.querySelector('[name="' + name + '"]:not([type="hidden"])');
           const note = () => document.querySelector('.htmxo-field-error');
           let asked = 0;
           document.addEventListener('htmx:beforeRequest', e => {
