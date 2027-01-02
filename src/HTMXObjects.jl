@@ -20319,18 +20319,16 @@ function _new_operation_poll_token()
     bytes2hex(Random.rand(Random.RandomDevice(), UInt8, 32))
 end
 
-# Drop every entry no request reached for `_OPERATION_POLL_TTL` seconds, and
-# return them: the caller writes their `:abandoned` records once it has
-# released the lock. Runs in O(expired) against the oldest-first LRU head.
-function _prune_operation_polls!(now::Real=_operation_poll_now())
-    expired = _OperationPollEntry[]
-    while true
+# TTL expiry and idle eviction both remove an oldest-first prefix. Collect
+# entries in the caller's buffer for logging once the lock has been released.
+function _prune_operation_polls!(dropped, now::Real; idle=_OPERATION_POLL_TTL, target=0)
+    while length(_operation_polls) > target
         head = _operation_poll_lru.head
-        (head === nothing || now - head.touched_at < _OPERATION_POLL_TTL) && break
+        (head === nothing || now - head.touched_at < idle) && break
         _poll_pop!(head.token)
-        push!(expired, head)
+        push!(dropped, head)
     end
-    expired
+    nothing
 end
 
 function _prune_mutation_terminals!(now::Real=_operation_poll_now())
@@ -20368,19 +20366,12 @@ function _operation_entry_finished(entry::_OperationPollEntry)
     end
 end
 
-# Drop the least recently reached entry to make room, and return it.
-function _evict_oldest_operation_poll!()
-    head = _operation_poll_lru.head
-    head === nothing ? nothing : _poll_pop!(head.token)
-end
-
 # Evict only stale entries to bring `_operation_polls` down to `target`: first
 # unclaimed speculative prestarts idle >= `_OPERATION_POLL_PRESTART_IDLE_EVICT`,
 # then any entry idle >= `_OPERATION_POLL_IDLE_EVICT` (oldest first). Active
 # entries (touched more recently) are never evicted here.
-function _evict_idle_operation_polls!(now::Real; target::Int=_OPERATION_POLL_LIMIT)
-    evicted = _OperationPollEntry[]
-    length(_operation_polls) <= target && return evicted
+function _evict_idle_operation_polls!(evicted, now::Real; target::Int=_OPERATION_POLL_LIMIT)
+    length(_operation_polls) <= target && return nothing
     if _operation_poll_prestarts[] > 0
         cur = _operation_poll_lru.head
         while cur !== nothing && length(_operation_polls) > target &&
@@ -20393,13 +20384,7 @@ function _evict_idle_operation_polls!(now::Real; target::Int=_OPERATION_POLL_LIM
             cur = next
         end
     end
-    while length(_operation_polls) > target
-        head = _operation_poll_lru.head
-        (head === nothing || now - head.touched_at < _OPERATION_POLL_IDLE_EVICT) && break
-        _poll_pop!(head.token)
-        push!(evicted, head)
-    end
-    evicted
+    _prune_operation_polls!(evicted, now; idle=_OPERATION_POLL_IDLE_EVICT, target)
 end
 
 # Emergency eviction when the hard ceiling `_OPERATION_POLL_HARD_LIMIT` is
@@ -20471,8 +20456,8 @@ function _operation_poll_sweep_once!(; now::Real=_operation_poll_now(),
         if timer !== nothing && _operation_poll_sweep_timer[] === timer
             _operation_poll_sweep_timer[] = nothing
         end
-        append!(dropped, _prune_operation_polls!(now))
-        append!(evicted, _evict_idle_operation_polls!(now; target=_OPERATION_POLL_LIMIT))
+        _prune_operation_polls!(dropped, now)
+        _evict_idle_operation_polls!(evicted, now)
         isempty(_operation_polls) ?
             _stop_operation_poll_sweeper_locked!() :
             _arm_operation_poll_sweeper_locked!()
@@ -20490,9 +20475,8 @@ function _retain_operation_poll!(entry::_OperationPollEntry;
     evicted = _OperationPollEntry[]
     lock(_operation_poll_lock)
     try
-        append!(dropped, _prune_operation_polls!(now))
-        append!(evicted, _evict_idle_operation_polls!(now;
-            target=_OPERATION_POLL_LIMIT - 1))
+        _prune_operation_polls!(dropped, now)
+        _evict_idle_operation_polls!(evicted, now; target=_OPERATION_POLL_LIMIT - 1)
         while length(_operation_polls) >= _OPERATION_POLL_HARD_LIMIT
             victim = _evict_emergency_operation_poll!()
             victim === nothing && break
@@ -20518,7 +20502,7 @@ function _lookup_operation_poll(token::AbstractString, signature;
     dropped = _OperationPollEntry[]
     lock(_operation_poll_lock)
     try
-        append!(dropped, _prune_operation_polls!(now))
+        _prune_operation_polls!(dropped, now)
         entry = get(_operation_polls, String(token), nothing)
         entry isa _OperationPollEntry || return nothing
         isequal(entry.signature, signature) || return nothing
@@ -20538,7 +20522,7 @@ function _lookup_mutation_poll(token::AbstractString, signature;
     dropped = _OperationPollEntry[]
     lock(_operation_poll_lock)
     try
-        append!(dropped, _prune_operation_polls!(now))
+        _prune_operation_polls!(dropped, now)
         _prune_mutation_terminals!(now)
         key = String(token)
         entry = get(_operation_polls, key, nothing)
@@ -20607,7 +20591,7 @@ function _operation_poll_snapshot(; now::Real=_operation_poll_now())
     dropped = _OperationPollEntry[]
     lock(_operation_poll_lock)
     try
-        append!(dropped, _prune_operation_polls!(now))
+        _prune_operation_polls!(dropped, now)
         copy(_operation_polls)
     finally
         unlock(_operation_poll_lock)
@@ -46575,6 +46559,23 @@ live_refresh_script() = _dom_membership_script(raw"""
 })();
 """)
 
+# Match the server's poll limits. Scanning every requester on each insertion
+# above the soft limit made starting a page of live operations quadratic.
+const _POLL_REQUESTERS_JS = """
+  var requesters = new Map();
+  var sweepAt = $(_OPERATION_POLL_LIMIT);
+  function rememberRequester(token, req) {
+    requesters.set(token, req);
+    if (requesters.size <= sweepAt) return;
+    requesters.forEach(function(elt, key) {
+      if (!elt || !elt.isConnected) requesters.delete(key);
+    });
+    // Always check for disconnected elements before dropping a live one.
+    if (requesters.size > $(_OPERATION_POLL_HARD_LIMIT)) requesters.delete(requesters.keys().next().value);
+    sweepAt = Math.min($(_OPERATION_POLL_HARD_LIMIT), Math.max($(_OPERATION_POLL_LIMIT), 2 * requesters.size));
+  }
+"""
+
 """
     auto_terminal_script()
 
@@ -47024,7 +47025,7 @@ auto_terminal_script() = h.script(Raw(raw"""
   // raised at the element that sent the operation's first request (`requesters`,
   // by operation token, from `recordOrigin`). If that element has left the page,
   // the event stays at the poller.
-  var requesters = new Map();
+""" * _POLL_REQUESTERS_JS * raw"""
   function triggerNames(header) {
     if (header.indexOf('{') !== 0) {
       return header.split(',').map(function(name) { return name.trim(); });
@@ -47101,15 +47102,7 @@ auto_terminal_script() = h.script(Raw(raw"""
       first.querySelector(':scope > .treebar-poller-inner[hx-get*="__htmxo_poll"]');
     if (!inner) return;
     var token = pollToken(inner.getAttribute('hx-get'));
-    if (token && req) {
-      requesters.set(token, req);
-      if (requesters.size > 256) {
-        requesters.forEach(function(elt, key) {
-          if (!elt || !elt.isConnected) requesters.delete(key);
-        });
-        if (requesters.size > 4096) requesters.delete(requesters.keys().next().value);
-      }
-    }
+    if (token && req) rememberRequester(token, req);
     if (!d.shouldSwap) return;
     var swap = d.swapOverride || (d.etc && d.etc.swapOverride) || closestSwap(req) ||
       (window.htmx && htmx.config.defaultSwapStyle) || 'innerHTML';

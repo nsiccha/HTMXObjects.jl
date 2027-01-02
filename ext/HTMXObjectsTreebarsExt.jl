@@ -11,19 +11,9 @@ import HTTP
 import Treebars
 
 function _operation_ready_terminal(render_result, started)
-    value = started
-    while value isa HTMXObjects._OperationHandle
-        isready(value) || return (ready=false, value=nothing)
-        try
-            value = fetch(value)
-        catch
-            # A failed operation is not a value-terminal: answer unresolved
-            # so the normal path renders it (`safely` + failure article +
-            # open tree).
-            return (ready=false, value=nothing)
-        end
-    end
-    terminal = render_result(value)
+    probe = HTMXObjects._operation_ready_terminal_fallback(render_result, started)
+    probe.ready || return probe
+    terminal = probe.value
     # An operation answered with a finalized response (`HTTP.Response`,
     # `MIMEResponse`) its route did not declare — `hx_response`, a
     # `dispatch`ed sub-request — keeps its headers on the poll response,
