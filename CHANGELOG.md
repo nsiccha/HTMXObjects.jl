@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.363
+
+- With `log=true`, `format_interval`, `interval_cell` and `IntervalEstimate`
+  now accept finite positive bounds even when their ratio overflows
+  `Float64`. The browser's `htmxoFormatInterval` also respects `width_digits`
+  for these intervals instead of always showing one significant digit.
+
 ## 0.1.362
 
 - When a form edit removes a selected option, custom controls, `@help` and

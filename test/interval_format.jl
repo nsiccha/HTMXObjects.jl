@@ -54,6 +54,24 @@
     @test_throws ArgumentError table_texts(; interval="{estimate} ({low}–{upper})")
 end
 
+@testitem "log intervals keep their precision when the ratio overflows" tags=[:unit] begin
+    using HTMXObjects
+    opts = (; log=true, max_sigdigits=4, compact=false)
+    for (est, lo, hi, expected) in (
+        (2.5, 1e-310, 5.0, "3 (1·10⁻³¹⁰–5)"),
+        (5e-11, nextfloat(0.0), 1e-10, "5·10⁻¹¹ (5·10⁻³²⁴–1·10⁻¹⁰)"),
+        (5e199, 1e-200, 1e200, "5·10¹⁹⁹ (1·10⁻²⁰⁰–1·10²⁰⁰)"),
+    )
+        @test format_interval(est, lo, hi; opts...) == expected
+        cell = interval_cell(IntervalEstimate(est, lo, hi; opts...))
+        @test HTMXObjects._html_text_content(repr("text/html", cell)) == expected
+    end
+    # Either side of overflow, a width of a few hundred decades has the same precision.
+    @test format_interval(2.5, 1e-307, 5.0; log=true, width_digits=5) == "2.5 (1·10⁻³⁰⁷–5)"
+    @test format_interval(2.5, 1e-310, 5.0; log=true, width_digits=5) == "2.5 (1·10⁻³¹⁰–5)"
+    @test format_interval(12.345, 4.0, 40.0; log=true, width_digits=3) == "12 (4–40)"
+end
+
 @testitem "an interval that sets no digits leaves three, never every digit" tags=[:unit] begin
     using HTMXObjects
     de = table_texts(:de)
@@ -511,6 +529,10 @@ end
             (0.5, 0.02, 3.1, (; log=true)),
             (0.5, 0.02, 3.1, (; width_digits=3, log=true)),
             (22.3, 13.1, 34.2, (; log=true)),
+            (2.5, 1e-310, 5.0, (; log=true, max_sigdigits=4, compact=false)),
+            (5e-11, nextfloat(0.0), 1e-10, (; log=true, compact=false)),
+            (5e199, 1e-200, 1e200, (; log=true, compact=false)),
+            (2.5, 1e-310, 5.0, (; log=true, width_digits=5)),
             (500_000, 20_000, 3_100_000, (; log=true)),
             (52, 31, 78, (; digits=1)),
             (22_430, 21_510, 23_320, (; digits=0)),
