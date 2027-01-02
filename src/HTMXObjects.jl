@@ -40088,7 +40088,7 @@ function _semantic_dependency_value(values, name)
     get(get(values, _SEMANTIC_CHOICE_DEFAULTS, (;)), name, values[name])
 end
 
-# A control, its options, visibility or help may read a stale request choice
+# A control, its default, options, visibility or help may read a stale choice
 # through several properties. Retry that read with the choice the form recovered.
 # Operations use the original object.
 function _with_recovered_choices(draw, obj, values)
@@ -40158,12 +40158,15 @@ end
 # `_NO_DEFAULT` when an input it reads is at fault (a caller fault, which that
 # input's field shows): the control then shows no value, and still sends none.
 # So does the control of an argument whose default names another argument.
-function _computed_default_value(obj, param)
+function _computed_default_value(obj, param, values=(;))
     route = get(param, :argument_of, nothing)
     try
-        route === nothing && return getproperty(_param_declaring_object(obj, param.name), param.name)
-        # A control has no way to show `missing`, which only the route reads.
-        coalesce(Base.invokelatest(_route_argument_default, obj, route..., Val(param.name)), _NO_DEFAULT)
+        source = route === nothing ? _param_declaring_object(obj, param.name) : obj
+        _with_recovered_choices(source, values) do view
+            route === nothing && return getproperty(view, param.name)
+            # A control has no way to show `missing`, which only the route reads.
+            coalesce(Base.invokelatest(_route_argument_default, view, route..., Val(param.name)), _NO_DEFAULT)
+        end
     catch err
         _caller_fault_title(unwrap_error(err), _EN_ERROR_TEXTS) === nothing && rethrow()
         _NO_DEFAULT
@@ -40439,12 +40442,19 @@ end
 function _semantic_form_values(obj, route, provided)
     values = _semantic_values(provided)
     follows = Set{Symbol}()
+    deferred = Any[]
     values[_SEMANTIC_FOLLOWS] = follows
     submitted = _held_param_sources(obj, _req_of(obj))
     for param in route.params
         haskey(values, param.name) && continue
         if _semantic_follows_default(obj, param, submitted)
             push!(follows, param.name)
+            # A choice needs its own starting value for normalization. Other
+            # defaults can read that choice, even if it is declared later.
+            if !_semantic_single_choice(param)
+                push!(deferred, param)
+                continue
+            end
             value = _computed_default_value(obj, param)
             value === _NO_DEFAULT || (values[param.name] = value)
             continue
@@ -40477,6 +40487,11 @@ function _semantic_form_values(obj, route, provided)
         end
     end
     _semantic_normalize_choices!(obj, route, values)
+    for param in deferred
+        value = _computed_default_value(obj, param, values)
+        value === _NO_DEFAULT || (values[param.name] = value)
+    end
+    values
 end
 
 # How many options a generated choice shows as radio or checkbox pills;
@@ -41390,9 +41405,9 @@ depends on:
 
 The control must submit the input's name and a value its type parses. A
 `@relevant` input stays hidden while it does not apply, whatever its control.
-When a change removes a selected option, reads of that input in this method
-and in `@help` use the same recovered default as the form. Submitting the
-unavailable option directly to the operation still fails validation.
+When a change removes a selected option, reads of that input in this method,
+in `@help` and in computed field defaults use the choice the form
+shows. Submitting the unavailable option directly still fails validation.
 
 The control of a `String` input wraps a value longer than the field is wide. It
 is a `<textarea class="htmxo-line">` one line high that grows with its value, so
