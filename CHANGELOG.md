@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When a swap redraws a whole sortable table in place with new values, its
+  columns now fit the new text as they do on a fresh page. Previously, longer
+  numbers could break across lines at the old widths. Opening details,
+  filtering and updating individual rows still keep the columns steady.
+
 ## 0.1.362
 
 - When a form edit removes a selected option, custom controls, `@help` and

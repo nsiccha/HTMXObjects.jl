@@ -30388,11 +30388,10 @@ if (!window.htmxoRelativeBound) {
 // more than two scrollbars, when the browser regroups the table and once web
 // fonts have loaded. A table that is not laid out yet (a closed tab or detail
 // row) is sized when it first shows. A morph keeps the element but drops the
-// colgroup and marks the server did not render: they are put back on the
-// swap, before the browser paints. Putting them back reads no layout, as a
-// table already sized or not laid out yet reads none on a swap: the room's
-// observer is what notices a new width. Reading it on every swap made the
-// browser lay out the whole page there, for each update of a single cell.
+// colgroup and marks the server did not render. Restore them without reading
+// layout unless the redraw brought different text to size the columns for.
+// Reading layout on every swap made the browser lay out the whole page
+// there, for each update of a single cell.
 // A row marked `data-htmxo-provisional` stands in for one still on its way:
 // stand-ins take part in sizing only while the table holds nothing else
 // ("stand-ins": the CSS leaves them out), and a row update that replaces
@@ -30429,6 +30428,36 @@ function htmxoColumnsApply(table, held) {
     table.style.width = held.fill ? '100%' : held.width + 'px';
     table.toggleAttribute('data-htmxo-columns-tight', !!held.tight);
     table.dataset.htmxoColumns = 'held';
+}
+// Remember the texts that sized each column, independent of row order.
+// Equal-length strings can have different widths, and fitting intervals
+// depends on how often each occurs. Leave out details and disclosure signs.
+function htmxoColumnsText(table) {
+    const columns = new Map();
+    for (const row of table.rows) {
+        if (row.id.startsWith('detail-') || htmxoAside(row)) continue;
+        let col = 1;
+        for (const cell of row.cells) {
+            if (cell.hasAttribute('data-htmxo-column-hidden')) continue;
+            const label = cell.firstElementChild && cell.querySelector(':scope > [data-htmxo-row-label]');
+            const text = (label || cell).textContent;
+            if (!columns.has(col)) columns.set(col, new Map());
+            const values = columns.get(col);
+            values.set(text, (values.get(text) || 0) + 1);
+            col += cell.colSpan;
+        }
+    }
+    return columns;
+}
+function htmxoColumnsChanged(table, held) {
+    const columns = htmxoColumnsText(table);
+    if (columns.size !== held.text.size) return true;
+    for (const [col, values] of columns) {
+        const was = held.text.get(col);
+        if (!was || values.size !== was.size) return true;
+        for (const [text, count] of values) if (was.get(text) !== count) return true;
+    }
+    return false;
 }
 // How much an ancestor's transform or zoom (a report tile scaled to fit)
 // scales the table's client rects, given its rect width `box`: the held
@@ -30508,7 +30537,7 @@ function* htmxoColumnsSteps(table, force) {
         width -= yield* htmxoColumnsNarrow(table, cells, widths, width - room, room, scale);
     else if (wrap && width <= room + 1)
         yield* htmxoColumnsFitIntervals(table, cells, table.querySelectorAll(selector), widths, scale);
-    const next = {room, own, width, fill: Math.abs(width - room) < 1, widths, tight};
+    const next = {room, own, width, fill: Math.abs(width - room) < 1, widths, tight, text: htmxoColumnsText(table)};
     yield () => {
         window.htmxoColumnsHeld.set(table, next);
         htmxoColumnsApply(table, next);
@@ -30698,9 +30727,8 @@ function htmxoColumnsQueue(table, force) {
         htmxoColumnsBatch(due);
     }, 0);
 }
-// A row update replaced some of a table's stand-in rows: size its columns
-// again once the task's updates are all in (a part sent ahead or an answer
-// can carry several), before the browser paints them.
+// A redraw changed the table's text or a row update replaced stand-ins.
+// Size once the task's updates are all in, before the browser paints them.
 function htmxoColumnsSizeSoon(table) {
     const due = window.htmxoColumnsDue || (window.htmxoColumnsDue = new Set());
     if (!due.size) queueMicrotask(() => {
@@ -30748,8 +30776,11 @@ function htmxoColumnsTrack(elt) {
 function htmxoColumnsRestore(table, cells = htmxoColumnCells(table)) {
     const held = window.htmxoColumnsHeld.get(table);
     if (!held || held.widths.length !== cells.length || cells.length !== cells.filter(Boolean).length) return false;
-    if (table.dataset.htmxoColumns !== 'held' || table.hasAttribute('data-htmxo-columns-tight') !== !!held.tight ||
-        !table.querySelector(':scope > colgroup[data-htmxo-columns]')) htmxoColumnsApply(table, held);
+    // Only a redraw of the table itself drops its hold. A cell or row swap
+    // keeps the hold and never needs to scan the other rows.
+    const redrawn = table.dataset.htmxoColumns !== 'held' || !table.querySelector(':scope > colgroup[data-htmxo-columns]');
+    if (redrawn && htmxoColumnsChanged(table, held)) htmxoColumnsSizeSoon(table);
+    if (redrawn || table.hasAttribute('data-htmxo-columns-tight') !== !!held.tight) htmxoColumnsApply(table, held);
     return true;
 }
 if (!window.htmxoColumnsBound) {
@@ -33638,7 +33669,7 @@ word and number that fits it, and its controls and text kept on one line. So
 an identifier, a path or a URL may break there, a place name does not. Other
 columns keep the width their words give them. A table that does not fit so
 keeps its long columns at that threshold and scrolls in its own box. It sizes
-them again
+them again when a swap redraws the whole table in place with different cell text,
 when the room the table has changes by more than a scrollbar (the window or a
 sidebar resizes), when the browser regroups the table, when a table first
 shows (a closed tab or detail row) and once web fonts have loaded. A detail
