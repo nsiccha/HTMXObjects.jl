@@ -40088,9 +40088,9 @@ function _semantic_dependency_value(values, name)
     get(get(values, _SEMANTIC_CHOICE_DEFAULTS, (;)), name, values[name])
 end
 
-# A form can recover a stale choice even when a property several steps inside
-# another control's domain or visibility reads it from the original request.
-# Draw that control with the recovered value. Operations use the original object.
+# A control, its default, options, visibility or help may read a stale choice
+# through several properties. Retry that read with the choice the form recovered.
+# Operations use the original object.
 function _with_recovered_choices(draw, obj, values)
     haskey(values, _SEMANTIC_DOMAINS) || return draw(obj)
     recovered = ()
@@ -40158,12 +40158,15 @@ end
 # `_NO_DEFAULT` when an input it reads is at fault (a caller fault, which that
 # input's field shows): the control then shows no value, and still sends none.
 # So does the control of an argument whose default names another argument.
-function _computed_default_value(obj, param)
+function _computed_default_value(obj, param, values=(;))
     route = get(param, :argument_of, nothing)
     try
-        route === nothing && return getproperty(_param_declaring_object(obj, param.name), param.name)
-        # A control has no way to show `missing`, which only the route reads.
-        coalesce(Base.invokelatest(_route_argument_default, obj, route..., Val(param.name)), _NO_DEFAULT)
+        source = route === nothing ? _param_declaring_object(obj, param.name) : obj
+        _with_recovered_choices(source, values) do view
+            route === nothing && return getproperty(view, param.name)
+            # A control has no way to show `missing`, which only the route reads.
+            coalesce(Base.invokelatest(_route_argument_default, view, route..., Val(param.name)), _NO_DEFAULT)
+        end
     catch err
         _caller_fault_title(unwrap_error(err), _EN_ERROR_TEXTS) === nothing && rethrow()
         _NO_DEFAULT
@@ -40380,20 +40383,23 @@ function _semantic_number_value(number::NumberDomain, value, param)
     value in number ? value : _NO_DEFAULT
 end
 
-# Resolve once before controls, hidden inputs and initial result URLs consume
-# the values. A recovered computed default follows its dependencies again.
-#
 # A choice's domain or default can read another choice, declared before or
-# after it, so each is resolved when first read (`_semantic_dependency_value`)
-# or else in declaration order. The choices still waiting are kept under
-# `_SEMANTIC_PENDING` while this runs, and only then.
-function _semantic_normalize_choices!(obj, route, values)
+# after it. Register choices for resolution on first read. A help-only refresh
+# needs just this step, since it can leave unread choices pending.
+function _semantic_pending_choices!(obj, route, values)
     get!(values, _SEMANTIC_FOLLOWS, Set{Symbol}())
     values[_SEMANTIC_DOMAINS] = Dict{Symbol,Any}()
     values[_SEMANTIC_CHOICE_DEFAULTS] = Dict{Symbol,Any}()
     choices = [param for param in route.params if _semantic_single_choice(param)]
     values[_SEMANTIC_PENDING] = (; obj,
         params=Dict{Symbol,Any}(param.name => param for param in choices))
+    choices
+end
+
+# Resolve all choices once, in declaration order unless read earlier, before
+# controls, hidden inputs and initial result URLs consume the values.
+function _semantic_normalize_choices!(obj, route, values)
+    choices = _semantic_pending_choices!(obj, route, values)
     try
         foreach(param -> _semantic_resolve_pending!(values, param.name), choices)
     finally
@@ -40436,12 +40442,19 @@ end
 function _semantic_form_values(obj, route, provided)
     values = _semantic_values(provided)
     follows = Set{Symbol}()
+    deferred = Any[]
     values[_SEMANTIC_FOLLOWS] = follows
     submitted = _held_param_sources(obj, _req_of(obj))
     for param in route.params
         haskey(values, param.name) && continue
         if _semantic_follows_default(obj, param, submitted)
             push!(follows, param.name)
+            # A choice needs its own starting value for normalization. Other
+            # defaults can read that choice, even if it is declared later.
+            if !_semantic_single_choice(param)
+                push!(deferred, param)
+                continue
+            end
             value = _computed_default_value(obj, param)
             value === _NO_DEFAULT || (values[param.name] = value)
             continue
@@ -40474,6 +40487,11 @@ function _semantic_form_values(obj, route, provided)
         end
     end
     _semantic_normalize_choices!(obj, route, values)
+    for param in deferred
+        value = _computed_default_value(obj, param, values)
+        value === _NO_DEFAULT || (values[param.name] = value)
+    end
+    values
 end
 
 # How many options a generated choice shows as radio or checkbox pills;
@@ -41154,15 +41172,17 @@ function _semantic_control(obj, owner, param, values;
     value = get(values, param.name, nothing)
     doc_label, doc_help = _doc_label_help(param.doc)
     label = isnothing(doc_label) ? Long(param.name) : doc_label
-    help = _param_help(obj, param, doc_help)
+    help = _param_help(obj, param, doc_help, values)
     control_obj, ControlT = _semantic_control_owner(obj, owner, param)
     default = _semantic_default_control(control_obj, ControlT, param, label, value, values;
                                         radio_max, presentation, live)
     default = help_id === nothing ? _with_help_text(default, help, help_attrs) : _with_help_ref(default, help_id)
     # Alone in an input section whose heading already says its label.
     isnothing(heading) || (default = _heading_named(default, heading))
-    control = semantic_control(control_obj, Val(param.name),
-                               (; name=param.name, label, value, param, default, help))
+    spec = (; name=param.name, label, value, param, default, help)
+    control = _with_recovered_choices(control_obj, values) do view
+        semantic_control(view, Val(param.name), spec)
+    end
     # Shows its computed default until the reader sets it.
     param.name in _semantic_follows(values) &&
         (control = _with_field_attr(control, param.name, _FOLLOWS_ATTR, ""))
@@ -41191,12 +41211,14 @@ _help_line(text) = join(split(strip(text)), " ")
 # the request `obj` answers, else the docstring's (`doc_help`); `nothing` for
 # none. A `@help` that cannot be computed because an input is at fault (a
 # caller fault, which that input's own field shows) gives the docstring's.
-function _param_help(obj, param, doc_help)
+function _param_help(obj, param, doc_help, values)
     get(param, :help, nothing) === nothing && return doc_help
     source = _param_declaring_object(obj, param.name)
     source === nothing && return doc_help
     text = try
-        getproperty(source, _help_property(param.name))
+        _with_recovered_choices(source, values) do view
+            getproperty(view, _help_property(param.name))
+        end
     catch err
         _caller_fault_title(unwrap_error(err), _EN_ERROR_TEXTS) === nothing && rethrow()
         nothing
@@ -41383,6 +41405,9 @@ depends on:
 
 The control must submit the input's name and a value its type parses. A
 `@relevant` input stays hidden while it does not apply, whatever its control.
+When a change removes a selected option, reads of that input in this method,
+in `@help` and in computed field defaults use the choice the form
+shows. Submitting the unavailable option directly still fails validation.
 
 The control of a `String` input wraps a value longer than the field is wide. It
 is a `<textarea class="htmxo-line">` one line high that grows with its value, so
@@ -42248,7 +42273,11 @@ function _operation_form_refresh(target, LeafT, name::Symbol, verb_inst::Verb,
         param = route.params[index]
         if marked("__htmxo_help")
             _, doc_help = _doc_label_help(param.doc)
-            h.span(_help_nodes(_param_help(target.leaf, param, doc_help))...)
+            # Recover only choices the note needs, without evaluating unrelated
+            # controls' domains and defaults just to refresh this text.
+            current = copy(extracted.values)
+            _semantic_pending_choices!(target.leaf, route, current)
+            h.span(_help_nodes(_param_help(target.leaf, param, doc_help, current))...)
         else
             current = _semantic_form_values(target.leaf, route, extracted.values)
             _semantic_context_control(target.leaf, route, param, current,
