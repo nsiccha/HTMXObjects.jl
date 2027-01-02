@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.362
+
+- When a form edit removes a selected option, an app's `semantic_control`
+  method and `@help` now read the same recovered choice the form shows.
+  Previously the form could lose its help text or refuse the entire redraw.
+  Direct submissions still reject unavailable choices.
+
 ## 0.1.361
 
 - `Records` cards follow their defaults until the reader edits them, as inputs

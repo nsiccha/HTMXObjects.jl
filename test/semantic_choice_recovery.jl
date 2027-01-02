@@ -110,6 +110,39 @@ end
     @test contains(scoped, "“gone” is unavailable for Fit. Showing “alpha”.")
 end
 
+@testitem "redrawn controls and help read the recovered choice" tags=[:unit, :semantic] begin
+    using HTMXObjects, HTTP
+
+    @htmx struct Readings
+        @param source::String = "all"
+        @options(source) = ["all", "few"]
+        @param quantity::String = source == "few" ? "mean" : "peak"
+        @options(quantity) = source == "few" ? ["mean"] : ["mean", "peak", "total"]
+        @param limit::Int = 1
+        @help(limit) = "Threshold for $quantity"
+        @get readings() = h.p(source, quantity, limit)
+    end
+    HTMXObjects.semantic_control(app::Readings, ::Val{:limit}, c) =
+        h.div(c.default; title="Limit of $(app.quantity)")
+    route!(Readings(); operation_policy=:blocking)
+    redraw = "/readings?__htmxo_form=1&__htmxo_controls=1&__htmxo_lifted=source%2Cquantity%2Climit"
+    note = "/readings?__htmxo_form=1&__htmxo_context_control=limit&__htmxo_help=1" *
+           "&__htmxo_shared_context=source%2Cquantity%2Climit"
+    fragment(url) = String(dispatch(:GET, url; headers=["HX-Request" => "true"]).body)
+    for (query, expected) in (("source=few&quantity=peak", "mean"),
+                              ("source=all&quantity=total", "total"))
+        html = fragment("$redraw&$query&limit=23")
+        @test contains(html, "name=\"quantity\" value=\"$expected\" checked=\"true\"")
+        @test contains(html, "title=\"Limit of $expected\"")
+        @test contains(html, "name=\"limit\" type=\"number\" value=\"23\"")
+        @test contains(html, "Threshold for $expected")
+        @test fragment("$note&$query") == "<span>Threshold for $expected</span>"
+    end
+    rejected = dispatch(:GET, "/readings?source=few&quantity=peak")
+    @test rejected.status == 400
+    @test HTTP.header(rejected, "X-HTMXO-Error-Param") == "quantity"
+end
+
 @testitem "empty choices preserve typed defaults read by dependent relevance" tags=[:unit, :semantic] begin
     using HTMXObjects, HTTP
     using HTMXObjects.DynamicObjects: option_domain
