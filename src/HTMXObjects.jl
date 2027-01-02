@@ -48514,8 +48514,9 @@ url_state=true)`, the default). Each form marked `data-htmxo-address` names
 the inputs it keeps, with what each shows when the address names nothing.
 After the reader changes an input, each kept input whose value differs from
 that is written into the address (`history.replaceState`, no new history
-entry); one back at it, a blank scalar, one that does not apply (its
-control is hidden) and one that shows its computed default are left out.
+entry), at the latest before a swap replaces the form; one back at it, a
+blank scalar, one that does not apply (its control is hidden) and one that
+shows its computed default are left out.
 An empty collection that differs from its default uses `__htmxo_empty=name`;
 an empty string item stays `name=`. Other parameters, such as the tab's `?tab=`,
 stay. The page shows the values its address names, so a reload or a shared
@@ -49061,10 +49062,24 @@ semantic_follow_script() = h.script(Raw(raw"""
         (c.type === 'checkbox' && !!c.closest('[data-htmxo-multiple]')));
     });
   }
-  var touched = false;
-  function writeAddress(last) {
+  // `unwritten`: an input was set and the address does not say so yet.
+  var touched = false, unwritten = false;
+  function inputSet(form) {
+    touched = unwritten = true;
+    setTimeout(function() { writeAddress(form); }, 0);
+  }
+  // Whether `form` came with a swap that has not settled. It shows what the
+  // server drew until `htmx:load` gives it the address's values
+  // (`applyAddress`), so the address is not written from it before that.
+  function unread(form) {
+    return !appliedForms.has(form) && !!form.closest('.htmx-added, .htmx-settling');
+  }
+  // `leaving`: a swap is about to replace forms, so no refresh is waited for.
+  function writeAddress(last, leaving) {
     var forms = Array.prototype.slice.call(document.querySelectorAll('form[data-htmxo-address]'));
-    if (!forms.length || forms.some(busy)) return;
+    if (!forms.length || (!leaving && forms.some(busy))) return;
+    unwritten = forms.some(unread);
+    if (unwritten) return;
     // The changed form last, so its value wins a name two forms keep.
     if (last && forms.indexOf(last) >= 0) forms.splice(forms.indexOf(last), 1), forms.push(last);
     var url = new URL(location.href), params = addressParams(url.search), apart = several();
@@ -49360,6 +49375,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     if (root.matches && root.matches(selectionSelector)) register(root);
     if (root.querySelectorAll) root.querySelectorAll(selectionSelector).forEach(register);
     applyAddress(root);
+    if (unwritten && addressForms(root).length) writeAddress();
     // Plot registration may finish later in this same load event.
     if (selectionGroups.size) frame(function() { selections().forEach(reflectSelection); });
   }
@@ -49457,7 +49473,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     followChanges(form);
     // After the page's own listeners, which show and hide inputs that apply.
     // Applying the address on load writes nothing back.
-    if (kept(form) && !applying) { touched = true; setTimeout(function() { writeAddress(form); }, 0); }
+    if (kept(form) && !applying) inputSet(form);
   });
   // A result asked of the server, and the address, wait for the `change`.
   document.addEventListener('input', function(e) {
@@ -49468,6 +49484,14 @@ semantic_follow_script() = h.script(Raw(raw"""
     });
   });
   document.addEventListener('htmx:load', function(e) { loadInputs(e.target); arm(e.target); });
+  // Inputs drawn again take their values from the address. What was set on the
+  // old ones goes there before they leave the page: its own write still waits
+  // for the next browser turn, or for a refresh of controls on its way.
+  ['htmx:beforeSwap', 'htmx:oobBeforeSwap'].forEach(function(name) {
+    document.addEventListener(name, function(e) {
+      if (unwritten && addressForms((e.detail && e.detail.target) || e.target).length) writeAddress(null, true);
+    });
+  });
   // A control re-rendered in place (a dependent domain, a `@relevant` input
   // the browser cannot evaluate) can change what the forms send.
   document.addEventListener('htmx:afterSettle', function(e) {
@@ -50085,8 +50109,9 @@ semantic_follow_script() = h.script(Raw(raw"""
       return true;
     }
     // The mutation's own refresh, or that of an input set just before, was
-    // asked with the values from before and would draw them again.
-    if (forms.some(busy)) return false;
+    // asked with the values from before and would draw them again. A form still
+    // to take the address's values would lose this one to them.
+    if (forms.some(busy) || forms.some(unread)) return false;
     forms.forEach(function(form) {
       offerChoices(form, name, values);
       controls = controls.concat(controlsNamed(form, name));
@@ -50306,10 +50331,7 @@ semantic_follow_script() = h.script(Raw(raw"""
         assignInput(form, name, d === null ? [''] : d, changed);
       });
       // Reset can clear a stale link even when its fallback is already selected.
-      if (clearedNotice && kept(form)) {
-        touched = true;
-        setTimeout(function() { writeAddress(form); }, 0);
-      }
+      if (clearedNotice && kept(form)) inputSet(form);
     });
     var forms = [];
     changed.concat(following).forEach(function(c) {
@@ -50343,7 +50365,7 @@ semantic_follow_script() = h.script(Raw(raw"""
     // change: its results and the address follow from here.
     forms.forEach(function(form) {
       followChanges(form);
-      if (kept(form)) { touched = true; setTimeout(function() { writeAddress(form); }, 0); }
+      if (kept(form)) inputSet(form);
     });
   }
   document.addEventListener('click', function(e) {

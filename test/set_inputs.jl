@@ -220,3 +220,124 @@ end
         end
     end
 end
+
+# A page drawn again takes its inputs from the page address. The server holds a
+# controls refresh and the page holds htmx's settle step, so each round meets
+# the redraw at the same point however fast the host is.
+@testitem "an input set just before the page is drawn again keeps its value, in a browser" setup=[SetInputsFixtures] tags=[:browser, :semantic] begin
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        using HTMXObjects, HTTP
+        using HTMXObjects.BrowserChecks: with_browser, open_page, evaluate, wait_for
+
+        route!(SetInputsPage(); operation_policy=:blocking)
+        withdraw!() = rm(joinpath(SetInputsFixtures.DRUGS, "later"); force=true)
+        held, waiting = Ref(false), Ref(false)
+        assets = Dict("/test-assets/htmx.min.js" => read(HTMXObjects._vendor_file(:htmx), String),
+            "/test-assets/_hyperscript.min.js" => read(HTMXObjects._vendor_file(:hyperscript), String))
+        driver = h.script(Raw(raw"""
+        const field = (id, name) => document.querySelector('#' + id + ' input[name="' + name + '"]' +
+          (name === 'drug' ? ':checked' : ':not([type="range"])'));
+        const state = () => ['first', 'second'].map(id => ['drug', 'dose', 'limit'].map(n => field(id, n).value).join(' ')).join(', ');
+        const address = () => Array.from(new URLSearchParams(location.search), p => p.join('=')).sort().join('&');
+        const shown = () => ['first', 'second'].every(id => (document.getElementById(id) || stage).textContent.includes('result:'));
+        const quiet = () => shown() && !document.querySelector('.htmx-request');
+        const answer = () => document.querySelector('#second form[hx-post$="/wait"]').requestSubmit();
+        function dose(id, value) {
+          const c = field(id, 'dose');
+          c.value = value;
+          c.dispatchEvent(new Event('change', {bubbles: true}));
+        }
+        // Draw both apps again; the new page settles once `settle()` is called.
+        const HOLD = 86399999, timer = window.setTimeout;
+        let settle = null, swapped = false, refreshed = false, left = null;
+        window.setTimeout = (f, ms, ...rest) => ms === HOLD ? (settle = f, 0) : timer(f, ms, ...rest);
+        document.addEventListener('htmx:beforeSend', e => {
+          if (/^\/first.*__htmxo_form=/.test(e.detail.requestConfig.path))
+            e.detail.xhr.addEventListener('loadend', () => { refreshed = true; });
+        });
+        document.addEventListener('htmx:afterSwap', e => { if (e.target.id === 'stage') swapped = true; });
+        function redraw() {
+          swapped = refreshed = false;
+          left = state() + ' ?' + address();
+          htmx.ajax('GET', '/two', {target: '#stage', swap: 'innerHTML settle:' + HOLD + 'ms'});
+        }
+        """))
+        page = repr("text/html", htmx(h.div(; id="stage"), driver; assets="/test-assets",
+            sse_version=nothing, ws_version=nothing, preload_version=nothing,
+            pico_version=nothing, feedback=false, compose=false, overlay=false))
+        server = HTTP.serve!("127.0.0.1", 0; verbose=false, listenany=true) do req
+            path = HTTP.URI(req.target).path
+            path == "/" && return HTTP.Response(200, ["Content-Type" => "text/html"], page)
+            haskey(assets, path) &&
+                return HTTP.Response(200, ["Content-Type" => "application/javascript"], assets[path])
+            path == "/favicon.ico" && return HTTP.Response(204)
+            if held[] && startswith(path, "/first") && occursin("__htmxo_form=", req.target)
+                waiting[] = true
+                timedwait(() -> !held[], 60; pollint=0.01)
+            end
+            dispatch(req.method, req.target; headers=collect(req.headers),
+                     body=HTMXObjects._request_body_bytes(req))
+        end
+        try
+            with_browser() do b
+                function start()
+                    withdraw!()
+                    held[] = waiting[] = false
+                    open_page(b, "http://127.0.0.1:$(HTTP.port(server))/")
+                    evaluate(b, "htmx.ajax('GET', '/two', {target: '#stage'}); 1")
+                    @test wait_for(b, "quiet()")
+                end
+                # A refresh of the first app's controls that stays on its way.
+                function hold!()
+                    held[] = true
+                    evaluate(b, "dose('first', '11'); 1")
+                    @test timedwait(() -> waiting[], 15; pollint=0.01) === :ok
+                end
+                # The held refresh answers once the new page is there, before it settles.
+                function redraw()
+                    evaluate(b, "redraw(); 1")
+                    @test wait_for(b, "swapped && settle")
+                    held[] = false
+                    @test wait_for(b, "refreshed")
+                    evaluate(b, "timer(settle, 20); 1")
+                    @test wait_for(b, "quiet() && field('first', 'limit').value === '22'")
+                    evaluate(b, "left"), evaluate(b, "state() + ' ?' + address()")
+                end
+                kept = "a 11 22, later 10 20 ?first.dose=11&second.drug=later"
+
+                # The address does not name either value yet when the page leaves.
+                start()
+                hold!()
+                offer!("later")
+                evaluate(b, "answer(); 1")
+                @test wait_for(b, "field('second', 'drug').value === 'later'")
+                @test redraw() == ("a 11 20, later 10 20 ?", kept)
+
+                # The address names the drug, and is written again before the new page reads it.
+                start()
+                offer!("later")
+                evaluate(b, "answer(); 1")
+                @test wait_for(b, "address() === 'second.drug=later'")
+                hold!()
+                @test redraw() == ("a 11 20, later 10 20 ?second.drug=later", kept)
+
+                # The drug waits for its choice, which only the new page offers,
+                # and that page has an older choice still to read.
+                start()
+                evaluate(b, "document.querySelector('#second input[name=\"drug\"][value=\"b\"]').click(); 1")
+                @test wait_for(b, "address() === 'second.drug=b' && quiet()")
+                evaluate(b, "answer(); 1")
+                @test wait_for(b, "document.querySelector('#second').textContent.includes('saved') && quiet()")
+                hold!()
+                offer!("later")
+                @test redraw() == ("a 11 20, b 10 20 ?second.drug=b", kept)
+            end
+        finally
+            held[] = false
+            close(server)
+            withdraw!()
+        end
+    end
+end

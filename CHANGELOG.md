@@ -6,6 +6,11 @@
   columns now fit the new text as they do on a fresh page. Previously, longer
   numbers could break across lines at the old widths. Opening details,
   filtering and updating individual rows still keep the columns steady.
+- An input set just before its page or app is drawn again keeps its value, both
+  one the reader changed and one a mutation's `set_inputs` or `open_tab` set. The
+  new page takes its inputs from the page address, which was written only after
+  every running refresh of controls. A redraw that answered earlier showed the
+  defaults, and could remove values the address already had.
 
 ## 0.1.363
 
