@@ -1,5 +1,65 @@
 using TestItemRunner
 
+# A whole-table morph keeps the table element. Longer numbers used to wrap
+# inside the columns of the previous result, unlike a fresh copy of the same
+# answer. Check before a resize or another task can correct the first frame.
+@testitem "a table redrawn in place sizes its columns for the new text" tags=[:browser] begin
+    using HTMXObjects, HTMXObjects.BrowserChecks
+    if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
+        @test_skip true
+    else
+        table(value) = sortable_table(["Name", "A", "B", "C", "D", "E", "F"],
+            [h.tr(h.td("First"), [h.td(value) for _ in 1:6])];
+            sortable=false, sticky=false, column_menu=false)
+        short = table("10 (5–20)")
+        long = table("40,000 (10,000–100,000)")
+        style = h.style(Raw("""
+            main { width: 640px; }
+            table { width: 100%; border-collapse: collapse; font: 16px monospace; }
+            th, td { padding: 8px 16px; }
+            """))
+        content = h.main(style, h.div(short; id="room"), h.div(long; id="fresh"),
+            h.template(long; id="answer"), h.template(short; id="initial"))
+        mktempdir() do directory
+            copy_vendorfiles(joinpath(directory, "vendor"); packages=(:htmx, :idiomorph))
+            page = joinpath(directory, "page.html")
+            write(page, repr("text/html", htmx(content; assets="vendor",
+                idiomorph_version=HTMXObjects._IDIOMORPH_VERSION, hyperscript_version=nothing,
+                preload_version=nothing, sse_version=nothing, ws_version=nothing)))
+            with_browser() do b
+                @test open_page(b, "file://$page"; ready="window.htmx && window.Idiomorph")
+                evaluate(b, raw"""
+                    const room = document.getElementById('room'), old = room.querySelector('table');
+                    const held = () => htmxoColumnsHeld.get(old);
+                    const initial = held();
+                    const layout = t => {
+                        const cell = t.tBodies[0].rows[0].cells[1], range = document.createRange();
+                        range.selectNodeContents(cell);
+                        return [t.offsetWidth, Array.from(t.tHead.rows[0].cells, c => c.getBoundingClientRect().width),
+                            new Set(Array.from(range.getClientRects(), r => r.top)).size];
+                    };
+                    const redraw = async id => {
+                        // htmx finds the morph extension through the initiating element.
+                        htmx.swap(room, document.getElementById(id).innerHTML,
+                            {swapStyle: 'morph:innerHTML', settleDelay: 0}, {contextElement: room});
+                        await Promise.resolve();
+                        return layout(room.querySelector('table'));
+                    };
+                    """)
+                before = evaluate(b, "layout(old)")
+                fresh = evaluate(b, "layout(document.querySelector('#fresh table'))")
+                @test before[1] == 640 < fresh[1]
+                @test evaluate(b, "redraw('answer')") == fresh
+                @test evaluate(b, "old === room.querySelector('table')")
+                @test evaluate(b, "held() !== initial")
+                # The same answer again restores the hold without measuring.
+                @test evaluate(b, "const saved = held(); redraw('answer').then(() => saved === held())")
+                @test evaluate(b, "redraw('initial')") == before
+            end
+        end
+    end
+end
+
 @testitem "many tables share column measurements on load and on updates" tags=[:browser] begin
     using HTMXObjects, HTMXObjects.BrowserChecks
     if get(ENV, "HTMXO_BROWSER_TESTS", "") != "1"
