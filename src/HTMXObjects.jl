@@ -35218,7 +35218,9 @@ function htmxoFormatInterval(estimate, lower, upper, opts) {
         } else {
             if (!(lof > 0))
                 throw new RangeError('htmxoFormatInterval: log=true is for positive quantities; the lower bound is ' + lo);
-            const k = Math.min(15, Math.max(1, width_digits - 1 - htmxoDecade(Math.log10(hif / lof))));
+            const ratio = hif / lof;
+            const decades = Number.isFinite(ratio) ? Math.log10(ratio) : Math.log10(hif) - Math.log10(lof);
+            const k = Math.min(15, Math.max(1, width_digits - 1 - htmxoDecade(decades)));
             rounding = {kind: 'sig', k};
         }
     }
@@ -37750,11 +37752,16 @@ function _interval_rounding(lo, hi, width_digits, log, digits, sigdigits, who)
         "$who: give log=true or digits/sigdigits, not both"))
     isnothing(rounding) || return rounding
     (isnothing(lo) || isnothing(hi) || !isfinite(lo) || !isfinite(hi)) && return nothing
-    width = Float64(hi) - Float64(lo)
-    _sets_digits(width, max(abs(Float64(lo)), abs(Float64(hi)))) || return nothing
+    lof, hif = Float64(lo), Float64(hi)
+    width = hif - lof
+    _sets_digits(width, max(abs(lof), abs(hif))) || return nothing
     log || return _PlaceDigits(_decade(width) - (width_digits - 1))
     lo > 0 || throw(ArgumentError(string(who, ": log=true is for positive quantities; the lower bound is ", lo)))
-    _SigDigits(clamp(width_digits - 1 - _decade(log10(Float64(hi) / Float64(lo))), 1, _MAX_SIGDIGITS))
+    # Subtract logs only on overflow. At a rounding boundary, log10(40) - log10(4)
+    # can land just below 1 even though log10(40 / 4) is exactly 1.
+    ratio = hif / lof
+    decades = isfinite(ratio) ? log10(ratio) : log10(hif) - log10(lof)
+    _SigDigits(clamp(width_digits - 1 - _decade(decades), 1, _MAX_SIGDIGITS))
 end
 
 # Whether the spread `u` of a number of size `x` sets its digits: finite, and
