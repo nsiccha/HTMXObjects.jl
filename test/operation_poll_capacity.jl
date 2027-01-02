@@ -1,13 +1,11 @@
 using TestItemRunner
 
 @testmodule OperationPollCapacityFixtures begin
-    using HTMXObjects, HTTP, Logging
+    using HTMXObjects
     import HTMXObjects: h
-    import Test
 
     export ManyPollersApp, reset_many_pollers!, release_many_pollers!,
-        many_poller_runs, many_poller_counts, hx_get, body_text, running,
-        poll_url, with_oplog_records
+        many_poller_runs, many_poller_counts
 
     const mp_lock = ReentrantLock()
     const mp_gate = Ref{Base.Event}(Base.Event())
@@ -40,37 +38,9 @@ using TestItemRunner
         "Compute one report output"
         @queued @get report_output(; output::Int) = compute_output(output)
     end
-
-    const hx_headers = ["HX-Request" => "true"]
-    hx_get(target) = dispatch(:GET, target; headers=hx_headers)
-    body_text(response) = String(HTMXObjects._message_body_bytes(response))
-    running(body) = contains(body, "hx-trigger=\"every ")
-
-    function poll_url(body)
-        found = match(Regex("hx-get=\"([^\"]*__htmxo_poll=1[^\"]*)\""), body)
-        found === nothing && error("no poll URL in response:\n" * body)
-        replace(only(found.captures), "&amp;" => "&")
-    end
-
-    function with_oplog_records(f)
-        records = HTMXObjects.OperationRecord[]
-        format = (io, record) -> begin
-            push!(records, record)
-            HTMXObjects._default_operation_log(io, record)
-        end
-        logger = Test.TestLogger()
-        previous = HTMXObjects.OPERATION_LOG[]
-        HTMXObjects.OPERATION_LOG[] = format
-        try
-            with_logger(() -> f(records), logger)
-        finally
-            HTMXObjects.OPERATION_LOG[] = previous
-        end
-        records, logger
-    end
 end
 
-@testitem "332 simultaneous @queued @get pollers complete once each without eviction thrashing" setup=[OperationPollCapacityFixtures] tags=[:integration, :semantic] begin
+@testitem "332 simultaneous @queued @get pollers complete once each without eviction thrashing" setup=[OperationPollCapacityFixtures, OperationLogFixtures] tags=[:integration, :semantic] begin
     using HTMXObjects, HTTP, Treebars, Test
 
     @test Base.get_extension(HTMXObjects, :HTMXObjectsTreebarsExt) !== nothing
@@ -79,7 +49,7 @@ end
            operation_policy=OperationPolicy(:auto; grace_period=0.0))
     n = 332
     try
-        records, _ = with_oplog_records() do records
+        records, _ = with_records() do records
             # Start all 332 distinct `@queued @get` outputs before polling any of them,
             # reproducing Bruno's observed C-QTc report (332 outputs > 256 soft limit).
             urls = String[]
@@ -127,7 +97,7 @@ end
     end
 end
 
-@testitem "two-tier operation poll retention preserves active entries, evicts stale entries above 256, and sweeps idle state" setup=[OperationPollCapacityFixtures] tags=[:unit] begin
+@testitem "two-tier operation poll retention preserves active entries, evicts stale entries above 256, and sweeps idle state" setup=[OperationLogFixtures] tags=[:unit] begin
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _OperationPollEntry, _OPERATION_POLL_LIMIT,
         _OPERATION_POLL_TTL, _OPERATION_POLL_IDLE_EVICT,
@@ -138,6 +108,8 @@ end
 
     _clear_operation_polls!()
     request = HTTP.Request("GET", "/tier")
+    stale_count = 20
+    excess = 5
     make_entry(token, t; prestarted=false) = begin
         e = _OperationPollEntry(token, (; token), nothing, (), (;),
             nothing, nothing, request, t, t)
@@ -146,7 +118,7 @@ end
     end
 
     try
-        records, _ = with_oplog_records() do records
+        records, _ = with_records() do records
             t0 = _operation_poll_now()
 
             # 1. Below soft limit (256), entries idle >120 s but <600 s stay
@@ -184,19 +156,19 @@ end
             @test hit !== nothing && hit.polls == 1
             @test _prestart_live_count() == 5
 
-            # 20 regular entries idle 130 s at t_push
+            # Regular entries old enough for idle eviction at t_push.
             t_stale_base = t0 - 100.0
-            for i in 1:20
+            for i in 1:stale_count
                 _retain_operation_poll!(make_entry("stale-$i", t_stale_base + i * 1e-3);
                                         now=t_stale_base + i * 1e-3)
             end
 
-            # 260 active entries at t_push = t0 + 40.0 (pre-old-* are 40 s idle,
-            # stale-* are 140 s idle, active-* are 0 s idle).
-            # First 235 active entries evict the 5 unclaimed prestarts BEFORE
-            # touching any of the 20 older regular stale entries.
+            # Fill to the soft limit with the claimed prestart and the stale
+            # entries still present. Only unclaimed prestarts should be gone.
+            fill_count = _OPERATION_POLL_LIMIT - 1 - stale_count
+            active_count = _OPERATION_POLL_LIMIT - 1 + excess
             t_push = t0 + _OPERATION_POLL_PRESTART_IDLE_EVICT + 10.0
-            for i in 1:235
+            for i in 1:fill_count
                 ti = t_push + i * 1e-4
                 _retain_operation_poll!(make_entry("active-$i", ti); now=ti)
             end
@@ -204,28 +176,27 @@ end
             @test _prestart_live_count() == 0
             @test length(snap_mid) == _OPERATION_POLL_LIMIT
             @test all(i -> !haskey(snap_mid, "pre-old-$i"), 1:5)
-            @test all(i -> haskey(snap_mid, "stale-$i"), 1:20)
+            @test all(i -> haskey(snap_mid, "stale-$i"), 1:stale_count)
 
-            for i in 236:260
+            for i in (fill_count + 1):active_count
                 ti = t_push + i * 1e-4
                 _retain_operation_poll!(make_entry("active-$i", ti); now=ti)
             end
             snap = _operation_poll_snapshot(; now=t_push + 0.1)
-            # All 5 old unclaimed prestarts and all 20 stale entries were evicted;
-            # all 260 active entries plus the claimed prestart (only 40 s idle) stay.
+            # All active entries plus the claimed prestart stay.
             @test _prestart_live_count() == 0
-            @test length(snap) == 261
+            @test length(snap) == active_count + 1
             @test all(i -> !haskey(snap, "pre-old-$i"), 1:5)
-            @test all(i -> !haskey(snap, "stale-$i"), 1:20)
+            @test all(i -> !haskey(snap, "stale-$i"), 1:stale_count)
             @test haskey(snap, "pre-claimed")
-            @test all(i -> haskey(snap, "active-$i"), 1:260)
+            @test all(i -> haskey(snap, "active-$i"), 1:active_count)
 
             # 3. Background sweeper trims over-soft-limit stale entries once
             # they pass 120 s idle, down to 256, then expires the rest at 600 s.
             t_idle = t_push + _OPERATION_POLL_IDLE_EVICT + 1.0
             swept_idle = _operation_poll_sweep_once!(; now=t_idle)
             @test swept_idle.abandoned == 0
-            @test swept_idle.evicted == 5 # 261 -> 256
+            @test swept_idle.evicted == excess
             @test length(_operation_poll_snapshot(; now=t_idle)) == _OPERATION_POLL_LIMIT
 
             t_exp = t_push + _OPERATION_POLL_TTL + 1.0
@@ -237,14 +208,14 @@ end
         end
 
         @test count(r -> r.outcome === :unclaimed, records) == 5
-        @test count(r -> r.outcome === :evicted, records) == 25 # 20 stale + 5 swept
+        @test count(r -> r.outcome === :evicted, records) == stale_count + excess
         @test count(r -> r.outcome === :abandoned, records) == _OPERATION_POLL_LIMIT
     finally
         _clear_operation_polls!()
     end
 end
 
-@testitem "emergency hard ceiling protects finished-unfetched operations over prestarts and unfinished ones" setup=[OperationPollCapacityFixtures] tags=[:unit] begin
+@testitem "emergency hard ceiling protects finished-unfetched operations over prestarts and unfinished ones" tags=[:unit] begin
     using HTMXObjects, HTTP, Test
     import HTMXObjects: _OperationPollEntry, _OPERATION_POLL_HARD_LIMIT,
         _FreshOperation, _clear_operation_polls!, _lookup_operation_poll,
@@ -257,11 +228,7 @@ end
     request = HTTP.Request("GET", "/hardcap")
     try
         t0 = _operation_poll_now()
-        # Populate 4096 active entries:
-        # - oldest entries (1..4093): finished-unfetched (started = nothing)
-        # - entry 4094: polled running
-        # - entry 4095: unpolled running
-        # - entry 4096: unclaimed prestart
+        # Leave three slots for a polled run, an unpolled run and a prestart.
         for i in 1:(_OPERATION_POLL_HARD_LIMIT - 3)
             ti = t0 + i * 1e-5
             e = _OperationPollEntry("fin-$i", (; i), nothing, (), (;),
@@ -330,9 +297,34 @@ end
 
 @testitem "auto_terminal_script prunes disconnected requesters before capping live ones" tags=[:unit] begin
     using HTMXObjects, Test
+    import HTMXObjects: _POLL_REQUESTERS_JS, _OPERATION_POLL_LIMIT, _OPERATION_POLL_HARD_LIMIT
 
     js = repr("text/html", HTMXObjects.auto_terminal_script())
-    @test contains(js, "if (requesters.size > 256)")
-    @test contains(js, "!elt || !elt.isConnected")
-    @test contains(js, "if (requesters.size > 4096)")
+    @test contains(js, _POLL_REQUESTERS_JS)
+    if isnothing(Sys.which("node"))
+        @test_skip false
+    else
+        # Count DOM reads rather than timing them. Filling a page of live
+        # requesters must not revisit the whole page on every insertion.
+        check = _POLL_REQUESTERS_JS * """
+        const assert = require('assert');
+        const limit = $(_OPERATION_POLL_HARD_LIMIT);
+        let reads = 0;
+        const live = { get isConnected() { ++reads; return true; } };
+        const leaving = { isConnected: true };
+        for (let i = 1; i <= limit; ++i) {
+          rememberRequester(i, i === limit ? leaving : live);
+          if (i === $(_OPERATION_POLL_LIMIT)) assert.strictEqual(reads, 0);
+        }
+        assert(reads > 0 && reads <= 2 * limit);
+        assert.strictEqual(requesters.size, limit);
+        leaving.isConnected = false;
+        rememberRequester(limit + 1, live);
+        assert(!requesters.has(limit) && requesters.has(1));
+        rememberRequester(limit + 2, live);
+        assert.strictEqual(requesters.size, limit);
+        assert(!requesters.has(1) && requesters.has(2) && requesters.has(limit + 2));
+        """
+        @test success(`node -e $check`)
+    end
 end
