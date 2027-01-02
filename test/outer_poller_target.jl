@@ -364,7 +364,7 @@ end
                     @test evaluate(b, "window.__outerErrors") == Any[]
                 end
             finally
-                close(server)
+                terminate()
                 reset_outer_poller!()
             end
         end
@@ -418,7 +418,7 @@ end
                 @test evaluate(b, "window.__outerErrors") == Any[]
             end
         finally
-            close(server)
+            terminate()
             reset_outer_poller!()
         end
     end
